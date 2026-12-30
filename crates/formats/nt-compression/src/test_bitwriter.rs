@@ -3,14 +3,12 @@
 use alloc::vec::Vec;
 
 /// Bitstream encoder: accumulates bits MSB-first and flushes as 16-bit LE words.
-#[allow(unused)]
 pub struct BitWriter {
     data: Vec<u8>,
     accum: u32,
     accum_bits: u32,
 }
 
-#[allow(unused)]
 impl BitWriter {
     pub fn new() -> Self {
         Self {
@@ -48,22 +46,26 @@ impl BitWriter {
     }
 
     /// Write raw bytes directly (bypasses bitstream encoding).
+    #[cfg(feature = "lzxd")]
     pub fn write_raw_bytes(&mut self, bytes: &[u8]) {
         self.data.extend_from_slice(bytes);
     }
 
     /// Return a reference to the accumulated data.
+    #[cfg(feature = "lzxd")]
     pub fn data(&self) -> &[u8] {
         &self.data
     }
 
     /// Consume the writer and return the accumulated data.
+    #[cfg(any(feature = "lzxd", feature = "lzx-cab"))]
     pub fn into_data(mut self) -> Vec<u8> {
         self.flush();
         self.data
     }
 
     /// Flush remaining bits and append `padding_words` trailing zero words.
+    #[cfg(any(feature = "xpress-huffman", feature = "lzx"))]
     pub fn finish(mut self, padding_words: usize) -> Vec<u8> {
         self.flush();
         for _ in 0..padding_words {

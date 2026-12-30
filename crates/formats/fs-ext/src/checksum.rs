@@ -671,5 +671,5 @@ pub(crate) fn compute_dx_node_csum(
 }
 
 #[cfg(test)]
-#[path = "checksum_tests/mod.rs"]
+#[path = "checksum_tests.rs"]
 mod tests;

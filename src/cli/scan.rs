@@ -368,8 +368,7 @@ fn write_hits(out: &mut dyn Write, document: &ScanDocument) -> std::io::Result<(
 fn command_line(hit: &ScanHitEntry) -> String {
     hit.mount_command
         .as_ref()
-        .map(|command| command.join(" "))
-        .unwrap_or_default()
+        .map_or_default(|command| command.join(" "))
 }
 
 /// The type column: the detected filesystem, or what a lone superblock is.

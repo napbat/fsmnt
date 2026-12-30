@@ -4,31 +4,6 @@
 //! the B-tree but the underlying bytes are **not zeroed**. The gap between `index_data_size`
 //! (active entries) and `index_allocated_size` (allocated space) is slack space that may
 //! contain recoverable file names, timestamps, and MFT references.
-//!
-//! # Example
-//!
-//! ```no_run
-//! # use fs_ntfs::{Ntfs, NtfsAttribute, NtfsSlackEntryScanner, SlackRecoveryConfig};
-//! # use fs_ntfs::structured_values::NtfsIndexRoot;
-//! # let mut fs = fsmnt_testkit::Cursor::new(vec![]);
-//! # let mut ntfs = Ntfs::new(&mut fs).unwrap();
-//! # let root_dir = ntfs.root_directory(&mut fs).unwrap();
-//! // Get INDEX_ROOT from the directory's attributes
-//! # let mut attrs = root_dir.attributes_raw();
-//! # let attr = attrs.next().unwrap().unwrap();
-//! # let index_root = attr.resident_structured_value::<NtfsIndexRoot>().unwrap();
-//! let config = SlackRecoveryConfig::default();
-//! let parent_record = 5; // root directory
-//! let scanner = NtfsSlackEntryScanner::new(
-//!     index_root.slack_data(),
-//!     index_root.slack_position(),
-//!     config,
-//!     parent_record,
-//! );
-//! for entry in scanner {
-//!     println!("Recovered: {} (score {})", entry.file_name().name(), entry.validation().score());
-//! }
-//! ```
 
 use alloc::boxed::Box;
 
@@ -77,7 +52,7 @@ impl Default for SlackRecoveryConfig {
 ///
 /// Each field records whether one aspect of the recovered entry looks plausible.
 #[derive(Clone, Debug)]
-#[allow(
+#[expect(
     clippy::struct_excessive_bools,
     reason = "each boolean reports an independent slack-entry validation result"
 )]
@@ -205,12 +180,48 @@ where
 /// Iterates over a byte slice of slack space, attempting to parse index entries
 /// containing `FILE_NAME` keys. Uses heuristic validation to assess confidence in
 /// each recovered entry.
+///
+/// # Example
+///
+/// ```no_run
+/// # use fs_ntfs::{Ntfs, NtfsAttribute, NtfsSlackEntryScanner, SlackRecoveryConfig};
+/// # use fs_ntfs::structured_values::NtfsIndexRoot;
+/// # let mut fs = fsmnt_testkit::Cursor::new(vec![]);
+/// # let mut ntfs = Ntfs::new(&mut fs).unwrap();
+/// # let root_dir = ntfs.root_directory(&mut fs).unwrap();
+/// // Get INDEX_ROOT from the directory's attributes
+/// # let mut attrs = root_dir.attributes_raw();
+/// # let attr = attrs.next().unwrap().unwrap();
+/// # let index_root = attr.resident_structured_value::<NtfsIndexRoot>().unwrap();
+/// let config = SlackRecoveryConfig::default();
+/// let parent_record = 5; // root directory
+/// let scanner = NtfsSlackEntryScanner::new(
+///     index_root.slack_data(),
+///     index_root.slack_position(),
+///     config,
+///     parent_record,
+/// );
+/// for entry in scanner {
+///     println!("Recovered: {} (score {})", entry.file_name().name(), entry.validation().score());
+/// }
+/// ```
 pub struct NtfsSlackEntryScanner<'s> {
     data: &'s [u8],
     position: NtfsPosition,
     offset: usize,
     config: SlackRecoveryConfig,
     parent_record_number: u64,
+}
+
+impl core::fmt::Debug for NtfsSlackEntryScanner<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("NtfsSlackEntryScanner")
+            .field("position", &self.position)
+            .field("offset", &self.offset)
+            .field("config", &self.config)
+            .field("parent_record_number", &self.parent_record_number)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'s> NtfsSlackEntryScanner<'s> {
@@ -430,5 +441,5 @@ fn round_up_4(value: usize) -> usize {
 }
 
 #[cfg(test)]
-#[path = "slack_recovery_tests/mod.rs"]
+#[path = "slack_recovery_tests.rs"]
 mod tests;

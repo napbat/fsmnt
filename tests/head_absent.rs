@@ -187,8 +187,7 @@ fn without_best_effort_reads_the_absent_head_says_what_it_is() {
         &drivers::default_registry(),
         salvage_options(false),
     )
-    .err()
-    .expect("a read into the absent head cannot be satisfied");
+    .expect_err("a read into the absent head cannot be satisfied");
     let message = error.to_string();
     assert!(
         message.contains("the medium begins 3072 bytes into this volume; bytes 0..3072 are absent"),
@@ -243,8 +242,7 @@ fn an_absent_head_without_a_backup_superblock_names_the_flag_it_needs() {
             .with_head_absent(HEAD_ABSENT)
             .with_best_effort_reads(true),
     )
-    .err()
-    .expect("an absent head with no way in must not open");
+    .expect_err("an absent head with no way in must not open");
     let OpenImageError::HeadAbsentPrimaryUnreadable { head_absent, .. } = &error else {
         panic!("the failure should be about the unreadable primary: {error}");
     };

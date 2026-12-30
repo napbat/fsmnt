@@ -56,7 +56,7 @@ pub type FsResult<T> = Result<T, FsError>;
 /// `DateTime<Utc>` also serializes cleanly for reports and exports.
 ///
 /// If `is_dir` is `false` the entry is implicitly a file.
-#[allow(
+#[expect(
     clippy::struct_excessive_bools,
     reason = "mirrors independent OS file attributes; not a state machine"
 )]
@@ -145,6 +145,15 @@ pub struct OpenedFile {
     context: Box<dyn Any + Send>,
 }
 
+impl std::fmt::Debug for OpenedFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenedFile")
+            .field("path", &self.path)
+            .field("metadata", &self.metadata)
+            .finish_non_exhaustive()
+    }
+}
+
 impl OpenedFile {
     /// Creates an open file with backend-specific `context`.
     #[must_use]
@@ -190,6 +199,15 @@ pub struct OpenedDirectory {
     entries: Option<Box<[FsEntry]>>,
 }
 
+impl std::fmt::Debug for OpenedDirectory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenedDirectory")
+            .field("path", &self.path)
+            .field("metadata", &self.metadata)
+            .finish_non_exhaustive()
+    }
+}
+
 impl OpenedDirectory {
     /// Creates an open directory with backend-specific `context`.
     #[must_use]
@@ -224,6 +242,7 @@ impl OpenedDirectory {
 }
 
 /// A file or directory resolved for one open OS handle.
+#[derive(Debug)]
 pub enum OpenedTarget {
     /// An open regular file.
     File(OpenedFile),

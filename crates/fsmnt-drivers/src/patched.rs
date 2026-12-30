@@ -43,6 +43,14 @@ pub struct PatchedReader<R> {
     inner_position: Option<u64>,
 }
 
+impl<R> std::fmt::Debug for PatchedReader<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PatchedReader")
+            .field("position", &self.position)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<R: Read + Seek> PatchedReader<R> {
     /// Wrap `inner` with no patches yet.
     #[must_use]

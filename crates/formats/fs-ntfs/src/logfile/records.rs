@@ -446,7 +446,7 @@ pub enum TransactionState {
 /// `TransactionTableDump` baseline or scanned log records
 /// (evidence-anywhere semantics).
 #[derive(Clone, Debug)]
-#[allow(
+#[expect(
     clippy::struct_excessive_bools,
     reason = "the booleans record independent transaction lifecycle observations"
 )]
@@ -568,7 +568,7 @@ impl TransactionEntry {
 /// Typed redo/undo payload for an NTFS log operation.
 ///
 /// Variants describe payload *shape*, not operation identity.
-/// The operation code on [`NtfsLogRecord`] determines semantics.
+/// The operation code on [`NtfsLogRecord`](crate::NtfsLogRecord) determines semantics.
 #[non_exhaustive]
 #[derive(Clone, Debug)]
 pub enum NtfsLogOperationData {
@@ -626,7 +626,7 @@ pub enum NtfsLogOperationData {
         entries: Vec<AttributeNameEntry>,
     },
     /// Operation that does not carry payload data by design.
-    /// Which operation this is comes from the [`NtfsLogRecord`]
+    /// Which operation this is comes from the [`NtfsLogRecord`](crate::NtfsLogRecord)
     /// operation code.
     Unit,
     /// Complete MFT FILE record from
@@ -637,7 +637,7 @@ pub enum NtfsLogOperationData {
     },
     /// Raw bytes for value updates, attribute operations, mapping
     /// pairs, and other operations whose semantics depend on the
-    /// operation code and target fields on [`NtfsLogRecord`].
+    /// operation code and target fields on [`NtfsLogRecord`](crate::NtfsLogRecord).
     Bytes {
         /// Operation-specific payload bytes.
         data: Vec<u8>,

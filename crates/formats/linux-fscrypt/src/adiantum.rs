@@ -395,8 +395,7 @@ fn stream_iv(c_m: &[u8; 16]) -> [u8; 24] {
 //
 // One-shot single-block AES-256 decrypt for the inner block cipher step.
 // The encrypt counterpart is only used by the round-trip test below, so it
-// is `#[cfg(test)]`-gated to avoid a dead-code warning once consumers wire
-// the module in and `#![allow(dead_code)]` is lifted.
+// is gated with `#[cfg(test)]`, and other builds have no dead code.
 
 #[cfg(test)]
 fn aes256_encrypt_block(key: &[u8; AES_KEY_SIZE], block: &[u8; 16]) -> [u8; 16] {

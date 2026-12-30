@@ -22,4 +22,5 @@ implementation of the same portable parser boundary.
 
 Crates here are workspace members (`crates/formats/*`) and follow the same
 rules as every other member: workspace-inherited lints and dependencies,
-standard Cargo layout, no file over 1000 lines.
+standard Cargo layout, no file over 1000 lines. See
+[AGENTS.md](../../AGENTS.md).

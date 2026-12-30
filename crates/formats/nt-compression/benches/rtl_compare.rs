@@ -20,7 +20,7 @@ mod benches {
 
     use crate::rtl_ffi::{
         COMPRESSION_FORMAT_LZNT1, COMPRESSION_FORMAT_XPRESS, COMPRESSION_FORMAT_XPRESS_HUFF,
-        RtlDecompressBufferEx, STATUS_SUCCESS, rtl_compress, rtl_workspace,
+        RtlCodec,
     };
 
     fn mixed(n: usize) -> Vec<u8> {
@@ -43,9 +43,7 @@ mod benches {
 
     #[divan::bench_group]
     mod lznt1_compress {
-        use super::{
-            BytesCount, COMPRESSION_FORMAT_LZNT1, SIZES, alloc, mixed, rtl_compress, rtl_workspace,
-        };
+        use super::{BytesCount, COMPRESSION_FORMAT_LZNT1, RtlCodec, SIZES, alloc, mixed};
 
         #[divan::bench(args = SIZES)]
         fn ours(bencher: divan::Bencher<'_, '_>, len: usize) {
@@ -64,11 +62,11 @@ mod benches {
         #[divan::bench(args = SIZES)]
         fn rtl(bencher: divan::Bencher<'_, '_>, len: usize) {
             let input = mixed(len);
-            let (mut ws, _) = rtl_workspace(COMPRESSION_FORMAT_LZNT1);
+            let mut codec = RtlCodec::new(COMPRESSION_FORMAT_LZNT1);
             bencher
                 .counter(BytesCount::new(len))
                 .with_inputs(|| ())
-                .bench_local_values(|()| rtl_compress(COMPRESSION_FORMAT_LZNT1, &input, &mut ws));
+                .bench_local_values(|()| codec.compress(&input));
         }
     }
 
@@ -78,10 +76,7 @@ mod benches {
 
     #[divan::bench_group]
     mod lznt1_decompress {
-        use super::{
-            BytesCount, COMPRESSION_FORMAT_LZNT1, RtlDecompressBufferEx, SIZES, STATUS_SUCCESS,
-            alloc, mixed, rtl_compress, rtl_workspace,
-        };
+        use super::{BytesCount, COMPRESSION_FORMAT_LZNT1, RtlCodec, SIZES, alloc, mixed};
 
         #[divan::bench(args = SIZES)]
         fn ours(bencher: divan::Bencher<'_, '_>, len: usize) {
@@ -101,29 +96,12 @@ mod benches {
         #[divan::bench(args = SIZES)]
         fn rtl(bencher: divan::Bencher<'_, '_>, len: usize) {
             let input = mixed(len);
-            let (mut c_ws, mut d_ws) = rtl_workspace(COMPRESSION_FORMAT_LZNT1);
-            let compressed = rtl_compress(COMPRESSION_FORMAT_LZNT1, &input, &mut c_ws);
+            let mut codec = RtlCodec::new(COMPRESSION_FORMAT_LZNT1);
+            let compressed = codec.compress(&input);
             bencher
                 .counter(BytesCount::new(len))
                 .with_inputs(|| alloc::vec![0u8; len])
-                .bench_local_refs(|out| {
-                    let mut final_size: u32 = 0;
-                    let status = unsafe {
-                        RtlDecompressBufferEx(
-                            COMPRESSION_FORMAT_LZNT1,
-                            out.as_mut_ptr(),
-                            u32::try_from(out.len())
-                                .expect("benchmark buffers are smaller than 4 GiB"),
-                            compressed.as_ptr(),
-                            u32::try_from(compressed.len())
-                                .expect("benchmark buffers are smaller than 4 GiB"),
-                            &raw mut final_size,
-                            d_ws.as_mut_ptr(),
-                        )
-                    };
-                    assert_eq!(status, STATUS_SUCCESS);
-                    final_size as usize
-                });
+                .bench_local_refs(|out| codec.decompress(&compressed, out));
         }
     }
 
@@ -133,9 +111,7 @@ mod benches {
 
     #[divan::bench_group]
     mod xpress_compress {
-        use super::{
-            BytesCount, COMPRESSION_FORMAT_XPRESS, SIZES, alloc, mixed, rtl_compress, rtl_workspace,
-        };
+        use super::{BytesCount, COMPRESSION_FORMAT_XPRESS, RtlCodec, SIZES, alloc, mixed};
 
         #[divan::bench(args = SIZES)]
         fn ours(bencher: divan::Bencher<'_, '_>, len: usize) {
@@ -154,11 +130,11 @@ mod benches {
         #[divan::bench(args = SIZES)]
         fn rtl(bencher: divan::Bencher<'_, '_>, len: usize) {
             let input = mixed(len);
-            let (mut ws, _) = rtl_workspace(COMPRESSION_FORMAT_XPRESS);
+            let mut codec = RtlCodec::new(COMPRESSION_FORMAT_XPRESS);
             bencher
                 .counter(BytesCount::new(len))
                 .with_inputs(|| ())
-                .bench_local_values(|()| rtl_compress(COMPRESSION_FORMAT_XPRESS, &input, &mut ws));
+                .bench_local_values(|()| codec.compress(&input));
         }
     }
 
@@ -168,10 +144,7 @@ mod benches {
 
     #[divan::bench_group]
     mod xpress_decompress {
-        use super::{
-            BytesCount, COMPRESSION_FORMAT_XPRESS, RtlDecompressBufferEx, SIZES, STATUS_SUCCESS,
-            alloc, mixed, rtl_compress, rtl_workspace,
-        };
+        use super::{BytesCount, COMPRESSION_FORMAT_XPRESS, RtlCodec, SIZES, alloc, mixed};
 
         #[divan::bench(args = SIZES)]
         fn ours(bencher: divan::Bencher<'_, '_>, len: usize) {
@@ -191,29 +164,12 @@ mod benches {
         #[divan::bench(args = SIZES)]
         fn rtl(bencher: divan::Bencher<'_, '_>, len: usize) {
             let input = mixed(len);
-            let (mut c_ws, mut d_ws) = rtl_workspace(COMPRESSION_FORMAT_XPRESS);
-            let compressed = rtl_compress(COMPRESSION_FORMAT_XPRESS, &input, &mut c_ws);
+            let mut codec = RtlCodec::new(COMPRESSION_FORMAT_XPRESS);
+            let compressed = codec.compress(&input);
             bencher
                 .counter(BytesCount::new(len))
                 .with_inputs(|| alloc::vec![0u8; len])
-                .bench_local_refs(|out| {
-                    let mut final_size: u32 = 0;
-                    let status = unsafe {
-                        RtlDecompressBufferEx(
-                            COMPRESSION_FORMAT_XPRESS,
-                            out.as_mut_ptr(),
-                            u32::try_from(out.len())
-                                .expect("benchmark buffers are smaller than 4 GiB"),
-                            compressed.as_ptr(),
-                            u32::try_from(compressed.len())
-                                .expect("benchmark buffers are smaller than 4 GiB"),
-                            &raw mut final_size,
-                            d_ws.as_mut_ptr(),
-                        )
-                    };
-                    assert_eq!(status, STATUS_SUCCESS);
-                    final_size as usize
-                });
+                .bench_local_refs(|out| codec.decompress(&compressed, out));
         }
     }
 
@@ -223,10 +179,7 @@ mod benches {
 
     #[divan::bench_group]
     mod xpress_huffman_compress {
-        use super::{
-            BytesCount, COMPRESSION_FORMAT_XPRESS_HUFF, SIZES, alloc, mixed, rtl_compress,
-            rtl_workspace,
-        };
+        use super::{BytesCount, COMPRESSION_FORMAT_XPRESS_HUFF, RtlCodec, SIZES, alloc, mixed};
 
         #[divan::bench(args = SIZES)]
         fn ours(bencher: divan::Bencher<'_, '_>, len: usize) {
@@ -247,13 +200,11 @@ mod benches {
         #[divan::bench(args = SIZES)]
         fn rtl(bencher: divan::Bencher<'_, '_>, len: usize) {
             let input = mixed(len);
-            let (mut ws, _) = rtl_workspace(COMPRESSION_FORMAT_XPRESS_HUFF);
+            let mut codec = RtlCodec::new(COMPRESSION_FORMAT_XPRESS_HUFF);
             bencher
                 .counter(BytesCount::new(len))
                 .with_inputs(|| ())
-                .bench_local_values(|()| {
-                    rtl_compress(COMPRESSION_FORMAT_XPRESS_HUFF, &input, &mut ws)
-                });
+                .bench_local_values(|()| codec.compress(&input));
         }
     }
 
@@ -263,10 +214,7 @@ mod benches {
 
     #[divan::bench_group]
     mod xpress_huffman_decompress {
-        use super::{
-            BytesCount, COMPRESSION_FORMAT_XPRESS_HUFF, RtlDecompressBufferEx, SIZES,
-            STATUS_SUCCESS, alloc, mixed, rtl_compress, rtl_workspace,
-        };
+        use super::{BytesCount, COMPRESSION_FORMAT_XPRESS_HUFF, RtlCodec, SIZES, alloc, mixed};
 
         #[divan::bench(args = SIZES)]
         fn ours(bencher: divan::Bencher<'_, '_>, len: usize) {
@@ -289,29 +237,12 @@ mod benches {
         #[divan::bench(args = SIZES)]
         fn rtl(bencher: divan::Bencher<'_, '_>, len: usize) {
             let input = mixed(len);
-            let (mut c_ws, mut d_ws) = rtl_workspace(COMPRESSION_FORMAT_XPRESS_HUFF);
-            let compressed = rtl_compress(COMPRESSION_FORMAT_XPRESS_HUFF, &input, &mut c_ws);
+            let mut codec = RtlCodec::new(COMPRESSION_FORMAT_XPRESS_HUFF);
+            let compressed = codec.compress(&input);
             bencher
                 .counter(BytesCount::new(len))
                 .with_inputs(|| alloc::vec![0u8; len])
-                .bench_local_refs(|out| {
-                    let mut final_size: u32 = 0;
-                    let status = unsafe {
-                        RtlDecompressBufferEx(
-                            COMPRESSION_FORMAT_XPRESS_HUFF,
-                            out.as_mut_ptr(),
-                            u32::try_from(out.len())
-                                .expect("benchmark buffers are smaller than 4 GiB"),
-                            compressed.as_ptr(),
-                            u32::try_from(compressed.len())
-                                .expect("benchmark buffers are smaller than 4 GiB"),
-                            &raw mut final_size,
-                            d_ws.as_mut_ptr(),
-                        )
-                    };
-                    assert_eq!(status, STATUS_SUCCESS);
-                    final_size as usize
-                });
+                .bench_local_refs(|out| codec.decompress(&compressed, out));
         }
     }
 }

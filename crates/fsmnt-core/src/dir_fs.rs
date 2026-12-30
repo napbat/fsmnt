@@ -51,6 +51,7 @@ fn metadata_from_std(meta: &std::fs::Metadata) -> FsMetadata {
 /// All target paths are resolved relative to the root directory.  Path
 /// components that would escape the root (`..`, absolute prefixes, drive
 /// letters) are rejected with [`FsError::InvalidPath`].
+#[derive(Debug)]
 pub struct DirFilesystem {
     root: PathBuf,
 }

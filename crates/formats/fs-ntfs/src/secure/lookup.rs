@@ -284,7 +284,7 @@ where
     let index_root_item = find_named_attribute(file, fs, NtfsAttributeType::IndexRoot, index_name)?;
     let index_root_attribute = index_root_item.to_attribute()?;
     let index_root = index_root_attribute
-        .resident_structured_value::<crate::structured_values::NtfsIndexRoot>()?;
+        .resident_structured_value::<crate::structured_values::NtfsIndexRoot<'_>>()?;
 
     let mut index_allocation_item = None;
     if index_root.is_large_index() {

@@ -123,7 +123,7 @@ struct RawDqHeader {
     dqh_version: U32<LE>,
 }
 
-#[allow(
+#[expect(
     clippy::struct_field_names,
     reason = "field names preserve canonical quota dqi_* on-disk identifiers"
 )]
@@ -138,7 +138,7 @@ struct RawDqInfo {
     dqi_free_entry: U32<LE>,
 }
 
-#[allow(
+#[expect(
     clippy::struct_field_names,
     reason = "field names preserve canonical quota dqdh_* on-disk identifiers"
 )]
@@ -152,7 +152,7 @@ struct RawDqdbHeader {
     dqdh_pad2: U32<LE>,
 }
 
-#[allow(
+#[expect(
     clippy::struct_field_names,
     reason = "field names preserve canonical quota dqb_* on-disk identifiers"
 )]
@@ -200,6 +200,16 @@ pub struct QuotaIter {
     pending: Vec<QuotaRecord>,
     /// Read cursor inside [`Self::pending`].
     pending_cursor: usize,
+}
+
+impl core::fmt::Debug for QuotaIter {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("QuotaIter")
+            .field("inode", &self.inode)
+            .field("next_leaf", &self.next_leaf)
+            .field("pending_cursor", &self.pending_cursor)
+            .finish_non_exhaustive()
+    }
 }
 
 impl QuotaIter {

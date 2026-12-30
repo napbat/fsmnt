@@ -234,7 +234,7 @@ fn automatic_selection_never_falls_back_to_raw_partition() {
     drivers.register(Box::new(StubDriver(DetectedBootSector::BitLocker)));
 
     let result = open_device_partition::<NoVolumeEnumerator>(&HostDriveId::new("0"), 0, &drivers);
-    let error = result.err().expect("missing logical volume must fail");
+    let error = result.expect_err("missing logical volume must fail");
 
     assert!(
         error

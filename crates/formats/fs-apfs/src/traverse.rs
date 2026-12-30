@@ -372,6 +372,14 @@ pub struct ApfsEntryIter {
     index: usize,
 }
 
+impl core::fmt::Debug for ApfsEntryIter {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ApfsEntryIter")
+            .field("index", &self.index)
+            .finish_non_exhaustive()
+    }
+}
+
 impl fsmnt_parser_core::iter::FsTryIteratorType for ApfsEntryIter {
     type Error = ApfsError;
     type Item<'a> = ApfsTraversalEntry;

@@ -15,10 +15,7 @@
 ///
 /// `chunk_offset` is the total number of uncompressed bytes that
 /// precede this chunk. For WIM LZX (single-chunk), pass 0.
-#[allow(
-    dead_code,
-    reason = "used by compress-lzx when that feature is enabled"
-)]
+#[cfg(any(test, feature = "compress-lzx"))]
 pub(crate) fn apply_e8_preprocessing(data: &mut [u8], file_size: i32, chunk_offset: i64) {
     let len = data.len();
     if len <= 10 || chunk_offset >= 0x4000_0000 {

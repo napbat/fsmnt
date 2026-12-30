@@ -165,10 +165,7 @@ pub(super) fn select_transaction_table_dump(
     );
 
     if target_lsn == 0 {
-        return candidates
-            .last()
-            .map(|(_, e)| e.clone())
-            .unwrap_or_default();
+        return candidates.last().map_or_default(|(_, e)| e.clone());
     }
 
     // Tier 1: exact match.

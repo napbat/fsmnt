@@ -72,26 +72,45 @@ fn mount_points_for(bsd_name: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Extra records for filesystems that appear between the two `getfsstat`
+/// calls.
+const SPARE_MOUNT_ENTRIES: usize = 8;
+
 struct MountedFilesystem {
     source: String,
     target: String,
 }
 
+/// List the mounted filesystems.
+///
+/// This uses `getfsstat` with a buffer that this function owns. The simpler
+/// `getmntinfo` returns a static buffer that a call on another thread can
+/// free.
+#[expect(
+    unsafe_code,
+    reason = "std has no API that lists the mounted filesystems"
+)]
 fn mounted_filesystems() -> Vec<MountedFilesystem> {
-    let mut entries = std::ptr::null_mut();
-    // SAFETY: `entries` is a valid out-pointer. `getmntinfo` returns a
-    // process-owned array that remains valid until the next call.
-    let count = unsafe { libc::getmntinfo(&raw mut entries, libc::MNT_NOWAIT) };
+    // SAFETY: With a null buffer, `getfsstat` writes nothing and returns the
+    // number of mounted filesystems.
+    let mounted = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+    let Ok(mounted) = usize::try_from(mounted) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::<libc::statfs>::with_capacity(mounted + SPARE_MOUNT_ENTRIES);
+    let Ok(buffer_size) = libc::c_int::try_from(entries.capacity() * size_of::<libc::statfs>())
+    else {
+        return Vec::new();
+    };
+    // SAFETY: `entries` owns `buffer_size` writable bytes with the alignment
+    // of `statfs`.
+    let count = unsafe { libc::getfsstat(entries.as_mut_ptr(), buffer_size, libc::MNT_NOWAIT) };
     let Ok(count) = usize::try_from(count) else {
         return Vec::new();
     };
-    if entries.is_null() || count == 0 {
-        return Vec::new();
-    }
-
-    // SAFETY: a positive `getmntinfo` result is the number of initialized
-    // `statfs` records beginning at `entries`.
-    let entries = unsafe { std::slice::from_raw_parts(entries, count) };
+    // SAFETY: `getfsstat` returns the number of records that it wrote at the
+    // start of the buffer. `min` keeps the length within the capacity.
+    unsafe { entries.set_len(count.min(entries.capacity())) };
     entries
         .iter()
         .filter_map(|entry| {
@@ -102,9 +121,14 @@ fn mounted_filesystems() -> Vec<MountedFilesystem> {
         .collect()
 }
 
+#[expect(
+    unsafe_code,
+    reason = "`CStr` has no safe constructor for a `c_char` array"
+)]
 fn c_char_array_to_string<const N: usize>(characters: &[libc::c_char; N]) -> Option<String> {
-    // SAFETY: macOS initializes both `statfs` path arrays as NUL-terminated
-    // C strings within their fixed-size storage.
+    // SAFETY: Both callers pass a path array of a `statfs` record that the
+    // kernel wrote. The kernel ends each path with a NUL inside the array.
+    // `characters` stays borrowed while `value` is in use.
     let value = unsafe { CStr::from_ptr(characters.as_ptr()) };
     value.to_str().ok().map(str::to_string)
 }

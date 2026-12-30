@@ -3,7 +3,7 @@
 //! Enumerates whole disks (`/dev/disk0`, `/dev/disk1`, …), reads geometry
 //! via `ioctl` and hardware metadata via `IOKit`, and opens drives for raw
 //! read-only access, implementing
-//! [`HostDriveEnumerator`](fsmnt_device::HostDriveEnumerator). It resolves
+//! `HostDriveEnumerator` of `fsmnt-device`. It resolves
 //! physical partition extents through the `IOKit` media graph to leaf
 //! logical devices, including synthesized APFS media. Raw opens fall back
 //! to `fsmnt-proxy-server` when direct access is denied.

@@ -229,6 +229,17 @@ pub struct NtfsClusterCarver {
     buf: Vec<u8>,
 }
 
+impl core::fmt::Debug for NtfsClusterCarver {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("NtfsClusterCarver")
+            .field("config", &self.config)
+            .field("cluster_size", &self.cluster_size)
+            .field("total_clusters", &self.total_clusters)
+            .field("next_cluster", &self.next_cluster)
+            .finish_non_exhaustive()
+    }
+}
+
 impl NtfsClusterCarver {
     /// Creates a carver with the default (built-in) signature registry.
     ///

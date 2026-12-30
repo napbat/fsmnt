@@ -1,36 +1,29 @@
-//! Shared 16-bit LE bitstream reader for XPRESS Huffman and LZX.
+//! Shared 16-bit LE bitstream reader and writer for the LZX family.
 //!
 //! Input is a sequence of 16-bit little-endian words. Bits are consumed
 //! MSB-first within each word. A 32-bit accumulator holds buffered bits
 //! with valid bits aligned to the MSB.
 
+#[cfg(any(test, feature = "compress-lzx"))]
 use alloc::vec::Vec;
 
 use crate::{Error, Result};
 
 /// Reads bits from a byte stream in 16-bit LE words, MSB-first.
 ///
-/// Used by both XPRESS Huffman and LZX decompression. The accumulator
-/// keeps valid bits in the high positions of a `u32`.
-#[allow(
-    dead_code,
-    reason = "used by xpress-huffman and lzx when those features are enabled"
-)]
+/// Used by the LZX, CAB LZX, and LZXD decoders. The accumulator keeps
+/// valid bits in the high positions of a `u64`.
 pub(crate) struct BitReader<'a> {
     data: &'a [u8],
     byte_pos: usize,
     bit_buffer: u64,
     bits_remaining: u32,
     /// When true, treat exhausted input as infinite zero bits instead
-    /// of returning an error. Used by XPRESS Huffman where the
-    /// encoder relies on the output-size limit to stop the decoder.
+    /// of returning an error. The LZX decoders use it because the
+    /// output size, not the input size, stops them.
     zero_fill: bool,
 }
 
-#[allow(
-    dead_code,
-    reason = "used by xpress-huffman and lzx when those features are enabled"
-)]
 impl<'a> BitReader<'a> {
     /// Create a new `BitReader` over the given data slice.
     pub fn new(data: &'a [u8]) -> Self {
@@ -66,9 +59,8 @@ impl<'a> BitReader<'a> {
                 self.bits_remaining += 16;
             } else if self.zero_fill && self.byte_pos < self.data.len() {
                 // Trailing odd byte — load as 8 bits into the MSB
-                // positions of the accumulator.  Only in zero_fill
-                // mode (XPRESS Huffman) where RTL can produce
-                // non-word-aligned bitstreams.
+                // positions of the accumulator. Only in zero_fill
+                // mode, where the input can end off a word boundary.
                 let byte = self.data[self.byte_pos];
                 self.byte_pos += 1;
                 let shift = 64 - self.bits_remaining - 8;
@@ -130,6 +122,7 @@ impl<'a> BitReader<'a> {
     }
 
     /// Number of bits still buffered in the accumulator.
+    #[cfg(feature = "lzx")]
     pub fn bits_in_buffer(&self) -> u32 {
         self.bits_remaining
     }
@@ -146,64 +139,11 @@ impl<'a> BitReader<'a> {
         self.byte_pos = (self.byte_pos + 1) & !1;
     }
 
-    /// Read a raw `u16` LE value directly from the input.
-    ///
-    /// Must be called after `align_to_u16`. Used for LZX
-    /// uncompressed blocks.
-    pub fn read_u16_le(&mut self) -> Result<u16> {
-        if self.byte_pos + 2 > self.data.len() {
-            return Err(Error::InputTruncated {
-                offset: self.byte_pos,
-                expected: 2,
-                actual: self.data.len().saturating_sub(self.byte_pos),
-            });
-        }
-        let value = u16::from_le_bytes([self.data[self.byte_pos], self.data[self.byte_pos + 1]]);
-        self.byte_pos += 2;
-        Ok(value)
-    }
-
-    /// Read a raw byte directly from the current input position
-    /// *without* going through the bit accumulator.
-    ///
-    /// Used by XPRESS Huffman for match-length extension bytes
-    /// which are interleaved in the byte stream alongside the
-    /// 16-bit bitstream words (see MS-XCA §2.1).
-    pub fn read_interleaved_byte(&mut self) -> Result<u8> {
-        if self.byte_pos >= self.data.len() {
-            return Err(Error::InputTruncated {
-                offset: self.byte_pos,
-                expected: 1,
-                actual: 0,
-            });
-        }
-        let value = self.data[self.byte_pos];
-        self.byte_pos += 1;
-        Ok(value)
-    }
-
-    /// Read a raw `u16` LE value directly from the current input
-    /// position *without* going through the bit accumulator.
-    ///
-    /// Used by XPRESS Huffman for match-length extension words
-    /// which are interleaved in the byte stream (see MS-XCA §2.1).
-    pub fn read_interleaved_u16_le(&mut self) -> Result<u16> {
-        if self.byte_pos + 2 > self.data.len() {
-            return Err(Error::InputTruncated {
-                offset: self.byte_pos,
-                expected: 2,
-                actual: self.data.len().saturating_sub(self.byte_pos),
-            });
-        }
-        let value = u16::from_le_bytes([self.data[self.byte_pos], self.data[self.byte_pos + 1]]);
-        self.byte_pos += 2;
-        Ok(value)
-    }
-
     /// Read a single raw byte directly from the input.
     ///
     /// Must be called after `align_to_u16`. Used for LZX
     /// uncompressed blocks where data is byte-aligned.
+    #[cfg(any(feature = "lzx", feature = "lzxd", feature = "lzx-cab"))]
     pub fn read_raw_byte(&mut self) -> Result<u8> {
         if self.byte_pos >= self.data.len() {
             return Err(Error::InputTruncated {
@@ -243,32 +183,17 @@ impl<'a> BitReader<'a> {
 /// Writes bits to a byte buffer in 16-bit LE words, MSB-first.
 ///
 /// Mirrors the `BitReader` conventions: bits accumulate MSB-first in a
-/// `u32` accumulator and are flushed as 16-bit LE words when ≥16 bits
+/// `u64` accumulator and are flushed as 16-bit LE words when ≥16 bits
 /// are buffered.
-#[allow(
-    dead_code,
-    reason = "used by compress-xpress-huffman and compress-lzx when those features are enabled"
-)]
+#[cfg(any(test, feature = "compress-lzx"))]
 pub(crate) struct BitWriter {
     data: Vec<u8>,
     accum: u64,
     accum_bits: u32,
 }
 
-#[allow(
-    dead_code,
-    reason = "used by compress-xpress-huffman and compress-lzx when those features are enabled"
-)]
+#[cfg(any(test, feature = "compress-lzx"))]
 impl BitWriter {
-    /// Create a new empty `BitWriter`.
-    pub fn new() -> Self {
-        Self {
-            data: Vec::new(),
-            accum: 0,
-            accum_bits: 0,
-        }
-    }
-
     /// Create a new `BitWriter` with pre-allocated capacity.
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
@@ -279,6 +204,7 @@ impl BitWriter {
     }
 
     /// Clear encoded bytes and accumulator state while retaining capacity.
+    #[cfg(feature = "compress-lzx")]
     pub fn reset(&mut self) {
         self.data.clear();
         self.accum = 0;
@@ -302,73 +228,6 @@ impl BitWriter {
         }
     }
 
-    /// Write a Huffman code plus extra bits in one operation.
-    ///
-    /// Combines what would be two `write_bits` calls into one,
-    /// reducing intermediate accumulator shifts.
-    #[inline]
-    pub fn write_code_and_extra(&mut self, code: u32, code_bits: u32, extra: u32, extra_bits: u32) {
-        let total_bits = code_bits + extra_bits;
-        let merged = (u64::from(code & ((1 << code_bits) - 1)) << extra_bits)
-            | u64::from(extra & ((1 << extra_bits) - 1));
-        self.accum = (self.accum << total_bits) | merged;
-        self.accum_bits += total_bits;
-        while self.accum_bits >= 16 {
-            self.accum_bits -= 16;
-            let word = u16::try_from(self.accum >> self.accum_bits)
-                .expect("the writer flushes one 16-bit word at a time");
-            let le = word.to_le_bytes();
-            self.data.push(le[0]);
-            self.data.push(le[1]);
-            self.accum &= (1u64 << self.accum_bits) - 1;
-        }
-    }
-
-    /// Write a raw byte directly into the output stream WITHOUT
-    /// flushing the bit accumulator.
-    ///
-    /// Used by XPRESS Huffman for match-length extension bytes that
-    /// are interleaved in the byte stream between bitstream words.
-    /// The decompressor reads these via `read_interleaved_byte`.
-    pub fn write_interleaved_byte(&mut self, byte: u8) {
-        self.data.push(byte);
-    }
-
-    /// Write a raw `u16` LE value directly into the output stream
-    /// WITHOUT flushing the bit accumulator.
-    ///
-    /// Used by XPRESS Huffman for match-length extension words
-    /// interleaved in the byte stream.
-    pub fn write_interleaved_u16_le(&mut self, value: u16) {
-        let le = value.to_le_bytes();
-        self.data.push(le[0]);
-        self.data.push(le[1]);
-    }
-
-    /// Write a raw `u32` LE value directly into the output stream
-    /// WITHOUT flushing the bit accumulator.
-    ///
-    /// Used by XPRESS Huffman for the 32-bit match-length extension
-    /// interleaved in the byte stream.
-    pub fn write_interleaved_u32_le(&mut self, value: u32) {
-        let le = value.to_le_bytes();
-        self.data.extend_from_slice(&le);
-    }
-
-    /// Write a raw `u16` value in little-endian byte order.
-    ///
-    /// The accumulator must be flushed (via `flush_bits` or
-    /// `align_to_u16`) before calling this.
-    pub fn write_u16_le(&mut self, value: u16) {
-        debug_assert_eq!(
-            self.accum_bits, 0,
-            "write_u16_le: accumulator must be flushed"
-        );
-        let le = value.to_le_bytes();
-        self.data.push(le[0]);
-        self.data.push(le[1]);
-    }
-
     /// Write a raw `u32` value in little-endian byte order.
     ///
     /// The accumulator must be flushed before calling this.
@@ -379,17 +238,6 @@ impl BitWriter {
         );
         let le = value.to_le_bytes();
         self.data.extend_from_slice(&le);
-    }
-
-    /// Write a single raw byte directly to the output.
-    ///
-    /// The accumulator must be flushed before calling this.
-    pub fn write_raw_byte(&mut self, byte: u8) {
-        debug_assert_eq!(
-            self.accum_bits, 0,
-            "write_raw_byte: accumulator must be flushed"
-        );
-        self.data.push(byte);
     }
 
     /// Flush any remaining bits in the accumulator, padding with zeros
@@ -406,32 +254,9 @@ impl BitWriter {
         }
     }
 
-    /// Flush bits and align the output to a 16-bit word boundary.
-    ///
-    /// If the byte position is odd after flushing, writes a zero pad
-    /// byte.
-    pub fn align_to_u16(&mut self) {
-        self.flush_bits();
-        if !self.data.len().is_multiple_of(2) {
-            self.data.push(0);
-        }
-    }
-
-    /// Flush and return the accumulated byte buffer.
-    pub fn finish(mut self) -> Vec<u8> {
-        self.flush_bits();
-        self.data
-    }
-
     /// Borrow all complete bytes written so far.
     pub fn as_slice(&self) -> &[u8] {
         &self.data
-    }
-
-    /// Current byte position in the output buffer (not counting
-    /// unflushed accumulator bits).
-    pub fn position(&self) -> usize {
-        self.data.len()
     }
 }
 
@@ -544,19 +369,6 @@ mod tests {
     }
 
     #[test]
-    fn read_u16_le_after_align() {
-        let data = [0xAB, 0xCD, 0xEF, 0x01];
-        let mut reader = BitReader::new(&data);
-
-        // Skip first word via bitstream
-        reader.read_bits(16).expect("16 bits");
-        reader.align_to_u16();
-
-        let value = reader.read_u16_le().expect("u16");
-        assert_eq!(value, 0x01EF);
-    }
-
-    #[test]
     fn read_u32_le_after_align() {
         let data = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
         let mut reader = BitReader::new(&data);
@@ -567,18 +379,7 @@ mod tests {
 
         let value = reader.read_u32_le().expect("u32");
         assert_eq!(value, 0x0605_0403);
-
-        let value2 = reader.read_u16_le().expect("u16");
-        assert_eq!(value2, 0x0807);
-    }
-
-    #[test]
-    fn read_u16_le_truncated_returns_error() {
-        let data = [0x01];
-        let mut reader = BitReader::new(&data);
-
-        let result = reader.read_u16_le();
-        assert!(result.is_err());
+        assert_eq!(reader.position(), 6);
     }
 
     #[test]
@@ -667,14 +468,13 @@ mod tests {
 
     #[test]
     fn bitwriter_write_then_read_roundtrip() {
-        let mut writer = BitWriter::new();
+        let mut writer = BitWriter::with_capacity(0);
         // Write known bit patterns
         writer.write_bits(0b1101, 4); // 4 bits
         writer.write_bits(0b0010_1111, 8); // 8 bits
         writer.write_bits(0b1010, 4); // 4 bits = 16 total, flushes
-        let data = writer.finish();
 
-        let mut reader = BitReader::new(&data);
+        let mut reader = BitReader::new(writer.as_slice());
         assert_eq!(reader.read_bits(4).unwrap(), 0b1101);
         assert_eq!(reader.read_bits(8).unwrap(), 0b0010_1111);
         assert_eq!(reader.read_bits(4).unwrap(), 0b1010);
@@ -682,22 +482,23 @@ mod tests {
 
     #[test]
     fn bitwriter_crosses_word_boundary() {
-        let mut writer = BitWriter::new();
+        let mut writer = BitWriter::with_capacity(0);
         // Write 12 bits, then 12 bits (spans two 16-bit words)
         writer.write_bits(0x341, 12);
         writer.write_bits(0x278, 12);
-        let data = writer.finish();
+        writer.flush_bits();
 
-        let mut reader = BitReader::new(&data);
+        let mut reader = BitReader::new(writer.as_slice());
         assert_eq!(reader.read_bits(12).unwrap(), 0x341);
         assert_eq!(reader.read_bits(12).unwrap(), 0x278);
     }
 
     #[test]
     fn bitwriter_flush_pads_with_zeros() {
-        let mut writer = BitWriter::new();
+        let mut writer = BitWriter::with_capacity(0);
         writer.write_bits(0xFF, 8); // 8 bits — not a full word
-        let data = writer.finish();
+        writer.flush_bits();
+        let data = writer.as_slice();
 
         // Should have flushed: 0xFF << 8 = 0xFF00 as LE word
         assert_eq!(data.len(), 2);
@@ -707,52 +508,18 @@ mod tests {
 
     #[test]
     fn bitwriter_raw_writes_after_flush() {
-        let mut writer = BitWriter::new();
+        let mut writer = BitWriter::with_capacity(0);
         writer.write_bits(0xABCD, 16); // flush a full word
         writer.flush_bits();
-        writer.write_u16_le(0x1234);
         writer.write_u32_le(0xDEAD_BEEF);
-        writer.write_raw_byte(0x42);
-        let data = writer.finish();
+        let data = writer.as_slice();
 
         // First 2 bytes: bitstream word
         let w0 = u16::from_le_bytes([data[0], data[1]]);
         assert_eq!(w0, 0xABCD);
-        // Next 2 bytes: raw u16
-        let w1 = u16::from_le_bytes([data[2], data[3]]);
-        assert_eq!(w1, 0x1234);
         // Next 4 bytes: raw u32
-        let w2 = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-        assert_eq!(w2, 0xDEAD_BEEF);
-        // Next byte: raw byte
-        assert_eq!(data[8], 0x42);
-    }
-
-    #[test]
-    fn bitwriter_with_capacity() {
-        let writer = BitWriter::with_capacity(1024);
-        assert_eq!(writer.position(), 0);
-        let data = writer.finish();
-        assert_eq!(data, [] as [u8; 0]);
-    }
-
-    #[test]
-    fn bitwriter_position_tracks_flushed_bytes() {
-        let mut writer = BitWriter::new();
-        assert_eq!(writer.position(), 0);
-        writer.write_bits(0xFFFF, 16); // should flush one word
-        assert_eq!(writer.position(), 2);
-        writer.write_bits(0xFFFF, 16); // should flush another
-        assert_eq!(writer.position(), 4);
-    }
-
-    #[test]
-    fn bitwriter_align_to_u16_pads_odd_byte() {
-        let mut writer = BitWriter::new();
-        writer.flush_bits();
-        writer.write_raw_byte(0x42);
-        assert_eq!(writer.position(), 1); // odd
-        writer.align_to_u16();
-        assert_eq!(writer.position() % 2, 0);
+        let w1 = u32::from_le_bytes([data[2], data[3], data[4], data[5]]);
+        assert_eq!(w1, 0xDEAD_BEEF);
+        assert_eq!(data.len(), 6);
     }
 }

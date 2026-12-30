@@ -925,5 +925,5 @@ fn invalid_entry(inode: u32, offset: usize) -> MutatorError {
 }
 
 #[cfg(test)]
-#[path = "htree_mutate_tests/mod.rs"]
+#[path = "htree_mutate_tests.rs"]
 mod tests;

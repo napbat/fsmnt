@@ -24,6 +24,14 @@ pub struct ExFatDirectory<'e> {
     cluster: u32,
 }
 
+impl core::fmt::Debug for ExFatDirectory<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ExFatDirectory")
+            .field("cluster", &self.cluster)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<'e> ExFatDirectory<'e> {
     /// Creates a directory handle for the given cluster.
     #[must_use]
@@ -51,7 +59,7 @@ impl<'e, R: Read + Seek> FsDirectory<R> for ExFatDirectory<'e> {
     }
 }
 
-/// Iterator adapter wrapping [`ExFatDirEntries`] for the
+/// Iterator adapter wrapping [`ExFatDirEntries`](crate::ExFatDirEntries) for the
 /// [`FsDirectory`] trait.
 ///
 /// Yields [`ExFatTraversalEntry`] items, skipping volume labels
@@ -59,6 +67,14 @@ impl<'e, R: Read + Seek> FsDirectory<R> for ExFatDirectory<'e> {
 pub struct ExFatDirectoryIter<'e> {
     inner: crate::dir_iter::ExFatDirEntries<'e>,
     exfat: &'e ExFat,
+}
+
+impl core::fmt::Debug for ExFatDirectoryIter<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ExFatDirectoryIter")
+            .field("inner", &self.inner)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'e> ExFatDirectoryIter<'e> {
@@ -112,6 +128,14 @@ pub struct ExFatTraversalEntry<'e> {
     entry_set: ExFatEntrySet,
     name_utf16le: Vec<u8>,
     exfat: &'e ExFat,
+}
+
+impl core::fmt::Debug for ExFatTraversalEntry<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ExFatTraversalEntry")
+            .field("entry_set", &self.entry_set)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ExFatTraversalEntry<'_> {

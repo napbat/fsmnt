@@ -3,27 +3,6 @@
 //! Scans the Master File Table for records that are no longer in use
 //! (deleted files) and extracts their metadata, data run locations,
 //! and cluster allocation status.
-//!
-//! ```no_run
-//! # fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! use std::fs::File;
-//! use fs_ntfs::Ntfs;
-//!
-//! let mut fs = File::open("ntfs.img")?;
-//! let ntfs = Ntfs::new(&mut fs)?;
-//! let mut scanner = ntfs.deleted_files(&mut fs)?;
-//! while let Some(result) = scanner.next(&ntfs, &mut fs) {
-//!     let deleted = result?;
-//!     println!(
-//!         "Record {}: {:?} (score: {})",
-//!         deleted.record_number,
-//!         deleted.name,
-//!         deleted.assessment.score()
-//!     );
-//! }
-//! # Ok(())
-//! # }
-//! ```
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -227,11 +206,43 @@ impl Default for DeletedFileScanConfig {
 ///
 /// Created via [`Ntfs::deleted_files`] or
 /// [`NtfsDeletedFileScanner::new`].
+///
+/// # Example
+///
+/// ```no_run
+/// # fn example() -> Result<(), Box<dyn std::error::Error>> {
+/// use std::fs::File;
+/// use fs_ntfs::Ntfs;
+///
+/// let mut fs = File::open("ntfs.img")?;
+/// let ntfs = Ntfs::new(&mut fs)?;
+/// let mut scanner = ntfs.deleted_files(&mut fs)?;
+/// while let Some(result) = scanner.next(&ntfs, &mut fs) {
+///     let deleted = result?;
+///     println!(
+///         "Record {}: {:?} (score: {})",
+///         deleted.record_number,
+///         deleted.name,
+///         deleted.assessment.score()
+///     );
+/// }
+/// # Ok(())
+/// # }
+/// ```
 pub struct NtfsDeletedFileScanner {
     mft_entries: NtfsMftEntries,
     bitmap: NtfsClusterBitmap,
     config: DeletedFileScanConfig,
     cluster_size: u32,
+}
+
+impl core::fmt::Debug for NtfsDeletedFileScanner {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("NtfsDeletedFileScanner")
+            .field("config", &self.config)
+            .field("cluster_size", &self.cluster_size)
+            .finish_non_exhaustive()
+    }
 }
 
 impl NtfsDeletedFileScanner {
@@ -496,5 +507,5 @@ impl NtfsDeletedFileScanner {
 }
 
 #[cfg(test)]
-#[path = "deleted_files_tests/mod.rs"]
+#[path = "deleted_files_tests.rs"]
 mod tests;

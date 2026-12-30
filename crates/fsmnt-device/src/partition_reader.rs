@@ -25,6 +25,16 @@ pub struct PartitionReader<S> {
     inner_position: Option<u64>,
 }
 
+impl<S> std::fmt::Debug for PartitionReader<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PartitionReader")
+            .field("base_offset", &self.base_offset)
+            .field("size", &self.size)
+            .field("position", &self.position)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<S: Read + Seek> PartitionReader<S> {
     /// Create a new partition reader.
     ///

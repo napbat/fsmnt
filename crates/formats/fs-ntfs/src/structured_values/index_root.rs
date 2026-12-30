@@ -433,7 +433,7 @@ mod tests {
         let index_root_item = index_root_item.expect("root dir should have INDEX_ROOT");
         let index_root_attr = index_root_item.to_attribute().unwrap();
         let index_root = index_root_attr
-            .resident_structured_value::<NtfsIndexRoot>()
+            .resident_structured_value::<NtfsIndexRoot<'_>>()
             .unwrap();
 
         let slack = index_root.slack_data();

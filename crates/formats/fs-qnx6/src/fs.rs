@@ -180,6 +180,17 @@ pub struct Qnx6<R: Read + Seek> {
     source_length: u64,
 }
 
+impl<R: Read + Seek> core::fmt::Debug for Qnx6<R> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Qnx6")
+            .field("superblock", &self.superblock)
+            .field("active_copy", &self.active_copy)
+            .field("secondary_offset", &self.secondary_offset)
+            .field("source_length", &self.source_length)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<R: Read + Seek> Qnx6<R> {
     /// Open a normal QNX6 Power-Safe volume.
     ///

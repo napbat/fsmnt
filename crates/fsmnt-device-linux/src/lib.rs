@@ -2,7 +2,7 @@
 //!
 //! Enumerates physical drives via sysfs (`/sys/block`) and opens them for
 //! raw read-only access, implementing
-//! [`HostDriveEnumerator`](fsmnt_device::HostDriveEnumerator). It follows
+//! `HostDriveEnumerator` of `fsmnt-device`. It follows
 //! sysfs `holders` and `slaves` to resolve partitions through device-mapper,
 //! MD, and other stacked block devices. Raw opens fall back to
 //! `fsmnt-proxy-server` when direct access is denied.

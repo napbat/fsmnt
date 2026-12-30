@@ -86,7 +86,7 @@ struct RawNloc {
 }
 
 /// On-disk `btree_node_phys_t` header fields that follow `obj_phys_t`.
-#[allow(
+#[expect(
     clippy::struct_field_names,
     reason = "the btn_ prefixes preserve the names in Apple's APFS on-disk specification"
 )]
@@ -103,7 +103,7 @@ struct RawBtreeNodeHeader {
 }
 
 /// On-disk `btree_info_t` — the trailer of a root node.
-#[allow(
+#[expect(
     clippy::struct_field_names,
     reason = "the bt_ prefixes preserve the names in Apple's APFS on-disk specification"
 )]
@@ -575,6 +575,16 @@ pub struct NodeEntries<'a> {
     index: u32,
 }
 
+impl core::fmt::Debug for NodeEntries<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("NodeEntries")
+            .field("key_len", &self.key_len)
+            .field("val_len", &self.val_len)
+            .field("index", &self.index)
+            .finish_non_exhaustive()
+    }
+}
+
 impl fsmnt_parser_core::iter::FsTryIteratorType for NodeEntries<'_> {
     type Error = ApfsError;
     type Item<'b> = Entry<'b>;
@@ -709,5 +719,5 @@ where
 }
 
 #[cfg(test)]
-#[path = "btree_tests/mod.rs"]
+#[path = "btree_tests.rs"]
 mod tests;

@@ -63,6 +63,14 @@ pub struct NtfsFilesystem<T: Read + Seek> {
     resolved: PathCache<CachedNtfsRecord>,
 }
 
+impl<T: Read + Seek> std::fmt::Debug for NtfsFilesystem<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NtfsFilesystem")
+            .field("notices", &self.notices)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<T: Read + Seek> NtfsFilesystem<T> {
     /// Open an NTFS volume from `reader` (offset 0 = start of the volume).
     ///
@@ -480,6 +488,7 @@ impl<T: Read + Seek + Send> TargetFilesystem for NtfsFilesystem<T> {
 }
 
 /// [`FilesystemDriver`] for NTFS volumes.
+#[derive(Debug)]
 pub struct NtfsDriver;
 
 impl FilesystemDriver for NtfsDriver {
@@ -493,7 +502,7 @@ impl FilesystemDriver for NtfsDriver {
 
     /// Opens the volume normally when sector 0 is a healthy boot sector, and
     /// through the format's backup boot region when it is not (see
-    /// [`crate::boot_backup`]); the fallback is reported through
+    /// `boot_backup`); the fallback is reported through
     /// [`TargetFilesystem::notices`].
     fn open(
         &self,

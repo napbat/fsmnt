@@ -593,6 +593,51 @@ fn repeat_offset_r0_r1_r2() {
     assert_eq!(&output[8..10], b"DD");
 }
 
+/// A code set with no code short enough for the root table leaves root
+/// slots without an entry. A lookup of such a slot must stay in bounds.
+#[test]
+fn decode_table_without_short_codes_stays_in_bounds() {
+    let mut lens = [0u8; MAIN_TREE_SIZE];
+    lens[0x41] = 12;
+    let table = LzxDecodeTable::build(&lens, MAIN_TABLE_BITS).expect("undersubscribed table");
+
+    assert_eq!(table.decode(0), (0x41, 12));
+    for next_bits in [1 << 20, 1 << 21, 0x8000_0000, u32::MAX] {
+        let (symbol, _) = table.decode(next_bits);
+        assert!(usize::from(symbol) < MAIN_TREE_SIZE);
+    }
+}
+
+/// An uncompressed block can store a repeat offset of zero. The fast path
+/// and the slow path must both treat it as a copy that changes nothing.
+#[test]
+fn zero_repeat_offset_leaves_output_unchanged() {
+    let mut input = build_uncompressed_block(b"ABCD", 0, 1, 1);
+    let ops = [TestOp::Match {
+        position_slot: 0,
+        length_header: 0,
+        length_extra: 0,
+        footer_value: 0,
+    }];
+    let (block, _, _) =
+        build_verbatim_block_with_matches(&ops, &[0; MAIN_TREE_SIZE], &[0; LENGTH_TREE_SIZE]);
+    input.extend_from_slice(&block);
+
+    let mut expected = [0u8; 1024];
+    expected[..4].copy_from_slice(b"ABCD");
+
+    // Too little input for `INPUT_GUARD`, so only the slow path runs.
+    let mut slow = [0u8; 1024];
+    assert_eq!(decompress(&input, &mut slow).expect("slow path"), 1024);
+    assert_eq!(slow, expected);
+
+    // Enough trailing input for the fast path.
+    input.resize(input.len() + 1024, 0);
+    let mut fast = [0u8; 1024];
+    assert_eq!(decompress(&input, &mut fast).expect("fast path"), 1024);
+    assert_eq!(fast, expected);
+}
+
 #[test]
 fn invalid_block_type_returns_error() {
     let mut w = BitWriter::new();

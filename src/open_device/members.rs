@@ -121,8 +121,7 @@ pub(super) fn open_raw_partitions<E: HostVolumeResolver>(
     let primary_discovery = discover_member(drivers, &mut primary_member)?;
     let mut discovered_ids = primary_discovery
         .as_ref()
-        .map(|resolved| vec![resolved.discovery().member().clone()])
-        .unwrap_or_default();
+        .map_or_default(|resolved| vec![resolved.discovery().member().clone()]);
     let mut devices = DeviceSet::new(primary_member);
 
     for address in additional {

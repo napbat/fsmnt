@@ -383,7 +383,6 @@ impl Mutator<'_> {
     /// Mark `block_len` filesystem blocks at physical block `pblk` as free in
     /// the block bitmap. Returns the number of allocation units that actually
     /// changed state.
-    #[allow(dead_code, reason = "consumed by fast-commit replay")]
     pub(crate) fn mark_block_range_free<T: Read + Seek>(
         &mut self,
         fs: &mut T,
@@ -396,7 +395,6 @@ impl Mutator<'_> {
     /// Mark `block_len` filesystem blocks at physical block `pblk` as allocated
     /// in the block bitmap. Returns the number of allocation units that actually
     /// changed state.
-    #[allow(dead_code, reason = "consumed by fast-commit replay")]
     pub(crate) fn mark_block_range_allocated<T: Read + Seek>(
         &mut self,
         fs: &mut T,
@@ -406,7 +404,6 @@ impl Mutator<'_> {
         self.mark_block_range_state(fs, pblk, block_len, true)
     }
 
-    #[allow(dead_code, reason = "consumed by fast-commit replay")]
     fn mark_block_range_state<T: Read + Seek>(
         &mut self,
         fs: &mut T,
@@ -474,7 +471,6 @@ impl Mutator<'_> {
         Ok(changed_total)
     }
 
-    #[allow(dead_code, reason = "consumed by fast-commit replay")]
     fn ensure_block_group_initialized<T: Read + Seek>(
         &mut self,
         fs: &mut T,

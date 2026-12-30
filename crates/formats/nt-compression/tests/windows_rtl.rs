@@ -6,36 +6,37 @@
 //!
 //! Windows RTL exposes LZNT1 (2), XPRESS (3), and XPRESS Huffman (4).
 //! LZX is not available through the RTL API.
-#![cfg(target_os = "windows")]
-#![allow(unused_imports, unused_macros, dead_code)]
-
-extern crate alloc;
-
-use alloc::vec;
+#![cfg(all(
+    target_os = "windows",
+    any(
+        feature = "compress-lznt1",
+        feature = "compress-xpress",
+        feature = "compress-xpress-huffman"
+    )
+))]
 
 #[path = "../benches/rtl_ffi.rs"]
 mod rtl_ffi;
-use rtl_ffi::*;
 
 // ---------------------------------------------------------------
 // Test data patterns
 // ---------------------------------------------------------------
 
 /// Test data patterns for cross-validation.
-fn test_patterns() -> vec::Vec<(&'static str, vec::Vec<u8>)> {
-    let mut patterns = vec::Vec::new();
+fn test_patterns() -> Vec<(&'static str, Vec<u8>)> {
+    let mut patterns = Vec::new();
 
     // All zeros.
     patterns.push(("zeros_1k", vec![0u8; 1024]));
 
     // Sequential bytes.
-    let sequential: vec::Vec<u8> = (0..512)
+    let sequential: Vec<u8> = (0..512)
         .map(|i| u8::try_from(i % 256).expect("the modulus limits values to one byte"))
         .collect();
     patterns.push(("sequential_512", sequential));
 
     // Repetitive short pattern.
-    let repetitive: vec::Vec<u8> = (0..2048).map(|i| b"ABCDEFGH"[i % 8]).collect();
+    let repetitive: Vec<u8> = (0..2048).map(|i| b"ABCDEFGH"[i % 8]).collect();
     patterns.push(("repetitive_2k", repetitive));
 
     // Mixed: some compressible, some random-ish.
@@ -62,12 +63,13 @@ fn test_patterns() -> vec::Vec<(&'static str, vec::Vec<u8>)> {
 macro_rules! rtl_cross_tests {
     ($mod_name:ident, $rtl_format:expr, $algo_mod:path) => {
         mod $mod_name {
-            use super::*;
+            use super::rtl_ffi::RtlCodec;
+            use super::test_patterns;
             use $algo_mod as algo;
 
             #[test]
             fn ours_compress_rtl_decompress() {
-                let (_, mut decompress_ws) = rtl_workspace($rtl_format);
+                let mut codec = RtlCodec::new($rtl_format);
 
                 for (name, input) in test_patterns() {
                     let bound = algo::compress_bound(input.len());
@@ -75,22 +77,19 @@ macro_rules! rtl_cross_tests {
                     let c_len = algo::compress(&input, &mut compressed)
                         .unwrap_or_else(|e| panic!("{name}: compress failed: {e}"));
 
-                    let decompressed = rtl_decompress(
-                        $rtl_format,
-                        &compressed[..c_len],
-                        input.len(),
-                        &mut decompress_ws,
-                    );
+                    let mut decompressed = vec![0u8; input.len()];
+                    let d_len = codec.decompress(&compressed[..c_len], &mut decompressed);
+                    decompressed.truncate(d_len);
                     assert_eq!(decompressed, input, "{name}: RTL decompress mismatch");
                 }
             }
 
             #[test]
             fn rtl_compress_ours_decompress() {
-                let (mut compress_ws, _) = rtl_workspace($rtl_format);
+                let mut codec = RtlCodec::new($rtl_format);
 
                 for (name, input) in test_patterns() {
-                    let compressed = rtl_compress($rtl_format, &input, &mut compress_ws);
+                    let compressed = codec.compress(&input);
 
                     if compressed.is_empty() {
                         // RTL returns empty data for some inputs (e.g.
@@ -111,12 +110,20 @@ macro_rules! rtl_cross_tests {
 }
 
 #[cfg(feature = "compress-lznt1")]
-rtl_cross_tests!(lznt1, COMPRESSION_FORMAT_LZNT1, nt_compression::lznt1);
+rtl_cross_tests!(
+    lznt1,
+    crate::rtl_ffi::COMPRESSION_FORMAT_LZNT1,
+    nt_compression::lznt1
+);
 #[cfg(feature = "compress-xpress")]
-rtl_cross_tests!(xpress, COMPRESSION_FORMAT_XPRESS, nt_compression::xpress);
+rtl_cross_tests!(
+    xpress,
+    crate::rtl_ffi::COMPRESSION_FORMAT_XPRESS,
+    nt_compression::xpress
+);
 #[cfg(feature = "compress-xpress-huffman")]
 rtl_cross_tests!(
     xpress_huffman,
-    COMPRESSION_FORMAT_XPRESS_HUFF,
+    crate::rtl_ffi::COMPRESSION_FORMAT_XPRESS_HUFF,
     nt_compression::xpress_huffman
 );

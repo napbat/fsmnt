@@ -2,6 +2,7 @@
 name = "nt-compression"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 
@@ -9,15 +10,15 @@ license.workspace = true
 fsmnt-parser-core = { workspace = true }
 thiserror = { workspace = true }
 
-[target.'cfg(any(target_arch = "x86", target_arch = "x86_64"))'.dependencies]
-cpufeatures = { workspace = true }
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+cpufeatures = { workspace = true, optional = true }
 
 [features]
 default = []
 lznt1 = []
-xpress = []
-xpress-huffman = []
-lzx = []
+xpress = ["dep:cpufeatures"]
+xpress-huffman = ["dep:cpufeatures"]
+lzx = ["dep:cpufeatures"]
 lzxd = []
 lzx-cab = []
 compress-lznt1 = ["lznt1"]
@@ -52,7 +53,12 @@ required-features = [
 [[bench]]
 name = "decompress"
 harness = false
-required-features = ["lznt1", "xpress", "xpress-huffman", "lzx"]
+required-features = [
+    "compress-lznt1",
+    "compress-xpress",
+    "compress-xpress-huffman",
+    "compress-lzx",
+]
 
 [[bench]]
 name = "rtl_compare"

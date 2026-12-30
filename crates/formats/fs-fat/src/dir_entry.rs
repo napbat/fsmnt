@@ -912,5 +912,5 @@ impl FatDirEntry {
 }
 
 #[cfg(test)]
-#[path = "dir_entry_tests/mod.rs"]
+#[path = "dir_entry_tests.rs"]
 mod tests;

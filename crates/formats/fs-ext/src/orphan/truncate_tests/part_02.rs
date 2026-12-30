@@ -163,6 +163,9 @@ fn complete_truncate_partial_retains_first_cluster_and_frees_rest() {
 // Depth-1 extent-tree (deep-tree) truncate tests (Fix G)
 // -------------------------------------------------------------------------
 
+/// `(ei_block, leaf_phys, leaf_extents: [(ee_block, ee_len, ee_start_lo)])`.
+type IndexEntry<'a> = (u32, u64, &'a [(u32, u16, u32)]);
+
 /// Build a synthetic depth-1 extent-tree overlay.
 ///
 /// Root lives in the 60-byte `i_block`:
@@ -175,12 +178,10 @@ fn complete_truncate_partial_retains_first_cluster_and_frees_rest() {
 ///   Extent entries: (`ee_block`, `ee_len`, `ee_start_lo`)
 ///
 /// Returns `(i_block, Cursor<Vec<u8>>)`.
-#[allow(clippy::type_complexity)]
 fn build_depth1_tree(
     block_size: u64,
     total_blocks: u64,
-    // (ei_block, leaf_phys, leaf_extents: [(ee_block, ee_len, ee_start_lo)])
-    index_entries: &[(u32, u64, &[(u32, u16, u32)])],
+    index_entries: &[IndexEntry<'_>],
 ) -> ([u8; 60], Cursor<alloc::vec::Vec<u8>>) {
     let mut i_block = [0u8; 60];
     // Root header.

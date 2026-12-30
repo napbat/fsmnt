@@ -92,9 +92,12 @@ pub enum ExtError {
     UnsupportedSnapshotFeature,
     /// Legacy error retained for callers that matched unsupported `meta_bg`.
     #[error("meta block group filesystems (INCOMPAT_META_BG) are not supported")]
-    #[deprecated(note = "meta_bg filesystems are now supported. \
+    #[deprecated(
+        since = "0.1.0",
+        note = "meta_bg filesystems are now supported. \
                 This variant is retained for source-compatibility only and \
-                has no remaining producer.")]
+                has no remaining producer."
+    )]
     UnsupportedMetaBlockGroup,
     /// Pending orphan records require recovery before ordinary access.
     #[error("filesystem has orphan entries requiring recovery")]
@@ -115,9 +118,12 @@ pub enum ExtError {
     },
     /// Legacy error retained for callers that matched unsupported fast commits.
     #[error("fast commits (INCOMPAT_FAST_COMMIT) are not supported")]
-    #[deprecated(note = "fast-commit journals are now replayed; see FastCommitPlan. \
+    #[deprecated(
+        since = "0.1.0",
+        note = "fast-commit journals are now replayed; see FastCommitPlan. \
                 This variant is retained for source-compatibility only and \
-                has no remaining producer.")]
+                has no remaining producer."
+    )]
     JournalFastCommitUnsupported,
     /// The journal uses an unknown checksum algorithm identifier.
     #[error("unsupported journal checksum type {code}")]

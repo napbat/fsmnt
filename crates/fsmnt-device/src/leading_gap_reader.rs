@@ -24,7 +24,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 /// `io::ErrorKind` has no variant for "these bytes are not part of this
 /// medium", and inventing one is not in this crate's gift, so the fact
 /// travels as the error's inner value: build it with
-/// [`io::Error::other`] and recover it with
+/// `io::Error::other` and recover it with
 /// [`AbsentHead::in_error`], which downcasts through
 /// [`io::Error::get_ref`]. Anything that merely propagates the error keeps
 /// the marker intact, so an adapter several layers up can still act on it.
@@ -114,6 +114,16 @@ pub struct LeadingGapReader<R> {
     inner_len: u64,
     /// Position within the volume, counting the absent head.
     position: u64,
+}
+
+impl<R> std::fmt::Debug for LeadingGapReader<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LeadingGapReader")
+            .field("gap", &self.gap)
+            .field("inner_len", &self.inner_len)
+            .field("position", &self.position)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<R: Read + Seek> LeadingGapReader<R> {

@@ -4,15 +4,9 @@
 //! so we verify roundtrip correctness with known test vectors and
 //! various data patterns.
 
-extern crate alloc;
-
-#[allow(unused_imports)]
-use alloc::vec;
-
 /// Test that our compressor and decompressor agree on diverse inputs.
 #[cfg(all(feature = "compress-lzx", feature = "lzx"))]
 mod roundtrip {
-    use super::*;
     use nt_compression::lzx;
 
     fn roundtrip(name: &str, input: &[u8]) {
@@ -51,7 +45,7 @@ mod roundtrip {
 
     #[test]
     fn sequential_bytes() {
-        let data: vec::Vec<u8> = (0..1000)
+        let data: Vec<u8> = (0..1000)
             .map(|i| u8::try_from(i % 256).expect("the modulus limits values to one byte"))
             .collect();
         roundtrip("sequential_1k", &data);
@@ -59,7 +53,7 @@ mod roundtrip {
 
     #[test]
     fn repetitive_pattern() {
-        let data: vec::Vec<u8> = (0..8000).map(|i| b"ABCDEFGHIJ"[i % 10]).collect();
+        let data: Vec<u8> = (0..8000).map(|i| b"ABCDEFGHIJ"[i % 10]).collect();
         roundtrip("repetitive_8k", &data);
     }
 
@@ -85,9 +79,9 @@ mod roundtrip {
             *byte = u8::try_from(i % 251).expect("the modulus limits values below 251");
         }
         // Add repetitive regions to exercise match finding.
-        let patch: vec::Vec<u8> = data[1000..2000].to_vec();
+        let patch: Vec<u8> = data[1000..2000].to_vec();
         data[15000..16000].copy_from_slice(&patch);
-        let patch2: vec::Vec<u8> = data[5000..6000].to_vec();
+        let patch2: Vec<u8> = data[5000..6000].to_vec();
         data[25000..26000].copy_from_slice(&patch2);
         roundtrip("full_chunk_varied", &data);
     }
@@ -123,7 +117,7 @@ mod roundtrip {
 
     #[test]
     fn near_max_chunk() {
-        let data: vec::Vec<u8> = (0..32767)
+        let data: Vec<u8> = (0..32767)
             .map(|i| u8::try_from(i % 251).expect("the modulus limits values below 251"))
             .collect();
         roundtrip("near_max_32767", &data);

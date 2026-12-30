@@ -47,6 +47,7 @@ const DKIOCGETBLOCKCOUNT: libc::c_ulong = 0x4008_6419;
 /// Drive geometry is obtained via `ioctl` (`DKIOCGETBLOCKSIZE`,
 /// `DKIOCGETBLOCKCOUNT`).  Device properties (model, serial, bus type)
 /// are obtained via the `IOKit` framework.
+#[derive(Debug)]
 pub struct MacOsHostDrives;
 
 impl MacOsHostDrives {
@@ -260,6 +261,10 @@ fn is_partition_slice(name: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Query the block (sector) size of a device via `DKIOCGETBLOCKSIZE`.
+#[expect(
+    unsafe_code,
+    reason = "std has no API for the `DKIOCGETBLOCKSIZE` ioctl"
+)]
 fn ioctl_get_block_size(fd: i32) -> Option<u32> {
     let mut block_size: u32 = 0;
     // SAFETY: `fd` is a valid open file descriptor and `DKIOCGETBLOCKSIZE`
@@ -273,6 +278,10 @@ fn ioctl_get_block_size(fd: i32) -> Option<u32> {
 }
 
 /// Query the block count of a device via `DKIOCGETBLOCKCOUNT`.
+#[expect(
+    unsafe_code,
+    reason = "std has no API for the `DKIOCGETBLOCKCOUNT` ioctl"
+)]
 fn ioctl_get_block_count(fd: i32) -> Option<u64> {
     let mut block_count: u64 = 0;
     // SAFETY: `fd` is a valid open file descriptor and `DKIOCGETBLOCKCOUNT`

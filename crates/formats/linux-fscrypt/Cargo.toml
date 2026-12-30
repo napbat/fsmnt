@@ -2,6 +2,7 @@
 name = "linux-fscrypt"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 description = "Read-only Linux fscrypt (file-based encryption) shared by ext4, f2fs, ubifs, and ceph"

@@ -38,7 +38,7 @@ impl NtfsFileNameIndex {
     ///
     /// Panics if [`read_upcase_table`][Ntfs::read_upcase_table] had not been called on the passed [`Ntfs`] object.
     pub fn find<'a, T>(
-        index_finder: &'a mut NtfsIndexFinder<Self>,
+        index_finder: &'a mut NtfsIndexFinder<'_, '_, Self>,
         ntfs: &Ntfs,
         fs: &mut T,
         name: &str,
@@ -81,7 +81,7 @@ impl NtfsFileNameIndex {
     ///
     /// Panics if [`read_upcase_table`][Ntfs::read_upcase_table] had not been called on the passed [`Ntfs`] object.
     pub fn find_case_insensitive<'a, T>(
-        index_finder: &'a mut NtfsIndexFinder<Self>,
+        index_finder: &'a mut NtfsIndexFinder<'_, '_, Self>,
         ntfs: &Ntfs,
         fs: &mut T,
         name: &str,

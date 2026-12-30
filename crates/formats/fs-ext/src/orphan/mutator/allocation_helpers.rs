@@ -44,7 +44,6 @@ pub(super) fn apply_group_tally(ext: &Ext, desc_bytes: &mut [u8], tally: GroupTa
     );
 }
 
-#[allow(dead_code, reason = "consumed by fast-commit replay")]
 pub(super) fn project_block_range_to_alloc_units(
     pblk: u64,
     block_len: u32,
@@ -70,7 +69,6 @@ pub(super) fn project_block_range_to_alloc_units(
     Ok((first, last_excl - first))
 }
 
-#[allow(dead_code, reason = "consumed by fast-commit replay")]
 pub(super) fn allocation_units_per_group(ext: &Ext, ratio: u64) -> MutatorResult<u64> {
     let clusters_per_group = if ext.clusters_per_group != 0 {
         u64::from(ext.clusters_per_group)
@@ -85,7 +83,6 @@ pub(super) fn allocation_units_per_group(ext: &Ext, ratio: u64) -> MutatorResult
     Ok(clusters_per_group)
 }
 
-#[allow(dead_code, reason = "consumed by fast-commit replay")]
 pub(super) fn mark_bitmap_bits(
     bitmap: &mut [u8],
     bit_start: u64,

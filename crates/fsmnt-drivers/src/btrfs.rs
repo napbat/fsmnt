@@ -206,6 +206,14 @@ pub struct BtrfsFilesystem<R: fs_btrfs::io::Read + fs_btrfs::io::Seek> {
     resolved: PathCache<CachedBtrfsTarget>,
 }
 
+impl<R: fs_btrfs::io::Read + fs_btrfs::io::Seek> std::fmt::Debug for BtrfsFilesystem<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BtrfsFilesystem")
+            .field("volume", &self.volume)
+            .finish_non_exhaustive()
+    }
+}
+
 struct CachedBtrfsTarget {
     entry: BtrfsEntry,
     inode: Option<BtrfsInode>,

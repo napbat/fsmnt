@@ -228,6 +228,7 @@ fn query_drive_info(id: &HostDriveId) -> HostDriveResult<HostDriveInfo> {
 }
 
 /// Get the size of a disk in bytes using `IOCTL_DISK_GET_LENGTH_INFO`.
+#[expect(unsafe_code, reason = "`DeviceIoControl` is a raw Win32 call")]
 pub(crate) fn get_disk_size(file: &File) -> Option<u64> {
     let mut length_info = GET_LENGTH_INFORMATION::default();
     let mut bytes_returned: u32 = 0;
@@ -260,6 +261,7 @@ pub(crate) fn get_disk_size(file: &File) -> Option<u64> {
 
 /// Get the logical sector size of a disk using
 /// `IOCTL_DISK_GET_DRIVE_GEOMETRY`.
+#[expect(unsafe_code, reason = "`DeviceIoControl` is a raw Win32 call")]
 pub(crate) fn get_disk_sector_size(file: &File) -> Option<u32> {
     let mut geometry = DISK_GEOMETRY::default();
     let mut bytes_returned: u32 = 0;
@@ -303,6 +305,7 @@ struct DiskProperties {
 }
 
 /// Get disk identity properties using `IOCTL_STORAGE_QUERY_PROPERTY`.
+#[expect(unsafe_code, reason = "`DeviceIoControl` is a raw Win32 call")]
 fn get_disk_properties(file: &File) -> Option<DiskProperties> {
     let query = STORAGE_PROPERTY_QUERY {
         PropertyId: StorageDeviceProperty,

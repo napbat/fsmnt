@@ -354,6 +354,15 @@ pub struct FusionReader<M, T2> {
     pos: u64,
 }
 
+impl<M, T2> core::fmt::Debug for FusionReader<M, T2> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FusionReader")
+            .field("block_size", &self.block_size)
+            .field("pos", &self.pos)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<M: Read + Seek, T2: Read + Seek> FusionReader<M, T2> {
     /// Creates a Fusion reader over the `main` (solid-state) device and an
     /// optional `tier2` (hard-drive) device.

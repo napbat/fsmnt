@@ -61,6 +61,7 @@ struct LinuxZoneReporter {
 }
 
 impl LinuxZoneReporter {
+    #[expect(unsafe_code, reason = "std has no API for the `BLKGETZONESZ` ioctl")]
     fn new(file: File, base_offset: u64, length: u64) -> io::Result<Option<Self>> {
         let mut zone_sectors = 0_u32;
         let request = libc::c_ulong::from(linux_raw_sys::ioctl::BLKGETZONESZ);
@@ -88,6 +89,7 @@ impl LinuxZoneReporter {
         }))
     }
 
+    #[expect(unsafe_code, reason = "std has no API for the `BLKREPORTZONE` ioctl")]
     fn report(&self, start: u64, maximum: usize) -> io::Result<Vec<BlockZone>> {
         if maximum == 0 {
             return Ok(Vec::new());

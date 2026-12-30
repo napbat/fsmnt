@@ -60,6 +60,13 @@ pub fn compress_bound(input_len: usize) -> usize {
     input_len + 300
 }
 
+// The fields are large scratch buffers, so the output omits them.
+impl core::fmt::Debug for Compressor {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Compressor").finish_non_exhaustive()
+    }
+}
+
 /// Reusable LZX WIM compressor.
 ///
 /// Holds the `MatchFinder` and working buffers so they can be

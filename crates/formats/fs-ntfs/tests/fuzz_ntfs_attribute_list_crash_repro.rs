@@ -10,10 +10,6 @@ use fsmnt_testkit::read_required_fixture;
 /// Each test loads a specific crashing input and exercises the same
 /// attribute-list iteration as the fuzz target.
 fn run_fuzz_ntfs_attribute_list_artifact(file_name: &str) {
-    unsafe {
-        std::env::set_var("RUST_BACKTRACE", "1");
-    }
-
     let data = read_required_fixture(
         env!("CARGO_MANIFEST_DIR"),
         format!("../../../crashes/libfuzzer/fuzz_ntfs_attribute_list/{file_name}"),

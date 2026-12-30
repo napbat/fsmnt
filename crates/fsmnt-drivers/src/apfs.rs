@@ -183,6 +183,16 @@ pub struct ApfsFilesystem<R: Read + Seek + Send> {
     resolved: PathCache<CachedApfsTarget>,
 }
 
+impl<R: Read + Seek + Send> std::fmt::Debug for ApfsFilesystem<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApfsFilesystem")
+            .field("volume_uuid", &self.volume_uuid)
+            .field("block_size", &self.block_size)
+            .field("total_size", &self.total_size)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<R: Read + Seek + Send> ApfsFilesystem<R> {
     /// Open an APFS container and its automatically selected volume.
     ///
@@ -548,6 +558,7 @@ impl<R: Read + Seek + Send> TargetFilesystem for ApfsFilesystem<R> {
 /// Opens the container's Data-role volume, falling back to System and then
 /// to the first volume. Use [`ApfsFilesystem::open`] directly to choose a
 /// different volume.
+#[derive(Debug)]
 pub struct ApfsDriver;
 
 impl FilesystemDriver for ApfsDriver {

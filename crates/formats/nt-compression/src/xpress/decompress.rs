@@ -9,7 +9,6 @@
 //! Length extension uses a nibble-sharing mechanism where consecutive
 //! extended matches alternate between low and high nibbles of a shared
 //! byte from the input stream.
-#![allow(unsafe_code)]
 
 use alloc::format;
 
@@ -37,6 +36,10 @@ const OUTPUT_GUARD: usize = 256;
 ///
 /// Returns an error when the stream is malformed or a match refers outside
 /// the decoded output.
+#[expect(
+    unsafe_code,
+    reason = "the guard margins prove the bounds once, so the hot loop skips repeated checks"
+)]
 pub fn decompress(input: &[u8], output: &mut [u8]) -> Result<usize> {
     let mut state = DecompressState::new(input, output.len());
 
@@ -46,7 +49,9 @@ pub fn decompress(input: &[u8], output: &mut [u8]) -> Result<usize> {
     while state.out_pos + OUTPUT_GUARD < state.out_len
         && state.in_pos + INPUT_GUARD <= state.input.len()
     {
-        // SAFETY: INPUT_GUARD ensures in_pos + 4 <= input.len().
+        // SAFETY: the loop condition gives
+        // `in_pos + INPUT_GUARD <= input.len()`, and `INPUT_GUARD` is at
+        // least 4.
         let flags = unsafe { crate::raw::read_u32_le(state.input, state.in_pos) };
         state.in_pos += 4;
 
@@ -71,8 +76,10 @@ pub fn decompress(input: &[u8], output: &mut [u8]) -> Result<usize> {
                         actual: state.out_len,
                     });
                 }
-                // SAFETY: offset <= out_pos (checked in read_match),
-                // out_pos + length <= out_len (checked above).
+                // SAFETY: `read_match` rejects an offset that exceeds
+                // `out_pos`. The check above gives
+                // `out_pos + length <= out_len`, and `out_len` is
+                // `output.len()`.
                 unsafe {
                     crate::simd::copy_match_fast(output, state.out_pos, offset, length);
                 }

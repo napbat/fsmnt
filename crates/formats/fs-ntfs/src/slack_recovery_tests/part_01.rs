@@ -743,7 +743,7 @@ fn test_scanner_on_real_index() {
     let index_root_item = index_root_item.expect("root dir should have INDEX_ROOT");
     let index_root_attr = index_root_item.to_attribute().unwrap();
     let index_root = index_root_attr
-        .resident_structured_value::<NtfsIndexRoot>()
+        .resident_structured_value::<NtfsIndexRoot<'_>>()
         .unwrap();
 
     let scanner = NtfsSlackEntryScanner::new(
@@ -761,7 +761,7 @@ fn test_scanner_on_real_index() {
     if let Some(alloc_item) = index_alloc_item {
         let alloc_attr = alloc_item.to_attribute().unwrap();
         let index_alloc = alloc_attr
-            .structured_value::<_, NtfsIndexAllocation>(&mut testfs1)
+            .structured_value::<_, NtfsIndexAllocation<'_, '_>>(&mut testfs1)
             .unwrap();
         let index_record_size = index_root.index_record_size();
         let mut record_iter = index_alloc.records(index_record_size);

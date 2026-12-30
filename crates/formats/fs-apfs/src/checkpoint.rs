@@ -39,7 +39,7 @@ const PRANGE_SIZE: usize = 16;
 const MAX_DESC_TREE_NODES: usize = 4096;
 
 /// On-disk `checkpoint_mapping_t` (40 bytes).
-#[allow(
+#[expect(
     clippy::struct_field_names,
     reason = "the cpm_ prefixes preserve the names in Apple's APFS on-disk specification"
 )]
@@ -59,7 +59,7 @@ struct RawCheckpointMapping {
 const CHECKPOINT_MAPPING_SIZE: usize = core::mem::size_of::<RawCheckpointMapping>();
 
 /// On-disk `checkpoint_map_phys_t` fixed header (`obj_phys_t` + flags + count).
-#[allow(
+#[expect(
     clippy::struct_field_names,
     reason = "the cpm_ prefixes preserve the names in Apple's APFS on-disk specification"
 )]

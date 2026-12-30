@@ -30,6 +30,13 @@ pub struct Compressor {
     block: BlockWorkspace,
 }
 
+// The fields are large scratch buffers, so the output omits them.
+impl core::fmt::Debug for Compressor {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Compressor").finish_non_exhaustive()
+    }
+}
+
 /// Buffers whose contents are rebuilt for each 64 KiB block.
 struct BlockWorkspace {
     symbols: Vec<SymbolEntry>,

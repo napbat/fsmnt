@@ -56,7 +56,7 @@ bitflags! {
 }
 
 impl fmt::Display for NtfsIndexEntryFlags {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.0, f)
     }
 }
@@ -608,5 +608,5 @@ where
 impl<E> FusedIterator for NtfsIndexNodeEntries<'_, E> where E: NtfsIndexEntryType {}
 
 #[cfg(test)]
-#[path = "index_entry_tests/mod.rs"]
+#[path = "index_entry_tests.rs"]
 mod tests;

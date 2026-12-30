@@ -3,7 +3,7 @@ name: Release
 # Publishes a GitHub release from the archives that CI built. This workflow
 # does no building of its own: `ci.yml` runs on every `v*` tag push, its
 # `build` job produces one archive per target and uploads them as workflow
-# artifacts, and — only when the whole CI run is green (fmt, clippy, tests,
+# artifacts, and — only when the whole CI run is green (fmt, clippy, docs, policy, tests,
 # and the builds) — this workflow downloads those artifacts and attaches them
 # to a release for the tag. That release is what
 # `mise use github:napbat/fsmnt` installs from (see "Install" in README.md).

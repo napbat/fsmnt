@@ -69,7 +69,7 @@ impl<'a> arbitrary::Arbitrary<'a> for FatType {
 
 /// Root structure describing a FAT filesystem.
 #[derive(Debug)]
-#[allow(
+#[expect(
     clippy::struct_field_names,
     reason = "the fields retain canonical FAT specification names such as fat_type, sectors_per_fat, and fat_start_sector"
 )]
@@ -828,5 +828,5 @@ impl Fat {
 }
 
 #[cfg(test)]
-#[path = "fat_tests/mod.rs"]
+#[path = "fat_tests.rs"]
 mod tests;

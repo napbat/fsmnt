@@ -145,7 +145,7 @@ const MAX_WALK_DEPTH: usize = 4096;
 ///
 /// Cycle breaking relies on [`FsDirEntry::id`] returning `Some(id)`.
 /// Implementations that return `None` bypass id-based detection; a
-/// hard depth limit of [`MAX_WALK_DEPTH`] (4096) prevents stack
+/// hard depth limit of `MAX_WALK_DEPTH` (4096) prevents stack
 /// overflow in that case.
 ///
 /// # Supertrait split avoids `'static` forcing

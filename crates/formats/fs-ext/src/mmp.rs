@@ -27,7 +27,7 @@ pub(crate) const MMP_SEQ_MAX: u32 = 0xE24D_4D4F;
 /// On-disk MMP block (`struct mmp_struct`, exactly 1024 bytes).
 ///
 /// Mirrors `fs/ext4/ext4.h:2654-2680`.
-#[allow(
+#[expect(
     clippy::struct_field_names,
     reason = "field names preserve canonical ext4 mmp_* on-disk identifiers"
 )]

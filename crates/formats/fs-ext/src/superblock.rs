@@ -294,7 +294,7 @@ pub struct ExtSuperblockError {
 
 /// Forensic-relevant superblock snapshot.
 ///
-/// Returned by [`Ext::superblock_forensics`]; captures lifetime writes,
+/// Returned by [`Ext::superblock_forensics`](crate::Ext::superblock_forensics); captures lifetime writes,
 /// mkfs/mount timestamps, the error-history pair, mount options, and the
 /// error counter. All timestamps are 40-bit unsigned seconds since the
 /// Unix epoch (`fs/ext4/super.c:438-440` extension formula).

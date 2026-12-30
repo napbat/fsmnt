@@ -14,7 +14,7 @@ bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct VolumeFlags: u16 {
         /// Which FAT and allocation bitmap are active (0 = first,
-        /// 1 = second). Only meaningful when NumberOfFats is 2.
+        /// 1 = second). Only meaningful when `NumberOfFats` is 2.
         const ACTIVE_FAT = 0x0001;
         /// The volume is dirty and may have inconsistencies.
         const VOLUME_DIRTY = 0x0002;

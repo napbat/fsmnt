@@ -448,7 +448,7 @@ fn flags_indicate_raw_iblock_storage(flags: InodeFlags) -> bool {
 
 /// Clear the `RO_COMPAT_ORPHAN_PRESENT` bit and zero `s_last_orphan` in the
 /// mutator's sb-host scratch. The `s_checksum` is recomputed by `finalize`.
-fn patch_orphan_linkage_in_sb(ext: &crate::ext::Ext, mutator: &mut Mutator) -> Result<()> {
+fn patch_orphan_linkage_in_sb(ext: &crate::ext::Ext, mutator: &mut Mutator<'_>) -> Result<()> {
     const RO_COMPAT_ORPHAN_PRESENT_BIT: u32 = 0x0001_0000;
     const S_FEATURE_RO_COMPAT_OFFSET: usize = 0x64;
     const S_LAST_ORPHAN_OFFSET: usize = 0xE8;
@@ -487,5 +487,5 @@ fn read_s_last_orphan<T: Read + Seek>(overlay: &mut T) -> Result<u32> {
 }
 
 #[cfg(test)]
-#[path = "replay_tests/mod.rs"]
+#[path = "replay_tests.rs"]
 mod tests;

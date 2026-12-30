@@ -23,9 +23,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
+      # The channel and the components come from rust-toolchain.toml.
+      - run: rustup toolchain install
       - run: cargo fmt --all -- --check
 
   clippy:
@@ -37,9 +36,8 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
+      # The channel and the components come from rust-toolchain.toml.
+      - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       # fuser links libfuse3 through pkg-config. Dokan needs nothing extra:
       # dokan-sys builds the bundled dokany sources when the SDK environment
@@ -47,6 +45,7 @@ jobs:
       - name: Install FUSE
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libfuse3-dev pkg-config
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
   test-linux:
@@ -54,7 +53,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - name: Install FUSE and e2fsprogs
         run: sudo apt-get update && sudo apt-get install -y libfuse3-dev pkg-config e2fsprogs
@@ -72,50 +71,91 @@ jobs:
           git checkout -- crates/formats/fs-ext/testdata/ext4-fscrypt.img
       # Other crates' fixture-backed tests skip themselves when their images
       # are absent; tracked canonical fixtures and fuzz regressions still run.
-      - run: cargo test --locked --workspace
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - run: cargo nextest run --locked --workspace --all-features --no-fail-fast
+      - run: cargo test --locked --workspace --all-features --doc
 
   test-windows:
     name: test (windows-latest)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       # fs-ext is excluded: its tests require ext images that only e2fsprogs
       # can generate, which has no Windows equivalent. It is a portable no_std
       # parser with no platform-specific code and is covered fully on Linux.
-      - run: cargo test --locked --workspace --exclude fs-ext
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - run: cargo nextest run --locked --workspace --all-features --no-fail-fast --exclude fs-ext
+      - run: cargo test --locked --workspace --all-features --doc
 
   macos:
     # The mount backend needs macFUSE, whose cask install is not reliable on
-    # hosted runners, so macOS coverage is scoped to the portable parsers —
-    # the bulk of the code and the part with real platform risk.
-    name: check parsers (macos)
+    # hosted runners. This job covers every other crate that macOS compiles.
+    # `--all-features` turns on `std` in each parser, as the device crates do
+    # in their shared `fsmnt-parser-core`.
+    name: clippy (macos)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: >
-          cargo check --locked --all-targets
-          -p fsmnt-core -p fsmnt-parser-core
+          cargo clippy --locked --all-targets --all-features
+          -p fsmnt-core -p fsmnt-parser-core -p fsmnt-device -p fsmnt-device-macos -p fsmnt-proxy
           -p fs-ntfs -p fs-fat -p fs-exfat -p fs-ext -p fs-apfs -p fs-btrfs -p fs-qnx6
           -p linux-fscrypt -p nt-compression -p nt-bitlocker
+          -- -D warnings
+
+  docs:
+    name: rustdoc
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Install FUSE
+        run: sudo apt-get update && sudo apt-get install -y libfuse3-dev pkg-config
+      - run: cargo doc --locked --workspace --all-features --no-deps
+
+  msrv:
+    name: minimum Rust version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # The lints follow the stable toolchain, so an older compiler only warns.
+      - name: Check with the rust-version of Cargo.toml
+        env:
+          RUSTFLAGS: --cap-lints warn
+        run: |
+          msrv="$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)"
+          [[ -n "$msrv" ]] || { echo "::error::Cargo.toml states no rust-version"; exit 1; }
+          rustup toolchain install "$msrv" --profile minimal
+          cargo "+$msrv" check --locked --workspace
 
   policy:
     name: workspace policy
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      # The no_std invariant is a correctness property, so it gates here as
-      # well as in the prek hooks. The 1000-line file limit is a guideline
-      # rather than a gate; it stays a local pre-commit hook only.
+      - name: Layers, manifests, lint levels and file sizes hold
+        run: |
+          python3 scripts/check_layer_policy.py --self-test
+          python3 scripts/check_layer_policy.py
       - name: Format crates stay no_std
         run: python3 scripts/check_formats_no_std.py
-      - name: Crate dependency boundaries hold
-        run: python3 scripts/check_dependency_boundaries.py
+      - name: Actions use a major tag
+        run: |
+          if grep --recursive --perl-regexp '^\s*-?\s*uses:\s*(?!\./)[^\s#]+@(?!v\d+(\s|$))' .github; then
+            echo "::error::reference each action by a major tag such as @v7"
+            exit 1
+          fi
 
   # Release archives. Runs alongside the checks on every `v*` tag push and on
   # manual runs; it is skipped for branch pushes and pull requests. Each
@@ -151,9 +191,7 @@ jobs:
           - { target: x86_64-pc-windows-msvc, os: windows-latest }
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
+      - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}

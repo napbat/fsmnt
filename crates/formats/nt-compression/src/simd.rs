@@ -9,13 +9,15 @@
 //! - **SSE2** (baseline): 16-byte chunks for distance >= 16
 //! - **AVX2**: 32-byte chunks for distance >= 32, SSE2 tail
 //! - **AVX-512**: 64-byte chunks for distance >= 64, AVX2/SSE2 tail
-#![allow(unsafe_code)]
 
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 use fsmnt_parser_core::SimdLevel;
 
 /// Signature for match-copy implementations.
+///
+/// The preconditions of [`copy_match_fast`] apply. The CPU must also
+/// support the features that the chosen implementation enables.
 type CopyMatchFn = unsafe fn(&mut [u8], usize, usize, usize);
 
 /// Global fn pointer — initialized to [`resolver`], replaced on
@@ -36,10 +38,13 @@ static COPY_MATCH_PTR: AtomicPtr<()> = AtomicPtr::new((resolver as *const ()).ca
 ///
 /// # Safety
 /// Same as `raw::copy_match_unchecked`:
-/// - `distance > 0`
 /// - `out_pos >= distance` (source in bounds)
 /// - `out_pos + length <= output.len()` (dest in bounds)
 #[inline]
+#[expect(
+    unsafe_code,
+    reason = "a cached function pointer needs a transmute, and the copy skips per-byte bounds checks"
+)]
 pub(crate) unsafe fn copy_match_fast(
     output: &mut [u8],
     out_pos: usize,
@@ -47,10 +52,14 @@ pub(crate) unsafe fn copy_match_fast(
     length: usize,
 ) {
     let ptr = COPY_MATCH_PTR.load(Ordering::Relaxed);
-    // SAFETY: `ptr` is always a valid `CopyMatchFn` — see the safety
-    // invariant on `COPY_MATCH_PTR`.
+    // SAFETY: `COPY_MATCH_PTR` only ever holds a `CopyMatchFn` that was cast
+    // to a data pointer: `resolver` at first, then a result of
+    // `pick_copy_match`. Function pointers and data pointers have the same
+    // size on each supported target.
     let f: CopyMatchFn = unsafe { core::mem::transmute(ptr) };
-    // SAFETY: caller guarantees the match-copy preconditions.
+    // SAFETY: the caller guarantees the match-copy preconditions. `f` is
+    // `resolver`, which needs no CPU feature, or the implementation that
+    // `resolver` picked for the features it detected on this CPU.
     unsafe { f(output, out_pos, distance, length) };
 }
 
@@ -88,13 +97,20 @@ fn detect_simd_level() -> SimdLevel {
 
 /// Cold-path resolver: detects SIMD level, picks the best
 /// implementation, stores the fn pointer, and tail-calls into it.
+///
+/// # Safety
+/// Same preconditions as `copy_match_fast`.
 #[cold]
+#[expect(
+    unsafe_code,
+    reason = "the resolver has the signature of the unchecked copy that it stands in for"
+)]
 unsafe fn resolver(output: &mut [u8], out_pos: usize, distance: usize, length: usize) {
     let level = detect_simd_level();
     let f = pick_copy_match(level);
     COPY_MATCH_PTR.store((f as *const ()).cast_mut(), Ordering::Relaxed);
-    // SAFETY: caller guarantees preconditions; `f` was chosen for a
-    // confirmed feature set.
+    // SAFETY: the caller guarantees the match-copy preconditions.
+    // `detect_simd_level` confirmed the CPU features that `f` enables.
     unsafe { f(output, out_pos, distance, length) };
 }
 
@@ -121,7 +137,13 @@ fn pick_copy_match(level: SimdLevel) -> CopyMatchFn {
 ///
 /// # Safety
 /// Same preconditions as `copy_match_fast`.
+#[expect(
+    unsafe_code,
+    reason = "the caller proves the bounds once per match, so the copy skips per-byte checks"
+)]
 unsafe fn copy_match_scalar(output: &mut [u8], out_pos: usize, distance: usize, length: usize) {
+    // SAFETY: this function has the same preconditions as
+    // `copy_match_unchecked`, and the caller guarantees them.
     unsafe { crate::raw::copy_match_unchecked(output, out_pos, distance, length) }
 }
 
@@ -133,20 +155,28 @@ unsafe fn copy_match_scalar(output: &mut [u8], out_pos: usize, distance: usize, 
 /// Same preconditions as `copy_match_fast`.
 #[cfg(target_arch = "x86_64")]
 #[inline]
-#[allow(
+#[expect(
+    unsafe_code,
+    reason = "the caller proves the bounds once per match, so the SIMD copy skips per-chunk checks"
+)]
+#[expect(
     clippy::cast_ptr_alignment,
     reason = "_mm_loadu_si128 and _mm_storeu_si128 explicitly support byte-aligned addresses; their API still requires __m128i pointers"
 )]
 unsafe fn copy_match_sse2(output: &mut [u8], out_pos: usize, distance: usize, length: usize) {
     use core::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_storeu_si128};
 
-    debug_assert!(distance > 0);
     debug_assert!(out_pos >= distance);
     debug_assert!(out_pos + length <= output.len());
 
     let ptr = output.as_mut_ptr();
 
-    // SAFETY: caller guarantees both src and dst ranges are in bounds.
+    // SAFETY: the caller guarantees that `src..src + length` and
+    // `dst..dst + length` are inside `output`. Each loop stops before `i`
+    // plus the chunk size passes `length`, so all accesses are in bounds.
+    // The single `copy_nonoverlapping` runs only when `distance >= length`,
+    // so its ranges do not overlap. All wide accesses are unaligned loads
+    // and stores. SSE2 is part of the x86_64 baseline.
     unsafe {
         let src = ptr.add(out_pos - distance);
         let dst = ptr.add(out_pos);
@@ -203,7 +233,11 @@ unsafe fn copy_match_sse2(output: &mut [u8], out_pos: usize, distance: usize, le
 /// in the resolver).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-#[allow(
+#[expect(
+    unsafe_code,
+    reason = "the caller proves the bounds once per match, so the SIMD copy skips per-chunk checks"
+)]
+#[expect(
     clippy::cast_ptr_alignment,
     reason = "the loadu/storeu AVX2 and SSE intrinsics explicitly support byte-aligned addresses but require vector-typed pointers"
 )]
@@ -213,12 +247,17 @@ unsafe fn copy_match_avx2(output: &mut [u8], out_pos: usize, distance: usize, le
         _mm256_storeu_si256,
     };
 
-    debug_assert!(distance > 0);
     debug_assert!(out_pos >= distance);
     debug_assert!(out_pos + length <= output.len());
 
     let ptr = output.as_mut_ptr();
 
+    // SAFETY: the caller guarantees that `src..src + length` and
+    // `dst..dst + length` are inside `output`. Each loop stops before `i`
+    // plus the chunk size passes `length`, so all accesses are in bounds.
+    // The single `copy_nonoverlapping` runs only when `distance >= length`,
+    // so its ranges do not overlap. All wide accesses are unaligned loads
+    // and stores. The caller guarantees that the CPU supports AVX2.
     unsafe {
         let src = ptr.add(out_pos - distance);
         let dst = ptr.add(out_pos);
@@ -289,7 +328,11 @@ unsafe fn copy_match_avx2(output: &mut [u8], out_pos: usize, distance: usize, le
 /// check in the resolver).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
-#[allow(
+#[expect(
+    unsafe_code,
+    reason = "the caller proves the bounds once per match, so the SIMD copy skips per-chunk checks"
+)]
+#[expect(
     clippy::cast_ptr_alignment,
     reason = "the loadu/storeu AVX-512, AVX2, and SSE intrinsics explicitly support byte-aligned addresses but require vector-typed pointers"
 )]
@@ -299,12 +342,18 @@ unsafe fn copy_match_avx512(output: &mut [u8], out_pos: usize, distance: usize, 
         _mm256_storeu_si256, _mm512_loadu_si512, _mm512_storeu_si512,
     };
 
-    debug_assert!(distance > 0);
     debug_assert!(out_pos >= distance);
     debug_assert!(out_pos + length <= output.len());
 
     let ptr = output.as_mut_ptr();
 
+    // SAFETY: the caller guarantees that `src..src + length` and
+    // `dst..dst + length` are inside `output`. Each loop stops before `i`
+    // plus the chunk size passes `length`, so all accesses are in bounds.
+    // The single `copy_nonoverlapping` runs only when `distance >= length`,
+    // so its ranges do not overlap. All wide accesses are unaligned loads
+    // and stores. The caller guarantees that the CPU supports AVX-512F,
+    // which implies AVX2 and SSE2.
     unsafe {
         let src = ptr.add(out_pos - distance);
         let dst = ptr.add(out_pos);
@@ -393,44 +442,31 @@ unsafe fn copy_match_avx512(output: &mut [u8], out_pos: usize, distance: usize, 
 mod tests {
     use super::*;
 
-    /// Reference implementation for comparison.
-    fn reference_copy(buf: &mut [u8], out_pos: usize, distance: usize, length: usize) {
-        // SAFETY: tests ensure all preconditions.
-        unsafe { crate::raw::copy_match_unchecked(buf, out_pos, distance, length) };
+    /// Call `f` after a check of the match-copy bounds.
+    ///
+    /// Each caller passes an implementation that this CPU supports.
+    #[expect(unsafe_code, reason = "the tests call the unchecked copies directly")]
+    fn copy_with(f: CopyMatchFn, buf: &mut [u8], out_pos: usize, distance: usize, length: usize) {
+        assert!(out_pos >= distance);
+        assert!(out_pos + length <= buf.len());
+        // SAFETY: the assertions above check the bounds. Each test passes
+        // the dispatcher, the scalar copy, the result of `pick_copy_match`
+        // for the detected level, or an implementation whose level it
+        // compared with the detected level first.
+        unsafe { f(buf, out_pos, distance, length) };
     }
 
-    fn test_copy(out_pos: usize, distance: usize, length: usize) {
-        let size = out_pos + length + 64;
-        let mut expected = alloc::vec![0u8; size];
-        let mut actual = expected.clone();
-        // Seed source region with a pattern.
-        for i in 0..out_pos {
-            expected[i] = i.wrapping_mul(7).wrapping_add(3).to_le_bytes()[0];
-            actual[i] = expected[i];
-        }
-        reference_copy(&mut expected, out_pos, distance, length);
-        // SAFETY: test ensures preconditions.
-        unsafe { copy_match_fast(&mut actual, out_pos, distance, length) };
-        assert_eq!(
-            &expected[..out_pos + length],
-            &actual[..out_pos + length],
-            "mismatch: out_pos={out_pos}, distance={distance}, length={length}"
-        );
-    }
-
-    /// Test a specific `CopyMatchFn` implementation against the reference.
-    #[cfg(target_arch = "x86_64")]
+    /// Test a specific `CopyMatchFn` implementation against the scalar copy.
     fn test_copy_with(f: CopyMatchFn, out_pos: usize, distance: usize, length: usize) {
         let size = out_pos + length + 64;
         let mut expected = alloc::vec![0u8; size];
-        let mut actual = expected.clone();
-        for i in 0..out_pos {
-            expected[i] = i.wrapping_mul(7).wrapping_add(3).to_le_bytes()[0];
-            actual[i] = expected[i];
+        // Seed source region with a pattern.
+        for (i, byte) in expected[..out_pos].iter_mut().enumerate() {
+            *byte = i.wrapping_mul(7).wrapping_add(3).to_le_bytes()[0];
         }
-        reference_copy(&mut expected, out_pos, distance, length);
-        // SAFETY: test ensures preconditions; caller ensures feature is available.
-        unsafe { f(&mut actual, out_pos, distance, length) };
+        let mut actual = expected.clone();
+        copy_with(copy_match_scalar, &mut expected, out_pos, distance, length);
+        copy_with(f, &mut actual, out_pos, distance, length);
         assert_eq!(
             &expected[..out_pos + length],
             &actual[..out_pos + length],
@@ -439,7 +475,7 @@ mod tests {
     }
 
     /// Standard distance/length matrix used across tests.
-    const DISTANCES: [usize; 14] = [1, 2, 3, 4, 7, 8, 15, 16, 31, 32, 48, 64, 96, 128];
+    const DISTANCES: [usize; 15] = [0, 1, 2, 3, 4, 7, 8, 15, 16, 31, 32, 48, 64, 96, 128];
     const LENGTHS: [usize; 14] = [1, 3, 7, 8, 15, 16, 31, 32, 63, 64, 128, 256, 512, 1024];
 
     #[test]
@@ -447,7 +483,7 @@ mod tests {
         for distance in DISTANCES {
             for length in LENGTHS {
                 if distance <= 256 {
-                    test_copy(256, distance, length);
+                    test_copy_with(copy_match_fast, 256, distance, length);
                 }
             }
         }
@@ -457,8 +493,7 @@ mod tests {
     fn simd_rle_fill() {
         let mut buf = [0u8; 1024];
         buf[0] = 0xAA;
-        // SAFETY: distance=1, out_pos=1, 1>=1, 1+500<=1024
-        unsafe { copy_match_fast(&mut buf, 1, 1, 500) };
+        copy_with(copy_match_fast, &mut buf, 1, 1, 500);
         assert!(buf[..501].iter().all(|&b| b == 0xAA));
     }
 
@@ -468,8 +503,7 @@ mod tests {
         for (i, byte) in buf[..64].iter_mut().enumerate() {
             *byte = u8::try_from(i).expect("the test buffer is shorter than 256 bytes");
         }
-        // SAFETY: distance=256, out_pos=256, 256>=256, 256+64<=512
-        unsafe { copy_match_fast(&mut buf, 256, 256, 64) };
+        copy_with(copy_match_fast, &mut buf, 256, 256, 64);
         assert_eq!(&buf[256..320], &buf[..64]);
     }
 
@@ -478,8 +512,7 @@ mod tests {
         // distance=3, length=12 -> repeating "ABC" pattern
         let mut buf = [0u8; 32];
         buf[..3].copy_from_slice(b"ABC");
-        // SAFETY: distance=3, out_pos=3, 3>=3, 3+12<=32
-        unsafe { copy_match_fast(&mut buf, 3, 3, 12) };
+        copy_with(copy_match_fast, &mut buf, 3, 3, 12);
         assert_eq!(&buf[..15], b"ABCABCABCABCABC");
     }
 
@@ -490,8 +523,7 @@ mod tests {
         for (i, byte) in buf[..16].iter_mut().enumerate() {
             *byte = u8::try_from(i + 1).expect("the test buffer is shorter than 256 bytes");
         }
-        // SAFETY: distance=16, out_pos=16, 16>=16, 16+48<=128
-        unsafe { copy_match_fast(&mut buf, 16, 16, 48) };
+        copy_with(copy_match_fast, &mut buf, 16, 16, 48);
         for (i, &byte) in buf[..64].iter().enumerate() {
             assert_eq!(
                 byte,
@@ -508,8 +540,7 @@ mod tests {
         for (i, byte) in buf[..32].iter_mut().enumerate() {
             *byte = u8::try_from(i + 1).expect("the test buffer is shorter than 256 bytes");
         }
-        // SAFETY: distance=32, out_pos=32, 32>=32, 32+160<=256
-        unsafe { copy_match_fast(&mut buf, 32, 32, 160) };
+        copy_with(copy_match_fast, &mut buf, 32, 32, 160);
         for (i, &byte) in buf[..192].iter().enumerate() {
             assert_eq!(
                 byte,
@@ -526,8 +557,7 @@ mod tests {
         for (i, byte) in buf[..64].iter_mut().enumerate() {
             *byte = u8::try_from(i + 1).expect("the test buffer is shorter than 256 bytes");
         }
-        // SAFETY: distance=64, out_pos=64, 64>=64, 64+320<=512
-        unsafe { copy_match_fast(&mut buf, 64, 64, 320) };
+        copy_with(copy_match_fast, &mut buf, 64, 64, 320);
         for (i, &byte) in buf[..384].iter().enumerate() {
             assert_eq!(
                 byte,
@@ -544,8 +574,7 @@ mod tests {
         for (i, byte) in buf[..1024].iter_mut().enumerate() {
             *byte = i.wrapping_mul(13).wrapping_add(7).to_le_bytes()[0];
         }
-        // SAFETY: distance=2048, out_pos=2048, 2048>=2048, 2048+1024<=4096
-        unsafe { copy_match_fast(&mut buf, 2048, 2048, 1024) };
+        copy_with(copy_match_fast, &mut buf, 2048, 2048, 1024);
         assert_eq!(&buf[2048..3072], &buf[..1024]);
     }
 
@@ -558,8 +587,7 @@ mod tests {
         // Verify the chosen function works correctly.
         let mut buf = [0u8; 32];
         buf[0] = 0x42;
-        // SAFETY: distance=1, out_pos=1, 1>=1, 1+10<=32
-        unsafe { f(&mut buf, 1, 1, 10) };
+        copy_with(f, &mut buf, 1, 1, 10);
         assert!(buf[..11].iter().all(|&b| b == 0x42));
     }
 

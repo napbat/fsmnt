@@ -2,7 +2,6 @@
 //!
 //! Used by XPRESS, XPRESS Huffman, and LZX compressors.
 //! LZNT1 has its own per-chunk matching scheme.
-#![allow(unsafe_code)]
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -95,6 +94,10 @@ impl MatchFinder {
 
     /// Find the best match at `pos` in `data`, looking backward
     /// within the sliding window.
+    #[expect(
+        unsafe_code,
+        reason = "the word-wise match comparison skips bounds checks in the innermost compressor loop"
+    )]
     pub fn find_match(&self, data: &[u8], pos: usize) -> Option<Match> {
         if pos + (self.config.min_match_len as usize) > data.len() {
             return None;
@@ -123,9 +126,12 @@ impl MatchFinder {
             if best_len < max_len
                 && data[candidate + best_len as usize] == data[pos + best_len as usize]
             {
-                // SAFETY: candidate < pos, max_len = min(config.max_match_len,
-                // data.len() - pos), so candidate + max_len <= data.len()
-                // and pos + max_len <= data.len().
+                // SAFETY: `max_len <= data.len() - pos`. When the remaining
+                // length does not fit in a `u32`, `max_len` is
+                // `max_match_len`, which is smaller than that length. So
+                // `pos + max_len <= data.len()`. The check above breaks out
+                // when `candidate >= pos`, so `candidate + max_len` is also
+                // in bounds.
                 let len = unsafe {
                     crate::raw::match_length_unchecked(data, candidate, pos, max_len as usize)
                 };

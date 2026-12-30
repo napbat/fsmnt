@@ -2,6 +2,7 @@
 name = "fsmnt-drivers"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 # The vendored parsers under crates/formats/ are no_std-capable and their
 # `[workspace.dependencies]` entries all carry `default-features = false`.

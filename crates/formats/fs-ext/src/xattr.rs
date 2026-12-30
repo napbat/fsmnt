@@ -38,7 +38,7 @@ const _: () = assert!(
 );
 
 /// On-disk xattr entry header (16 bytes, followed by variable-length name).
-#[allow(
+#[expect(
     clippy::struct_field_names,
     reason = "field names preserve canonical ext4 e_* xattr identifiers"
 )]
@@ -673,5 +673,5 @@ pub fn verify_xattr_block_hashes(block: &[u8], inode: u32) -> Result<XattrBlockH
 }
 
 #[cfg(test)]
-#[path = "xattr_tests/mod.rs"]
+#[path = "xattr_tests.rs"]
 mod tests;

@@ -380,5 +380,5 @@ fn verify_ea_inode_value_hash<T: Read + Seek>(
 }
 
 #[cfg(test)]
-#[path = "ea_inode_tests/mod.rs"]
+#[path = "ea_inode_tests.rs"]
 mod tests;

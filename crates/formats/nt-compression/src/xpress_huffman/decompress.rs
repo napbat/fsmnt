@@ -7,7 +7,6 @@
 //! Performance-critical inner loop uses a packed 10-bit direct lookup
 //! table matching RTL's `XpressBuildHuffmanDecodingTable` format, with
 //! a fast-path/slow-path split guarded by input and output margins.
-#![allow(unsafe_code)]
 
 use alloc::format;
 
@@ -155,10 +154,14 @@ impl PackedDecodeTable {
     /// Decode one symbol from the top bits of `next_bits`.
     /// Returns `(symbol, code_len)`.
     #[inline]
+    #[expect(
+        unsafe_code,
+        reason = "the shift bounds the index, so the per-symbol table lookup skips its check"
+    )]
     fn decode(&self, next_bits: u32) -> Result<(u16, u32)> {
         let index = (next_bits >> (32 - TABLE_BITS)) as usize;
-        // SAFETY: index = next_bits >> 22, which is at most 2^10 - 1 = 1023.
-        // TABLE_SIZE = 1024, so index < TABLE_SIZE always.
+        // SAFETY: a `u32` shifted right by `32 - TABLE_BITS` is less than
+        // `1 << TABLE_BITS`, which is `TABLE_SIZE`, the length of `direct`.
         let entry = unsafe { *self.direct.get_unchecked(index) };
         let code_len = u32::from(entry & 0xF);
         if code_len != 0 {
@@ -328,7 +331,11 @@ fn skip_to_next_block_boundary(input: &[u8], in_pos: &mut usize) {
 /// bit-reading model that matches the MS-XCA spec pseudocode.
 ///
 /// Returns `(input_bytes_consumed, output_bytes_written)`.
-#[allow(
+#[expect(
+    unsafe_code,
+    reason = "the guard margins prove the bounds once per symbol, so the hot loop skips repeated checks"
+)]
+#[expect(
     clippy::too_many_lines,
     reason = "keeping the deficit-based format state machine contiguous makes its pointer and bit-count invariants auditable"
 )]
@@ -377,7 +384,10 @@ fn decompress_block_strict(
 
         // Refill — no bounds check (INPUT_GUARD guarantees headroom).
         if extra_bit_count < 0 {
-            // SAFETY: INPUT_GUARD ensures pos + 2 <= data.len().
+            // SAFETY: the loop condition gives
+            // `pos + INPUT_GUARD <= data.len()` at the start of the
+            // iteration. One iteration reads at most 11 bytes, so this
+            // two-byte read is in bounds.
             let word = u32::from(unsafe { crate::raw::read_u16_le(data, pos) });
             pos += 2;
             let deficit = u32::try_from(-extra_bit_count)
@@ -404,12 +414,16 @@ fn decompress_block_strict(
                 if extra_byte < 255 {
                     extra_byte + 15 + 3
                 } else {
-                    // SAFETY: INPUT_GUARD ensures pos + 2 <= data.len().
+                    // SAFETY: the reads of one iteration stay inside
+                    // `INPUT_GUARD`. This one ends at most five bytes after
+                    // the start of the iteration.
                     let u16_val = unsafe { crate::raw::read_u16_le(data, pos) } as usize;
                     pos += 2;
 
                     if u16_val == 0 {
-                        // SAFETY: INPUT_GUARD ensures pos + 4 <= data.len().
+                        // SAFETY: the reads of one iteration stay inside
+                        // `INPUT_GUARD`. This one ends at most nine bytes
+                        // after the start of the iteration.
                         let u32_val = unsafe { crate::raw::read_u32_le(data, pos) } as usize;
                         pos += 4;
                         u32_val + 3
@@ -431,7 +445,9 @@ fn decompress_block_strict(
                 extra_bit_count -=
                     i32::try_from(distance_log).expect("XPRESS distances use at most 16 bits");
                 if extra_bit_count < 0 {
-                    // SAFETY: INPUT_GUARD ensures pos + 2 <= data.len().
+                    // SAFETY: the reads of one iteration stay inside
+                    // `INPUT_GUARD`. This one ends at most 11 bytes after
+                    // the start of the iteration.
                     let word = u32::from(unsafe { crate::raw::read_u16_le(data, pos) });
                     pos += 2;
                     let deficit = u32::try_from(-extra_bit_count)
@@ -451,15 +467,20 @@ fn decompress_block_strict(
                 ));
             }
 
-            // Per-match bounds check before unchecked copy.
-            if out_pos + length > block_limit {
+            // Per-match bounds check before unchecked copy. The stream
+            // controls all 32 bits of `length`, so `out_pos + length` can
+            // overflow on a 32-bit target. The subtraction cannot, because
+            // the loop condition gives `out_pos < block_limit`.
+            if length > block_limit - out_pos {
                 return Err(Error::OutputTooSmall {
-                    expected: out_pos + length,
+                    expected: out_pos.saturating_add(length),
                     actual: block_limit,
                 });
             }
-            // SAFETY: distance <= pos_in_block (checked above),
-            // out_pos + length <= block_limit <= output.len() (checked above).
+            // SAFETY: the checks above give `distance <= pos_in_block`,
+            // which is at most `out_pos`, and
+            // `out_pos + length <= block_limit`. Both callers clamp
+            // `block_limit` to `output.len()`.
             unsafe {
                 crate::simd::copy_match_fast(output, out_pos, distance, length);
             }

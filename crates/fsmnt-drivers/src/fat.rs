@@ -87,6 +87,14 @@ pub struct FatFilesystem<T: Read + Seek> {
     resolved: PathCache<CachedFatTarget>,
 }
 
+impl<T: Read + Seek> std::fmt::Debug for FatFilesystem<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FatFilesystem")
+            .field("notices", &self.notices)
+            .finish_non_exhaustive()
+    }
+}
+
 struct CachedFatTarget {
     first_cluster: Option<u32>,
     is_directory: bool,
@@ -405,6 +413,7 @@ impl<T: Read + Seek + Send> TargetFilesystem for FatFilesystem<T> {
 }
 
 /// [`FilesystemDriver`] for FAT12, FAT16 and FAT32 volumes.
+#[derive(Debug)]
 pub struct FatDriver;
 
 impl FilesystemDriver for FatDriver {
@@ -421,7 +430,7 @@ impl FilesystemDriver for FatDriver {
 
     /// Opens the volume normally when sector 0 is a healthy boot sector, and
     /// through the format's backup boot region when it is not (see
-    /// [`crate::boot_backup`]); the fallback is reported through
+    /// `boot_backup`); the fallback is reported through
     /// [`TargetFilesystem::notices`].
     fn open(
         &self,

@@ -120,7 +120,7 @@ impl ClusterChain {
 
 /// Read-only handle to an exFAT file's data stream.
 ///
-/// Created via [`ExFat::open_file`] or from an [`ExFatEntrySet`].
+/// Created via [`ExFat::open_file`] or from an [`ExFatEntrySet`](crate::ExFatEntrySet).
 /// Implements [`FsReadSeek`] for streaming reads with a
 /// temporarily borrowed filesystem reader.
 ///

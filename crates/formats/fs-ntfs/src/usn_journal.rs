@@ -113,7 +113,7 @@ bitflags! {
     /// Multiple flags can be set simultaneously. The `CLOSE` flag indicates
     /// the final record in a batch of changes to a file.
     ///
-    /// Spec reference: MS-FSCC Section 2.3.42 (USN_RECORD_V2) and 2.3.43 (USN_RECORD_V3) for reason field layout.
+    /// Spec reference: MS-FSCC Section 2.3.42 (`USN_RECORD_V2`) and 2.3.43 (`USN_RECORD_V3`) for reason field layout.
     #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
     pub struct UsnReason: u32 {
         /// Existing bytes in the unnamed data stream were overwritten.
@@ -156,9 +156,9 @@ bitflags! {
         const REPARSE_POINT_CHANGE  = 0x0010_0000;
         /// A named stream was added, removed, or renamed.
         const STREAM_CHANGE         = 0x0020_0000;
-        /// Transactional NTFS (TxF) operation.
+        /// Transactional NTFS (`TxF`) operation.
         ///
-        /// Not in MS-FSCC v60.0; present in Windows SDK USN_REASON_TRANSACTED_CHANGE.
+        /// Not in MS-FSCC v60.0; present in Windows SDK `USN_REASON_TRANSACTED_CHANGE`.
         const TRANSACTED_CHANGE     = 0x0040_0000;
         /// Integrity-stream state or metadata changed.
         const INTEGRITY_CHANGE      = 0x0080_0000;
@@ -168,7 +168,7 @@ bitflags! {
 }
 
 impl fmt::Display for UsnReason {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.0, f)
     }
 }
@@ -176,7 +176,7 @@ impl fmt::Display for UsnReason {
 bitflags! {
     /// Source information flags in a USN Journal record.
     ///
-    /// Spec reference: MS-FSCC Section 2.3.42 (USN_RECORD_V2) and 2.3.43 (USN_RECORD_V3) for source info field layout.
+    /// Spec reference: MS-FSCC Section 2.3.42 (`USN_RECORD_V2`) and 2.3.43 (`USN_RECORD_V3`) for source info field layout.
     #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
     pub struct UsnSourceInfo: u32 {
         /// The change was made by operating-system data management.
@@ -187,13 +187,13 @@ bitflags! {
         const REPLICATION_MANAGEMENT        = 0x04;
         /// Client-initiated replication management.
         ///
-        /// Not in MS-FSCC v60.0; documented in the Windows SDK USN_SOURCE_CLIENT_REPLICATION_MANAGEMENT.
+        /// Not in MS-FSCC v60.0; documented in the Windows SDK `USN_SOURCE_CLIENT_REPLICATION_MANAGEMENT`.
         const CLIENT_REPLICATION_MANAGEMENT = 0x08;
     }
 }
 
 impl fmt::Display for UsnSourceInfo {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.0, f)
     }
 }
@@ -808,6 +808,14 @@ pub struct NtfsUsnRecords<'j> {
     offset: u64,
 }
 
+impl fmt::Debug for NtfsUsnRecords<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NtfsUsnRecords")
+            .field("offset", &self.offset)
+            .finish_non_exhaustive()
+    }
+}
+
 impl NtfsUsnRecords<'_> {
     /// Returns the current virtual byte offset within the `$J` stream.
     ///
@@ -973,5 +981,5 @@ impl<'j> NtfsUsnRecords<'j> {
 }
 
 #[cfg(test)]
-#[path = "usn_journal_tests/mod.rs"]
+#[path = "usn_journal_tests.rs"]
 mod tests;

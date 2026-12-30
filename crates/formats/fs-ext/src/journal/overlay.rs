@@ -26,7 +26,15 @@ pub struct OverlayReader<'r, 'p, R, S = super::replay::JournalReplay> {
     cursor: u64,
 }
 
-#[allow(
+impl<R, S> core::fmt::Debug for OverlayReader<'_, '_, R, S> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("OverlayReader")
+            .field("cursor", &self.cursor)
+            .finish_non_exhaustive()
+    }
+}
+
+#[expect(
     private_bounds,
     reason = "OverlaySource is pub(crate); the default S=JournalReplay hides the bound \
               from external callers, and no external type can name S to satisfy it"
@@ -56,10 +64,6 @@ fn make_invalid_input() -> io::Error {
     }
 }
 
-#[allow(
-    private_bounds,
-    reason = "OverlaySource is pub(crate); see OverlayReader::new allow above"
-)]
 impl<R: Read + Seek, S: OverlaySource> Seek for OverlayReader<'_, '_, R, S> {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         let new_cursor = match pos {
@@ -83,10 +87,6 @@ impl<R: Read + Seek, S: OverlaySource> Seek for OverlayReader<'_, '_, R, S> {
     }
 }
 
-#[allow(
-    private_bounds,
-    reason = "OverlaySource is pub(crate); see OverlayReader::new allow above"
-)]
 impl<R: Read + Seek, S: OverlaySource> Read for OverlayReader<'_, '_, R, S> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() {

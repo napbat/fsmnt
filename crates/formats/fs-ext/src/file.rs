@@ -112,6 +112,15 @@ pub struct ExtFile<'e> {
     stream_pos: u64,
 }
 
+impl core::fmt::Debug for ExtFile<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ExtFile")
+            .field("size", &self.size)
+            .field("stream_pos", &self.stream_pos)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<'e> ExtFile<'e> {
     /// Create a mapped (block-backed) file reader.
     pub(crate) fn new_mapped(
