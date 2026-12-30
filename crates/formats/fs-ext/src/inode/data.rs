@@ -1,6 +1,6 @@
 use super::{
     ExtError, ExtFile, ExtInode, INLINE_I_BLOCK_MAX, InlineDataState, InodeFlags, Read, Result,
-    Seek, SeekFrom, Vec, read_u32_le, validate_ea_inode_size, vec,
+    Seek, SeekFrom, Vec, ea_inode_value_len, read_u32_le, validate_ea_inode_size, vec,
 };
 use crate::io::FsReadSeek;
 
@@ -402,6 +402,14 @@ impl<'e> ExtInode<'e> {
             return Ok(target);
         }
 
+        // The kernel stores a long target in one data block.
+        if self.size > u64::from(self.ext.block_size) {
+            return Err(ExtError::InvalidInode {
+                inode: self.number,
+                reason: "symlink target is larger than one block",
+            });
+        }
+
         // Long symlink: read target from data blocks via a plain mapped
         // ExtFile. Plaintext and encrypted symlinks both store their
         // target verbatim in data blocks (encrypted symlinks store
@@ -672,10 +680,7 @@ impl<'e> ExtInode<'e> {
         &self,
         fs: &mut T,
     ) -> crate::error::Result<alloc::vec::Vec<u8>> {
-        let size = usize::try_from(self.size).map_err(|_| ExtError::InvalidInode {
-            inode: self.number,
-            reason: "EA inode value exceeds addressable memory",
-        })?;
+        let size = ea_inode_value_len(self.number, self.size)?;
         let mut file = self.open_ea_data_stream()?;
         let mut buf = alloc::vec![0u8; size];
         file.read_exact(fs, &mut buf)?;

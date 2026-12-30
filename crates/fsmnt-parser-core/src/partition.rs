@@ -205,7 +205,23 @@ pub struct GptHeader {
     pub partition_entries_crc32: U32<LittleEndian>,
 }
 
+/// Largest partition entry array that is accepted, in bytes.
+///
+/// UEFI reserves 16 KiB. The limit is the one that Linux applies, and it
+/// keeps a hostile entry count from turning into billions of reads.
+const MAX_ENTRY_ARRAY_BYTES: u64 = 4 * 1024 * 1024;
+
 impl GptHeader {
+    /// Whether the entry size and the entry count describe a usable array.
+    ///
+    /// UEFI requires an entry size of `128 * 2^n` bytes.
+    #[must_use]
+    pub fn has_plausible_entry_array(&self) -> bool {
+        let entry_size = self.partition_entry_size.get();
+        let array_bytes = u64::from(entry_size) * u64::from(self.num_partition_entries.get());
+        entry_size >= 128 && entry_size.is_power_of_two() && array_bytes <= MAX_ENTRY_ARRAY_BYTES
+    }
+
     /// Parse GPT header from bytes (should be from LBA 1)
     #[must_use]
     pub fn from_bytes(data: &[u8]) -> Option<&Self> {
@@ -259,16 +275,27 @@ impl GptPartitionEntry {
         self.type_guid == NULL_GUID
     }
 
-    /// Get the starting byte offset of this partition
+    /// Get the starting byte offset of this partition.
+    ///
+    /// Returns `None` when the offset does not fit in `u64`.
     #[must_use]
-    pub fn start_offset(&self, bytes_per_sector: u32) -> u64 {
-        self.start_lba.get() * u64::from(bytes_per_sector)
+    pub fn start_offset(&self, bytes_per_sector: u32) -> Option<u64> {
+        self.start_lba
+            .get()
+            .checked_mul(u64::from(bytes_per_sector))
     }
 
-    /// Get the size of this partition in bytes
+    /// Get the size of this partition in bytes.
+    ///
+    /// Returns `None` when the last LBA is before the first LBA, or when the
+    /// size does not fit in `u64`.
     #[must_use]
-    pub fn size_bytes(&self, bytes_per_sector: u32) -> u64 {
-        (self.end_lba.get() - self.start_lba.get() + 1) * u64::from(bytes_per_sector)
+    pub fn size_bytes(&self, bytes_per_sector: u32) -> Option<u64> {
+        self.end_lba
+            .get()
+            .checked_sub(self.start_lba.get())?
+            .checked_add(1)?
+            .checked_mul(u64::from(bytes_per_sector))
     }
 
     /// Get partition name as string (UTF-16LE to String)
@@ -460,7 +487,8 @@ pub fn read_gpt_header<R: std::io::Read + std::io::Seek>(
 ///
 /// # Errors
 ///
-/// Returns an I/O error when seeking or reading the partition array fails.
+/// Returns an I/O error when the header describes an invalid entry array, or
+/// when seeking or reading the partition array fails.
 #[cfg(feature = "std")]
 pub fn read_gpt_partitions<R: std::io::Read + std::io::Seek>(
     reader: &mut R,
@@ -469,12 +497,27 @@ pub fn read_gpt_partitions<R: std::io::Read + std::io::Seek>(
 ) -> std::io::Result<Vec<GptPartitionEntry>> {
     use std::io::SeekFrom;
 
-    let entry_lba = header.partition_entry_lba.get();
+    if !header.has_plausible_entry_array() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "GPT entry size or entry count is invalid",
+        ));
+    }
+    let array_offset = header
+        .partition_entry_lba
+        .get()
+        .checked_mul(sector_size)
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "GPT entry array offset overflow",
+            )
+        })?;
     let num_entries = header.num_partition_entries.get() as usize;
     let entry_size = header.partition_entry_size.get() as usize;
 
     // Seek to partition entries
-    reader.seek(SeekFrom::Start(entry_lba * sector_size))?;
+    reader.seek(SeekFrom::Start(array_offset))?;
 
     let mut partitions = Vec::new();
     let mut buffer = vec![0u8; entry_size];

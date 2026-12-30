@@ -24,6 +24,27 @@ fn ea_inode_size_match_rejects_undersized_inode() {
 }
 
 #[test]
+fn ea_inode_value_is_limited_to_16_mib() {
+    assert_eq!(ea_inode_value_len(77, 1 << 24).unwrap(), 1 << 24);
+    assert!(matches!(
+        validate_ea_inode_size(77, u64::from(u32::MAX), u32::MAX),
+        Err(ExtError::InvalidInode { inode: 77, .. })
+    ));
+}
+
+#[test]
+fn a_symlink_target_longer_than_one_block_is_rejected() {
+    let mut raw = raw_with_mode(S_IFLNK | 0o777);
+    raw.i_size_high = U32::new(0x4000_0000);
+    let inode = ExtInode::from_raw_for_test(raw, 12);
+    let mut fs = fsmnt_testkit::Cursor::new(Vec::new());
+    assert!(matches!(
+        inode.read_symlink(&mut fs),
+        Err(ExtError::InvalidInode { inode: 12, .. })
+    ));
+}
+
+#[test]
 fn inode_flags_known_bits() {
     let flags = InodeFlags::EXTENTS_FL | InodeFlags::HUGE_FILE_FL;
     assert!(flags.contains(InodeFlags::EXTENTS_FL));

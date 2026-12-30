@@ -369,6 +369,40 @@ fn descriptor_block_loc_classical() {
 }
 
 #[test]
+fn descriptor_block_loc_classical_1k_with_first_data_block_zero() {
+    // mke2fs makes this layout with `-b 1024 -O bigalloc`. The superblock is
+    // in block 1, so the descriptors start in block 2.
+    let layout = build_layout(GdtLayoutTestSpec {
+        block_size: 1024,
+        first_data_block: 0,
+        blocks_per_group: 131_072,
+        ..GdtLayoutTestSpec::classical_4k_64bit()
+    })
+    .unwrap();
+    assert_eq!(descriptor_block_loc(&layout, 0), 2);
+    assert_eq!(descriptor_block_loc(&layout, 1), 3);
+
+    let mut reserved = alloc::collections::BTreeSet::new();
+    reserve_gdt_blocks_resident_in_group(&layout, 0, &mut reserved);
+    assert_eq!(reserved.into_iter().collect::<Vec<_>>(), [2]);
+}
+
+#[test]
+fn an_absurd_group_count_stops_at_the_end_of_the_source() {
+    // The list of descriptors for this count does not fit in memory.
+    let layout = build_layout(GdtLayoutTestSpec {
+        group_count: u32::MAX,
+        ..GdtLayoutTestSpec::classical_4k_64bit()
+    })
+    .unwrap();
+    let mut source = fsmnt_testkit::Cursor::new(alloc::vec![0_u8; 3 * 4096]);
+    assert!(matches!(
+        read_group_descriptors(&mut source, &layout, true, None),
+        Err(ExtError::UnexpectedEof { .. })
+    ));
+}
+
+#[test]
 fn descriptor_block_loc_meta_bg_pure() {
     // 1 KiB blocks, 32-byte descs, desc_per_block = 32.
     // blocks_per_group = 1024.

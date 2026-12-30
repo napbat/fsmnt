@@ -389,7 +389,7 @@ impl<R: Read + Seek> Disk<R> {
     /// # Errors
     ///
     /// Returns an error if the disk is not GPT, the index is out of range,
-    /// or the partition entry is empty.
+    /// or the partition entry is empty or has an invalid extent.
     pub fn gpt_partition_reader(
         &mut self,
         index: usize,
@@ -403,8 +403,15 @@ impl<R: Read + Seek> Disk<R> {
             ));
         }
 
-        let offset = entry.start_offset(self.sector_size);
-        let size = entry.size_bytes(self.sector_size);
+        let (Some(offset), Some(size)) = (
+            entry.start_offset(self.sector_size),
+            entry.size_bytes(self.sector_size),
+        ) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "GPT partition entry has an invalid LBA range",
+            ));
+        };
         Ok(PartitionReader::new(&mut self.reader, offset, size))
     }
 
@@ -512,7 +519,17 @@ impl<R: Read + Seek> Disk<R> {
             | DetectedBootSector::Qnx6 => Ok(DiskLayout::Bare(detected)),
 
             DetectedBootSector::GptPartitioned => {
-                match read_gpt_header(reader, u64::from(sector_size)) {
+                let primary = read_gpt_header(reader, u64::from(sector_size)).and_then(|header| {
+                    if header.has_plausible_entry_array() {
+                        Ok(header)
+                    } else {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "GPT entry size or entry count is invalid",
+                        ))
+                    }
+                });
+                match primary {
                     Ok(header) => Ok(DiskLayout::Gpt {
                         header,
                         from_backup: false,
@@ -574,7 +591,10 @@ impl<R: Read + Seek> Disk<R> {
         let Some(header) = GptHeader::from_bytes(&buffer[..92]) else {
             return Ok(None);
         };
-        if !header.is_valid() || header.current_lba.get() != last_lba {
+        if !header.is_valid()
+            || header.current_lba.get() != last_lba
+            || !header.has_plausible_entry_array()
+        {
             return Ok(None);
         }
         // Header CRC covers `header_size` bytes with the CRC field zeroed;
@@ -748,9 +768,39 @@ mod backup_gpt_tests {
         disk
     }
 
+    #[test]
+    fn a_partition_with_an_invalid_lba_range_is_an_error() {
+        let mut image = gpt_disk();
+        // The last LBA of entry 0 is before its first LBA.
+        image[SECTOR * 2 + 40..SECTOR * 2 + 48].copy_from_slice(&1_u64.to_le_bytes());
+        let mut disk = Disk::new(Cursor::new(image)).expect("open");
+        let error = disk
+            .gpt_partition_reader(0)
+            .expect_err("an inverted range has no extent");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn an_absurd_primary_entry_count_falls_back_to_the_backup_header() {
+        let mut image = gpt_disk();
+        image[SECTOR + 80..SECTOR + 84].copy_from_slice(&u32::MAX.to_le_bytes());
+        let disk = Disk::new(Cursor::new(image)).expect("open");
+        assert!(matches!(
+            disk.layout(),
+            DiskLayout::Gpt {
+                from_backup: true,
+                ..
+            }
+        ));
+        assert_eq!(disk.partition_count(), 4);
+    }
+
     fn first_partition_extent(disk: &mut Disk<Cursor<Vec<u8>>>) -> (u64, u64) {
         let e = disk.gpt_partition(0).expect("entry 0");
-        (e.start_offset(512), e.size_bytes(512))
+        (
+            e.start_offset(512).expect("valid start"),
+            e.size_bytes(512).expect("valid size"),
+        )
     }
 
     #[test]

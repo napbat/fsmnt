@@ -7,6 +7,7 @@
 #[cfg(feature = "compression")]
 pub mod compression;
 mod disk;
+pub mod ext;
 pub mod fat;
 mod fixture;
 pub mod qnx6;

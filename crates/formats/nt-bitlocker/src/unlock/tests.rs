@@ -309,6 +309,16 @@ fn read_spanning_encrypted_boundary() {
 }
 
 #[test]
+fn an_encrypted_size_that_ends_inside_a_sector_reads_whole_sectors() {
+    let mut vol = make_test_volume(&[&[0xAA; 512], &[0xBB; 512]]);
+    vol.metadata = BitLockerMetadata::new_for_test(EncryptionMethod::Aes128Xts, 1024 + 100, 512, 2);
+    let mut data = Vec::new();
+    vol.read_to_end(&mut data).unwrap();
+    assert_eq!(data.len(), 1024);
+    assert_eq!(data[1023], 0xBB);
+}
+
+#[test]
 fn encrypted_and_unencrypted_sectors_both_correct() {
     // Verify encrypted sectors decrypt properly alongside plaintext ones
     let s0 = &[0xAAu8; 512];

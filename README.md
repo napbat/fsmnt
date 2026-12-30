@@ -77,6 +77,10 @@ Reading raw block devices needs privileges. `fsmnt` first tries direct access
 and, when that is denied, obtains a read-only handle from the elevated
 `fsmnt-proxy-server` helper — start it with `sudo fsmnt-proxy-server` (Unix)
 or as Administrator (Windows) and normal user-level commands keep working.
+The helper opens only storage devices, and only for reading. While it runs,
+each local user can read each device, which includes the files of other users,
+so do not run it on a host with users that you do not trust. `fsmnt` and the
+helper must come from the same release.
 
 ## Install
 

@@ -15,6 +15,36 @@ fn size_reports_blocks_times_block_size_on_clean_ext4() {
 }
 
 #[test]
+fn a_filesystem_size_above_64_bits_is_rejected() {
+    use fsmnt_testkit::ext;
+
+    let mut image = ext::shared_inode_table_image(1);
+    // `s_blocks_count_hi`
+    let field = ext::SUPERBLOCK_OFFSET + 0x150;
+    image[field..field + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(matches!(
+        Ext::new(&mut fsmnt_testkit::Cursor::new(image)),
+        Err(ExtError::InvalidSuperblock { reason }) if reason.contains("64 bits")
+    ));
+}
+
+#[test]
+fn an_inode_table_beyond_the_addressable_range_is_rejected() {
+    use fsmnt_testkit::ext;
+
+    let mut image = ext::shared_inode_table_image(1);
+    // `bg_inode_table_hi`
+    let field = ext::GROUP_DESCRIPTORS_OFFSET + 0x28;
+    image[field..field + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    let mut fs = fsmnt_testkit::Cursor::new(image);
+    let volume = Ext::new(&mut fs).expect("the superblock is valid");
+    assert!(matches!(
+        volume.inode(&mut fs, 2),
+        Err(ExtError::InvalidGroupDescriptor { group: 0, .. })
+    ));
+}
+
+#[test]
 fn size_from_saturates_on_overflow() {
     // Malformed 64-bit superblock: huge block count + 64 KiB blocks would
     // overflow u64. saturating_mul must return u64::MAX instead of panicking

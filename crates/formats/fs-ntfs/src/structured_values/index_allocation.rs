@@ -124,6 +124,8 @@ impl<'n, 'f> NtfsStructuredValue<'n, 'f> for NtfsIndexAllocation<'n, 'f> {
 pub struct NtfsIndexRecords<'n, 'f> {
     index_allocation: NtfsIndexAllocation<'n, 'f>,
     index_record_size: u32,
+    /// Set when no further record can exist.
+    finished: bool,
 }
 
 impl<'n, 'f> NtfsIndexRecords<'n, 'f> {
@@ -131,6 +133,7 @@ impl<'n, 'f> NtfsIndexRecords<'n, 'f> {
         Self {
             index_allocation,
             index_record_size,
+            finished: false,
         }
     }
 
@@ -148,25 +151,37 @@ impl<'n, 'f> NtfsIndexRecords<'n, 'f> {
     where
         T: Read + Seek,
     {
-        if self.index_allocation.value.stream_position() >= self.index_allocation.value.len() {
+        if self.finished
+            || self.index_allocation.value.stream_position() >= self.index_allocation.value.len()
+        {
             return None;
         }
 
         // Get the current record.
-        let record = iter_try!(NtfsIndexRecord::new(
+        let position = self.index_allocation.value.data_position();
+        let record = NtfsIndexRecord::new(
             fs,
             self.index_allocation.value.clone(),
-            self.index_record_size
-        ));
-
-        // Advance our iterator to the next record.
-        iter_try!(
-            self.index_allocation
-                .value
-                .seek(fs, SeekFrom::Current(i64::from(self.index_record_size)))
+            self.index_record_size,
         );
 
-        Some(Ok(record))
+        // The records end at the first one that has no data on the disk. The stated
+        // length can go far beyond that point, and an index allocation has no holes.
+        self.finished = position.value().is_none()
+            || matches!(record, Err(NtfsError::Io(_)))
+            || self.index_record_size == 0;
+        if self.finished {
+            return Some(record);
+        }
+
+        // Advance our iterator to the next record, also when this one is malformed.
+        let offset = SeekFrom::Current(i64::from(self.index_record_size));
+        if let Err(e) = self.index_allocation.value.seek(fs, offset) {
+            self.finished = true;
+            return Some(Err(e));
+        }
+
+        Some(record)
     }
 }
 
@@ -227,9 +242,38 @@ impl<T> FusedIterator for NtfsIndexRecordsAttached<'_, '_, '_, T> where T: Read 
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::file::synthetic;
     use crate::indexes::NtfsFileNameIndex;
-    use crate::ntfs::Ntfs;
     use fsmnt_parser_core::iter::FsTryIterator;
+
+    #[test]
+    fn records_continue_after_a_bad_record_and_end_after_the_disk() {
+        // The index states 2^40 bytes from cluster 8. The disk has 1 KiB there,
+        // and that record has no `INDX` signature.
+        let record = synthetic::non_resident_record(
+            NtfsAttributeType::IndexAllocation,
+            synthetic::RECORD_LCN,
+            1 << 31,
+            1 << 40,
+        );
+        let (ntfs, mut fs) = synthetic::load(&record, 30);
+        let file = synthetic::open_file(&ntfs, &mut fs, 30);
+        let attribute = file
+            .find_resident_attribute(NtfsAttributeType::IndexAllocation, None, None)
+            .unwrap();
+        let index = attribute
+            .structured_value::<_, NtfsIndexAllocation<'_, '_>>(&mut fs)
+            .unwrap();
+
+        let mut records = index.records(1024);
+        assert!(matches!(
+            records.next(&mut fs),
+            Some(Err(NtfsError::InvalidIndexSignature { .. }))
+        ));
+        assert!(matches!(records.next(&mut fs), Some(Err(NtfsError::Io(_)))));
+        assert!(records.next(&mut fs).is_none());
+    }
 
     #[test]
     fn test_index_allocation_records_in_many_subdirs() {

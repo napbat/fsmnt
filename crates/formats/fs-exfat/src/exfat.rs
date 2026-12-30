@@ -13,6 +13,9 @@ use zerocopy::FromBytes;
 
 use fsmnt_parser_core::boot_sector::ExFatBootSector;
 
+/// Largest up-case table: one 16-bit entry for each UTF-16 code unit.
+const MAX_UPCASE_TABLE_BYTES: u64 = 2 * 65_536;
+
 /// Root structure describing an exFAT filesystem.
 ///
 /// Created via [`ExFat::new`] by reading and validating the boot
@@ -372,12 +375,21 @@ impl ExFat {
         let bm = bitmap_entry.ok_or(ExFatError::BitmapNotFound)?;
         let uc = upcase_entry.ok_or(ExFatError::UpcaseTableNotFound)?;
 
-        // Load bitmap data
-        let bitmap_data =
-            self.read_data_from_cluster(fs, bm.first_cluster.get(), bm.data_length.get())?;
+        // Load bitmap data. The volume needs one bit for each cluster, so a
+        // longer stated length carries nothing more.
+        let bitmap_length = bm
+            .data_length
+            .get()
+            .min(u64::from(self.cluster_count).div_ceil(8));
+        let bitmap_data = self.read_data_from_cluster(fs, bm.first_cluster.get(), bitmap_length)?;
         self.bitmap = Some(ExFatBitmap::new(bitmap_data, self.cluster_count));
 
         // Load and validate upcase table
+        if uc.data_length.get() > MAX_UPCASE_TABLE_BYTES {
+            return Err(ExFatError::InvalidUpcaseTable {
+                reason: "table is longer than 128 KiB",
+            });
+        }
         let upcase_data =
             self.read_data_from_cluster(fs, uc.first_cluster.get(), uc.data_length.get())?;
         let upcase_table = ExFatUpcaseTable::load(&upcase_data, uc.table_checksum.get())?;
@@ -403,8 +415,9 @@ impl ExFat {
             reason: "data length exceeds addressable memory",
             byte_offset: 0,
         })?;
-        let mut data = alloc::vec![0u8; len];
-        let mut bytes_read = 0usize;
+        // The buffer grows with the clusters that the volume supplies. A
+        // damaged length then costs no more memory than the data.
+        let mut data = alloc::vec::Vec::new();
         let mut cluster_iter = ExFatClusterIterator::new(self, first_cluster);
 
         let cluster_size =
@@ -413,7 +426,7 @@ impl ExFat {
                 byte_offset: 0,
             })?;
 
-        while bytes_read < len {
+        while data.len() < len {
             let cluster = match cluster_iter.next(fs) {
                 Some(Ok(c)) => c,
                 Some(Err(e)) => return Err(e),
@@ -423,10 +436,9 @@ impl ExFat {
             let offset = self.cluster_offset(cluster)?;
             fs.seek(crate::io::SeekFrom::Start(offset))?;
 
-            let remaining = len - bytes_read;
-            let to_read = remaining.min(cluster_size);
-            fs.read_exact(&mut data[bytes_read..bytes_read + to_read])?;
-            bytes_read += to_read;
+            let start = data.len();
+            data.resize(start + (len - start).min(cluster_size), 0);
+            fs.read_exact(&mut data[start..])?;
         }
 
         Ok(data)

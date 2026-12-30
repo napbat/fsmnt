@@ -1,5 +1,6 @@
 //! QNX6 directory traversal and paired-snapshot tombstone recovery.
 
+use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -11,6 +12,16 @@ use super::{
 use crate::io::{Read, Seek};
 use crate::tree::TreeDescriptor;
 use crate::{Qnx6Error, Qnx6Inode, Result, SuperblockCopy};
+
+/// The tombstone of the record at `offset`, if there is one.
+///
+/// A directory scan collects the tombstones in the order of their offsets.
+fn tombstone_at(tombstones: &[DirectoryTombstone], offset: u64) -> Option<&DirectoryTombstone> {
+    tombstones
+        .binary_search_by_key(&offset, |tombstone| tombstone.offset)
+        .ok()
+        .and_then(|index| tombstones.get(index))
+}
 
 impl<R: Read + Seek> Qnx6<R> {
     /// Resolve a slash-separated byte path from the root inode.
@@ -64,7 +75,7 @@ impl<R: Read + Seek> Qnx6<R> {
         name: &[u8],
         collect_tombstones: bool,
     ) -> Result<(Option<Qnx6Inode>, Vec<DirectoryTombstone>)> {
-        let count = Self::directory_entry_count(directory)?;
+        let count = self.directory_entry_count(directory)?;
         let descriptor = *directory.tree();
         let snapshot = directory.snapshot();
         let mut tombstones = Vec::new();
@@ -102,7 +113,7 @@ impl<R: Read + Seek> Qnx6<R> {
         name: &[u8],
         tombstones: &[DirectoryTombstone],
     ) -> Result<Option<Qnx6Inode>> {
-        let count = Self::directory_entry_count(directory)?;
+        let count = self.directory_entry_count(directory)?;
         let descriptor = *directory.tree();
         let snapshot = directory.snapshot();
         for index in 0..count {
@@ -115,9 +126,8 @@ impl<R: Read + Seek> Qnx6<R> {
                 continue;
             };
             if parsed.inode == 0
-                || !tombstones
-                    .iter()
-                    .any(|tombstone| tombstone.matches(offset, parsed.name))
+                || !tombstone_at(tombstones, offset)
+                    .is_some_and(|tombstone| tombstone.matches(offset, parsed.name))
             {
                 continue;
             }
@@ -154,19 +164,30 @@ impl<R: Read + Seek> Qnx6<R> {
         let Ok(recovered) = self.read_directory_snapshot(&alternate_directory, false, true) else {
             return Ok(entries);
         };
-        for entry in recovered.entries {
-            if !tombstones
+        let mut deleted_entries = recovered.entries;
+        deleted_entries.retain(|entry| {
+            tombstone_at(&tombstones, entry.record_offset)
+                .is_some_and(|tombstone| entry.matches_tombstone(tombstone))
+        });
+        let mut names: BTreeSet<&[u8]> = entries.iter().map(Qnx6DirectoryEntry::name).collect();
+        let mut is_new = Vec::new();
+        is_new
+            .try_reserve_exact(deleted_entries.len())
+            .map_err(|_| Qnx6Error::AllocationFailed)?;
+        is_new.extend(
+            deleted_entries
                 .iter()
-                .any(|tombstone| entry.matches_tombstone(tombstone))
-                || entries.iter().any(|active| active.name == entry.name)
-            {
-                continue;
-            }
-            entries
-                .try_reserve(1)
-                .map_err(|_| Qnx6Error::AllocationFailed)?;
-            entries.push(entry);
-        }
+                .map(|entry| names.insert(entry.name())),
+        );
+        entries
+            .try_reserve(deleted_entries.len())
+            .map_err(|_| Qnx6Error::AllocationFailed)?;
+        entries.extend(
+            deleted_entries
+                .into_iter()
+                .zip(is_new)
+                .filter_map(|(entry, is_new)| is_new.then_some(entry)),
+        );
         Ok(entries)
     }
 
@@ -176,13 +197,8 @@ impl<R: Read + Seek> Qnx6<R> {
         collect_tombstones: bool,
         deleted: bool,
     ) -> Result<DirectoryListing> {
-        let count = Self::directory_entry_count(inode)?;
-        let capacity =
-            usize::try_from(count).map_err(|_| Qnx6Error::ObjectTooLarge(inode.size()))?;
+        let count = self.directory_entry_count(inode)?;
         let mut entries = Vec::new();
-        entries
-            .try_reserve(capacity)
-            .map_err(|_| Qnx6Error::AllocationFailed)?;
         let mut tombstones = Vec::new();
         let descriptor = *inode.tree();
         let snapshot = inode.snapshot();
@@ -204,7 +220,11 @@ impl<R: Read + Seek> Qnx6<R> {
                 }
                 continue;
             }
-            entries.push(self.directory_entry_from_record(parsed, offset, snapshot, deleted)?);
+            let entry = self.directory_entry_from_record(parsed, offset, snapshot, deleted)?;
+            entries
+                .try_reserve(1)
+                .map_err(|_| Qnx6Error::AllocationFailed)?;
+            entries.push(entry);
         }
         Ok(DirectoryListing {
             entries,
@@ -293,9 +313,20 @@ impl<R: Read + Seek> Qnx6<R> {
         }
     }
 
-    fn directory_entry_count(inode: &Qnx6Inode) -> Result<u64> {
+    fn directory_entry_count(&self, inode: &Qnx6Inode) -> Result<u64> {
         if !inode.file_type().is_directory() {
             return Err(Qnx6Error::NotADirectory(inode.number()));
+        }
+        // A directory has no holes, so it cannot be larger than the
+        // filesystem.
+        let superblock = self.superblock_for(inode.snapshot())?;
+        let maximum = u64::from(superblock.num_blocks()) * u64::from(superblock.block_size());
+        if inode.size() > maximum {
+            return Err(Qnx6Error::InvalidDirectorySize {
+                inode: inode.number(),
+                size: inode.size(),
+                maximum,
+            });
         }
         if !inode.size().is_multiple_of(DIRECTORY_ENTRY_SIZE) {
             return Err(Qnx6Error::InvalidDirectoryEntry {

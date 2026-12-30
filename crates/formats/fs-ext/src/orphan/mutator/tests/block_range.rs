@@ -141,13 +141,17 @@ fn set_synthetic_bitmap_bit(bytes: &mut [u8], ext: &Ext, group: u32, bit: u64, a
     }
 }
 
+/// The descriptors start in the block after the superblock at byte 1024.
+fn first_gdt_block(ext: &Ext) -> u64 {
+    1024 / u64::from(ext.block_size) + 1
+}
+
 fn finalized_gdt_block<'a>(
     delta: &'a crate::orphan::plan::OrphanOverlayDelta,
     ext: &Ext,
     group: u32,
 ) -> &'a [u8] {
-    let gdt_block = u64::from(ext.first_data_block)
-        + 1
+    let gdt_block = first_gdt_block(ext)
         + (u64::from(group) * u64::from(ext.desc_size)) / u64::from(ext.block_size);
     delta.blocks.get(&gdt_block).expect("gdt dirtied")
 }
@@ -175,7 +179,7 @@ fn finalized_bitmap<'a>(
 
 fn gdt_desc_byte_offset(ext: &Ext, group: u32) -> usize {
     usize::try_from(
-        (u64::from(ext.first_data_block) + 1) * u64::from(ext.block_size)
+        first_gdt_block(ext) * u64::from(ext.block_size)
             + u64::from(group) * u64::from(ext.desc_size),
     )
     .expect("the test fixture value fits in usize")

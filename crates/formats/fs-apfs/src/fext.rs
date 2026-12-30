@@ -16,9 +16,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 #[cfg(not(feature = "std"))]
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "std")]
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::btree::BtreeNode;
 use crate::checkpoint::read_block;
@@ -74,6 +74,8 @@ impl FextTree {
     ) -> Result<BTreeMap<u64, Vec<FileExtent>>> {
         let mut extents: BTreeMap<u64, Vec<FileExtent>> = BTreeMap::new();
         let mut pending = vec![self.root];
+        // A node has one parent, so each address enters the queue one time.
+        let mut queued = BTreeSet::from([self.root]);
         let mut visited = 0usize;
         while let Some(addr) = pending.pop() {
             check_fext_visit_budget(&mut visited)?;
@@ -104,7 +106,14 @@ impl FextTree {
                             structure: "fext_tree",
                             reason: "non-leaf child link is not a block address",
                         })?;
-                    pending.push(u64::from_le_bytes(oid));
+                    let child = u64::from_le_bytes(oid);
+                    if !queued.insert(child) {
+                        return Err(ApfsError::Malformed {
+                            structure: "fext_tree",
+                            reason: "node has more than one parent",
+                        });
+                    }
+                    pending.push(child);
                 }
             }
         }
@@ -267,6 +276,25 @@ mod tests {
                 u32::try_from(BLK).expect("the test fixture value fits in u32")
             ),
             Err(ApfsError::ChecksumMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn a_cyclic_tree_is_a_typed_error() {
+        // The root is an index node whose child is the root.
+        let mut root = fext_leaf(&[(1, 0, 1, 1)]);
+        root[0x20..0x22].copy_from_slice(&0x0005u16.to_le_bytes()); // ROOT|FIXED
+        let csum = checksum::fletcher64(&root[8..]);
+        root[..8].copy_from_slice(&csum.to_le_bytes());
+        let mut image = vec![0u8; BLK];
+        image.extend(root);
+        let result = FextTree::new(1).collect(
+            &mut Cursor::new(image),
+            u32::try_from(BLK).expect("the test fixture value fits in u32"),
+        );
+        assert!(matches!(
+            result,
+            Err(ApfsError::Malformed { reason, .. }) if reason.contains("parent")
         ));
     }
 

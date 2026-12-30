@@ -8,6 +8,7 @@
 //!
 //! Apple File System Reference, `04-container.md`.
 
+use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -218,7 +219,7 @@ enum DescriptorArea {
         base: u64,
     },
     /// A B-tree-mapped area: descriptor offsets resolve through the
-    /// fragments, which are sorted by `start_index`.
+    /// fragments, which are sorted by `start_index` and do not overlap.
     Fragmented {
         /// The descriptor-tree leaf fragments.
         fragments: Vec<DescFragment>,
@@ -231,11 +232,30 @@ impl DescriptorArea {
     fn block_addr(&self, index: u64) -> Option<u64> {
         match self {
             Self::Contiguous { base } => base.checked_add(index),
-            Self::Fragmented { fragments } => fragments.iter().find_map(|fragment| {
-                let offset = index.checked_sub(fragment.start_index)?;
+            Self::Fragmented { fragments } => {
+                let fragment = fragments
+                    .partition_point(|fragment| fragment.start_index <= index)
+                    .checked_sub(1)
+                    .and_then(|position| fragments.get(position))?;
+                let offset = index - fragment.start_index;
                 (offset < fragment.block_count).then(|| fragment.phys_addr.checked_add(offset))?
-            }),
+            }
         }
+    }
+
+    /// The physical runs `(first block, block count)` that back the first
+    /// `ring_len` blocks of the area, in ring order.
+    fn physical_runs(&self, ring_len: u64) -> impl Iterator<Item = (u64, u64)> + '_ {
+        let (contiguous, fragments) = match self {
+            Self::Contiguous { base } => (Some((*base, ring_len)), [].as_slice()),
+            Self::Fragmented { fragments } => (None, fragments.as_slice()),
+        };
+        contiguous
+            .into_iter()
+            .chain(fragments.iter().filter_map(move |fragment| {
+                let available = ring_len.checked_sub(fragment.start_index)?;
+                Some((fragment.phys_addr, fragment.block_count.min(available)))
+            }))
     }
 }
 
@@ -317,6 +337,8 @@ fn read_descriptor_tree<R: Read + Seek>(
 ) -> Result<DescriptorArea> {
     let mut fragments = Vec::new();
     let mut pending = vec![root_addr];
+    // A node has one parent, so each address enters the queue one time.
+    let mut queued = BTreeSet::from([root_addr]);
     let mut visited = 0usize;
     while let Some(addr) = pending.pop() {
         advance_descriptor_visit(&mut visited)?;
@@ -344,11 +366,30 @@ fn read_descriptor_tree<R: Read + Seek>(
                         structure: "checkpoint descriptor tree",
                         reason: "non-leaf child pointer is not an object id",
                     })?;
-                pending.push(u64::from_le_bytes(oid));
+                let child = u64::from_le_bytes(oid);
+                if !queued.insert(child) {
+                    return Err(ApfsError::Malformed {
+                        structure: "checkpoint descriptor tree",
+                        reason: "node has more than one parent",
+                    });
+                }
+                pending.push(child);
             }
         }
     }
     fragments.sort_by_key(|fragment| fragment.start_index);
+    let overlap = fragments.windows(2).any(|pair| {
+        pair[0]
+            .start_index
+            .checked_add(pair[0].block_count)
+            .is_none_or(|end| end > pair[1].start_index)
+    });
+    if overlap {
+        return Err(ApfsError::Malformed {
+            structure: "checkpoint descriptor tree",
+            reason: "descriptor-area fragments overlap",
+        });
+    }
     Ok(DescriptorArea::Fragmented { fragments })
 }
 
@@ -394,10 +435,16 @@ pub fn latest_checkpoint<R: Read + Seek>(
 
     // Collect every checksum-valid container superblock in the area.
     let mut candidates: Vec<NxSuperblock> = Vec::new();
-    for i in 0..ring_len {
-        let Some(addr) = desc_area.block_addr(i) else {
-            continue;
-        };
+    let addresses = desc_area
+        .physical_runs(ring_len)
+        .flat_map(|(first, count)| (0..count).map_while(move |offset| first.checked_add(offset)));
+    // The area holds distinct blocks, so it is not larger than the medium.
+    let mut unscanned = reader.seek(SeekFrom::End(0))? / u64::from(block_size);
+    for addr in addresses {
+        unscanned = unscanned.checked_sub(1).ok_or(ApfsError::Malformed {
+            structure: "nx_superblock_t",
+            reason: "checkpoint descriptor area is larger than the container",
+        })?;
         let block = read_block(reader, block_size, addr)?;
         if !checksum::verify_block(&block) {
             continue;
@@ -480,6 +527,7 @@ fn gather_mappings<R: Read + Seek>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::btree::BTREE_INFO_SIZE;
     use crate::object::OBJ_EPHEMERAL;
     use fsmnt_testkit::Cursor;
 
@@ -668,6 +716,52 @@ mod tests {
         let cp = latest_checkpoint(&mut reader, &bz).unwrap();
         assert_eq!(cp.superblock.xid.0, 7);
         assert_eq!(cp.resolve_ephemeral(Oid(40)), Some(Paddr(900)));
+    }
+
+    #[test]
+    fn a_descriptor_area_larger_than_the_container_is_a_typed_error() {
+        // Each fragment maps one more part of the ring onto the same block.
+        let fragments: Vec<(u64, u64, u64)> = (0..8).map(|index| (index, 0, 1)).collect();
+        let blocks = vec![vec![0u8; BLK], desc_tree_leaf(&fragments)];
+        let mut reader = image(&blocks);
+        let bz = NxSuperblock::parse(&superblock(7, 1, XP_AREA_TREE_FLAG | 8, 0, 2)).unwrap();
+        assert!(matches!(
+            latest_checkpoint(&mut reader, &bz),
+            Err(ApfsError::Malformed { .. })
+        ));
+    }
+
+    #[test]
+    fn a_sparse_descriptor_area_is_scanned_by_its_fragments() {
+        // The ring states 2^31 - 1 blocks, and the tree maps one of them. A
+        // scan of each ring index would take minutes.
+        let ring = XP_AREA_TREE_FLAG - 1;
+        let last = u64::from(ring) - 1;
+        let blocks = vec![vec![0u8; BLK], desc_tree_leaf(&[(last, 0, 1)])];
+        let mut reader = image(&blocks);
+        let bz = NxSuperblock::parse(&superblock(7, 1, XP_AREA_TREE_FLAG | ring, 0, 2)).unwrap();
+        assert!(matches!(
+            latest_checkpoint(&mut reader, &bz),
+            Err(ApfsError::NotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn a_cyclic_descriptor_tree_is_a_typed_error() {
+        // The root is an index node whose child is the root.
+        let mut root = desc_tree_leaf(&[(0, 1, 0)]);
+        root[0x20..0x22].copy_from_slice(&0x0005u16.to_le_bytes()); // ROOT|FIXED
+        root[0x22..0x24].copy_from_slice(&1u16.to_le_bytes()); // btn_level
+        // A child pointer takes the last 8 bytes of the value area.
+        let value_end = BLK - BTREE_INFO_SIZE;
+        root[value_end - 16..value_end - 8].copy_from_slice(&1u64.to_le_bytes());
+        seal(&mut root);
+        let mut reader = image(&[vec![0u8; BLK], root]);
+        let bz = NxSuperblock::parse(&superblock(7, 1, XP_AREA_TREE_FLAG | 2, 0, 2)).unwrap();
+        assert!(matches!(
+            latest_checkpoint(&mut reader, &bz),
+            Err(ApfsError::Malformed { reason, .. }) if reason.contains("parent")
+        ));
     }
 
     #[test]

@@ -250,6 +250,21 @@ fn descend_two_levels_to_a_leaf() {
     assert!(missing.is_none());
 }
 
+#[test]
+fn descent_through_a_cyclic_tree_is_an_error() {
+    // The only child of the index node is the node itself.
+    let index = vec![(10u64, 100u64.to_le_bytes().to_vec())];
+    let root = BtreeNode::parse(build_node(1, false, true, &index, 8)).unwrap();
+    let mut reader = Cursor::new(Vec::new());
+    let resolve = |_: &mut Cursor<Vec<u8>>, _| Ok(root.clone());
+    let key = 10u64.to_le_bytes();
+
+    let exact = descend(root.clone(), &mut reader, resolve, &key, cmp_u64);
+    assert!(matches!(exact, Err(ApfsError::Malformed { .. })));
+    let predecessor = descend_le(root.clone(), &mut reader, resolve, &key, cmp_u64);
+    assert!(matches!(predecessor, Err(ApfsError::Malformed { .. })));
+}
+
 /// Builds a `BtnodeFlags::FIXED_KV_SIZE` node with `toc_off` and
 /// `toc_len` set independently of `nkeys` — used to forge the
 /// `nkeys`/TOC mismatch that exercises `toc_slice`'s bound check.

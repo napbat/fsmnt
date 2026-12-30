@@ -125,6 +125,13 @@ impl Xattr {
                 dstream,
             } => {
                 let file = File::open(catalog, reader, *xattr_obj_id, dstream.size)?;
+                // An attribute value has no holes.
+                if !file.is_fully_mapped() {
+                    return Err(ApfsError::Malformed {
+                        structure: "j_xattr_dstream_t",
+                        reason: "attribute value is longer than its extents",
+                    });
+                }
                 file.read_all(reader, block_size)
             }
         }
@@ -436,6 +443,31 @@ mod tests {
         );
         v.extend_from_slice(data);
         v
+    }
+
+    #[test]
+    fn a_stream_value_longer_than_its_extents_is_an_error() {
+        // The value states 2^60 bytes, and the catalog has no extent for it.
+        let mut image = omap_phys(1);
+        image.extend(omap_tree(80, 2));
+        image.extend(catalog_leaf(&[(xattr_key(8, "name"), embedded_value(b""))]));
+        let omap = Omap::parse(&image[..BLK]).unwrap();
+        let block_size = u32::try_from(BLK).expect("the test fixture value fits in u32");
+        let catalog = Catalog::new(Oid(80), omap, block_size, Xid(1));
+        let mut dstream = [0u8; J_DSTREAM_SIZE];
+        dstream[..8].copy_from_slice(&(1u64 << 60).to_le_bytes());
+        let xattr = Xattr {
+            name: String::from("name"),
+            flags: XattrFlags::DATA_STREAM,
+            value: XattrValue::Stream {
+                xattr_obj_id: 9,
+                dstream: DataStream::parse(&dstream).unwrap(),
+            },
+        };
+        assert!(matches!(
+            xattr.read(&catalog, &mut Cursor::new(image), block_size),
+            Err(ApfsError::Malformed { reason, .. }) if reason.contains("extents")
+        ));
     }
 
     #[test]

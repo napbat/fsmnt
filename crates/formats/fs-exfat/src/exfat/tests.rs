@@ -566,6 +566,40 @@ fn read_data_from_cluster_does_not_advance_past_completed_data() {
         .expect("bitmap data is 13 bytes — fits in one cluster, no extra step needed");
 }
 
+/// The byte offset of the `DataLength` field in the metadata entry `slot`.
+fn metadata_length_offset(slot: usize) -> usize {
+    3 * 512 + slot * 32 + 24
+}
+
+#[test]
+fn an_absurd_bitmap_length_does_not_allocate_or_read_past_the_bitmap() {
+    let mut image = make_image();
+    let _ = setup_metadata(&mut image);
+    let length = metadata_length_offset(0);
+    image[length..length + 8].copy_from_slice(&(1_u64 << 60).to_le_bytes());
+
+    let mut cursor = Cursor::new(image);
+    let mut exfat = ExFat::new(&mut cursor).unwrap();
+    exfat.load_metadata(&mut cursor).unwrap();
+    let bitmap = exfat.bitmap().expect("the bitmap is loaded");
+    assert!(bitmap.is_allocated(2).unwrap());
+}
+
+#[test]
+fn an_oversized_upcase_table_is_rejected() {
+    let mut image = make_image();
+    let _ = setup_metadata(&mut image);
+    let length = metadata_length_offset(1);
+    image[length..length + 8].copy_from_slice(&(1_u64 << 60).to_le_bytes());
+
+    let mut cursor = Cursor::new(image);
+    let mut exfat = ExFat::new(&mut cursor).unwrap();
+    assert!(matches!(
+        exfat.load_metadata(&mut cursor),
+        Err(ExFatError::InvalidUpcaseTable { .. })
+    ));
+}
+
 /// The `open` path splitter filters out empty components and
 /// `"."` via `!s.is_empty() && *s != "."`. Mutating `&&` to
 /// `||` keeps both empty strings and `"."` as path components.

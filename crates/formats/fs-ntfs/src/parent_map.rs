@@ -297,6 +297,32 @@ mod tests {
     }
 
     #[test]
+    fn build_ends_after_a_malformed_attribute() {
+        use crate::attribute::NtfsAttributeType;
+        use crate::file::synthetic;
+
+        let name = |value: &str| synthetic::ResidentAttr {
+            ty: NtfsAttributeType::FileName,
+            instance: 0,
+            name: "",
+            value: synthetic::file_name_value(5, 1, 1, false, value),
+        };
+        let good = synthetic::file_record(0x0001, 1, 1, &[name("good")]);
+        let mut bad = good;
+        // The first attribute starts at 0x38. Its length is at offset 4.
+        synthetic::change_record(&mut bad, |record| record[0x3C..0x40].fill(0));
+
+        let image = synthetic::mft_image(&[bad, good]);
+        let mut cursor = fsmnt_testkit::Cursor::new(image);
+        let ntfs = Ntfs::new(&mut cursor).unwrap();
+        let pmap = NtfsParentMap::build(&ntfs, &mut cursor).unwrap();
+
+        let children = pmap.children(5);
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].record_number(), 2);
+    }
+
+    #[test]
     fn test_orphans_for_filters_sequence_and_indexed() {
         // Parent dir record 5, sequence 4. Three children claim it:
         //  - rec 10: matching parent_sequence, NOT indexed -> orphan

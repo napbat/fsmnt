@@ -118,9 +118,13 @@ impl Geometry {
 
     /// Byte offset of the primary group-descriptor table: the block after
     /// the primary superblock (block 2 for 1 KiB blocks, block 1 above).
+    ///
+    /// A `BIGALLOC` volume with 1 KiB blocks states a first data block of 0,
+    /// but its superblock is in block 1 too.
     fn primary_gdt_offset(&self) -> Option<u64> {
+        let shift = u64::from(self.block_size == 1024 && self.first_data_block == 0);
         u64::from(self.first_data_block)
-            .checked_add(1)?
+            .checked_add(shift + 1)?
             .checked_mul(u64::from(self.block_size))
     }
 
@@ -390,6 +394,24 @@ mod tests {
                 .copy_from_slice(&u16::try_from(group).expect("fits u16").to_le_bytes());
         }
         image
+    }
+
+    #[test]
+    fn the_primary_descriptors_follow_the_superblock_at_byte_1024() {
+        // A `BIGALLOC` volume with 1 KiB blocks states a first data block of 0.
+        for (block_size, first_data_block, expected) in
+            [(1024, 1, 2048), (1024, 0, 2048), (4096, 0, 4096)]
+        {
+            let geometry = Geometry {
+                block_size,
+                blocks_per_group: 8192,
+                first_data_block,
+                blocks_count: 8192,
+                incompat: 0,
+                desc_size: MIN_DESC_SIZE,
+            };
+            assert_eq!(geometry.primary_gdt_offset(), Some(expected));
+        }
     }
 
     #[test]

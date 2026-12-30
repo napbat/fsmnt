@@ -428,6 +428,28 @@ fn a_4kn_gpt_is_detected_when_no_sector_size_is_given() {
 }
 
 #[test]
+fn an_invalid_gpt_entry_does_not_renumber_the_partitions_after_it() {
+    let mut media = native_4k_gpt_media();
+    let table = NATIVE_4K * 2;
+    media.copy_within(table..table + 128, table + 128);
+    // Entry 0 now ends before it starts. Entry 1 is the NTFS partition.
+    media[table + 40..table + 48].copy_from_slice(&1_u64.to_le_bytes());
+    let (_directory, path) = image_file(&media);
+    let (offset, size) = native_4k_extent();
+
+    let layout = image_layout_with_sector_size(&path, 4096).expect("enumerate the image");
+    assert_eq!(layout.partitions.len(), 1, "the invalid entry is skipped");
+    assert_eq!(layout.partitions[0].ordinal, Some(1));
+
+    let options = ImageOpenOptions::new()
+        .with_partition(1)
+        .with_sector_size(4096);
+    let opened = open_image_with_options(&path, &registry(), options).expect("open partition 1");
+    assert_eq!(opened.offset, offset);
+    assert_eq!(opened.size_bytes, size);
+}
+
+#[test]
 fn an_explicit_sector_size_is_taken_at_its_word() {
     let (_directory, path) = image_file(&native_4k_gpt_media());
     let (offset, _) = native_4k_extent();

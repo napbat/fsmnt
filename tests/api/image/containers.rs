@@ -856,7 +856,9 @@ fn configured_hyper_v_directory_opens_every_vhdx_layer_read_only() {
             if entry.is_empty() {
                 continue;
             }
-            let offset = entry.start_offset(sector_size);
+            let offset = entry
+                .start_offset(sector_size)
+                .unwrap_or_else(|| panic!("invalid GPT entry in {}", path.display()));
             let detected = disk.detect_boot_sector_at(offset).unwrap_or_else(|error| {
                 panic!(
                     "failed to inspect a partition in {}: {error}",

@@ -114,6 +114,22 @@ fn synthetic_compressed_attribute_decompresses_through_owned_value() {
     assert_eq!(output, original);
 }
 
+#[cfg(feature = "compression")]
+#[test]
+fn a_huge_compression_unit_is_rejected() {
+    let runs = [0x11, 0x01, 0x02, 0x00];
+    let attribute =
+        non_resident_attribute(&runs, NtfsAttributeFlags::COMPRESSED.bits(), 40, 400, 400);
+    let (ntfs, mut fs) = open(&attribute);
+    let file = file(&ntfs, &mut fs);
+    let attribute = NtfsAttribute::new(&file, FIRST_ATTRIBUTE_OFFSET, None).unwrap();
+
+    assert!(matches!(
+        attribute.value(&mut fs),
+        Err(NtfsError::DecompressionError { .. })
+    ));
+}
+
 #[cfg(not(feature = "compression"))]
 #[test]
 fn synthetic_compressed_attribute_requires_the_feature() {

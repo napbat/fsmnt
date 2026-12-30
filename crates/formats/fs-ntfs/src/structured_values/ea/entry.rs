@@ -16,6 +16,9 @@ use crate::types::NtfsPosition;
 /// Size of the fixed-size header portion of each EA entry (bytes).
 const EA_ENTRY_HEADER_SIZE: usize = 8;
 
+/// Largest `$EA` attribute, in bytes. `$AttrDef` states this limit.
+const MAX_EA_SIZE: u64 = 64 * 1024;
+
 /// Flag indicating the EA is required for correct interpretation
 /// of the file.
 pub const FILE_NEED_EA: u8 = 0x80;
@@ -225,6 +228,14 @@ impl NtfsEa {
     where
         T: Read,
     {
+        if value_length > MAX_EA_SIZE {
+            return Err(NtfsError::InvalidStructuredValueSize {
+                position,
+                ty: NtfsAttributeType::EA,
+                expected: MAX_EA_SIZE,
+                actual: value_length,
+            });
+        }
         let len =
             usize::try_from(value_length).map_err(|_| NtfsError::InvalidStructuredValueSize {
                 position,
@@ -570,6 +581,15 @@ mod tests {
         // 8-byte tail: original parses (and errors); mutants would yield None.
         let second = iter.next().expect("second item attempted");
         assert!(second.is_err(), "8-byte tail must be parsed and rejected");
+    }
+
+    #[test]
+    fn an_oversized_ea_attribute_is_rejected() {
+        let mut cursor = ReadOnlyCursor::new(&[]);
+        assert!(matches!(
+            NtfsEa::new(&mut cursor, NtfsPosition::none(), 1 << 60),
+            Err(NtfsError::InvalidStructuredValueSize { .. })
+        ));
     }
 
     #[test]

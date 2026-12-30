@@ -22,6 +22,21 @@ fn raw_entry_marks_encryption_state() {
 }
 
 #[test]
+fn a_huge_inline_directory_size_is_rejected() {
+    use crate::inode::{ExtInode, RawInode};
+    use zerocopy::FromBytes;
+
+    let mut raw = RawInode::read_from_bytes(&[0u8; 128]).unwrap();
+    raw.i_flags = InodeFlags::INLINE_DATA_FL.bits().into();
+    raw.i_size_high = 0x7FFF_FFFF.into();
+    let inode = ExtInode::from_raw_for_test(raw, 12);
+    assert!(matches!(
+        build_inline_dirent_buf(&inode),
+        Err(ExtError::InvalidInlineData { inode: 12 })
+    ));
+}
+
+#[test]
 fn resolve_kind_with_filetype_maps_each_ext4_ft() {
     // fs/ext4/ext4.h:2405-2412.
     // The filetype-byte branch is a pure function of the input byte;

@@ -245,6 +245,16 @@ fn location_parse_extracts_pos_and_size() {
 }
 
 #[test]
+fn location_parse_rejects_an_oversized_descriptor() {
+    let mut value = alloc::vec![0u8; 12];
+    value[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(matches!(
+        VerityDescriptor::parse_location(1, &value),
+        Err(ExtError::InvalidVerityDescriptor { inode: 1, .. })
+    ));
+}
+
+#[test]
 fn signature_bytes_are_exposed_not_validated() {
     let mut bytes = alloc::vec![0u8; DESCRIPTOR_SIZE + 5];
     bytes[0] = FSVERITY_VERSION;

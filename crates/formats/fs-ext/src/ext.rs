@@ -181,6 +181,11 @@ fn parse_geometry(sb: &RawSuperblock, features: ParsedFeatures) -> Result<Parsed
         0
     };
     let blocks_count = (u64::from(blocks_count_hi) << 32) | u64::from(sb.s_blocks_count_lo.get());
+    if blocks_count.checked_mul(u64::from(block_size)).is_none() {
+        return Err(ExtError::InvalidSuperblock {
+            reason: "filesystem size exceeds 64 bits",
+        });
+    }
     let first_data_block = sb.s_first_data_block.get();
     if blocks_count <= u64::from(first_data_block) {
         return Err(ExtError::InvalidSuperblock {
