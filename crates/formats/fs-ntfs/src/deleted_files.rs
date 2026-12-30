@@ -496,5 +496,5 @@ impl NtfsDeletedFileScanner {
 }
 
 #[cfg(test)]
-#[path = "deleted_files_tests/mod.rs"]
+#[path = "deleted_files_tests.rs"]
 mod tests;

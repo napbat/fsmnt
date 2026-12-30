@@ -174,7 +174,7 @@ pub(crate) const fn json_fs_label(detected: DetectedBootSector) -> &'static str 
 }
 
 /// Serialize a detected filesystem as its wire name.
-#[allow(
+#[expect(
     clippy::ref_option,
     clippy::trivially_copy_pass_by_ref,
     reason = "serde hands a `serialize_with` helper the field by reference, whatever its size, \
@@ -188,7 +188,7 @@ fn serialize_filesystem<S: Serializer>(
 }
 
 /// Serialize a container format as `raw`, `ewf`, `vhd` or `vhdx`.
-#[allow(
+#[expect(
     clippy::ref_option,
     clippy::trivially_copy_pass_by_ref,
     reason = "serde hands a `serialize_with` helper the field by reference, whatever its size, \
@@ -204,7 +204,7 @@ fn serialize_format<S: Serializer>(
 }
 
 /// Serialize a bus type as its display name, lowercased.
-#[allow(
+#[expect(
     clippy::ref_option,
     clippy::trivially_copy_pass_by_ref,
     reason = "serde hands a `serialize_with` helper the field by reference, whatever its size, \
@@ -249,7 +249,7 @@ fn serialize_origin<S: Serializer>(
 }
 
 /// Serialize the provenance of a mount, which may have consulted no table.
-#[allow(
+#[expect(
     clippy::ref_option,
     clippy::trivially_copy_pass_by_ref,
     reason = "serde hands a `serialize_with` helper the field by reference, whatever its size, \

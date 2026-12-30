@@ -175,7 +175,7 @@ fn complete_truncate_partial_retains_first_cluster_and_frees_rest() {
 ///   Extent entries: (`ee_block`, `ee_len`, `ee_start_lo`)
 ///
 /// Returns `(i_block, Cursor<Vec<u8>>)`.
-#[allow(clippy::type_complexity)]
+#[expect(clippy::type_complexity)]
 fn build_depth1_tree(
     block_size: u64,
     total_blocks: u64,

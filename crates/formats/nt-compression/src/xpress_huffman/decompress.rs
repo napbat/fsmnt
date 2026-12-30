@@ -328,7 +328,7 @@ fn skip_to_next_block_boundary(input: &[u8], in_pos: &mut usize) {
 /// bit-reading model that matches the MS-XCA spec pseudocode.
 ///
 /// Returns `(input_bytes_consumed, output_bytes_written)`.
-#[allow(
+#[expect(
     clippy::too_many_lines,
     reason = "keeping the deficit-based format state machine contiguous makes its pointer and bit-count invariants auditable"
 )]

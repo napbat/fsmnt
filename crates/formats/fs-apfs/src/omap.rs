@@ -66,7 +66,7 @@ bitflags! {
 }
 
 /// On-disk `omap_phys_t` (88 bytes).
-#[allow(
+#[expect(
     clippy::struct_field_names,
     reason = "the om_ prefixes preserve the names in Apple's APFS on-disk specification"
 )]
@@ -86,7 +86,7 @@ struct RawOmapPhys {
 }
 
 /// On-disk `omap_val_t` (16 bytes).
-#[allow(
+#[expect(
     clippy::struct_field_names,
     reason = "the ov_ prefixes preserve the names in Apple's APFS on-disk specification"
 )]

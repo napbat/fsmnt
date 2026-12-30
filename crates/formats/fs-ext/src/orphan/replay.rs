@@ -487,5 +487,5 @@ fn read_s_last_orphan<T: Read + Seek>(overlay: &mut T) -> Result<u32> {
 }
 
 #[cfg(test)]
-#[path = "replay_tests/mod.rs"]
+#[path = "replay_tests.rs"]
 mod tests;

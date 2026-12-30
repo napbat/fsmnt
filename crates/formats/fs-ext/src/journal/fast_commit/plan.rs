@@ -288,7 +288,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(unreachable_patterns, reason = "non_exhaustive catch-all required")]
+    #[expect(unreachable_patterns, reason = "non_exhaustive catch-all required")]
     fn stop_reason_match_compiles_with_non_exhaustive_arm() {
         let reason = FastCommitStopReason::UnsupportedTag { tag: 0 };
         let _ = match reason {

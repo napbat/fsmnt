@@ -50,7 +50,7 @@ struct OverflowNode {
 ///
 /// Uses direct table lookup for short codes and a tree walk for
 /// codes exceeding the table width.
-#[allow(
+#[expect(
     dead_code,
     reason = "used by xpress-huffman and lzx when those features are enabled"
 )]
@@ -64,7 +64,7 @@ pub(crate) struct HuffmanTable {
     table_bits: u32,
 }
 
-#[allow(
+#[expect(
     dead_code,
     reason = "used by xpress-huffman and lzx when those features are enabled"
 )]
@@ -306,7 +306,7 @@ pub(crate) fn assign_canonical_codes(
 }
 
 /// Assign canonical codes into a reusable per-symbol buffer.
-#[allow(
+#[expect(
     dead_code,
     reason = "used by compression features that may be disabled independently"
 )]
@@ -323,7 +323,7 @@ pub(crate) fn assign_canonical_codes_into(
 }
 
 /// Reusable scratch storage for Huffman tree construction.
-#[allow(
+#[expect(
     dead_code,
     reason = "used by compression features that may be disabled independently"
 )]
@@ -332,7 +332,7 @@ pub(crate) struct HuffmanWorkspace {
     heap: BinaryHeap<Reverse<(u64, u32)>>,
 }
 
-#[allow(
+#[expect(
     dead_code,
     reason = "used by compression features that may be disabled independently"
 )]
@@ -354,7 +354,7 @@ impl HuffmanWorkspace {
 ///
 /// Uses a standard Huffman tree construction via `BinaryHeap`, then
 /// limits code lengths using Kraft-based redistribution.
-#[allow(
+#[expect(
     dead_code,
     reason = "used by compress-xpress-huffman and compress-lzx when those features are enabled"
 )]
@@ -366,7 +366,7 @@ pub(crate) fn build_code_lengths(freqs: &[u32], max_bits: u8) -> Vec<u8> {
 }
 
 /// Build code lengths into a reusable output and tree workspace.
-#[allow(
+#[expect(
     dead_code,
     reason = "used by compression features that may be disabled independently"
 )]

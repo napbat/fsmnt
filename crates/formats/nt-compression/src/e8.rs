@@ -15,7 +15,7 @@
 ///
 /// `chunk_offset` is the total number of uncompressed bytes that
 /// precede this chunk. For WIM LZX (single-chunk), pass 0.
-#[allow(
+#[expect(
     dead_code,
     reason = "used by compress-lzx when that feature is enabled"
 )]

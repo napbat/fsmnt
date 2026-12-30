@@ -3,14 +3,14 @@
 use alloc::vec::Vec;
 
 /// Bitstream encoder: accumulates bits MSB-first and flushes as 16-bit LE words.
-#[allow(unused)]
+#[expect(unused)]
 pub struct BitWriter {
     data: Vec<u8>,
     accum: u32,
     accum_bits: u32,
 }
 
-#[allow(unused)]
+#[expect(unused)]
 impl BitWriter {
     pub fn new() -> Self {
         Self {

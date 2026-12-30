@@ -180,7 +180,7 @@ struct WalkState {
     scratch: Box<[u8]>,
     pending: PendingTx,
     committed_meta: Vec<(u64, u32, usize, bool)>,
-    #[allow(
+    #[expect(
         clippy::type_complexity,
         reason = "per-block latest-write record: (sequence, tx_index, content, escape)"
     )]
@@ -846,5 +846,5 @@ impl super::overlay::OverlaySource for BlockOverlay {
 }
 
 #[cfg(test)]
-#[path = "replay_tests/mod.rs"]
+#[path = "replay_tests.rs"]
 mod tests;

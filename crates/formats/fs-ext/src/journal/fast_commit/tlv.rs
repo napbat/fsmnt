@@ -176,7 +176,7 @@ pub(crate) struct FcAddRange {
 }
 
 /// `DEL_RANGE` payload decoded.
-#[allow(
+#[expect(
     clippy::struct_field_names,
     reason = "field names preserve canonical ext4 fc_* fast-commit identifiers"
 )]

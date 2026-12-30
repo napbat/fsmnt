@@ -23,7 +23,7 @@ pub(crate) const JBD_MAGIC: u32 = 0xC03B_3998;
 pub(crate) const JBD_SUPERBLOCK_OFFSET: u64 = 0;
 
 /// 12-byte journal block header present on every jbd2 metadata block.
-#[allow(
+#[expect(
     clippy::struct_field_names,
     reason = "field names preserve canonical jbd2 h_* on-disk identifiers"
 )]
@@ -37,11 +37,11 @@ pub(crate) struct JbdHeader {
 
 /// Raw jbd2 superblock. V1 images populate only the first fields up to
 /// `s_errno`; later fields (UUID, features, checksum) are valid only in V2.
-#[allow(
+#[expect(
     dead_code,
     reason = "on-disk padding/reserved fields are populated but never read"
 )]
-#[allow(
+#[expect(
     clippy::struct_field_names,
     reason = "field names preserve canonical jbd2 s_* on-disk identifiers"
 )]

@@ -123,7 +123,7 @@ struct RawDqHeader {
     dqh_version: U32<LE>,
 }
 
-#[allow(
+#[expect(
     clippy::struct_field_names,
     reason = "field names preserve canonical quota dqi_* on-disk identifiers"
 )]
@@ -138,7 +138,7 @@ struct RawDqInfo {
     dqi_free_entry: U32<LE>,
 }
 
-#[allow(
+#[expect(
     clippy::struct_field_names,
     reason = "field names preserve canonical quota dqdh_* on-disk identifiers"
 )]
@@ -152,7 +152,7 @@ struct RawDqdbHeader {
     dqdh_pad2: U32<LE>,
 }
 
-#[allow(
+#[expect(
     clippy::struct_field_names,
     reason = "field names preserve canonical quota dqb_* on-disk identifiers"
 )]

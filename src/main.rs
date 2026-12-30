@@ -194,7 +194,7 @@ enum Commands {
 /// source turned out to be instead of hiding the option in another command.
 #[derive(Args, Clone, Debug)]
 #[command(group = ArgGroup::new("source_kind").multiple(false))]
-#[allow(
+#[expect(
     clippy::struct_excessive_bools,
     reason = "each bool is one command-line flag, which clap represents as a bool; \
               the alternative the lint suggests cannot be expressed in an Args derive"

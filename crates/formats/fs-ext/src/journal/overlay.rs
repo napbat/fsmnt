@@ -26,7 +26,7 @@ pub struct OverlayReader<'r, 'p, R, S = super::replay::JournalReplay> {
     cursor: u64,
 }
 
-#[allow(
+#[expect(
     private_bounds,
     reason = "OverlaySource is pub(crate); the default S=JournalReplay hides the bound \
               from external callers, and no external type can name S to satisfy it"
@@ -56,7 +56,7 @@ fn make_invalid_input() -> io::Error {
     }
 }
 
-#[allow(
+#[expect(
     private_bounds,
     reason = "OverlaySource is pub(crate); see OverlayReader::new allow above"
 )]
@@ -83,7 +83,7 @@ impl<R: Read + Seek, S: OverlaySource> Seek for OverlayReader<'_, '_, R, S> {
     }
 }
 
-#[allow(
+#[expect(
     private_bounds,
     reason = "OverlaySource is pub(crate); see OverlayReader::new allow above"
 )]

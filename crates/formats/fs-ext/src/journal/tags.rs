@@ -11,7 +11,7 @@ pub(crate) const TAG_FLAG_ESCAPE: u32 = 0x1;
 /// Tag flag: UUID omitted (same as previous tag).
 pub(crate) const TAG_FLAG_SAME_UUID: u32 = 0x2;
 /// Tag flag: block was freed by this transaction (informational).
-#[allow(
+#[expect(
     dead_code,
     reason = "forensic documentation; jbd2 walkers ignore this bit"
 )]
@@ -20,7 +20,7 @@ pub(crate) const TAG_FLAG_DELETED: u32 = 0x4;
 pub(crate) const TAG_FLAG_LAST: u32 = 0x8;
 
 /// v3 (`CSUM_V3`) tag: 16-byte body + optional 16-byte UUID.
-#[allow(
+#[expect(
     clippy::struct_field_names,
     reason = "field names preserve canonical jbd2 t_* on-disk identifiers"
 )]
@@ -35,7 +35,7 @@ pub(crate) struct JbdBlockTagV3 {
 
 /// Pre-v3 (`CSUM_V2` or legacy) tag: 8-byte body, optional 4-byte `blocknr_high`,
 /// optional 16-byte UUID.
-#[allow(
+#[expect(
     clippy::struct_field_names,
     reason = "field names preserve canonical jbd2 t_* on-disk identifiers"
 )]

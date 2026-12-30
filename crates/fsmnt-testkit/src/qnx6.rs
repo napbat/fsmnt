@@ -275,7 +275,7 @@ fn write_inode_table(image: &mut [u8], order: FixtureByteOrder) {
 }
 
 /// Encode one inode record.
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "the helper names the independent fields a synthetic inode must control"
 )]

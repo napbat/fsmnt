@@ -6,7 +6,7 @@
 
 extern crate alloc;
 
-#[allow(unused_imports)]
+#[expect(unused_imports)]
 use alloc::vec;
 
 /// Test that our compressor and decompressor agree on diverse inputs.

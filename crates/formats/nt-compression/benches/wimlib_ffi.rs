@@ -15,7 +15,7 @@ pub enum WimlibCompressionType {
     Xpress = 1,
     /// LZX compression.
     Lzx = 2,
-    #[allow(dead_code, reason = "will be used by LZMS cross-validation (#66)")]
+    #[expect(dead_code, reason = "will be used by LZMS cross-validation (#66)")]
     /// LZMS compression.
     Lzms = 3,
 }

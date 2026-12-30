@@ -357,5 +357,5 @@ impl<'e> ExFatDirEntries<'e> {
 }
 
 #[cfg(test)]
-#[path = "dir_iter_tests/mod.rs"]
+#[path = "dir_iter_tests.rs"]
 mod tests;

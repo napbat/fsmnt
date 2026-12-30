@@ -57,7 +57,7 @@ pub const DEFAULT_MFT_MODIFIED_THRESHOLD: u64 = 30 * 24 * 3_600 * INTERVALS_PER_
 /// analysis beyond the built-in heuristics.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
-#[allow(
+#[expect(
     clippy::struct_excessive_bools,
     reason = "each boolean exposes an independent forensic timestamp heuristic"
 )]

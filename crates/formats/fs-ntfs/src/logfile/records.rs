@@ -446,7 +446,7 @@ pub enum TransactionState {
 /// `TransactionTableDump` baseline or scanned log records
 /// (evidence-anywhere semantics).
 #[derive(Clone, Debug)]
-#[allow(
+#[expect(
     clippy::struct_excessive_bools,
     reason = "the booleans record independent transaction lifecycle observations"
 )]

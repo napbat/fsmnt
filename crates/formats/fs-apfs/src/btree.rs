@@ -86,7 +86,7 @@ struct RawNloc {
 }
 
 /// On-disk `btree_node_phys_t` header fields that follow `obj_phys_t`.
-#[allow(
+#[expect(
     clippy::struct_field_names,
     reason = "the btn_ prefixes preserve the names in Apple's APFS on-disk specification"
 )]
@@ -103,7 +103,7 @@ struct RawBtreeNodeHeader {
 }
 
 /// On-disk `btree_info_t` — the trailer of a root node.
-#[allow(
+#[expect(
     clippy::struct_field_names,
     reason = "the bt_ prefixes preserve the names in Apple's APFS on-disk specification"
 )]
@@ -709,5 +709,5 @@ where
 }
 
 #[cfg(test)]
-#[path = "btree_tests/mod.rs"]
+#[path = "btree_tests.rs"]
 mod tests;

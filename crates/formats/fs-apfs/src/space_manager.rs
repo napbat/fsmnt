@@ -35,7 +35,7 @@ const CAB_CIB_ADDR_OFFSET: usize = OBJ_PHYS_SIZE + 8;
 const CAB_CIB_COUNT_OFFSET: usize = OBJ_PHYS_SIZE + 4;
 
 /// On-disk `spaceman_device_t` (48 bytes).
-#[allow(
+#[expect(
     clippy::struct_field_names,
     reason = "the sm_ prefixes preserve the names in Apple's APFS on-disk specification"
 )]
@@ -53,7 +53,7 @@ struct RawSpacemanDevice {
 }
 
 /// On-disk `chunk_info_t` (32 bytes).
-#[allow(
+#[expect(
     clippy::struct_field_names,
     reason = "the ci_ prefixes preserve the names in Apple's APFS on-disk specification"
 )]

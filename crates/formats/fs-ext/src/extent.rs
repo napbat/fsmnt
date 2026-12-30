@@ -16,7 +16,7 @@ const MAX_DEPTH: u16 = 5;
 ///
 /// Present at the start of every extent tree node: the in-inode root,
 /// interior index nodes, and leaf nodes.
-#[allow(
+#[expect(
     clippy::struct_field_names,
     reason = "field names preserve canonical ext4 eh_* on-disk identifiers"
 )]
@@ -56,7 +56,7 @@ const _: () = assert!(
 ///
 /// Maps a contiguous range of logical blocks to physical blocks.
 /// If `ee_len > 32768`, the extent is uninitialized (preallocated).
-#[allow(
+#[expect(
     clippy::struct_field_names,
     reason = "field names preserve canonical ext4 ee_* on-disk identifiers"
 )]

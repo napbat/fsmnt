@@ -56,7 +56,7 @@ pub type FsResult<T> = Result<T, FsError>;
 /// `DateTime<Utc>` also serializes cleanly for reports and exports.
 ///
 /// If `is_dir` is `false` the entry is implicitly a file.
-#[allow(
+#[expect(
     clippy::struct_excessive_bools,
     reason = "mirrors independent OS file attributes; not a state machine"
 )]

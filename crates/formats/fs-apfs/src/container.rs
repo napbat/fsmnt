@@ -79,7 +79,7 @@ const fn nx_supported_incompat_mask() -> u64 {
 }
 
 /// On-disk `nx_superblock_t` (1408 bytes).
-#[allow(
+#[expect(
     clippy::struct_field_names,
     reason = "the nx_ prefixes preserve the names in Apple's APFS on-disk specification"
 )]

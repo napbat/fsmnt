@@ -77,7 +77,7 @@ impl Default for SlackRecoveryConfig {
 ///
 /// Each field records whether one aspect of the recovered entry looks plausible.
 #[derive(Clone, Debug)]
-#[allow(
+#[expect(
     clippy::struct_excessive_bools,
     reason = "each boolean reports an independent slack-entry validation result"
 )]
@@ -430,5 +430,5 @@ fn round_up_4(value: usize) -> usize {
 }
 
 #[cfg(test)]
-#[path = "slack_recovery_tests/mod.rs"]
+#[path = "slack_recovery_tests.rs"]
 mod tests;

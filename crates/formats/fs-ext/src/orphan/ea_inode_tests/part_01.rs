@@ -17,7 +17,7 @@ fn ea_inode_plan_empty_default() {
 // entry-bounds guard, and the bigalloc cluster division).
 
 /// One synthetic leaf extent for [`depth0_iblock`].
-#[allow(
+#[expect(
     clippy::struct_field_names,
     reason = "test fields mirror the ext4 ee_* extent record layout byte-for-byte"
 )]

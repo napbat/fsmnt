@@ -235,7 +235,7 @@ mod tests {
 
     /// Verify that the trait bounds required by `walk_dir` are
     /// satisfied for our types. Compile-time check only.
-    #[allow(dead_code)]
+    #[expect(dead_code)]
     fn assert_fs_directory_bound<'n, R: Read + Seek>()
     where
         NtfsDirectory<'n>: FsDirectory<R>,
@@ -244,7 +244,7 @@ mod tests {
 
     /// Verify `NtfsTraversalEntry` satisfies `FsDirEntry` with
     /// the correct `Dir` associated type.
-    #[allow(dead_code)]
+    #[expect(dead_code)]
     fn assert_fs_dir_entry_bound<'n, 'a, R: Read + Seek>()
     where
         NtfsTraversalEntry<'n, 'a>: FsDirEntry<R, Dir = NtfsDirectory<'n>>,

@@ -62,7 +62,7 @@ pub(crate) mod test_bitwriter;
 
 /// Shared roundtrip test: compress → decompress a repeating pattern.
 #[cfg(test)]
-#[allow(unused)]
+#[expect(unused)]
 pub(crate) fn assert_roundtrip_match(
     compress_fn: impl Fn(&[u8], &mut [u8]) -> Result<usize>,
     decompress_fn: impl Fn(&[u8], &mut [u8]) -> Result<usize>,
@@ -119,7 +119,7 @@ impl core::fmt::Display for Algorithm {
 ///
 /// Returns [`Error`] when the selected algorithm is disabled, the input is
 /// malformed, or the output buffer is too small.
-#[allow(unused_variables)]
+#[expect(unused_variables)]
 pub fn decompress(algorithm: Algorithm, input: &[u8], output: &mut [u8]) -> Result<usize> {
     match algorithm {
         #[cfg(feature = "lznt1")]
@@ -130,7 +130,7 @@ pub fn decompress(algorithm: Algorithm, input: &[u8], output: &mut [u8]) -> Resu
         Algorithm::XpressHuffman => xpress_huffman::decompress(input, output),
         #[cfg(feature = "lzx")]
         Algorithm::Lzx => lzx::decompress(input, output),
-        #[allow(unreachable_patterns)]
+        #[expect(unreachable_patterns)]
         _ => Err(Error::InvalidData {
             offset: 0,
             reason: alloc::format!("algorithm {algorithm} not enabled"),
@@ -142,7 +142,7 @@ pub fn decompress(algorithm: Algorithm, input: &[u8], output: &mut [u8]) -> Resu
 ///
 /// Decompresses as much as possible, zero-filling damaged regions.
 /// Returns bytes written and whether errors were encountered.
-#[allow(unused_variables)]
+#[expect(unused_variables)]
 pub fn decompress_lenient(algorithm: Algorithm, input: &[u8], output: &mut [u8]) -> LenientResult {
     match algorithm {
         #[cfg(feature = "lznt1")]
@@ -153,7 +153,7 @@ pub fn decompress_lenient(algorithm: Algorithm, input: &[u8], output: &mut [u8])
         Algorithm::XpressHuffman => xpress_huffman::decompress_lenient(input, output),
         #[cfg(feature = "lzx")]
         Algorithm::Lzx => lzx::decompress_lenient(input, output),
-        #[allow(unreachable_patterns)]
+        #[expect(unreachable_patterns)]
         _ => {
             output.fill(0);
             LenientResult {
@@ -173,7 +173,7 @@ pub fn decompress_lenient(algorithm: Algorithm, input: &[u8], output: &mut [u8])
 ///
 /// Returns [`Error`] when compression is disabled for the selected algorithm
 /// or the output buffer is too small.
-#[allow(unused_variables)]
+#[expect(unused_variables)]
 pub fn compress(algorithm: Algorithm, input: &[u8], output: &mut [u8]) -> Result<usize> {
     match algorithm {
         #[cfg(feature = "compress-lznt1")]
@@ -184,7 +184,7 @@ pub fn compress(algorithm: Algorithm, input: &[u8], output: &mut [u8]) -> Result
         Algorithm::XpressHuffman => xpress_huffman::compress(input, output),
         #[cfg(feature = "compress-lzx")]
         Algorithm::Lzx => lzx::compress(input, output),
-        #[allow(unreachable_patterns)]
+        #[expect(unreachable_patterns)]
         _ => Err(Error::InvalidData {
             offset: 0,
             reason: alloc::format!("compression for algorithm {algorithm} not enabled"),
@@ -206,7 +206,7 @@ pub fn compress_bound(algorithm: Algorithm, input_len: usize) -> usize {
         Algorithm::XpressHuffman => xpress_huffman::compress_bound(input_len),
         #[cfg(feature = "compress-lzx")]
         Algorithm::Lzx => lzx::compress_bound(input_len),
-        #[allow(unreachable_patterns)]
+        #[expect(unreachable_patterns)]
         _ => input_len + input_len / 2 + 512,
     }
 }

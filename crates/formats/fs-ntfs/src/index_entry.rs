@@ -608,5 +608,5 @@ where
 impl<E> FusedIterator for NtfsIndexNodeEntries<'_, E> where E: NtfsIndexEntryType {}
 
 #[cfg(test)]
-#[path = "index_entry_tests/mod.rs"]
+#[path = "index_entry_tests.rs"]
 mod tests;

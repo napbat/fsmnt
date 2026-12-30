@@ -106,7 +106,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-#[allow(clippy::print_literal)]
+#[expect(clippy::print_literal)]
 fn attr<T>(with_runs: bool, arg: &str, info: &mut CommandInfo<T>) -> Result<()>
 where
     T: Read + Seek,
@@ -162,7 +162,7 @@ where
     Ok(())
 }
 
-#[allow(clippy::uninlined_format_args)]
+#[expect(clippy::uninlined_format_args)]
 fn attr_print_attribute<T>(
     info: &mut CommandInfo<T>,
     with_runs: bool,
@@ -614,7 +614,7 @@ fn help_file(command: &str) {
     println!("      ○ {command} /0xa299");
 }
 
-#[allow(clippy::from_str_radix_10)]
+#[expect(clippy::from_str_radix_10)]
 fn parse_file_arg<'n, T>(arg: &str, info: &mut CommandInfo<'n, T>) -> Result<NtfsFile<'n>>
 where
     T: Read + Seek,

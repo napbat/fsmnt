@@ -133,7 +133,7 @@ unsafe fn copy_match_scalar(output: &mut [u8], out_pos: usize, distance: usize, 
 /// Same preconditions as `copy_match_fast`.
 #[cfg(target_arch = "x86_64")]
 #[inline]
-#[allow(
+#[expect(
     clippy::cast_ptr_alignment,
     reason = "_mm_loadu_si128 and _mm_storeu_si128 explicitly support byte-aligned addresses; their API still requires __m128i pointers"
 )]
@@ -203,7 +203,7 @@ unsafe fn copy_match_sse2(output: &mut [u8], out_pos: usize, distance: usize, le
 /// in the resolver).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-#[allow(
+#[expect(
     clippy::cast_ptr_alignment,
     reason = "the loadu/storeu AVX2 and SSE intrinsics explicitly support byte-aligned addresses but require vector-typed pointers"
 )]
@@ -289,7 +289,7 @@ unsafe fn copy_match_avx2(output: &mut [u8], out_pos: usize, distance: usize, le
 /// check in the resolver).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
-#[allow(
+#[expect(
     clippy::cast_ptr_alignment,
     reason = "the loadu/storeu AVX-512, AVX2, and SSE intrinsics explicitly support byte-aligned addresses but require vector-typed pointers"
 )]

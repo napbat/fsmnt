@@ -408,15 +408,9 @@ pub(super) fn can_merge(left: LeafRecord, right: LeafRecord, blocks_per_cluster:
     }
 
     let ratio = u64::from(blocks_per_cluster);
-    if ratio > 1
-        && (!left.pblk.is_multiple_of(ratio)
+    !(ratio > 1 && (!left.pblk.is_multiple_of(ratio)
             || !right.pblk.is_multiple_of(ratio)
-            || !left_physical_end.is_multiple_of(ratio))
-    {
-        return false;
-    }
-
-    true
+            || !left_physical_end.is_multiple_of(ratio)))
 }
 
 pub(super) fn merge_records(left: LeafRecord, right: LeafRecord, inum: u32) -> Result<LeafRecord> {

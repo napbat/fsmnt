@@ -2,6 +2,7 @@
 name = "fsmnt-device"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 crc32c = { workspace = true }

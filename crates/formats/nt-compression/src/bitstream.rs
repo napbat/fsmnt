@@ -12,7 +12,7 @@ use crate::{Error, Result};
 ///
 /// Used by both XPRESS Huffman and LZX decompression. The accumulator
 /// keeps valid bits in the high positions of a `u32`.
-#[allow(
+#[expect(
     dead_code,
     reason = "used by xpress-huffman and lzx when those features are enabled"
 )]
@@ -27,7 +27,7 @@ pub(crate) struct BitReader<'a> {
     zero_fill: bool,
 }
 
-#[allow(
+#[expect(
     dead_code,
     reason = "used by xpress-huffman and lzx when those features are enabled"
 )]
@@ -245,7 +245,7 @@ impl<'a> BitReader<'a> {
 /// Mirrors the `BitReader` conventions: bits accumulate MSB-first in a
 /// `u32` accumulator and are flushed as 16-bit LE words when ≥16 bits
 /// are buffered.
-#[allow(
+#[expect(
     dead_code,
     reason = "used by compress-xpress-huffman and compress-lzx when those features are enabled"
 )]
@@ -255,7 +255,7 @@ pub(crate) struct BitWriter {
     accum_bits: u32,
 }
 
-#[allow(
+#[expect(
     dead_code,
     reason = "used by compress-xpress-huffman and compress-lzx when those features are enabled"
 )]

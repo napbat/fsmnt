@@ -37,7 +37,7 @@ pub(crate) unsafe fn read_u32_le(data: &[u8], pos: usize) -> u32 {
 /// # Safety
 /// Caller must ensure `pos + 8 <= data.len()`.
 #[inline]
-#[allow(dead_code)]
+#[expect(dead_code)]
 pub(crate) unsafe fn read_u64_le(data: &[u8], pos: usize) -> u64 {
     debug_assert!(pos + 8 <= data.len());
     unsafe { core::ptr::read_unaligned(data.as_ptr().add(pos).cast::<u64>()).to_le() }
@@ -57,7 +57,7 @@ pub(crate) unsafe fn read_u64_le(data: &[u8], pos: usize) -> u64 {
 /// - `out_pos >= distance` (source is in bounds)
 /// - `out_pos + length <= output.len()` (dest is in bounds)
 #[inline]
-#[allow(dead_code)] // used by simd.rs on non-x86_64 targets and in tests
+#[expect(dead_code)] // used by simd.rs on non-x86_64 targets and in tests
 pub(crate) unsafe fn copy_match_unchecked(
     output: &mut [u8],
     out_pos: usize,

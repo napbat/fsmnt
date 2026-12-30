@@ -12,15 +12,15 @@ pub type NtStatus = i32;
 
 /// Status indicating that an RTL operation completed successfully.
 pub const STATUS_SUCCESS: NtStatus = 0;
-#[allow(dead_code)]
+#[expect(dead_code)]
 /// Status indicating that the caller-provided buffer was too small.
 pub const STATUS_BUFFER_TOO_SMALL: NtStatus = -0x3FFF_FFFA; // 0xC0000023
-#[allow(dead_code)]
+#[expect(dead_code)]
 /// Status indicating malformed compressed input.
 pub const STATUS_BAD_COMPRESSION_BUFFER: NtStatus = -0x3FFF_FD9C; // 0xC0000242
 
 /// Check whether an NTSTATUS code indicates success (severity = 0).
-#[allow(dead_code)]
+#[expect(dead_code)]
 #[must_use]
 pub fn nt_success(status: NtStatus) -> bool {
     status >= 0
@@ -33,7 +33,7 @@ pub const COMPRESSION_FORMAT_XPRESS: u16 = 3;
 /// Native XPRESS Huffman compression format identifier.
 pub const COMPRESSION_FORMAT_XPRESS_HUFF: u16 = 4;
 
-#[allow(dead_code)]
+#[expect(dead_code)]
 /// Native standard-compression engine selector.
 pub const COMPRESSION_ENGINE_STANDARD: u16 = 0x0000;
 /// Native maximum-compression engine selector.
@@ -132,7 +132,7 @@ pub fn rtl_compress(format: u16, input: &[u8], workspace: &mut [u8]) -> vec::Vec
 /// # Panics
 ///
 /// Panics if the native decompressor rejects the stream or expected size.
-#[allow(
+#[expect(
     dead_code,
     reason = "the shared FFI module is compiled as targets that do not all decompress data"
 )]

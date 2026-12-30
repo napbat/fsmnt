@@ -754,5 +754,5 @@ fn required_key_size(method: EncryptionMethod) -> usize {
 }
 
 #[cfg(test)]
-#[path = "unlock_tests/mod.rs"]
+#[path = "unlock_tests.rs"]
 mod tests;
