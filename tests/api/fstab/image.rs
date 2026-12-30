@@ -43,6 +43,8 @@ const ROOT_NOFAIL_MISSING: u8 = 3;
 const ROOT_REQUIRED_MISSING: u8 = 4;
 /// Marker of a root whose fstab describes a different machine's root.
 const ROOT_FOREIGN: u8 = 5;
+/// Marker of a root whose fstab is a comment of more than 1 MiB.
+const ROOT_OVERSIZED: u8 = 6;
 
 /// The fstab every variant starts from: this root, the child at `/boot`,
 /// and a virtual filesystem that is no volume's business.
@@ -137,6 +139,7 @@ impl MarkerFilesystem {
                 "UUID=another-machine / ntfs defaults 0 1\n",
                 "UUID=child-uuid /boot ntfs defaults 0 2\n",
             ))),
+            ROOT_OVERSIZED => Ok(Self::root("#".repeat((1 << 20) + 1).leak())),
             other => Err(FsError::Filesystem(format!("unknown marker {other}"))),
         }
     }
@@ -350,4 +353,22 @@ fn an_fstab_describing_another_root_is_refused() {
         error.contains("another-machine") && error.contains("root-uuid"),
         "the error contrasts the UUID fstab expects with the one opened: {error}"
     );
+}
+
+/// A hostile image can state a sparse fstab of any size, so the size decides
+/// before the read.
+#[test]
+fn an_oversized_fstab_is_refused_before_it_is_read() {
+    let (_directory, path) = image_file(&two_partition_media(ROOT_OVERSIZED));
+
+    let Err(error) = open_image_with_fstab(
+        &path,
+        &registry(),
+        ImageOpenOptions::new().with_partition(0),
+        "/etc/fstab",
+    ) else {
+        panic!("an fstab above the limit must not compose");
+    };
+
+    assert!(error.to_string().contains("too large"), "{error}");
 }

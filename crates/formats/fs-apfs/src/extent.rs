@@ -379,7 +379,7 @@ mod tests {
             extents: vec![FileExtent {
                 logical_addr: 0,
                 length: 1 << 60,
-                phys_block_num: 0,
+                phys_block_num: 1,
                 crypto_id: 0,
             }],
         };

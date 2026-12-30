@@ -154,6 +154,9 @@ trait FstabSiblings {
     ) -> Result<Box<dyn TargetFilesystem>, Box<dyn std::error::Error>>;
 }
 
+/// Largest fstab that is read into memory.
+const MAX_FSTAB_BYTES: u64 = 1024 * 1024;
+
 /// Read `fstab_path` through `root_fs` and assemble the namespace it
 /// describes, drawing child filesystems from `siblings`.
 ///
@@ -164,6 +167,10 @@ fn compose_fstab_namespace(
     fstab_path: &str,
     siblings: &mut impl FstabSiblings,
 ) -> Result<MountNamespace, Box<dyn std::error::Error>> {
+    let size = root_fs.metadata(fstab_path)?.size;
+    if size > MAX_FSTAB_BYTES {
+        return Err(format!("{fstab_path} is too large for an fstab ({size} bytes)").into());
+    }
     let contents = root_fs.read_to_string(fstab_path)?;
     let fstab: Fstab = contents.parse()?;
     validate_root_entry(&fstab, root_fs.as_ref())?;
