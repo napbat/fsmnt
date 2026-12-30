@@ -2,6 +2,8 @@
 //! Non-resident attribute values are split up into one or more data runs, which are spread across the filesystem.
 //! This reader provides one contiguous data stream for all data runs.
 
+pub(super) mod attribute_list;
+
 use core::iter::FusedIterator;
 use core::mem;
 

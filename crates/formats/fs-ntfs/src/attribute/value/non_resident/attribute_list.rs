@@ -105,7 +105,7 @@ impl<'n, 'f> NtfsAttributeListNonResidentAttributeValue<'n, 'f> {
         self.stream_state.stream_position()
     }
 
-    pub(super) const fn initialized_size(&self) -> u64 {
+    pub(in crate::attribute::value) const fn initialized_size(&self) -> u64 {
         self.initialized_size
     }
 

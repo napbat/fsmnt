@@ -1,5 +1,7 @@
 //! Integration tests for strict ext filesystem opening and validation.
 
+mod lenient;
+
 use crate::support;
 use fs_ext::{Ext, ExtError};
 

@@ -13,7 +13,7 @@ use linux_fscrypt::{
     FSCRYPT_POLICY_FLAG_DIRECT_KEY, FSCRYPT_POLICY_FLAG_IV_INO_LBLK_64, FilenameCipher, FsParams,
     FscryptError, FscryptKeyDescriptor, FscryptKeyIdentifier, FscryptKeystore, FscryptMasterKey,
     FscryptPolicy, FscryptPolicyKind, IvDerivation, build_content_cipher, build_filename_cipher,
-    data_unit_size, derive_dirhash_key, dirhash_key, kdf_v1, kdf_v2, mode_keysize,
+    data_unit_size, derive_dirhash_key, dirhash_key, kdf, mode_keysize,
 };
 
 const BLOCK_SIZE: u32 = 4096;
@@ -78,9 +78,9 @@ fn content_cipher_for_default_v2_policy_uses_per_file_key_and_block_index_iv() {
     let built = build_content_cipher(&keys, &policy, INODE, &params()).expect("policy supported");
 
     let key_size = mode_keysize(policy.contents_mode).expect("XTS is a known mode");
-    let expected_key = kdf_v2::derive(
+    let expected_key = kdf::v2::derive(
         &master_key(),
-        kdf_v2::ctx::PER_FILE_ENC_KEY,
+        kdf::v2::ctx::PER_FILE_ENC_KEY,
         &NONCE,
         key_size,
     );
@@ -114,7 +114,7 @@ fn content_cipher_for_v1_policy_uses_the_v1_kdf() {
     let built = build_content_cipher(&keys, &policy, INODE, &params()).expect("policy supported");
 
     let key_size = mode_keysize(policy.contents_mode).expect("XTS is a known mode");
-    let expected_key = kdf_v1::derive(&master_key(), &NONCE, key_size).expect("64-byte v1 key");
+    let expected_key = kdf::v1::derive(&master_key(), &NONCE, key_size).expect("64-byte v1 key");
     let expected = ContentCipher::with_iv(
         &policy,
         &expected_key,
@@ -136,7 +136,7 @@ fn content_cipher_for_iv_ino_lblk_64_mixes_the_uuid_and_the_inode() {
 
     let key_size = mode_keysize(policy.contents_mode).expect("XTS is a known mode");
     let expected_key =
-        kdf_v2::derive_iv_ino_lblk_64_key(&master_key(), policy.contents_mode, &FS_UUID, key_size);
+        kdf::v2::derive_iv_ino_lblk_64_key(&master_key(), policy.contents_mode, &FS_UUID, key_size);
     let expected = ContentCipher::with_iv(
         &policy,
         &expected_key,
@@ -167,9 +167,9 @@ fn content_cipher_honours_sub_block_data_units() {
     let built = build_content_cipher(&keys, &policy, INODE, &params()).expect("DUS=512 supported");
 
     let key_size = mode_keysize(policy.contents_mode).expect("XTS is a known mode");
-    let key = kdf_v2::derive(
+    let key = kdf::v2::derive(
         &master_key(),
-        kdf_v2::ctx::PER_FILE_ENC_KEY,
+        kdf::v2::ctx::PER_FILE_ENC_KEY,
         &NONCE,
         key_size,
     );
@@ -193,7 +193,7 @@ fn filename_cipher_for_direct_key_adiantum_uses_the_per_mode_key_and_nonce_iv() 
     let built = build_filename_cipher(&keys, &policy, INODE, &params()).expect("v2 + Adiantum");
 
     let key_size = mode_keysize(policy.filenames_mode).expect("Adiantum is a known mode");
-    let expected_key = kdf_v2::derive_direct_key(&master_key(), policy.filenames_mode, key_size);
+    let expected_key = kdf::v2::derive_direct_key(&master_key(), policy.filenames_mode, key_size);
     let expected = FilenameCipher::new(
         &policy,
         &expected_key,

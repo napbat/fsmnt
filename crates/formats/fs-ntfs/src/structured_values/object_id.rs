@@ -1,5 +1,5 @@
 use crate::attribute::NtfsAttributeType;
-use crate::attribute_value::{NtfsAttributeValue, NtfsResidentAttributeValue};
+use crate::attribute::value::{NtfsAttributeValue, NtfsResidentAttributeValue};
 use crate::error::{NtfsError, Result};
 use crate::guid::{GUID_SIZE, NtfsGuid};
 use crate::helpers::{ReadOnlyCursor, read_pod};

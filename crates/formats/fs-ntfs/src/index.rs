@@ -13,7 +13,7 @@ use fsmnt_parser_core::iter::{FsTryIterator, FsTryIteratorType};
 use crate::attribute::{NtfsAttributeItem, NtfsAttributeType};
 use crate::data_run_map::DataRunMap;
 use crate::error::{NtfsError, Result};
-use crate::file_reference::NtfsFileReference;
+use crate::file::reference::NtfsFileReference;
 use crate::index::entry::{
     IndexEntryRange, IndexNodeEntryRanges, NtfsDirEntry, NtfsIndexEntry, NtfsIndexEntryFlags,
 };

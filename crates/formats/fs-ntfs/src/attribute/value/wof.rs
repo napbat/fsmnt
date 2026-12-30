@@ -10,7 +10,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::seek_contiguous;
-use crate::attribute_value::CompressionRecoveryMode;
+use crate::attribute::value::CompressionRecoveryMode;
 use crate::error::{NtfsError, Result};
 use crate::io::{Read, Seek, SeekFrom};
 use crate::structured_values::wof::WofAlgorithm;

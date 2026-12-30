@@ -4,7 +4,7 @@ use core::iter::FusedIterator;
 use zerocopy::{FromBytes, Immutable, KnownLayout, LittleEndian, U16, U32, Unaligned};
 
 use crate::attribute::NtfsAttributeType;
-use crate::attribute_value::{NtfsAttributeValue, NtfsResidentAttributeValue};
+use crate::attribute::value::{NtfsAttributeValue, NtfsResidentAttributeValue};
 use crate::error::{NtfsError, Result};
 use crate::helpers::ReadOnlyCursor;
 use crate::io::{Read, Seek};

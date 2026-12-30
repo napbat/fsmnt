@@ -595,7 +595,7 @@ mod tests {
         secure_file: &NtfsFile<'_>,
         stream_offset: u64,
     ) -> Vec<usize> {
-        use crate::attribute_value::NtfsAttributeValue;
+        use crate::attribute::value::NtfsAttributeValue;
         use crate::data_run_map::DataRunMap;
 
         let sds_item =

@@ -69,7 +69,7 @@ The v1 master-key descriptors are operator-chosen: `v1_dir` uses
 `0xAA` × 8 and `v1_adiantum_dir` uses `0xBB` × 8. The v2 master-key
 identifier is computed by the kernel via HKDF-SHA512 at key-add time;
 the script verifies the kernel's identifier matches the Python-side
-computation, which mirrors `crate::fscrypt::kdf_v2::key_identifier`.
+computation, which mirrors `linux_fscrypt::kdf::v2::key_identifier`.
 
 ## Tree layout
 

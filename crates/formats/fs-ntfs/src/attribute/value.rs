@@ -1,6 +1,5 @@
 //! Readers for attribute value types.
 
-mod attribute_list_non_resident;
 #[cfg(feature = "compression")]
 mod compressed;
 mod non_resident;
@@ -9,9 +8,9 @@ mod resident;
 #[cfg(feature = "compression")]
 mod wof;
 
-pub use attribute_list_non_resident::NtfsAttributeListNonResidentAttributeValue;
 #[cfg(feature = "compression")]
 pub use compressed::{CompressionRecoveryMode, NtfsCompressedNonResidentAttributeValue};
+pub use non_resident::attribute_list::NtfsAttributeListNonResidentAttributeValue;
 pub use non_resident::{
     NtfsDataRun, NtfsDataRuns, NtfsNonResidentAttributeValue, NtfsNonResidentAttributeValueAttached,
 };
@@ -19,8 +18,6 @@ pub use owned::NtfsAttributeValueOwned;
 pub use resident::NtfsResidentAttributeValue;
 #[cfg(feature = "compression")]
 pub use wof::NtfsWofAttributeValue;
-
-use non_resident::{DataRunsState, StreamState};
 
 use fsmnt_parser_core::error::IoError;
 use fsmnt_parser_core::io::FsReadSeek;
@@ -241,7 +238,7 @@ pub(crate) fn seek_contiguous(
 mod tests {
     use fsmnt_parser_core::io::FsReadSeek;
 
-    use crate::attribute_value::NtfsResidentAttributeValue;
+    use crate::attribute::value::NtfsResidentAttributeValue;
     use crate::indexes::NtfsFileNameIndex;
     use crate::io::SeekFrom;
     use crate::ntfs::Ntfs;

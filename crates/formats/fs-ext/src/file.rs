@@ -8,7 +8,9 @@ use crate::ext::Ext;
 use crate::extent::{collect_extents_into, resolve_extent};
 use crate::inode::InodeFlags;
 use crate::io::{FsReadSeek, Read, Seek, SeekFrom};
-use crate::positioned_file::ExtPositionedFile;
+
+pub(crate) mod positioned;
+use positioned::ExtPositionedFile;
 
 fn usize_from_u64(value: u64) -> Result<usize> {
     usize::try_from(value).map_err(|_| ExtError::from(IoError::invalid_input()))

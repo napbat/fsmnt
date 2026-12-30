@@ -73,7 +73,7 @@ pub use volume_name::NtfsVolumeName;
 use bitflags::bitflags;
 
 use crate::attribute::NtfsAttributeType;
-use crate::attribute_value::{NtfsAttributeValue, NtfsResidentAttributeValue};
+use crate::attribute::value::{NtfsAttributeValue, NtfsResidentAttributeValue};
 use crate::error::Result;
 use crate::io::{Read, Seek};
 

@@ -2,7 +2,6 @@
 
 mod attributes;
 mod entry;
-mod entry_data;
 mod iteration;
 mod long_names;
 mod name_matching;

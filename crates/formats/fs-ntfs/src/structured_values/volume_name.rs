@@ -4,7 +4,7 @@ use arrayvec::ArrayVec;
 use nt_string::u16strle::U16StrLe;
 
 use crate::attribute::NtfsAttributeType;
-use crate::attribute_value::{NtfsAttributeValue, NtfsResidentAttributeValue};
+use crate::attribute::value::{NtfsAttributeValue, NtfsResidentAttributeValue};
 use crate::error::{NtfsError, Result};
 use crate::helpers::ReadOnlyCursor;
 use crate::io::{Read, Seek};

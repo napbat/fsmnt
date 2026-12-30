@@ -5,9 +5,9 @@ use nt_string::u16strle::U16StrLe;
 use zerocopy::{FromBytes, Immutable, KnownLayout, LittleEndian, U32, U64, Unaligned};
 
 use crate::attribute::NtfsAttributeType;
-use crate::attribute_value::NtfsAttributeValue;
+use crate::attribute::value::NtfsAttributeValue;
 use crate::error::{NtfsError, Result};
-use crate::file_reference::NtfsFileReference;
+use crate::file::reference::NtfsFileReference;
 use crate::helpers::{ReadOnlyCursor, read_pod};
 use crate::indexes::NtfsIndexEntryKey;
 use crate::io::{Read, Seek};
@@ -216,7 +216,7 @@ impl NtfsFileName {
     ///
     /// [`NtfsAttribute`]: crate::NtfsAttribute
     /// [`NtfsAttribute::value`]: crate::NtfsAttribute::value
-    /// [`NtfsDataRun::allocated_size`]: crate::attribute_value::NtfsDataRun::allocated_size
+    /// [`NtfsDataRun::allocated_size`]: crate::attribute::value::NtfsDataRun::allocated_size
     /// [`NtfsFile::data`]: crate::NtfsFile::data
     #[must_use]
     pub fn allocated_size(&self) -> u64 {

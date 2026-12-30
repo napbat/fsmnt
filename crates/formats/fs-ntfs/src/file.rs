@@ -1,3 +1,5 @@
+pub(crate) mod reference;
+
 use core::cmp::Ordering;
 use core::fmt;
 use core::num::NonZeroU64;
@@ -13,7 +15,7 @@ use crate::attribute::{
     NtfsAttribute, NtfsAttributeItem, NtfsAttributeType, NtfsAttributes, NtfsAttributesRaw,
 };
 use crate::error::{NtfsError, Result};
-use crate::file_reference::NtfsFileReference;
+use crate::file::reference::NtfsFileReference;
 use crate::index::NtfsIndex;
 use crate::indexes::{
     NtfsFileNameIndex, NtfsIndexEntryType, NtfsQuotaOIndex, NtfsQuotaQIndex, NtfsReparsePointIndex,

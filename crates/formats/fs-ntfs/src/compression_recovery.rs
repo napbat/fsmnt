@@ -4,7 +4,7 @@
 //! in [`CompressionRecoveryMode::BestEffort`] mode, enabling forensic data
 //! recovery from partially damaged compressed files.
 //!
-//! [`CompressionRecoveryMode::BestEffort`]: crate::attribute_value::CompressionRecoveryMode::BestEffort
+//! [`CompressionRecoveryMode::BestEffort`]: crate::attribute::value::CompressionRecoveryMode::BestEffort
 
 /// Result of a lenient LZNT1 decompression attempt.
 #[derive(Clone, Debug)]

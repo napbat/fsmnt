@@ -2,8 +2,8 @@
 
 use alloc::vec::Vec;
 
-use super::attribute_list_non_resident::NtfsAttributeListNonResidentAttributeValue;
 use super::non_resident::NtfsNonResidentAttributeValue;
+use super::non_resident::attribute_list::NtfsAttributeListNonResidentAttributeValue;
 use super::owned::NtfsAttributeValueOwned;
 use super::seek_contiguous;
 use fsmnt_parser_core::io::FsReadSeek;

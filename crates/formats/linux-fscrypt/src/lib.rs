@@ -60,8 +60,7 @@ mod nokey;
 mod symlink;
 
 pub mod error;
-pub mod kdf_v1;
-pub mod kdf_v2;
+pub mod kdf;
 pub mod params;
 pub mod policy;
 pub mod types;

@@ -47,7 +47,7 @@ under the unsupported policy report the failure when read.
 
 ## Key derivation
 
-### v1 (`linux_fscrypt::kdf_v1`)
+### v1 (`linux_fscrypt::kdf::v1`)
 
 Per-file encryption keys derive via AES-128-ECB:
 
@@ -59,7 +59,7 @@ Per-file encryption keys derive via AES-128-ECB:
    per-file key (filenames-key path mixes in the policy descriptor as
    the AAD in the same way).
 
-### v2 (`linux_fscrypt::kdf_v2`)
+### v2 (`linux_fscrypt::kdf::v2`)
 
 Per-file and filenames keys derive via HKDF-SHA512 with:
 

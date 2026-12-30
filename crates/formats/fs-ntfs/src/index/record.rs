@@ -6,7 +6,7 @@ use core::mem::offset_of;
 use fsmnt_parser_core::error::IoError;
 use fsmnt_parser_core::io::FsReadSeek;
 
-use crate::attribute_value::NtfsAttributeValue;
+use crate::attribute::value::NtfsAttributeValue;
 use crate::error::{NtfsError, Result};
 use crate::index::entry::{IndexNodeEntryRanges, NtfsIndexNodeEntries};
 use crate::indexes::NtfsIndexEntryType;
@@ -484,8 +484,8 @@ mod tests {
 
     #[test]
     fn new_accepts_size_within_max_and_rejects_above_max() {
-        use crate::attribute_value::NtfsAttributeValue;
-        use crate::attribute_value::NtfsResidentAttributeValue;
+        use crate::attribute::value::NtfsAttributeValue;
+        use crate::attribute::value::NtfsResidentAttributeValue;
 
         // A valid 2048-byte (4-sector) record. 2048 is well under the real
         // MAX_INDEX_RECORD_SIZE (262144) but above the `*`->`+` mutant value

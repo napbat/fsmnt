@@ -8,7 +8,7 @@ use std::io;
 use std::io::{BufReader, Read, Seek, Write};
 
 use anyhow::{Context, Result, anyhow, bail};
-use fs_ntfs::attribute_value::NtfsAttributeValue;
+use fs_ntfs::NtfsAttributeValue;
 use fs_ntfs::indexes::NtfsFileNameIndex;
 use fs_ntfs::structured_values::{
     NtfsAttributeList, NtfsFileName, NtfsFileNamespace, NtfsStandardInformation,
