@@ -712,5 +712,4 @@ impl<'a> Mutator<'a> {
 }
 
 #[cfg(test)]
-#[path = "mutator_tests.rs"]
 mod tests;

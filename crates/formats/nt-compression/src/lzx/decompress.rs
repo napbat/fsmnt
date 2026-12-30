@@ -927,5 +927,4 @@ fn copy_match(
 }
 
 #[cfg(test)]
-#[path = "decompress_tests.rs"]
 mod tests;

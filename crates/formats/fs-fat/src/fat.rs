@@ -828,5 +828,4 @@ impl Fat {
 }
 
 #[cfg(test)]
-#[path = "fat_tests.rs"]
 mod tests;

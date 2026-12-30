@@ -926,5 +926,4 @@ impl<'n> NtfsFile<'n> {
 pub(crate) mod synthetic;
 
 #[cfg(test)]
-#[path = "file_tests.rs"]
 mod tests;

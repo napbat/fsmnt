@@ -646,5 +646,4 @@ where
 }
 
 #[cfg(test)]
-#[path = "index_tests.rs"]
 mod tests;

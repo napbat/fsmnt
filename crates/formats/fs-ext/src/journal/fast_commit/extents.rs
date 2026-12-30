@@ -989,5 +989,4 @@ struct MappedEditContext {
 }
 
 #[cfg(test)]
-#[path = "extents_tests.rs"]
 mod tests;

@@ -403,5 +403,4 @@ fn stop_at(
 }
 
 #[cfg(test)]
-#[path = "parse_tests.rs"]
 mod tests;

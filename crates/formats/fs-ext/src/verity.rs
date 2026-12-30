@@ -561,5 +561,4 @@ impl VerityVerifier {
 }
 
 #[cfg(test)]
-#[path = "verity_tests.rs"]
 mod tests;

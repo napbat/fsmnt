@@ -561,5 +561,4 @@ pub(crate) fn read_group_descriptors<T: Read + Seek>(
 }
 
 #[cfg(test)]
-#[path = "block_group_tests.rs"]
 mod tests;

@@ -482,5 +482,4 @@ impl NtfsReparseTag {
 }
 
 #[cfg(test)]
-#[path = "reparse_point_tests.rs"]
 mod tests;

@@ -459,5 +459,4 @@ impl NtfsLogFile {
 }
 
 #[cfg(test)]
-#[path = "logfile_tests.rs"]
 mod tests;

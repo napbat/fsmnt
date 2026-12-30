@@ -978,5 +978,4 @@ pub(crate) fn resolve_kind<R: Read + Seek>(
 }
 
 #[cfg(test)]
-#[path = "traverse_tests.rs"]
 mod tests;

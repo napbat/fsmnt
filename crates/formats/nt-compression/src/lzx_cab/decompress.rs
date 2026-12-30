@@ -501,5 +501,4 @@ fn copy_within_output(output: &mut [u8], out_pos: usize, offset: usize, length: 
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-#[path = "decompress_tests.rs"]
 mod tests;

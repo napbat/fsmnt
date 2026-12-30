@@ -917,5 +917,4 @@ impl<'n, 'f> Iterator for NtfsAttributesRaw<'n, 'f> {
 impl FusedIterator for NtfsAttributesRaw<'_, '_> {}
 
 #[cfg(test)]
-#[path = "attribute_tests.rs"]
 mod tests;

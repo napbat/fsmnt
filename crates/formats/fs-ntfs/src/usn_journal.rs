@@ -981,5 +981,4 @@ impl<'j> NtfsUsnRecords<'j> {
 }
 
 #[cfg(test)]
-#[path = "usn_journal_tests.rs"]
 mod tests;

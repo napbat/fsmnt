@@ -563,5 +563,4 @@ impl ExFat {
 }
 
 #[cfg(test)]
-#[path = "exfat_tests.rs"]
 mod tests;

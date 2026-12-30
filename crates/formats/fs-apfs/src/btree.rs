@@ -719,5 +719,4 @@ where
 }
 
 #[cfg(test)]
-#[path = "btree_tests.rs"]
 mod tests;

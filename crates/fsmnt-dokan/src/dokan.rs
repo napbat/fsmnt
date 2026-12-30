@@ -799,5 +799,4 @@ impl FileSystemHandler for DokanFs {
 }
 
 #[cfg(test)]
-#[path = "dokan_tests.rs"]
 mod tests;

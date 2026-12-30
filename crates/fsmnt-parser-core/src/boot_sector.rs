@@ -816,5 +816,4 @@ pub use detection::{
 };
 
 #[cfg(test)]
-#[path = "boot_sector_tests.rs"]
 mod tests;

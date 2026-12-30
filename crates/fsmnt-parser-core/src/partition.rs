@@ -494,5 +494,4 @@ pub fn read_gpt_partitions<R: std::io::Read + std::io::Seek>(
 }
 
 #[cfg(test)]
-#[path = "partition_tests.rs"]
 mod tests;

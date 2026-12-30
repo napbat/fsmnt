@@ -960,5 +960,4 @@ impl Ext {
 }
 
 #[cfg(test)]
-#[path = "ext_tests.rs"]
 mod tests;

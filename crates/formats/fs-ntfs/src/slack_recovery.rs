@@ -441,5 +441,4 @@ fn round_up_4(value: usize) -> usize {
 }
 
 #[cfg(test)]
-#[path = "slack_recovery_tests.rs"]
 mod tests;
