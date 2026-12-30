@@ -49,9 +49,12 @@ use output::{
 pub(crate) const NO_DRIVE_SUPPORT: &str = "physical drives are not supported on this platform";
 
 /// On Unix the mountpoint is a directory; create it if needed.
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "fallible only on Unix; single signature keeps call sites clean"
+#[cfg_attr(
+    not(unix),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "only Unix can fail here, and one signature keeps the callers the same"
+    )
 )]
 pub(crate) fn ensure_unix_mountpoint(mountpoint: &str) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(unix)]

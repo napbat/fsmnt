@@ -139,7 +139,7 @@ const UNMOUNT_HELPERS: &[&[&str]] = &[&["umount"]];
 /// Unmounts the FUSE volume at the directory `mountpoint`, from any
 /// process.
 ///
-/// Runs the platform's unmount helper (see [`UNMOUNT_HELPERS`]), trying the
+/// Runs the platform's unmount helper (see `UNMOUNT_HELPERS`), trying the
 /// next one whenever a helper is missing or fails.  A [`mount`] blocked on
 /// that mountpoint returns once the volume is gone.
 ///
