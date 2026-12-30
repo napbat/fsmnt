@@ -3,7 +3,7 @@ use core::fmt;
 use zerocopy::FromBytes;
 
 use crate::error::{NtfsError, Result};
-use crate::file_reference::NtfsFileReference;
+use crate::file::reference::NtfsFileReference;
 use crate::guid::{GUID_SIZE, NtfsGuid};
 use crate::indexes::{NtfsIndexEntryData, NtfsIndexEntryHasData, NtfsIndexEntryType};
 use crate::types::NtfsPosition;

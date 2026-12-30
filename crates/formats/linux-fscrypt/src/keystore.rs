@@ -17,7 +17,7 @@ use core::cell::OnceCell;
 use zeroize::Zeroizing;
 
 use crate::error::{FscryptError, Result};
-use crate::kdf_v2;
+use crate::kdf;
 use crate::types::{
     FscryptKeyDescriptor, FscryptKeyIdentifier, FscryptMasterKey, FscryptPolicyKind,
 };
@@ -116,7 +116,7 @@ impl FscryptKeystore {
     /// Register a raw v2 master key, returning the identifier HKDF
     /// derives from it — the value a v2 policy names on disk.
     pub fn add_v2(&mut self, key: FscryptMasterKey) -> FscryptKeyIdentifier {
-        let id = kdf_v2::key_identifier(&key);
+        let id = kdf::v2::key_identifier(&key);
         self.v2.insert(id, FscryptV2Entry::Raw(key));
         id
     }
@@ -191,7 +191,7 @@ impl FscryptKeystore {
                     // (wrong identifier, swapped wrapped blobs, etc.)
                     // before it surfaces as garbled plaintext, since
                     // fscrypt is unauthenticated.
-                    let derived = kdf_v2::key_identifier(&unwrapped);
+                    let derived = kdf::v2::key_identifier(&unwrapped);
                     if &derived != identifier {
                         return Err(FscryptError::KeyUnwrapFailed {
                             inode: 0,
@@ -247,7 +247,7 @@ mod tests {
         let mut store = FscryptKeystore::default();
         let key = FscryptMasterKey::from_array([0xEE; 64]);
         let id = store.add_v2(key.clone());
-        assert_eq!(id, kdf_v2::key_identifier(&key));
+        assert_eq!(id, kdf::v2::key_identifier(&key));
         assert_eq!(
             store
                 .get_v2(&id)
@@ -312,7 +312,7 @@ mod tests {
     fn add_v2_wrapped_then_lookup_unwraps_and_caches() {
         let mut store = FscryptKeystore::default();
         let raw = FscryptMasterKey::from_array([0x11; 64]);
-        let id = kdf_v2::key_identifier(&raw);
+        let id = kdf::v2::key_identifier(&raw);
         let wrapped = xor_blob(&raw, 0x55);
         store.add_v2_wrapped(id, wrapped, Box::new(XorUnwrapper { pad: 0x55 }));
 

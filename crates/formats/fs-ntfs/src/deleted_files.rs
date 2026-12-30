@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use bitflags::bitflags;
 
 use crate::Ntfs;
-use crate::cluster_bitmap::NtfsClusterBitmap;
+use crate::cluster::bitmap::NtfsClusterBitmap;
 use crate::error::Result;
 use crate::file::NtfsFileFlags;
 use crate::mft::NtfsMftEntries;

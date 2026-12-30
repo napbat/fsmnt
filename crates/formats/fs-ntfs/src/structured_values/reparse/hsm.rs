@@ -29,7 +29,7 @@
 
 use alloc::vec::Vec;
 
-use super::reparse_point::{NtfsReparsePoint, reparse_tags};
+use super::point::{NtfsReparsePoint, reparse_tags};
 use crate::error::{NtfsError, Result};
 use crate::guid::{GUID_SIZE, NtfsGuid};
 use crate::structured_values::NtfsFileAttributeFlags;

@@ -1,7 +1,7 @@
 use core::fmt;
 
 use crate::error::{NtfsError, Result};
-use crate::file_reference::NtfsFileReference;
+use crate::file::reference::NtfsFileReference;
 use crate::types::NtfsPosition;
 
 use super::NtfsIndexEntryKey;

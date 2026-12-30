@@ -9,8 +9,8 @@ use core::mem::offset_of;
 use nt_string::u16strle::U16StrLe;
 
 #[cfg(feature = "compression")]
-use crate::attribute_value::NtfsCompressedNonResidentAttributeValue;
-use crate::attribute_value::{
+use crate::attribute::value::NtfsCompressedNonResidentAttributeValue;
+use crate::attribute::value::{
     NtfsAttributeListNonResidentAttributeValue, NtfsAttributeValue, NtfsNonResidentAttributeValue,
     NtfsResidentAttributeValue,
 };
@@ -138,9 +138,10 @@ struct NtfsNonResidentAttributeHeader {
     initialized_size: u64,
 }
 
-mod attribute_type;
+mod kind;
+pub(crate) mod value;
 
-pub use attribute_type::NtfsAttributeType;
+pub use kind::NtfsAttributeType;
 
 /// A single NTFS Attribute of an [`NtfsFile`].
 ///

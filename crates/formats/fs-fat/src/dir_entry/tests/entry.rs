@@ -1,5 +1,7 @@
 //! The accessors of `FatDirEntry`.
 
+mod data;
+
 use super::*;
 
 #[test]

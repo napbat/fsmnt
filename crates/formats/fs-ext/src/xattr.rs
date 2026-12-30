@@ -1,3 +1,5 @@
+pub(crate) mod inline;
+
 use alloc::string::String;
 use alloc::vec::Vec;
 use zerocopy::byteorder::{U16, U32};

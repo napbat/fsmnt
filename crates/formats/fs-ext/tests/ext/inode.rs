@@ -1,5 +1,7 @@
 //! Integration tests for inode decoding across ext2, ext3, and ext4.
 
+mod guards;
+
 use crate::support;
 use fs_ext::ExtError;
 

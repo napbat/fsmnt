@@ -1,7 +1,7 @@
 use core::iter::FusedIterator;
 
 use crate::attribute::NtfsAttributeType;
-use crate::attribute_value::NtfsAttributeValue;
+use crate::attribute::value::NtfsAttributeValue;
 use crate::error::{NtfsError, Result};
 use crate::index::record::NtfsIndexRecord;
 use crate::io::{Read, Seek, SeekFrom};

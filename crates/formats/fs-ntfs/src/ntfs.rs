@@ -1,6 +1,6 @@
 use crate::attribute::NtfsAttributeType;
 use crate::boot_sector::{BootSector, BootSectorExt};
-use crate::cluster_bitmap::NtfsClusterBitmap;
+use crate::cluster::bitmap::NtfsClusterBitmap;
 use crate::error::{NtfsError, Result};
 use crate::file::{KnownNtfsFileRecordNumber, NtfsFile};
 use crate::io::{Read, Seek, SeekFrom};
@@ -228,8 +228,8 @@ impl Ntfs {
     pub fn carve_unallocated<T: Read + Seek>(
         &self,
         fs: &mut T,
-    ) -> Result<crate::cluster_carving::NtfsClusterCarver> {
-        crate::cluster_carving::NtfsClusterCarver::new(self, fs)
+    ) -> Result<crate::cluster::carving::NtfsClusterCarver> {
+        crate::cluster::carving::NtfsClusterCarver::new(self, fs)
     }
 
     /// Builds an [`NtfsParentMap`](crate::NtfsParentMap) by scanning the entire MFT.

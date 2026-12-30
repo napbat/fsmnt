@@ -603,7 +603,7 @@ impl Ext {
                     .map_err(|_| ExtError::InvalidInlineData { inode: ino })?
                     - 60;
                 match &ibody_xattr_data {
-                    Some(ibody) => match crate::inline_xattr::find_system_data_range(ibody, ino) {
+                    Some(ibody) => match crate::xattr::inline::find_system_data_range(ibody, ino) {
                         Ok(Some((offset, len))) if len >= required => {
                             InlineDataState::OverflowRange { offset, len }
                         }

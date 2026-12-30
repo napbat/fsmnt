@@ -9,7 +9,7 @@ use core::mem::offset_of;
 
 use crate::error::{NtfsError, Result};
 use crate::file::NtfsFile;
-use crate::file_reference::NtfsFileReference;
+use crate::file::reference::NtfsFileReference;
 use crate::indexes::{
     NtfsIndexEntryData, NtfsIndexEntryHasData, NtfsIndexEntryHasFileReference, NtfsIndexEntryKey,
     NtfsIndexEntryType,

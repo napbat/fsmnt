@@ -21,20 +21,20 @@ use crate::error::ExtError;
 use crate::ext::Ext;
 use crate::io::{Read, Seek};
 
-mod allocation_helpers;
-mod allocation_methods;
-mod directory_helpers;
+mod allocation;
+mod directory;
+mod metadata;
 
-use allocation_helpers::{
+use directory::{
+    aligned_dir_entry_len, apply_dir_append_slot, apply_dir_remove_slot, find_dir_append_slot,
+    find_dir_remove_slot, refresh_dir_tail_checksum, resolve_dir_logical_block,
+    validate_dir_tail_checksum,
+};
+use metadata::{
     allocation_units_per_group, apply_group_tally, apply_sb_tallies, mark_bitmap_bits,
     project_block_range_to_alloc_units, read_desc_u16, read_le_u16, read_le_u32,
     recompute_block_checksums, recompute_group_descriptor_checksums, write_desc_u16,
     write_desc_u32_split,
-};
-use directory_helpers::{
-    aligned_dir_entry_len, apply_dir_append_slot, apply_dir_remove_slot, find_dir_append_slot,
-    find_dir_remove_slot, refresh_dir_tail_checksum, resolve_dir_logical_block,
-    validate_dir_tail_checksum,
 };
 
 /// One contiguous physical run owned by an inode.

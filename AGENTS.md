@@ -131,6 +131,8 @@ The crates follow the
 
 - Keep a unit test in the crate that it exercises. Put a test of the public API or of more than one
   crate in `tests/`.
+- Put a part of module `foo` in `foo/bar.rs`, not in a sibling `foo_bar.rs`. Keep a compound name only
+  when it is one term, such as the on-disk structure `volume_name`.
 - Name a program, test, benchmark or example in kebab case, and a module in snake case. The layer
   policy checks this rule.
 - Put the unit tests of `foo.rs` in `foo/tests.rs` when they are long. Split them by topic in

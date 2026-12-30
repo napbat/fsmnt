@@ -1,7 +1,7 @@
 use alloc::vec::Vec;
 use fsmnt_parser_core::error::IoError;
 
-use crate::attribute_value::NtfsDataRuns;
+use crate::attribute::value::NtfsDataRuns;
 use crate::error::{NtfsError, Result};
 use crate::io::{Read, Seek, SeekFrom};
 use crate::types::NtfsPosition;
@@ -306,7 +306,7 @@ impl DataRunMap {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::attribute_value::NtfsDataRuns;
+    use crate::attribute::value::NtfsDataRuns;
     use core::num::NonZeroU64;
     use fsmnt_testkit::Cursor;
 
@@ -626,7 +626,7 @@ mod tests {
     }
 
     /// Synthetic NTFS boot sector with cluster size 512, as in
-    /// `attribute_value::non_resident::tests`.
+    /// `attribute::value::non_resident::tests`.
     fn synthetic_boot_sector() -> [u8; 512] {
         let mut buf = [0u8; 512];
         buf[0] = 0xEB;
@@ -653,7 +653,7 @@ mod tests {
         (ntfs, cursor)
     }
 
-    /// Same encoding as `attribute_value::non_resident::tests::DATA_RUNS`:
+    /// Same encoding as `attribute::value::non_resident::tests::DATA_RUNS`:
     /// real(1024B @ 2560), sparse(1536B), real(512B @ 3584), terminator.
     const DATA_RUNS: &[u8] = &[0x21, 0x02, 0x05, 0x00, 0x01, 0x03, 0x11, 0x01, 0x02, 0x00];
 }

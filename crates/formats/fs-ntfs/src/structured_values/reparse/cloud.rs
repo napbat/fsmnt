@@ -32,7 +32,7 @@
 //!
 //! [`NtfsFileAttributeFlags`]: crate::structured_values::NtfsFileAttributeFlags
 
-use super::reparse_point::{NtfsReparsePoint, reparse_tags};
+use super::point::{NtfsReparsePoint, reparse_tags};
 
 /// Mask to isolate the Cloud tag family (bits 16-27 must be zero).
 const CLOUD_FAMILY_MASK: u32 = 0xFFFF_0FFF;

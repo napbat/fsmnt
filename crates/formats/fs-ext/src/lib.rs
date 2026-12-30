@@ -26,10 +26,8 @@ mod feature_flags;
 mod fscrypt;
 mod hash;
 mod htree;
-mod inline_xattr;
 mod mmp;
 pub mod orphan;
-mod positioned_file;
 mod posix_acl;
 mod superblock;
 mod time;
@@ -57,6 +55,7 @@ pub use checksum::ChecksumState;
 pub use error::{ExtError, Result};
 pub use ext::Ext;
 pub use file::ExtFile;
+pub use file::positioned::ExtPositionedFile;
 #[cfg(feature = "fscrypt")]
 pub use fscrypt::{
     FSCRYPT_MAX_KEY_SIZE, FSCRYPT_MIN_KEY_SIZE, FscryptKeyDescriptor, FscryptKeyIdentifier,
@@ -72,7 +71,6 @@ pub use orphan::{
     LegacyOrphanEntry, OrphanDisposition, OrphanFileEntry, OrphanPlan, OrphanPosition,
     OrphanReplay, OrphanSourceKind, OrphanStop, OrphanStopReason, OrphanWarning, OrphanWarningKind,
 };
-pub use positioned_file::ExtPositionedFile;
 pub use posix_acl::PosixAclEntry;
 pub use quota::{QuotaIter, QuotaKind, QuotaRecord};
 pub use superblock::{ExtSuperblockError, ExtSuperblockForensics};

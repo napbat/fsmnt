@@ -20,7 +20,7 @@
 use arrayvec::ArrayVec;
 use zerocopy::{FromBytes, Immutable, KnownLayout, LittleEndian, U32, Unaligned};
 
-use super::reparse_point::{MAX_PATH_BUFFER_SIZE, NtfsReparsePoint, decode_utf16le, reparse_tags};
+use super::point::{MAX_PATH_BUFFER_SIZE, NtfsReparsePoint, decode_utf16le, reparse_tags};
 use crate::error::{NtfsError, Result};
 use crate::guid::{GUID_SIZE, NtfsGuid};
 use crate::types::NtfsPosition;

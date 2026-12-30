@@ -18,7 +18,7 @@
 //! format from the `ionescu007/clfs-docs` reverse-engineering notes.
 
 use crate::error::{NtfsError, Result};
-use crate::file_reference::NtfsFileReference;
+use crate::file::reference::NtfsFileReference;
 use crate::types::NtfsPosition;
 
 /// Size of a `$TXF_DATA` attribute; it is always exactly this long.

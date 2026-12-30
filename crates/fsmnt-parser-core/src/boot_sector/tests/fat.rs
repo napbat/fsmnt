@@ -1,5 +1,7 @@
 //! The FAT extended BPBs and the FAT32 `FSInfo` sector.
 
+mod kind;
+
 use super::*;
 
 fn create_fat16_ebpb(boot_sig: u8, volume_label: &[u8; 11], fs_type: [u8; 8]) -> Fat16Ebpb {

@@ -1,5 +1,7 @@
 //! The boot sector classification.
 
+mod types;
+
 use super::*;
 
 #[test]

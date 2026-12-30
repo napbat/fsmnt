@@ -54,10 +54,8 @@ mod helpers;
 
 pub mod analysis;
 mod attribute;
-pub mod attribute_value;
 mod boot_sector;
-mod cluster_bitmap;
-mod cluster_carving;
+mod cluster;
 #[cfg(feature = "compression")]
 pub mod compression_recovery;
 mod data_run_map;
@@ -65,7 +63,6 @@ mod data_run_map;
 mod deleted_files;
 mod error;
 mod file;
-mod file_reference;
 mod guid;
 mod index;
 pub mod indexes;
@@ -90,15 +87,24 @@ mod usn_journal;
 /// Re-export of [`fsmnt_parser_core::io`] for convenience.
 pub use fsmnt_parser_core::io;
 
+#[cfg(feature = "compression")]
+pub use crate::attribute::value::{
+    CompressionRecoveryMode, NtfsCompressedNonResidentAttributeValue, NtfsWofAttributeValue,
+};
+pub use crate::attribute::value::{
+    NtfsAttributeListNonResidentAttributeValue, NtfsAttributeValue, NtfsAttributeValueOwned,
+    NtfsDataRun, NtfsDataRuns, NtfsNonResidentAttributeValue,
+    NtfsNonResidentAttributeValueAttached, NtfsResidentAttributeValue,
+};
 pub use crate::attribute::{
     NtfsAttribute, NtfsAttributeFlags, NtfsAttributeItem, NtfsAttributeType, NtfsAttributes,
     NtfsAttributesAttached, NtfsAttributesRaw,
 };
-pub use crate::cluster_bitmap::{ClusterRangeStatus, NtfsClusterBitmap};
-pub use crate::cluster_carving::{CarvedFile, CarvingConfig, FileSignature, NtfsClusterCarver};
+pub use crate::cluster::bitmap::{ClusterRangeStatus, NtfsClusterBitmap};
+pub use crate::cluster::carving::{CarvedFile, CarvingConfig, FileSignature, NtfsClusterCarver};
 pub use crate::error::{NtfsError, Result};
+pub use crate::file::reference::NtfsFileReference;
 pub use crate::file::{KnownNtfsFileRecordNumber, NtfsFile, NtfsFileFlags, NtfsFileNamePair};
-pub use crate::file_reference::NtfsFileReference;
 pub use crate::guid::NtfsGuid;
 pub use crate::index::entry::{
     NtfsDirEntry, NtfsIndexEntry, NtfsIndexEntryFlags, NtfsIndexNodeEntries,

@@ -13,7 +13,7 @@
 use zerocopy::{FromBytes, Immutable, KnownLayout, LittleEndian, U32, Unaligned};
 
 use crate::error::{NtfsError, Result};
-use crate::structured_values::reparse::reparse_point::{NtfsReparsePoint, reparse_tags};
+use crate::structured_values::reparse::point::{NtfsReparsePoint, reparse_tags};
 use crate::types::NtfsPosition;
 
 /// Size of [`WofExternalInfo`] in bytes.

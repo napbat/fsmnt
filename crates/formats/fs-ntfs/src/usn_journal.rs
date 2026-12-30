@@ -9,7 +9,7 @@ use crate::attribute::NtfsAttributeType;
 use crate::data_run_map::DataRunMap;
 use crate::error::{NtfsError, Result};
 use crate::file::KnownNtfsFileRecordNumber;
-use crate::file_reference::NtfsFileReference;
+use crate::file::reference::NtfsFileReference;
 use crate::indexes::NtfsFileNameIndex;
 use crate::io::{Read, Seek, SeekFrom};
 use crate::ntfs::Ntfs;

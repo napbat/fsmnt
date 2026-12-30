@@ -8,7 +8,7 @@ use std::io::{self, Read, Seek};
 use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
-use fs_ntfs::attribute_value::NtfsAttributeValueOwned;
+use fs_ntfs::NtfsAttributeValueOwned;
 use fs_ntfs::indexes::NtfsFileNameIndex;
 use fs_ntfs::structured_values::NtfsFileAttributeFlags;
 use fs_ntfs::{Ntfs, NtfsTime};

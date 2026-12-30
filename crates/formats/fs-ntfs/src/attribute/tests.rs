@@ -1,9 +1,9 @@
 //! Tests of the attribute parsers.
 
 mod accessors;
-#[cfg(feature = "arbitrary")]
-mod attribute_type;
 mod iteration;
+#[cfg(feature = "arbitrary")]
+mod kind;
 mod support;
 mod validation;
 mod values;

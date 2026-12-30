@@ -21,7 +21,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use fsmnt_parser_core::error::IoError;
 
-use crate::cluster_bitmap::NtfsClusterBitmap;
+use crate::cluster::bitmap::NtfsClusterBitmap;
 use crate::error::Result;
 use crate::io::{Read, Seek, SeekFrom};
 use crate::ntfs::Ntfs;
@@ -442,7 +442,7 @@ impl NtfsClusterCarver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cluster_bitmap::NtfsClusterBitmap;
+    use crate::cluster::bitmap::NtfsClusterBitmap;
     use crate::data_run_map::DataRunMap;
 
     /// Cluster size for synthetic carving fixtures.

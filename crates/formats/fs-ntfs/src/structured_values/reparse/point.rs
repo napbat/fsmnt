@@ -10,7 +10,7 @@ use arrayvec::ArrayVec;
 use zerocopy::{FromBytes, Immutable, KnownLayout, LittleEndian, U16, U32, U64, Unaligned};
 
 use crate::attribute::NtfsAttributeType;
-use crate::attribute_value::{NtfsAttributeValue, NtfsResidentAttributeValue};
+use crate::attribute::value::{NtfsAttributeValue, NtfsResidentAttributeValue};
 use crate::error::{NtfsError, Result};
 use crate::guid::{GUID_SIZE, NtfsGuid};
 use crate::helpers::{ReadOnlyCursor, read_pod};
@@ -20,16 +20,16 @@ use crate::structured_values::{
 };
 use crate::types::NtfsPosition;
 
+mod buffer;
 /// Size of the common reparse point header (8 bytes).
 mod links;
 mod nfs;
-mod point;
 
+pub use buffer::NtfsReparsePoint;
 pub use links::{NtfsAppExecLink, NtfsLxSymlink, NtfsMountPoint, NtfsSymbolicLink};
 pub use nfs::NtfsNfsReparsePoint;
 pub(super) use nfs::decode_utf16le;
 use nfs::split_utf16le_null_terminated;
-pub use point::NtfsReparsePoint;
 
 const REPARSE_POINT_HEADER_SIZE: usize = 8;
 

@@ -20,7 +20,7 @@ use crate::policy::{
     FSCRYPT_POLICY_FLAG_IV_INO_LBLK_64,
 };
 use crate::types::{FscryptPolicy, FscryptPolicyKind, IvDerivation, mode_keysize};
-use crate::{dirhash, kdf_v1, kdf_v2};
+use crate::{dirhash, kdf};
 
 /// Derive the key and IV strategy for one object under `policy`.
 ///
@@ -62,7 +62,7 @@ pub(crate) fn derive_file_key(
         let mk = keys
             .get_v2(&id)?
             .ok_or_else(|| missing_key(inode_number, policy, &id.0))?;
-        let key_bytes = kdf_v2::derive_direct_key(mk, mode, key_size);
+        let key_bytes = kdf::v2::derive_direct_key(mk, mode, key_size);
         let iv = IvDerivation::DirectKey {
             nonce: policy.nonce,
         };
@@ -78,14 +78,14 @@ pub(crate) fn derive_file_key(
             .get_v2(&id)?
             .ok_or_else(|| missing_key(inode_number, policy, &id.0))?;
         let key_bytes = if iv64 {
-            kdf_v2::derive_iv_ino_lblk_64_key(mk, mode, &params.uuid, key_size)
+            kdf::v2::derive_iv_ino_lblk_64_key(mk, mode, &params.uuid, key_size)
         } else {
-            kdf_v2::derive_iv_ino_lblk_32_key(mk, mode, &params.uuid, key_size)
+            kdf::v2::derive_iv_ino_lblk_32_key(mk, mode, &params.uuid, key_size)
         };
         let iv = if iv64 {
             IvDerivation::InoLblk64 { inode_number }
         } else {
-            let ino_hash_key = kdf_v2::derive_inode_hash_key(mk);
+            let ino_hash_key = kdf::v2::derive_inode_hash_key(mk);
             let hashed_ino = dirhash::inode_hash_low32(&ino_hash_key, inode_number);
             IvDerivation::InoLblk32 { hashed_ino }
         };
@@ -98,14 +98,14 @@ pub(crate) fn derive_file_key(
             let mk = keys
                 .get_v1(desc)
                 .ok_or_else(|| missing_key(inode_number, policy, &desc.0))?;
-            kdf_v1::derive(mk, &policy.nonce, key_size)?
+            kdf::v1::derive(mk, &policy.nonce, key_size)?
         }
         FscryptPolicyKind::V2 => {
             let id = policy.key_identifier.expect("v2 policy carries identifier");
             let mk = keys
                 .get_v2(&id)?
                 .ok_or_else(|| missing_key(inode_number, policy, &id.0))?;
-            kdf_v2::derive(mk, kdf_v2::ctx::PER_FILE_ENC_KEY, &policy.nonce, key_size)
+            kdf::v2::derive(mk, kdf::v2::ctx::PER_FILE_ENC_KEY, &policy.nonce, key_size)
         }
     };
     Ok((Zeroizing::new(key_bytes), IvDerivation::PerFileBlockIndex))

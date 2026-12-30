@@ -9,7 +9,7 @@ use core::hash::Hasher;
 use siphasher::sip::SipHasher24;
 
 use crate::error::{FscryptError, Result};
-use crate::kdf_v2;
+use crate::kdf;
 use crate::keystore::FscryptKeystore;
 use crate::params::FsParams;
 use crate::types::{FscryptMasterKey, FscryptPolicy, FscryptPolicyKind};
@@ -22,9 +22,9 @@ pub fn derive_dirhash_key(master_key: &FscryptMasterKey, nonce: &[u8; 16]) -> [u
 
     // Zeroizing wraps the heap derivation buffer so the bytes are
     // scrubbed once we copy into the caller's [u8; 16] return value.
-    let okm: Zeroizing<alloc::vec::Vec<u8>> = Zeroizing::new(kdf_v2::derive(
+    let okm: Zeroizing<alloc::vec::Vec<u8>> = Zeroizing::new(kdf::v2::derive(
         master_key,
-        kdf_v2::ctx::DIRHASH_KEY,
+        kdf::v2::ctx::DIRHASH_KEY,
         nonce,
         16,
     ));
