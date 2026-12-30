@@ -309,6 +309,26 @@ mod tests {
     }
 
     #[test]
+    fn missing_code_without_short_codes_is_an_error() {
+        // The only code is longer than the direct table, so no short entry
+        // can fill the unused slots.
+        let mut lengths = [0u8; 256];
+        lengths[0x41] = 12;
+        let table = HuffmanTable::from_code_lengths(&lengths, 11).expect("undersubscribed table");
+
+        let mut valid = BitReader::new(&[0, 0]);
+        assert_eq!(
+            table.decode_symbol(&mut valid).expect("the only code"),
+            0x41
+        );
+
+        let mut missing = BitReader::new(&[0xFF, 0xFF]);
+        table
+            .decode_symbol(&mut missing)
+            .expect_err("no code starts with a set bit");
+    }
+
+    #[test]
     fn decode_known_sequence() {
         // 4 symbols with known canonical codes:
         //   sym 0: len 2 -> code 00

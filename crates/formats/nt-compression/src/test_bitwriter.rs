@@ -58,7 +58,7 @@ impl BitWriter {
     }
 
     /// Consume the writer and return the accumulated data.
-    #[cfg(any(feature = "lzxd", feature = "lzx-cab"))]
+    #[cfg(any(feature = "lzx", feature = "lzxd", feature = "lzx-cab"))]
     pub fn into_data(mut self) -> Vec<u8> {
         self.flush();
         self.data

@@ -1,5 +1,6 @@
 use super::*;
 use crate::lzx_cab::WindowSize;
+use crate::pretree::NUM_CODE_LENGTHS;
 use crate::test_bitwriter::BitWriter;
 
 /// Build a CAB LZX stream header (E8 disabled).

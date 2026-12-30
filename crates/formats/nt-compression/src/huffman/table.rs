@@ -19,7 +19,7 @@ struct TableEntry {
     symbol: u16,
     /// Actual code length in bits (so the caller knows how many bits
     /// to consume). Zero means this slot points to the overflow table
-    /// via `symbol` as an index.
+    /// via `symbol` as an index, or is empty when `symbol` is `NO_SYMBOL`.
     code_len: u8,
 }
 
@@ -93,6 +93,14 @@ impl HuffmanTable {
         if entry.code_len > 0 {
             reader.consume_bits(u32::from(entry.code_len));
             return Ok(entry.symbol);
+        }
+
+        // `build_tables` leaves a slot empty when no code reaches it and each
+        // code is longer than the direct table.
+        if entry.symbol == NO_SYMBOL {
+            return Err(Error::InvalidHuffmanTable {
+                reason: "no code starts with these bits",
+            });
         }
 
         self.decode_overflow(reader, u32::from(entry.symbol))

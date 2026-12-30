@@ -6,12 +6,14 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::FromRawHandle;
 use std::path::Path;
 
-use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+use windows::Win32::Storage::FileSystem::{
+    FILE_SHARE_READ, FILE_SHARE_WRITE, SECURITY_IDENTIFICATION,
+};
 
 use crate::{MAX_PATH_LEN, OP_OPEN, OpenMode, OpenedFile, STATUS_OK};
 
 pub(crate) mod pipe;
-mod security;
+pub(crate) mod security;
 pub mod server;
 
 /// A client connection to the privileged proxy server.
@@ -29,15 +31,32 @@ impl ProxyClient {
     /// The default endpoint is [`crate::DEFAULT_ENDPOINT`]
     /// (`\\.\pipe\fsmnt-proxy`).
     ///
+    /// Each process can create a pipe with this name while no server runs, and
+    /// [`open`](Self::open) must trust the handle value that the server sends.
+    /// So this accepts only a pipe that the Administrators group owns, which
+    /// is the pipe of an elevated server.
+    ///
     /// # Errors
     ///
     /// Returns an I/O error if the named pipe does not exist or cannot be
-    /// opened for reading and writing.
+    /// opened for reading and writing. The error is
+    /// [`io::ErrorKind::PermissionDenied`] if the pipe does not belong to an
+    /// elevated server.
     pub fn connect<P: AsRef<Path>>(pipe_path: P) -> io::Result<Self> {
-        // Named pipes on Windows can be opened with regular CreateFile
-        // (which is what OpenOptions::open does).
-        let pipe = OpenOptions::new().read(true).write(true).open(pipe_path)?;
+        let pipe = open_pipe(pipe_path.as_ref())?;
+        if !security::is_owned_by_administrators(&pipe)? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the pipe does not belong to an elevated fsmnt-proxy-server",
+            ));
+        }
         Ok(Self { pipe })
+    }
+
+    /// Connect without the owner check, for a server in the test process.
+    #[cfg(test)]
+    pub(crate) fn connect_unverified(pipe_path: &str) -> io::Result<Self> {
+        open_pipe(Path::new(pipe_path)).map(|pipe| Self { pipe })
     }
 
     /// Open a file/device read-only with no extra flags.
@@ -116,10 +135,22 @@ impl ProxyClient {
         // SAFETY: On `STATUS_OK` the protocol makes the server duplicate the
         // file handle into this process and give up ownership of the
         // duplicate, so this `File` is the only owner. The client cannot
-        // verify the value. It trusts the server that owns the endpoint.
+        // verify the value, so it trusts the server. `connect` checked that
+        // an elevated process created the pipe, and the DACL of that pipe
+        // lets no other user add an instance.
         let file = unsafe { File::from_raw_handle(raw_handle) };
         Ok(OpenedFile { file, size })
     }
+}
+
+/// Open the client end of a named pipe.
+///
+/// `SECURITY_IDENTIFICATION` keeps a hostile server from acting as this user.
+fn open_pipe(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .access_mode(security::CLIENT_ACCESS)
+        .security_qos_flags(SECURITY_IDENTIFICATION.0)
+        .open(path)
 }
 
 /// Open a path directly with Windows-compatible sharing.

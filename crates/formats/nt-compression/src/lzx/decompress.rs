@@ -12,14 +12,13 @@ use crate::e8::undo_e8_preprocessing;
 use crate::huffman::{
     SmallHuffmanTable, canonical_codes, count_per_length, validate_code_space, validate_lengths,
 };
+use crate::pretree::{PRE_TREE_SIZE, decode_pretree_delta};
 use crate::{Error, LenientResult, Result};
 
 use super::{
     ALIGNED_CODE_BITS, ALIGNED_TREE_SIZE, BLOCK_ALIGNED, BLOCK_UNCOMPRESSED, BLOCK_VERBATIM,
-    E8_FILE_SIZE, FOOTER_BITS, LEN_HEADER_COUNT, LENGTH_TREE_SIZE, LONG_RUN_BASE, LONG_RUN_BITS,
-    MAIN_TREE_SIZE, MIN_MATCH_LEN, NUM_CODE_LENGTHS, NUM_POSITION_SLOTS, OFFSET_ADJUSTMENT,
-    POSITION_BASE, PRE_TREE_CODE_BITS, PRE_TREE_SIZE, PRETREE_REPEAT, PRETREE_ZERO_LONG,
-    PRETREE_ZERO_SHORT, REPEAT_BITS, SHORT_RUN_BASE, SHORT_RUN_BITS, WINDOW_SIZE,
+    E8_FILE_SIZE, FOOTER_BITS, LEN_HEADER_COUNT, LENGTH_TREE_SIZE, MAIN_TREE_SIZE, MIN_MATCH_LEN,
+    NUM_POSITION_SLOTS, OFFSET_ADJUSTMENT, POSITION_BASE, WINDOW_SIZE,
 };
 
 // ---------------------------------------------------------------------------
@@ -48,14 +47,23 @@ const MAX_OVERFLOW: usize = 2048;
 
 /// Packed entry format:
 ///
-/// - **Direct leaf**: `(symbol << 4) | code_len`
-///   (`code_len` in 1..=15, fits in 4 bits)
+/// - **Leaf**: `(symbol << LEN_BITS) | code_len`
+///   (`code_len` in 1..=16, `symbol` below `MAIN_TREE_SIZE`)
 ///
 /// - **Subtable pointer** (root only, `code_len == 0`):
-///   `(overflow_offset << 4) | 0`
+///   `(overflow_offset << LEN_BITS) | 0`
 ///   The subtable at `overflow[offset..]` has size `1 << subtable_bits`.
 ///   `subtable_bits` is stored separately in `subtable_bits_map`.
 type PackedEntry = u16;
+
+/// Width of the length field of a [`PackedEntry`]. LZX codes have up to 16
+/// bits, so four bits are not enough. The other 11 bits hold each symbol and
+/// each overflow offset.
+const LEN_BITS: u32 = 5;
+/// Mask of the length field of a [`PackedEntry`].
+const LEN_MASK: PackedEntry = (1 << LEN_BITS) - 1;
+const _: () = assert!(MAX_OVERFLOW <= 1 << (PackedEntry::BITS - LEN_BITS));
+const _: () = assert!(MAIN_TREE_SIZE <= 1 << (PackedEntry::BITS - LEN_BITS));
 
 // ---------------------------------------------------------------------------
 // Manual bit accumulator state
@@ -244,93 +252,26 @@ impl DecompressCtx<'_> {
     fn read_main_and_length_trees(&mut self) -> Result<(LzxDecodeTable, LzxDecodeTable)> {
         // Copy out to avoid double mutable borrow of self.
         let mut main_lens = self.main_lens;
-        self.decode_pretree_delta(&mut main_lens[..256])?;
-        self.decode_pretree_delta(&mut main_lens[256..MAIN_TREE_SIZE])?;
+        decode_pretree_delta(&mut self.reader, &mut main_lens[..256], &mut self.pre_table)?;
+        decode_pretree_delta(
+            &mut self.reader,
+            &mut main_lens[256..MAIN_TREE_SIZE],
+            &mut self.pre_table,
+        )?;
         self.main_lens = main_lens;
 
         let mut length_lens = self.length_lens;
-        self.decode_pretree_delta(&mut length_lens[..LENGTH_TREE_SIZE])?;
+        decode_pretree_delta(
+            &mut self.reader,
+            &mut length_lens[..LENGTH_TREE_SIZE],
+            &mut self.pre_table,
+        )?;
         self.length_lens = length_lens;
 
         let main_tbl = LzxDecodeTable::build(&self.main_lens, MAIN_TABLE_BITS)?;
         let len_tbl = LzxDecodeTable::build(&self.length_lens, LENGTH_TABLE_BITS)?;
         Ok((main_tbl, len_tbl))
     }
-
-    /// Read a 20-symbol pre-tree from the bitstream and decode
-    /// delta-encoded code lengths into `lens[start..end]`.
-    fn decode_pretree_delta(&mut self, lens: &mut [u8]) -> Result<()> {
-        let mut pre_lens = [0u8; PRE_TREE_SIZE];
-        for pl in &mut pre_lens {
-            *pl = u8::try_from(self.reader.read_bits(PRE_TREE_CODE_BITS)?)
-                .expect("pre-tree code lengths are encoded in four bits");
-        }
-        self.pre_table.rebuild(&pre_lens)?;
-        decode_code_lengths(&mut self.reader, &self.pre_table, lens)
-    }
-}
-
-/// Decode code lengths using a pre-tree, applying delta encoding
-/// against the previous values already in `lens`.
-///
-/// Pre-tree symbol meanings:
-/// - 0..=16: delta from previous length:
-///   `new = (old - code + NUM_CODE_LENGTHS) % NUM_CODE_LENGTHS`
-/// - `PRETREE_ZERO_SHORT` (17): read `SHORT_RUN_BITS` bits, run =
-///   value + `SHORT_RUN_BASE`; fill that many zeros
-/// - `PRETREE_ZERO_LONG` (18): read `LONG_RUN_BITS` bits, run =
-///   value + `LONG_RUN_BASE`; fill that many zeros
-/// - `PRETREE_REPEAT` (19): read `REPEAT_BITS` bit, run = value +
-///   `SHORT_RUN_BASE`; decode one more pre-tree symbol for the
-///   delta, then fill `run` positions with that length
-fn decode_code_lengths(
-    reader: &mut BitReader<'_>,
-    pre_table: &SmallHuffmanTable<PRE_TREE_SIZE>,
-    lens: &mut [u8],
-) -> Result<()> {
-    let total = lens.len();
-    let mut i = 0;
-
-    while i < total {
-        let sym = u32::from(pre_table.decode_symbol(reader)?);
-
-        if sym < u32::from(PRETREE_ZERO_SHORT) {
-            let old = u32::from(lens[i]);
-            lens[i] = ((old + NUM_CODE_LENGTHS - sym) % NUM_CODE_LENGTHS) as u8;
-            i += 1;
-        } else if sym == u32::from(PRETREE_ZERO_SHORT) {
-            let run = reader.read_bits(SHORT_RUN_BITS)? as usize + SHORT_RUN_BASE;
-            let end = (i + run).min(total);
-            for slot in &mut lens[i..end] {
-                *slot = 0;
-            }
-            i = end;
-        } else if sym == u32::from(PRETREE_ZERO_LONG) {
-            let run = reader.read_bits(LONG_RUN_BITS)? as usize + LONG_RUN_BASE;
-            let end = (i + run).min(total);
-            for slot in &mut lens[i..end] {
-                *slot = 0;
-            }
-            i = end;
-        } else if sym == u32::from(PRETREE_REPEAT) {
-            let run = reader.read_bits(REPEAT_BITS)? as usize + SHORT_RUN_BASE;
-            let delta_sym = u32::from(pre_table.decode_symbol(reader)?);
-            let old = u32::from(lens[i]);
-            let new_len = ((old + NUM_CODE_LENGTHS - delta_sym) % NUM_CODE_LENGTHS) as u8;
-            let end = (i + run).min(total);
-            for slot in &mut lens[i..end] {
-                *slot = new_len;
-            }
-            i = end;
-        } else {
-            return Err(err_invalid_data(
-                reader.position(),
-                "LZX invalid pre-tree symbol",
-            ));
-        }
-    }
-
-    Ok(())
 }
 
 // -- Compressed block decoding ---------------------------------------------
@@ -353,25 +294,20 @@ fn init_accumulator(input: &[u8], bit_pos: usize) -> BitAccum {
     let word_byte_pos = (bit_pos / 16) * 2;
     let skip_bits = u32::try_from(bit_pos % 16).expect("a bit offset within a word is below 16");
 
-    // Load up to two 16-bit LE words (32 bits).
+    // Load up to two 16-bit LE words, aligned to the top of the register.
     let mut next_bits: u32 = 0;
     let mut byte_pos = word_byte_pos;
     let mut loaded_bits: i32 = 0;
 
-    for _ in 0..2 {
+    for shift in [16, 0] {
         if byte_pos + 2 <= input.len() {
             let w = u32::from(u16::from_le_bytes([input[byte_pos], input[byte_pos + 1]]));
             byte_pos += 2;
-            next_bits = (next_bits << 16) | w;
+            next_bits |= w << shift;
             loaded_bits += 16;
         } else {
             break;
         }
-    }
-
-    // Left-align in the 32-bit register.
-    if loaded_bits < 32 {
-        next_bits <<= 32 - loaded_bits;
     }
 
     // Skip bits already consumed.
@@ -600,12 +536,11 @@ impl DecompressCtx<'_> {
                     return Err(err_match_offset_exceeds(a.byte_pos, offset, out_pos));
                 }
 
-                // SAFETY: the check above gives `offset <= out_pos`. A
-                // length symbol is at most 249: the table has 249 symbols,
-                // and a packed 16-bit code sets the low bit of its symbol.
-                // So `length` is at most 7 + 249 + 2 = 258. The strict loop
-                // condition leaves at least `OUTPUT_GUARD + 1` = 258 bytes
-                // before `block_end`, and `block_end <= output.len()`.
+                // SAFETY: the check above gives `offset <= out_pos`. The
+                // length table has 249 symbols, so `length` is at most
+                // 7 + 248 + 2 = 257, which is `OUTPUT_GUARD`. The loop
+                // condition leaves more than that before `block_end`, and
+                // `block_end <= output.len()`.
                 unsafe {
                     crate::simd::copy_match_fast(output, out_pos, offset, length);
                 }

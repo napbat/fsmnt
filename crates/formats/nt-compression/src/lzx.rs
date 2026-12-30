@@ -21,42 +21,7 @@ pub(super) const LENGTH_TREE_SIZE: usize = 249;
 /// Aligned offset tree size (8 symbols).
 pub(super) const ALIGNED_TREE_SIZE: usize = 8;
 
-/// Pre-tree size (20 symbols).
-pub(super) const PRE_TREE_SIZE: usize = 20;
-
-/// Pre-tree code lengths are stored in 4 bits.
-pub(super) const PRE_TREE_CODE_BITS: u32 = 4;
-
 // -- Pre-tree delta protocol symbols and parameters -------
-
-/// Number of distinct code lengths (0-16), used as the modulus
-/// for delta encoding/decoding.
-pub(super) const NUM_CODE_LENGTHS: u32 = 17;
-
-/// Pre-tree symbol 17: short run of zeros (4-19).
-pub(super) const PRETREE_ZERO_SHORT: u8 = 17;
-
-/// Pre-tree symbol 18: long run of zeros (20-51).
-pub(super) const PRETREE_ZERO_LONG: u8 = 18;
-
-/// Pre-tree symbol 19: repeated delta value (4-5 copies).
-pub(super) const PRETREE_REPEAT: u8 = 19;
-
-/// Base count for short zero runs (symbol 17) and repeats
-/// (symbol 19).
-pub(super) const SHORT_RUN_BASE: usize = 4;
-
-/// Extra bits for short zero run length (symbol 17).
-pub(super) const SHORT_RUN_BITS: u32 = 4;
-
-/// Base count for long zero runs (symbol 18).
-pub(super) const LONG_RUN_BASE: usize = 20;
-
-/// Extra bits for long zero run length (symbol 18).
-pub(super) const LONG_RUN_BITS: u32 = 5;
-
-/// Extra bits for repeat count (symbol 19).
-pub(super) const REPEAT_BITS: u32 = 1;
 
 /// Aligned offset codes are 3 bits max.
 pub(super) const ALIGNED_CODE_BITS: u32 = 3;

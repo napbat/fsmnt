@@ -9,6 +9,9 @@
 //! | Unix     | Unix socket      | `SCM_RIGHTS` fd-passing |
 //! | Windows  | Named pipe       | `DuplicateHandle`       |
 //!
+//! On Windows, a client accepts only the pipe of an elevated server. The two
+//! sides must come from the same release.
+//!
 //! # Usage
 //!
 //! Start the server with privileges:

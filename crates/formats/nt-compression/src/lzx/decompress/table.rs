@@ -1,8 +1,8 @@
 use alloc::format;
 
 use super::{
-    Error, MAX_OVERFLOW, MAX_ROOT_SIZE, NUM_POSITION_SLOTS, PackedEntry, Result, canonical_codes,
-    count_per_length, validate_code_space, validate_lengths,
+    Error, LEN_BITS, LEN_MASK, MAX_OVERFLOW, MAX_ROOT_SIZE, NUM_POSITION_SLOTS, PackedEntry,
+    Result, canonical_codes, count_per_length, validate_code_space, validate_lengths,
 };
 
 /// Decode table with flat subtables for overflow codes.
@@ -28,7 +28,7 @@ pub(super) struct LzxDecodeTable {
     /// Root table bits for this instance.
     table_bits: u32,
     /// Per-root-slot subtable bit width. Only entries where
-    /// `direct[i] & 0xF == 0` are meaningful. Stored separately
+    /// `direct[i] & LEN_MASK == 0` are meaningful. Stored separately
     /// to keep `PackedEntry` at 16 bits.
     subtable_bits_map: [u8; MAX_ROOT_SIZE],
 }
@@ -81,7 +81,7 @@ impl LzxDecodeTable {
                 let offset = u16::try_from(offset)
                     .expect("the LZX overflow table is bounded below u16::MAX");
                 subtable_offset[prefix] = offset;
-                tbl.direct[prefix] = offset << 4; // code_len=0 → subtable
+                tbl.direct[prefix] = offset << LEN_BITS; // code_len=0 → subtable
                 tbl.subtable_bits_map[prefix] = extra;
                 tbl.overflow_len +=
                     u16::try_from(sub_size).expect("an LZX subtable has at most 2^16 entries");
@@ -102,7 +102,7 @@ impl LzxDecodeTable {
                 let pad = table_bits - len_u32;
                 let base = (code << pad) as usize;
                 let count = 1usize << pad;
-                let entry = (sym << 4) | u16::from(len);
+                let entry = (sym << LEN_BITS) | u16::from(len);
                 if first_direct_entry.is_none() {
                     first_direct_entry = Some(entry);
                 }
@@ -122,7 +122,7 @@ impl LzxDecodeTable {
                 let pad = sub_bits - suffix_bits;
                 let sub_base = (suffix << pad) as usize;
                 let sub_count = 1usize << pad;
-                let entry = (sym << 4) | u16::from(len);
+                let entry = (sym << LEN_BITS) | u16::from(len);
 
                 let dest = &mut tbl.overflow[offset + sub_base..offset + sub_base + sub_count];
                 dest.fill(entry);
@@ -168,9 +168,9 @@ impl LzxDecodeTable {
         // the index is below 2048, which is `MAX_ROOT_SIZE`, the length of
         // `direct`.
         let entry = unsafe { *self.direct.get_unchecked(index) };
-        let code_len = u32::from(entry & 0xF);
+        let code_len = u32::from(entry & LEN_MASK);
         if code_len != 0 {
-            return (entry >> 4, code_len);
+            return (entry >> LEN_BITS, code_len);
         }
         // Subtable lookup: one more indexed load, no loop.
         self.decode_subtable(next_bits, index, entry)
@@ -190,7 +190,7 @@ impl LzxDecodeTable {
         root_index: usize,
         root_entry: PackedEntry,
     ) -> (u16, u32) {
-        let sub_offset = (root_entry >> 4) as usize;
+        let sub_offset = (root_entry >> LEN_BITS) as usize;
         // SAFETY: `decode` is the only caller. Its root index is below
         // `MAX_ROOT_SIZE`, which is the length of `subtable_bits_map`.
         let sub_bits = u32::from(unsafe { *self.subtable_bits_map.get_unchecked(root_index) });
@@ -202,7 +202,7 @@ impl LzxDecodeTable {
         // `sub_offset + (1 << sub_bits)` is at most `MAX_OVERFLOW`, the
         // length of `overflow`. An unused slot reads entry 0 or 1.
         let sub_entry = unsafe { *self.overflow.get_unchecked(sub_offset + sub_index) };
-        (sub_entry >> 4, u32::from(sub_entry & 0xF))
+        (sub_entry >> LEN_BITS, u32::from(sub_entry & LEN_MASK))
     }
 }
 

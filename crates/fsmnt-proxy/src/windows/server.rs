@@ -10,7 +10,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::thread;
 
 use tracing::{info, warn};
-use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_OWNER, ERROR_PIPE_CONNECTED, HANDLE};
 use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     PIPE_ACCESS_DUPLEX,
@@ -128,19 +128,22 @@ impl Write for PipeStream {
 ///
 /// # Errors
 ///
-/// Returns an I/O error if a named-pipe instance cannot be created.
+/// Returns an I/O error if a named-pipe instance cannot be created. The error
+/// is [`io::ErrorKind::PermissionDenied`] if the process is not elevated,
+/// because a client refuses the pipe of such a server.
 #[expect(
     unsafe_code,
     reason = "the loop owns a raw pipe handle until `PipeStream` takes it"
 )]
 pub fn listen(endpoint: &str) -> io::Result<()> {
     let mut first = true;
+    let security = PipeSecurity::elevated_server()?;
 
     info!(endpoint, "listening for proxy clients");
     info!("waiting for connections (Ctrl+C to stop)");
 
     loop {
-        let pipe_handle = create_pipe_instance(endpoint, first)?;
+        let pipe_handle = create_pipe_instance(endpoint, first, &security)?;
         first = false;
 
         // Block until a client connects.
@@ -174,9 +177,12 @@ pub fn listen(endpoint: &str) -> io::Result<()> {
 
 /// Create one named-pipe instance and return its owning raw handle.
 #[expect(unsafe_code, reason = "`CreateNamedPipeW` is a raw Win32 call")]
-pub(crate) fn create_pipe_instance(endpoint: &str, first: bool) -> io::Result<HANDLE> {
+pub(crate) fn create_pipe_instance(
+    endpoint: &str,
+    first: bool,
+    security: &PipeSecurity,
+) -> io::Result<HANDLE> {
     let pipe_name = HSTRING::from(endpoint);
-    let security = PipeSecurity::local_interactive()?;
     let open_mode = if first {
         PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
     } else {
@@ -184,8 +190,8 @@ pub(crate) fn create_pipe_instance(endpoint: &str, first: bool) -> io::Result<HA
     };
 
     // SAFETY: `pipe_name` is a NUL-terminated UTF-16 string. `security` owns
-    // the attributes and the descriptor that they point to. Both locals live
-    // until this function returns.
+    // the attributes and the descriptor that they point to. Both live until
+    // this function returns.
     let pipe_handle = unsafe {
         CreateNamedPipeW(
             &pipe_name,
@@ -200,7 +206,14 @@ pub(crate) fn create_pipe_instance(endpoint: &str, first: bool) -> io::Result<HA
     };
 
     if pipe_handle.is_invalid() {
-        Err(io::Error::last_os_error())
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_INVALID_OWNER.0.cast_signed()) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the proxy server must run as Administrator",
+            ));
+        }
+        Err(error)
     } else {
         Ok(pipe_handle)
     }

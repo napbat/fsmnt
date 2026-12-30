@@ -2,6 +2,7 @@ use super::*;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::pretree::{NUM_CODE_LENGTHS, PRE_TREE_CODE_BITS};
 use crate::test_bitwriter::BitWriter;
 
 // -- Canonical code assignment ----------------------------------------
@@ -94,13 +95,6 @@ fn write_code_lengths_simple(w: &mut BitWriter, target_lens: &[u8], prev_lens: &
 /// Write a complete verbatim block header and body for the given
 /// literal bytes.
 fn build_verbatim_literals_block(literals: &[u8]) -> Vec<u8> {
-    let mut w = BitWriter::new();
-
-    // Block type = 1 (verbatim), 3 bits.
-    w.write_bits(BLOCK_VERBATIM, 3);
-    // Default block size flag = 1 (32768).
-    w.write_bits(1, 1);
-
     // Build a main tree where all used literal symbols have the
     // same code length. The main tree has 496 symbols.
     let mut main_lens = [0u8; MAIN_TREE_SIZE];
@@ -126,6 +120,18 @@ fn build_verbatim_literals_block(literals: &[u8]) -> Vec<u8> {
         }
     }
 
+    build_literals_block_with_lens(literals, &main_lens)
+}
+
+/// Write a verbatim block of literals with the given main-tree lengths.
+fn build_literals_block_with_lens(literals: &[u8], main_lens: &[u8; MAIN_TREE_SIZE]) -> Vec<u8> {
+    let mut w = BitWriter::new();
+
+    // Block type = 1 (verbatim), 3 bits.
+    w.write_bits(BLOCK_VERBATIM, 3);
+    // Default block size flag = 1 (32768).
+    w.write_bits(1, 1);
+
     // Write main tree: first half (0..256), second half (256..496).
     let prev_main = [0u8; MAIN_TREE_SIZE];
     write_code_lengths_simple(&mut w, &main_lens[..256], &prev_main[..256]);
@@ -146,7 +152,7 @@ fn build_verbatim_literals_block(literals: &[u8]) -> Vec<u8> {
     write_code_lengths_simple(&mut w, &length_lens, &prev_length);
 
     // Now encode the literal symbols.
-    let main_codes = assign_codes(&main_lens);
+    let main_codes = assign_codes(main_lens);
     for &b in literals {
         encode_symbol(&mut w, &main_codes, b as usize);
     }
@@ -606,6 +612,26 @@ fn decode_table_without_short_codes_stays_in_bounds() {
         let (symbol, _) = table.decode(next_bits);
         assert!(usize::from(symbol) < MAIN_TREE_SIZE);
     }
+}
+
+/// LZX permits codes of 16 bits. The packed table entry must keep the whole
+/// length, in the fast path and in the slow path.
+#[test]
+fn sixteen_bit_codes_decode() {
+    // One code of each length from 1 to 15 and two of 16 bits fill the code
+    // space. The literals are high, so their symbol bits are in use too.
+    let mut main_lens = [0u8; MAIN_TREE_SIZE];
+    for length in 1..=16u8 {
+        main_lens[0xE0 + usize::from(length)] = length;
+    }
+    main_lens[0xF1] = 16;
+
+    let literals: Vec<u8> = (0xE1..=0xF1u8).cycle().take(17 * 40).collect();
+    let input = build_literals_block_with_lens(&literals, &main_lens);
+
+    let mut output = vec![0u8; literals.len()];
+    decompress(&input, &mut output).expect("a complete code with 16-bit lengths");
+    assert_eq!(output, literals);
 }
 
 /// An uncompressed block can store a repeat offset of zero. The fast path
