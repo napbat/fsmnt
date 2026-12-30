@@ -16,8 +16,8 @@ libfuzzer-sys = { workspace = true }
 zerocopy = { workspace = true }
 
 [[bin]]
-name = "btrfs_parser"
-path = "src/bin/btrfs_parser.rs"
+name = "btrfs-parser"
+path = "src/bin/btrfs-parser.rs"
 test = false
 doc = false
 bench = false

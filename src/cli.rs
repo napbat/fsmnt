@@ -19,6 +19,7 @@
 //! one gathering rather than two paths through the media, and a handler
 //! never has to know which of them it is producing.
 
+pub(crate) mod args;
 pub(crate) mod detach;
 pub(crate) mod logging;
 pub(crate) mod mount;

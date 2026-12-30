@@ -23,7 +23,7 @@ use fsmnt_device::{
     PartitionAddress, SourceSelection,
 };
 
-use crate::open_device::locate_partitions;
+use crate::open::locate_partitions;
 use crate::{
     ImageLayoutOptions, ImageOpenOptions, OpenedImage, OpenedPartition, PartitionOpenOptions,
     image_layout_with_options, open_device_partition_with_options, open_image_with_options,

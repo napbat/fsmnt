@@ -19,7 +19,7 @@ use fsmnt_device::{
     HostDriveBusType, HostDriveEnumerator, HostDriveError, HostDriveId, HostDriveInfo,
     HostDriveResult, HostVolumeResolver, LogicalVolume, LogicalVolumeId, PhysicalExtent,
 };
-use fsmnt_proxy::{OpenMode, open_with_proxy_fallback};
+use fsmnt_proxy::open_with_proxy_fallback;
 use tracing::debug;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::IO::DeviceIoControl;
@@ -177,7 +177,7 @@ fn physical_drive_path(id: &HostDriveId) -> HostDriveResult<String> {
 /// `fsmnt-proxy-server` at its default endpoint for a duplicated read-only
 /// handle.
 pub(crate) fn open_device(path: &str) -> HostDriveResult<File> {
-    open_with_proxy_fallback(path, OpenMode::ReadOnly, 0).map_err(|error| {
+    open_with_proxy_fallback(path).map_err(|error| {
         if error.kind() == ErrorKind::PermissionDenied {
             HostDriveError::AccessDenied
         } else if error.kind() == ErrorKind::NotFound {

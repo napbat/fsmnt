@@ -155,3 +155,6 @@ impl PipeSecurity {
         &raw const self.attributes
     }
 }
+
+#[cfg(test)]
+mod tests;

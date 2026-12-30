@@ -1,9 +1,7 @@
 //! Decompression throughput benchmarks for all four algorithms.
 
-mod bench_data;
-
-use bench_data::{mixed, random_ish, zeros};
 use divan::counter::BytesCount;
+use fsmnt_testkit::compression::data::{mixed, random_ish, zeros};
 
 #[global_allocator]
 static ALLOC: divan::AllocProfiler = divan::AllocProfiler::system();

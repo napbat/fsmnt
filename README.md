@@ -1017,14 +1017,14 @@ The minimum supported Rust version is the `rust-version` of `Cargo.toml`.
 Git ignores most test fixtures. The `testdata/gen-fixtures.sh` of each crate
 generates them, and a test skips itself when its image is absent. The `fs-ext`
 tests are the exception: they fail without their images. The tracked fixtures
-and the fuzz regressions in `crashes/` always run.
+and the fuzz regressions in `tests/crashes/` always run.
 
 The privately held 2017 Dodge Durango Uconnect image has an opt-in QNX6
 regression that enumerates its extended MBR, opens all four Power-Safe
 volumes, and reads and fingerprints every file:
 
 ```sh
-FSMNT_UCONNECT_IMAGE=/path/to/uconnect.bin cargo test --test qnx6_uconnect
+FSMNT_UCONNECT_IMAGE=/path/to/uconnect.bin cargo test --test api qnx6_uconnect
 ```
 
 ### Releasing

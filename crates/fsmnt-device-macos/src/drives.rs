@@ -25,7 +25,7 @@ use fsmnt_device::{
     HostDriveBusType, HostDriveEnumerator, HostDriveError, HostDriveId, HostDriveInfo,
     HostDriveResult,
 };
-use fsmnt_proxy::{OpenMode, open_with_proxy_fallback};
+use fsmnt_proxy::open_with_proxy_fallback;
 use tracing::debug;
 
 use crate::iokit;
@@ -218,13 +218,11 @@ impl HostDriveEnumerator for MacOsHostDrives {
 /// triggering automount side-effects. Access denial triggers a fallback to
 /// the default `fsmnt-proxy-server`.
 pub(crate) fn open_device(path: &str) -> HostDriveResult<File> {
-    open_with_proxy_fallback(path, OpenMode::ReadOnly, libc::O_NONBLOCK).map_err(
-        |error| match error.kind() {
-            std::io::ErrorKind::PermissionDenied => HostDriveError::AccessDenied,
-            std::io::ErrorKind::NotFound => HostDriveError::NotFound(path.to_string()),
-            _ => HostDriveError::Io(error),
-        },
-    )
+    open_with_proxy_fallback(path).map_err(|error| match error.kind() {
+        std::io::ErrorKind::PermissionDenied => HostDriveError::AccessDenied,
+        std::io::ErrorKind::NotFound => HostDriveError::NotFound(path.to_string()),
+        _ => HostDriveError::Io(error),
+    })
 }
 
 // ---------------------------------------------------------------------------

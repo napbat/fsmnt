@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Generates the APFS fixture images used by the fs-apfs integration tests
-# (crates/fs-apfs/tests/fixture.rs).
+# (crates/formats/fs-apfs/tests/real-image.rs).
 #
 # The images are NOT committed to the repository: they are reproducible
 # from this script. A checkout without them still builds and tests — the
@@ -15,7 +15,7 @@
 # On macOS the same images can be produced with `hdiutil create` and
 # `diskutil`; see testdata/README.md for that route.
 #
-# Usage:  sudo crates/fs-apfs/testdata/gen-fixtures.sh
+# Usage:  sudo crates/formats/fs-apfs/testdata/gen-fixtures.sh
 
 set -euo pipefail
 

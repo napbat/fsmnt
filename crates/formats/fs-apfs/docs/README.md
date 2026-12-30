@@ -2,8 +2,8 @@
 
 Reference documentation for the Apple File System (APFS) on-disk format, used to
 build the `no_std`-compatible `fs-apfs` parser crate. Follows the same pattern as
-the NTFS reference docs (`crates/fs-ntfs/docs/`) and the ext docs
-(`crates/fs-ext/docs/`).
+the NTFS reference docs (`crates/formats/fs-ntfs/docs/`) and the ext docs
+(`crates/formats/fs-ext/docs/`).
 
 ## Contents
 

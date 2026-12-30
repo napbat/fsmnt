@@ -17,7 +17,7 @@ use std::mem::size_of;
 use nostdio::{Read, Seek, SeekFrom};
 use tracing::debug;
 
-use crate::partition_reader::PartitionReader;
+use crate::reader::PartitionReader;
 use crate::{
     BOOT_SECTOR_SIZE, DetectedBootSector, GptHeader, GptPartitionEntry, Mbr, MbrPartitionEntry,
     read_gpt_header,

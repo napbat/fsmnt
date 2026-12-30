@@ -13,6 +13,10 @@ The script checks these rules:
 6. The root `Cargo.toml` keeps each lint of `REQUIRED_LINTS` at `deny`.
 7. Each Rust file has at most 1,000 lines (`MAX_LINES`).
 8. No Rust file re-exports with a glob (`pub use foo::*;`).
+9. The name of each program, test, benchmark and example is in kebab case, as
+   the Cargo package layout asks.
+10. No Rust file takes a module or code from a path (`#[path = "..."]`,
+   `include!`). `mod foo;` finds `foo.rs`.
 
 Rules 1 to 3 do not apply to `[dev-dependencies]`.
 
@@ -28,7 +32,7 @@ import re
 import subprocess
 import sys
 import tomllib
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -45,6 +49,9 @@ FOUNDATION_DEPENDENCIES: dict[str, frozenset[str]] = {
 INHERITED_KEYS = ("version", "edition", "rust-version")
 DEPENDENCY_TABLES = ("dependencies", "dev-dependencies", "build-dependencies")
 MAX_LINES = 1000
+KEBAB_CASE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+CODE_FROM_PATH = re.compile(r"^\s*(?:#\[path\b|(?:\w+::)*include!)", re.MULTILINE)
+NAMED_TARGETS = frozenset({"bin", "test", "bench", "example"})
 REQUIRED_LINTS: dict[str, tuple[str, ...]] = {
     "rust": (
         "warnings",
@@ -113,11 +120,23 @@ def run(*command: str) -> str:
     return completed.stdout
 
 
-def workspace_packages() -> list[Package]:
-    """Return the packages of the workspace from Cargo metadata."""
-    metadata = json.loads(
-        run("cargo", "metadata", "--no-deps", "--format-version", "1", "--locked")
-    )
+def cargo_metadata() -> dict:
+    """Return the Cargo metadata of the workspace."""
+    return json.loads(run("cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"))
+
+
+def named_targets(metadata: dict) -> list[str]:
+    """Return the names of the programs, tests, benchmarks and examples."""
+    return [
+        target["name"]
+        for package in metadata["packages"]
+        for target in package["targets"]
+        if NAMED_TARGETS.intersection(target["kind"])
+    ]
+
+
+def workspace_packages(metadata: dict) -> list[Package]:
+    """Return the packages of the workspace."""
     packages = []
     for package in metadata["packages"]:
         manifest = Path(package["manifest_path"]).resolve()
@@ -189,7 +208,7 @@ def check_lints(root_manifest: dict) -> Iterator[str]:
 
 
 def check_sources(sources: dict[str, str]) -> Iterator[str]:
-    """Yield the violations of rules 7 and 8."""
+    """Yield the violations of rules 7, 8 and 10."""
     for path, text in sources.items():
         lines = len(text.splitlines())
         if lines > MAX_LINES:
@@ -197,6 +216,16 @@ def check_sources(sources: dict[str, str]) -> Iterator[str]:
         for match in GLOB_REEXPORT.finditer(text):
             line = text.count("\n", 0, match.start()) + 1
             yield f"{path}:{line}: a glob re-export; name each item"
+        for match in CODE_FROM_PATH.finditer(text):
+            line = text.count("\n", 0, match.start()) + 1
+            yield f"{path}:{line}: code from a path; use a plain `mod`"
+
+
+def check_targets(targets: Iterable[str]) -> Iterator[str]:
+    """Yield the violations of rule 9."""
+    for name in targets:
+        if not KEBAB_CASE.fullmatch(name):
+            yield f"target `{name}`: the name is not in kebab case"
 
 
 def self_test() -> int:
@@ -232,12 +261,14 @@ def self_test() -> int:
         "long.rs": "\n" * (MAX_LINES + 1),
         "full.rs": "\n" * MAX_LINES,
         "glob.rs": "use a::*;\npub(crate) use b::*;\npub use c::*;\npub use d::{\n    e::*,\n};\n",
+        "path.rs": '#[path = "b/c.rs"]\nmod c;\ninclude!("d.rs");\nlet e = include_bytes!("e");\n',
     }
     found = {
         "layers": (list(check_layers(packages)), 4),
         "manifests": (list(check_manifests(packages)), len(INHERITED_KEYS) + 2),
         "lints": (list(check_lints({"workspace": {"lints": lints}})), 2),
-        "sources": (list(check_sources(sources)), 3),
+        "sources": (list(check_sources(sources)), 5),
+        "targets": (list(check_targets(["api", "real-image", "real_image", "Shell"])), 2),
     }
     failed = [name for name, (violations, count) in found.items() if len(violations) != count]
     for name in failed:
@@ -255,7 +286,8 @@ def main(arguments: list[str]) -> int:
     if arguments:
         sys.stderr.write("usage: check_layer_policy.py [--self-test]\n")
         return 1
-    packages = workspace_packages()
+    metadata = cargo_metadata()
+    packages = workspace_packages(metadata)
     sources = rust_sources()
     root_manifest = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
     violations = [
@@ -263,6 +295,7 @@ def main(arguments: list[str]) -> int:
         *check_manifests(packages),
         *check_lints(root_manifest),
         *check_sources(sources),
+        *check_targets(named_targets(metadata)),
     ]
     for violation in violations:
         sys.stderr.write(f"{violation}\n")

@@ -209,7 +209,7 @@ fn dirty_classic_plus_dirty_fc_composes_full_state() -> Result<(), Box<dyn std::
     // end-of-FC `finalize` block to actually have run: without it,
     // the post-replay sb tallies are inconsistent and Ext::new's
     // strict validation would reject the image. This kills the
-    // `delete !` mutant on fast_commit/mod.rs:95 (`if
+    // `delete !` mutant on fast_commit.rs:95 (`if
     // !modified_inodes.is_empty() { finalize }` becomes `if
     // modified_inodes.is_empty()`, skipping finalize whenever an
     // inode IS modified — exactly this fixture's case).

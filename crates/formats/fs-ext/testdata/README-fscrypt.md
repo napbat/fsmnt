@@ -20,7 +20,7 @@ the directory is absent.
 ## Generation
 
 ```
-sudo bash crates/fs-ext/testdata/gen-fixtures.sh
+sudo bash crates/formats/fs-ext/testdata/gen-fixtures.sh
 ```
 
 The fscrypt fixture is the only entry in `gen-fixtures.sh` that requires

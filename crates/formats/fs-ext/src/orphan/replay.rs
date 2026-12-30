@@ -440,7 +440,7 @@ fn collect_unlinked_host_runs<T: Read + Seek>(
 /// `INLINE_DATA_FL (0x10000000)` occupy disjoint bit positions, so
 /// `EA_INODE_FL | INLINE_DATA_FL` and `EA_INODE_FL ^ INLINE_DATA_FL`
 /// produce identical bit sets — the `| -> ^` mutant is equivalent. See
-/// `crates/fs-ext/docs/mutation-testing.md`.
+/// `crates/formats/fs-ext/docs/mutation-testing.md`.
 #[cfg_attr(test, mutants::skip)]
 fn flags_indicate_raw_iblock_storage(flags: InodeFlags) -> bool {
     flags.intersects(InodeFlags::EA_INODE_FL | InodeFlags::INLINE_DATA_FL)

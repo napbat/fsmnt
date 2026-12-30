@@ -9,7 +9,7 @@ use alloc::boxed::Box;
 
 use crate::error::Result;
 use crate::file_reference::NtfsFileReference;
-use crate::index_entry::NtfsIndexEntry;
+use crate::index::entry::NtfsIndexEntry;
 use crate::indexes::{NtfsIndexEntryHasFileReference, NtfsIndexEntryKey, NtfsIndexEntryType};
 use crate::structured_values::NtfsFileName;
 use crate::time::{NtfsTime, TimestampBounds};

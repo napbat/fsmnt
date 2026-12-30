@@ -22,7 +22,7 @@ use super::output::{
 };
 use super::size::DEFAULT_SECTOR_SIZE;
 use super::source::{Source, resolve};
-use crate::ScanArgs;
+use crate::cli::args::ScanArgs;
 
 /// What the medium is, gathered before the scan and spent on the document.
 struct Medium {

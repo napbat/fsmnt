@@ -581,7 +581,7 @@ fn test_name_valid_true_for_real_name() {
 fn test_active_directory_entry_variant() {
     // Construct an Active variant from a synthetic index-entry slice so
     // is_active()/is_recovered() are exercised on BOTH variants.
-    use crate::index_entry::NtfsIndexEntry;
+    use crate::index::entry::NtfsIndexEntry;
     use crate::indexes::NtfsFileNameIndex;
 
     let bytes = valid_entry_bytes(5, 42);

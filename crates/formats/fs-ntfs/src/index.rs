@@ -1,3 +1,6 @@
+pub(crate) mod entry;
+pub(crate) mod record;
+
 use core::cmp::Ordering;
 use core::marker::PhantomData;
 
@@ -11,10 +14,10 @@ use crate::attribute::{NtfsAttributeItem, NtfsAttributeType};
 use crate::data_run_map::DataRunMap;
 use crate::error::{NtfsError, Result};
 use crate::file_reference::NtfsFileReference;
-use crate::index_entry::{
+use crate::index::entry::{
     IndexEntryRange, IndexNodeEntryRanges, NtfsDirEntry, NtfsIndexEntry, NtfsIndexEntryFlags,
 };
-use crate::index_record::{NtfsIndexRecord, validate_index_record_size};
+use crate::index::record::{NtfsIndexRecord, validate_index_record_size};
 use crate::indexes::{NtfsIndexEntryKey, NtfsIndexEntryType};
 use crate::io::{Read, Seek};
 use crate::ntfs::Ntfs;

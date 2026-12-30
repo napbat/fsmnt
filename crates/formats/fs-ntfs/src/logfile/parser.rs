@@ -503,3 +503,6 @@ pub(super) fn parse_operation_data(
         },
     }
 }
+
+#[cfg(test)]
+mod tests;

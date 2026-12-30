@@ -130,12 +130,16 @@ The crates follow the
 
 - Keep a unit test in the crate that it exercises. Put a test of the public API or of more than one
   crate in `tests/`.
+- Name a program, test, benchmark or example in kebab case, and a module in snake case. The layer
+  policy checks this rule.
+- Put the unit tests of `foo.rs` in `foo/tests.rs` when they are long. Split them by topic in
+  `foo/tests/`.
 - Put an integration test in a module of an existing test binary of its package, for example
   `crates/formats/fs-ext/tests/ext/`.
 - Put a generic test helper in `fsmnt-testkit`. Keep a helper of one crate in the `support` module
   of its test binary.
 - Add a regression test for each defect. Make sure that the test fails before the fix. Git tracks
-  the recorded fuzz crashes in `crashes/`.
+  the recorded fuzz crashes in `tests/crashes/`.
 - Do not remove or weaken a test to make a change pass.
 
 Git ignores most fixtures (`**/testdata/*.img`, `testfs*`). The `testdata/gen-fixtures.sh` of each

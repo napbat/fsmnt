@@ -15,7 +15,7 @@
 //! 0x1A    var   PathString (UTF-16LE, not null-terminated)
 //! ```
 //!
-//! Reference: `crates/fs-ntfs/docs/ms-fscc/WCI Data Buffer Structures.md`
+//! Reference: `docs/ms-fscc/wci-data-buffer-structures.md`
 
 use arrayvec::ArrayVec;
 use zerocopy::{FromBytes, Immutable, KnownLayout, LittleEndian, U32, Unaligned};

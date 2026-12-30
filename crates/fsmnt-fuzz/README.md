@@ -10,7 +10,7 @@ List and run the targets from the workspace root:
 
 ```powershell
 cargo +nightly fuzz list --fuzz-dir crates/fsmnt-fuzz
-cargo +nightly fuzz run btrfs_parser --fuzz-dir crates/fsmnt-fuzz -- -max_len=131072
+cargo +nightly fuzz run btrfs-parser --fuzz-dir crates/fsmnt-fuzz -- -max_len=131072
 ```
 
 Use `-runs=N` for a bounded regression campaign. Corpus and artifact

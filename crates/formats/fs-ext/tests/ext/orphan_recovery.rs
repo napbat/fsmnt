@@ -648,5 +648,5 @@ fn invariant_5_sb_free_blocks_equals_sum_of_group_tallies_after_apply() {
 // Invariant 8 (surviving extents satisfy ee_block + ee_len <= cutoff * blocks_per_cluster)
 // is covered at the unit level by
 // `complete_truncate_partial_retains_first_cluster_and_frees_rest` in
-// crates/fs-ext/src/orphan/truncate.rs (Task 16). No separate integration
+// crates/formats/fs-ext/src/orphan/truncate.rs (Task 16). No separate integration
 // test is added here to avoid duplication.

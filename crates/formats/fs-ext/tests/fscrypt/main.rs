@@ -5,7 +5,7 @@
 //! criterion plus #123's combined `ENCRYPT_FL+CASEFOLD_FL` path.
 //!
 //! The fixture is committed to git; if it goes missing the tests fail
-//! fast pointing to `sudo bash crates/fs-ext/testdata/gen-fixtures.sh`.
+//! fast pointing to `sudo bash crates/formats/fs-ext/testdata/gen-fixtures.sh`.
 
 #![cfg(feature = "fscrypt")]
 

@@ -3,7 +3,7 @@ use core::iter::FusedIterator;
 use crate::attribute::NtfsAttributeType;
 use crate::attribute_value::NtfsAttributeValue;
 use crate::error::{NtfsError, Result};
-use crate::index_record::NtfsIndexRecord;
+use crate::index::record::NtfsIndexRecord;
 use crate::io::{Read, Seek, SeekFrom};
 use crate::ntfs::Ntfs;
 use crate::structured_values::NtfsStructuredValue;

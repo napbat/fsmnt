@@ -24,7 +24,7 @@ file-length rules.
 
 ## nt-compression
 
-`crates/formats/nt-compression/tests/lzxpress_compat.rs` uses cross-compatibility
+`crates/formats/nt-compression/tests/lzxpress-compat.rs` uses cross-compatibility
 test vectors from **`rust-lzxpress`**.
 
 - Upstream: <https://github.com/MagnetForensics/rust-lzxpress>
