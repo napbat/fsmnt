@@ -178,7 +178,7 @@ impl Ntfs {
     /// Create a scanner for deleted (not-in-use) MFT records.
     ///
     /// Loads the cluster bitmap and MFT entry iterator, then yields
-    /// deleted files one at a time via [`NtfsDeletedFileScanner::next`].
+    /// deleted files one at a time via [`NtfsDeletedFileScanner::next`](crate::NtfsDeletedFileScanner::next).
     ///
     /// # Errors
     ///
@@ -193,7 +193,7 @@ impl Ntfs {
 
     /// Loads and parses the `$LogFile` (MFT entry 2).
     ///
-    /// Returns an [`NtfsLogFile`] containing all parsed log records,
+    /// Returns an [`NtfsLogFile`](crate::NtfsLogFile) containing all parsed log records,
     /// restart information, and the open attribute table.
     ///
     /// # Errors
@@ -218,7 +218,7 @@ impl Ntfs {
 
     /// Creates a signature-based carver for unallocated clusters.
     ///
-    /// Returns an [`NtfsClusterCarver`] that scans clusters the `$Bitmap`
+    /// Returns an [`NtfsClusterCarver`](crate::NtfsClusterCarver) that scans clusters the `$Bitmap`
     /// reports as free for known file signatures, recovering content
     /// even when the originating MFT records have been reused.
     ///
@@ -232,9 +232,9 @@ impl Ntfs {
         crate::cluster_carving::NtfsClusterCarver::new(self, fs)
     }
 
-    /// Builds an [`NtfsParentMap`] by scanning the entire MFT.
+    /// Builds an [`NtfsParentMap`](crate::NtfsParentMap) by scanning the entire MFT.
     ///
-    /// This is a convenience wrapper around [`NtfsParentMap::build`].
+    /// This is a convenience wrapper around [`NtfsParentMap::build`](crate::NtfsParentMap::build).
     ///
     /// # Errors
     ///

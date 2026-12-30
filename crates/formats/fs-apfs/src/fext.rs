@@ -58,7 +58,7 @@ impl FextTree {
     /// Collects every extent in the tree, grouped by file data-stream id.
     ///
     /// Each node is Fletcher-64 verified, and the walk is bounded by
-    /// [`MAX_FEXT_TREE_NODES`] so a corrupt or cyclic tree cannot loop.
+    /// `MAX_FEXT_TREE_NODES` so a corrupt or cyclic tree cannot loop.
     /// Each file's extents are returned sorted by logical offset.
     ///
     /// # Errors

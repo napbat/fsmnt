@@ -841,7 +841,7 @@ impl Ext {
     ///
     /// `fs-ext` is a read-only forensic parser and does not reject
     /// non-conforming names; consumers walking casefolded directories
-    /// should use [`is_strict_encoding_valid_name`] to detect names
+    /// should use [`is_strict_encoding_valid_name`](crate::is_strict_encoding_valid_name) to detect names
     /// the kernel would have rejected at create time.
     #[must_use]
     pub fn has_strict_encoding(&self) -> bool {

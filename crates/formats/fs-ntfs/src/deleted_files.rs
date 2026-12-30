@@ -3,27 +3,6 @@
 //! Scans the Master File Table for records that are no longer in use
 //! (deleted files) and extracts their metadata, data run locations,
 //! and cluster allocation status.
-//!
-//! ```no_run
-//! # fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! use std::fs::File;
-//! use fs_ntfs::Ntfs;
-//!
-//! let mut fs = File::open("ntfs.img")?;
-//! let ntfs = Ntfs::new(&mut fs)?;
-//! let mut scanner = ntfs.deleted_files(&mut fs)?;
-//! while let Some(result) = scanner.next(&ntfs, &mut fs) {
-//!     let deleted = result?;
-//!     println!(
-//!         "Record {}: {:?} (score: {})",
-//!         deleted.record_number,
-//!         deleted.name,
-//!         deleted.assessment.score()
-//!     );
-//! }
-//! # Ok(())
-//! # }
-//! ```
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -227,6 +206,29 @@ impl Default for DeletedFileScanConfig {
 ///
 /// Created via [`Ntfs::deleted_files`] or
 /// [`NtfsDeletedFileScanner::new`].
+///
+/// # Example
+///
+/// ```no_run
+/// # fn example() -> Result<(), Box<dyn std::error::Error>> {
+/// use std::fs::File;
+/// use fs_ntfs::Ntfs;
+///
+/// let mut fs = File::open("ntfs.img")?;
+/// let ntfs = Ntfs::new(&mut fs)?;
+/// let mut scanner = ntfs.deleted_files(&mut fs)?;
+/// while let Some(result) = scanner.next(&ntfs, &mut fs) {
+///     let deleted = result?;
+///     println!(
+///         "Record {}: {:?} (score: {})",
+///         deleted.record_number,
+///         deleted.name,
+///         deleted.assessment.score()
+///     );
+/// }
+/// # Ok(())
+/// # }
+/// ```
 pub struct NtfsDeletedFileScanner {
     mft_entries: NtfsMftEntries,
     bitmap: NtfsClusterBitmap,

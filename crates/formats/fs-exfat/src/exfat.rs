@@ -536,11 +536,11 @@ impl ExFat {
         Err(ExFatError::NotFound)
     }
 
-    /// Opens a file by path and returns an [`ExFatFile`] handle for
+    /// Opens a file by path and returns an [`ExFatFile`](crate::ExFatFile) handle for
     /// reading its data.
     ///
     /// Combines [`open`](ExFat::open) (path resolution) with
-    /// [`ExFatFile::new`] (data stream setup). The returned handle
+    /// [`ExFatFile::new`](crate::ExFatFile::new) (data stream setup). The returned handle
     /// supports seeking and reading via [`FsReadSeek`](fsmnt_parser_core::FsReadSeek).
     ///
     /// # Errors

@@ -24,7 +24,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 /// `io::ErrorKind` has no variant for "these bytes are not part of this
 /// medium", and inventing one is not in this crate's gift, so the fact
 /// travels as the error's inner value: build it with
-/// [`io::Error::other`] and recover it with
+/// `io::Error::other` and recover it with
 /// [`AbsentHead::in_error`], which downcasts through
 /// [`io::Error::get_ref`]. Anything that merely propagates the error keeps
 /// the marker intact, so an adapter several layers up can still act on it.

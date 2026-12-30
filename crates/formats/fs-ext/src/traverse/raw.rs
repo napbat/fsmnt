@@ -3,10 +3,10 @@ use super::{
     Result, Seek,
 };
 
-/// Byte-exact directory entry from [`ExtDirectory::raw_entries`].
+/// Byte-exact directory entry from [`ExtDirectory::raw_entries`](crate::ExtDirectory::raw_entries).
 ///
-/// Contrast with [`ExtTraversalEntry`] (from `entries()`), which
-/// pre-resolves [`EntryKind`] by reading the child inode when the
+/// Contrast with [`ExtTraversalEntry`](crate::ExtTraversalEntry) (from `entries()`), which
+/// pre-resolves [`EntryKind`](fsmnt_parser_core::traverse::EntryKind) by reading the child inode when the
 /// filesystem lacks the FILETYPE feature. `ExtRawDirEntry` yields
 /// only the structural dirent fields, so callers can separate
 /// "dirent parse errors" from "child inode read errors" and degrade
@@ -57,7 +57,7 @@ impl<'a> ExtRawDirEntry<'a> {
     /// bytes verbatim — the raw iterator never decrypts entry names by
     /// contract, regardless of whether a fscrypt key is registered.
     /// Callers that want plaintext names should use the default
-    /// [`ExtDirectory::entries`] / [`ExtDirectory::lookup`] APIs which
+    /// [`ExtDirectory::entries`](fsmnt_parser_core::traverse::FsDirectory::entries) / [`ExtDirectory::lookup`](crate::ExtDirectory::lookup) APIs which
     /// transparently decrypt.
     #[must_use]
     pub fn is_encrypted_name(&self) -> bool {
@@ -111,7 +111,7 @@ impl<'a> ExtRawDirEntry<'a> {
 
 /// Streaming iterator over byte-exact directory entries.
 ///
-/// See [`ExtDirectory::raw_entries`].
+/// See [`ExtDirectory::raw_entries`](crate::ExtDirectory::raw_entries).
 pub struct ExtRawDirectoryIter<'e> {
     pub(super) variant: RawDirIterVariant<'e>,
 }

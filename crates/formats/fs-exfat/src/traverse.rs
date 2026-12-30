@@ -59,7 +59,7 @@ impl<'e, R: Read + Seek> FsDirectory<R> for ExFatDirectory<'e> {
     }
 }
 
-/// Iterator adapter wrapping [`ExFatDirEntries`] for the
+/// Iterator adapter wrapping [`ExFatDirEntries`](crate::ExFatDirEntries) for the
 /// [`FsDirectory`] trait.
 ///
 /// Yields [`ExFatTraversalEntry`] items, skipping volume labels

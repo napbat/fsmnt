@@ -42,7 +42,7 @@ use crate::ntfs::Ntfs;
 /// Stores an [`Ntfs`] reference and MFT record number. The
 /// directory is re-opened from disk each time [`entries`] is
 /// called, avoiding self-referential lifetime issues with
-/// [`NtfsIndex`] (see [module-level docs](self) for details).
+/// [`NtfsIndex`].
 ///
 /// [`entries`]: FsDirectory::entries
 /// [`NtfsIndex`]: crate::NtfsIndex

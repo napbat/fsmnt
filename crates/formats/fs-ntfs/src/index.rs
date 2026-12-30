@@ -69,13 +69,12 @@ where
     /// `$INDEX_ALLOCATION` attribute (also contained in an [`NtfsAttributeItem`]).
     ///
     /// The allocation attribute's data runs are extracted into an owned
-    /// [`DataRunMap`] at construction time so that the index does not
+    /// `DataRunMap` at construction time so that the index does not
     /// borrow from the [`NtfsFile`].
     ///
     /// If you just want to look up files in a directory, check out [`NtfsFile::directory_index`],
     /// which looks up the correct [`NtfsIndexRoot`] and `$INDEX_ALLOCATION` attributes for you.
     ///
-    /// [`DataRunMap`]: crate::data_run_map::DataRunMap
     /// [`NtfsFile`]: crate::NtfsFile
     /// [`NtfsFile::directory_index`]: crate::NtfsFile::directory_index
     ///
@@ -177,7 +176,7 @@ where
     }
 
     /// Reads the subnode index record at the given VCN from the index
-    /// allocation, using the owned [`DataRunMap`].
+    /// allocation, using the owned `DataRunMap`.
     fn read_subnode<T: Read + Seek>(
         &self,
         fs: &mut T,

@@ -8,19 +8,6 @@
 //!   multi-page record spanning.
 //! - **NTFS client layer**: the actual filesystem operations — 33+ operation
 //!   codes with typed redo/undo payloads.
-//!
-//! # Usage
-//!
-//! ```no_run
-//! # use fs_ntfs::Ntfs;
-//! # let mut fs = fsmnt_testkit::Cursor::new(vec![]);
-//! let ntfs = Ntfs::new(&mut fs).unwrap();
-//! let logfile = ntfs.logfile(&mut fs).unwrap();
-//!
-//! for record in logfile.records() {
-//!     println!("LSN {} op {:?}", record.lsn(), record.redo_operation());
-//! }
-//! ```
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -236,6 +223,19 @@ const TTE_ALLOCATED_MARKER: u32 = 0xFFFF_FFFF;
 /// The parsed `$LogFile` -- top-level container for all log data.
 ///
 /// Created via [`NtfsLogFile::load`] or [`Ntfs::logfile`].
+///
+/// # Example
+///
+/// ```no_run
+/// # use fs_ntfs::Ntfs;
+/// # let mut fs = fsmnt_testkit::Cursor::new(vec![]);
+/// let ntfs = Ntfs::new(&mut fs).unwrap();
+/// let logfile = ntfs.logfile(&mut fs).unwrap();
+///
+/// for record in logfile.records() {
+///     println!("LSN {} op {:?}", record.lsn(), record.redo_operation());
+/// }
+/// ```
 #[derive(Clone, Debug)]
 pub struct NtfsLogFile {
     restart_info: LfsRestartInfo,

@@ -375,7 +375,7 @@ impl<R: Read + Seek + Send> ExtFilesystem<R> {
     /// 1. The open no longer fails when the root cannot be listed, and the
     ///    root then presents as an empty directory rather than an error.
     /// 2. A synthetic top-level directory
-    ///    ([`.fsmnt-salvage`](salvage::SALVAGE_DIR)) appears, listing every
+    ///    (`.fsmnt-salvage`) appears, listing every
     ///    in-use inode found by sweeping the readable block groups as
     ///    `inode-<N>`.
     /// 3. Directories among those are enterable, which recovers the real

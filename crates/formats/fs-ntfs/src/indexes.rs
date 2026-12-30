@@ -54,7 +54,7 @@ pub trait NtfsIndexEntryKey: fmt::Debug + Sized {
     /// Constructs a borrowed key reference from a raw byte slice.
     ///
     /// For types where `Ref<'a> = Self`, use
-    /// [`impl_fixed_size_key_ref!`] instead of implementing manually.
+    /// `impl_fixed_size_key_ref!` instead of implementing manually.
     ///
     /// # Errors
     ///

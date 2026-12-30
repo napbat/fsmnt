@@ -424,7 +424,7 @@ impl FilesystemDriver for ExFatDriver {
 
     /// Opens the volume normally when sector 0 is a healthy boot sector, and
     /// through the format's backup boot region when it is not (see
-    /// [`crate::boot_backup`]); the fallback is reported through
+    /// `boot_backup`); the fallback is reported through
     /// [`TargetFilesystem::notices`].
     fn open(
         &self,
