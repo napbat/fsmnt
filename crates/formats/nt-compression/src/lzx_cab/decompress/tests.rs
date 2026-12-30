@@ -170,11 +170,9 @@ fn verbatim_literals_only() {
     write_pretree_3sym(&mut w);
     encode_zero_run_3sym(&mut w, 240);
 
-    // Length tree (249 elements): syms 0,1 get len=1.
-    write_pretree_4sym(&mut w);
-    w.write_bits(0b01, 2); // delta 16 for sym 0
-    w.write_bits(0b01, 2); // delta 16 for sym 1
-    encode_zero_run_4sym(&mut w, 247);
+    // Length tree (249 elements): empty, because no match needs it.
+    write_pretree_3sym(&mut w);
+    encode_zero_run_3sym(&mut w, 249);
 
     // Tokens: A(code 0), B(code 1).
     w.write_bits(0, 1);

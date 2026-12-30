@@ -2,7 +2,6 @@
 
 use super::*;
 
-#[cfg(feature = "arbitrary")]
 #[test]
 fn synthetic_attribute_type_arbitrary_index_wraps() {
     // The arbitrary impl indexes `variants[index % len]`.

@@ -120,11 +120,13 @@ fn build_verbatim_literals_block(literals: &[u8]) -> Vec<u8> {
         }
     }
 
-    build_literals_block_with_lens(literals, &main_lens)
+    let symbols: Vec<u16> = literals.iter().copied().map(u16::from).collect();
+    build_block_without_length_tree(&symbols, &main_lens)
 }
 
-/// Write a verbatim block of literals with the given main-tree lengths.
-fn build_literals_block_with_lens(literals: &[u8], main_lens: &[u8; MAIN_TREE_SIZE]) -> Vec<u8> {
+/// Write a verbatim block of the given main-tree symbols, with an empty
+/// length tree.
+fn build_block_without_length_tree(symbols: &[u16], main_lens: &[u8; MAIN_TREE_SIZE]) -> Vec<u8> {
     let mut w = BitWriter::new();
 
     // Block type = 1 (verbatim), 3 bits.
@@ -141,20 +143,11 @@ fn build_literals_block_with_lens(literals: &[u8], main_lens: &[u8; MAIN_TREE_SI
         &prev_main[256..MAIN_TREE_SIZE],
     );
 
-    // Length tree: all zeros is fine since we have no matches.
-    // But we must encode it. Use symbol 17 (run of zeros).
-    // Actually, the length tree has 249 elements. We need at
-    // least one non-zero. Let's just give symbol 0 a code length
-    // of 1 for a valid single-symbol tree.
-    let mut length_lens = [0u8; LENGTH_TREE_SIZE];
-    length_lens[0] = 1;
-    let prev_length = [0u8; LENGTH_TREE_SIZE];
-    write_code_lengths_simple(&mut w, &length_lens, &prev_length);
+    write_code_lengths_simple(&mut w, &[0; LENGTH_TREE_SIZE], &[0; LENGTH_TREE_SIZE]);
 
-    // Now encode the literal symbols.
     let main_codes = assign_codes(main_lens);
-    for &b in literals {
-        encode_symbol(&mut w, &main_codes, b as usize);
+    for &symbol in symbols {
+        encode_symbol(&mut w, &main_codes, usize::from(symbol));
     }
 
     w.finish(2)
@@ -627,11 +620,30 @@ fn sixteen_bit_codes_decode() {
     main_lens[0xF1] = 16;
 
     let literals: Vec<u8> = (0xE1..=0xF1u8).cycle().take(17 * 40).collect();
-    let input = build_literals_block_with_lens(&literals, &main_lens);
+    let symbols: Vec<u16> = literals.iter().copied().map(u16::from).collect();
+    let input = build_block_without_length_tree(&symbols, &main_lens);
 
     let mut output = vec![0u8; literals.len()];
     decompress(&input, &mut output).expect("a complete code with 16-bit lengths");
     assert_eq!(output, literals);
+}
+
+/// An encoder writes an empty length tree when no match needs a length code.
+/// A match that then asks for such a code is an error, in the fast path and in
+/// the slow path.
+#[test]
+fn length_code_from_an_empty_tree_is_an_error() {
+    // Position slot 0 with a length header of 7.
+    const LONG_MATCH: u16 = 256 + 7;
+    let mut main_lens = [0u8; MAIN_TREE_SIZE];
+    main_lens[usize::from(b'A')] = 1;
+    main_lens[usize::from(LONG_MATCH)] = 1;
+
+    for padding in [0, 1024] {
+        let mut input = build_block_without_length_tree(&[u16::from(b'A'), LONG_MATCH], &main_lens);
+        input.resize(input.len() + padding, 0);
+        decompress(&input, &mut [0; 1024]).expect_err("the length tree has no code");
+    }
 }
 
 /// An uncompressed block can store a repeat offset of zero. The fast path

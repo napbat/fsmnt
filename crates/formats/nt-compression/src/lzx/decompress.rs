@@ -269,7 +269,8 @@ impl DecompressCtx<'_> {
         self.length_lens = length_lens;
 
         let main_tbl = LzxDecodeTable::build(&self.main_lens, MAIN_TABLE_BITS)?;
-        let len_tbl = LzxDecodeTable::build(&self.length_lens, LENGTH_TABLE_BITS)?;
+        // An encoder writes no length code when no match needs one.
+        let len_tbl = LzxDecodeTable::build_or_empty(&self.length_lens, LENGTH_TABLE_BITS)?;
         Ok((main_tbl, len_tbl))
     }
 }
@@ -489,17 +490,14 @@ impl DecompressCtx<'_> {
                 let length = if length_header < 7 {
                     length_header + MIN_MATCH_LEN
                 } else {
-                    let (len_sym, len_code_len) = len_tbl.decode(a.next_bits);
-                    a.next_bits <<= len_code_len;
-                    a.extra_bit_count -=
-                        i32::try_from(len_code_len).expect("LZX code lengths are at most 16 bits");
+                    let length_symbol = take_length_symbol(len_tbl, &mut a)?;
                     if a.extra_bit_count < 0 {
                         // SAFETY: this is at most the second of four
                         // two-byte refills in this iteration, and
                         // `INPUT_GUARD` covers all four.
                         unsafe { refill_unchecked(data, &mut a) };
                     }
-                    7 + len_sym as usize + MIN_MATCH_LEN
+                    7 + length_symbol + MIN_MATCH_LEN
                 };
 
                 let offset = match position_slot {
@@ -605,14 +603,11 @@ impl DecompressCtx<'_> {
         let length = if length_header < 7 {
             length_header + MIN_MATCH_LEN
         } else {
-            let (len_sym, len_code_len) = len_tbl.decode(a.next_bits);
-            a.next_bits <<= len_code_len;
-            a.extra_bit_count -=
-                i32::try_from(len_code_len).expect("LZX code lengths are at most 16 bits");
+            let length_symbol = take_length_symbol(len_tbl, a)?;
             if a.extra_bit_count < 0 {
                 refill_checked(data, a);
             }
-            7 + len_sym as usize + MIN_MATCH_LEN
+            7 + length_symbol + MIN_MATCH_LEN
         };
 
         let offset = self.decode_offset_slow(position_slot, aligned_tbl, data, a)?;
@@ -749,6 +744,22 @@ unsafe fn read_offset_fast(
     let raw = base + verbatim_bits + aligned_bits;
     debug_assert!(raw >= OFFSET_ADJUSTMENT);
     (raw - OFFSET_ADJUSTMENT) as usize
+}
+
+/// Decode one length-tree symbol and consume its code. The caller refills the
+/// accumulator.
+#[inline]
+fn take_length_symbol(len_tbl: &LzxDecodeTable, a: &mut BitAccum) -> Result<usize> {
+    let (symbol, code_len) = len_tbl.decode(a.next_bits);
+    if code_len == 0 {
+        return Err(err_invalid_data(
+            a.byte_pos,
+            "LZX match needs a code that the length tree does not have",
+        ));
+    }
+    a.next_bits <<= code_len;
+    a.extra_bit_count -= i32::try_from(code_len).expect("LZX code lengths are at most 16 bits");
+    Ok(usize::from(symbol))
 }
 
 /// Read explicit offset in slow path (free function to reduce

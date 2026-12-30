@@ -98,7 +98,8 @@ Most format crates are vendored from tracium. `fs-qnx6` is first-party. All of t
 rules of this file. In a vendored crate, prefer a change that also fits upstream.
 
 A format crate is `no_std` by default and must stay so. `nt-bitlocker` is the one exception.
-`scripts/check_formats_no_std.py` checks these rules:
+`scripts/check_formats_no_std.py` checks these rules. It also runs Clippy over the `no_std` feature
+sets, because a run over the workspace turns on `std` in each parser.
 
 - Keep `#![cfg_attr(not(feature = "std"), no_std)]`. `nt-compression` is always `#![no_std]`.
 - Do not put `std` in the default features. Do not let another feature turn on `std`.

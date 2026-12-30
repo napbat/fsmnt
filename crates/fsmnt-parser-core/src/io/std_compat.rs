@@ -3,7 +3,7 @@
 use super::{Error, Read, Result, Seek, SeekFrom};
 use crate::error::ErrorKind;
 
-fn map_error(error: std::io::Error) -> Error {
+fn map_error(error: &std::io::Error) -> Error {
     Error::new(ErrorKind::from(error.kind()))
 }
 
@@ -12,7 +12,7 @@ where
     T: AsRef<[u8]>,
 {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
-        std::io::Read::read(self, buf).map_err(map_error)
+        std::io::Read::read(self, buf).map_err(|error| map_error(&error))
     }
 }
 
@@ -26,6 +26,6 @@ where
             SeekFrom::End(offset) => std::io::SeekFrom::End(offset),
             SeekFrom::Current(offset) => std::io::SeekFrom::Current(offset),
         };
-        std::io::Seek::seek(self, pos).map_err(map_error)
+        std::io::Seek::seek(self, pos).map_err(|error| map_error(&error))
     }
 }

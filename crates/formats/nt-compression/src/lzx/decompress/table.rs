@@ -35,9 +35,20 @@ pub(super) struct LzxDecodeTable {
 
 impl LzxDecodeTable {
     /// Build a decode table from code lengths with the given root table width.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if every length is zero, or if the lengths ask for
+    /// more codes than the code space holds.
     pub(super) fn build(lengths: &[u8], table_bits: u32) -> Result<Self> {
-        debug_assert!((1..=11).contains(&table_bits));
         validate_lengths(lengths)?;
+        Self::build_or_empty(lengths, table_bits)
+    }
+
+    /// Build a table like [`build`](Self::build), but accept a tree without
+    /// codes. [`decode`](Self::decode) then returns a code length of zero.
+    pub(super) fn build_or_empty(lengths: &[u8], table_bits: u32) -> Result<Self> {
+        debug_assert!((1..=11).contains(&table_bits));
         let counts = count_per_length(lengths);
         validate_code_space(&counts)?;
         let root_size = 1usize << table_bits;
@@ -139,7 +150,7 @@ impl LzxDecodeTable {
             if *slot == 0 && extra == 0 {
                 match first_direct_entry {
                     Some(fill) => *slot = fill,
-                    // Each code is longer than the root table. The slot
+                    // No code fits in the root table. The slot
                     // stays a pointer to overflow entry 0, so give it a
                     // width of one bit. A width of zero makes the shift in
                     // `decode_subtable` overflow, and the index is then
@@ -153,7 +164,8 @@ impl LzxDecodeTable {
     }
 
     /// Decode one symbol from the top bits of `next_bits`.
-    /// Returns `(symbol, code_len)`.
+    /// Returns `(symbol, code_len)`. The length is zero when no code starts
+    /// with these bits.
     ///
     /// Worst case: exactly 2 array lookups (root + subtable).
     #[inline]

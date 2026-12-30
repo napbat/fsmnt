@@ -362,7 +362,7 @@ mod tests {
     impl crate::io::Read for FailingReader {
         fn read(&mut self, buf: &mut [u8]) -> crate::io::Result<usize> {
             if self.inner.position() >= DATA_RUN_LCN * CLUSTER_SIZE {
-                return Err(std::io::Error::other("synthetic read failure"));
+                return Err(crate::io::ErrorKind::Other.into());
             }
             self.inner.read(buf)
         }

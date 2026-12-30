@@ -295,7 +295,8 @@ impl DecompressCtx<'_> {
         self.length_lens = length_lens;
 
         tables.main.rebuild(&self.main_lens[..main_size], 11)?;
-        tables.length.rebuild(&self.length_lens, 9)
+        // An encoder writes no length code when no match needs one.
+        tables.length.rebuild_or_empty(&self.length_lens, 9)
     }
 }
 // -- Compressed block decoding ---------------------------------------------
