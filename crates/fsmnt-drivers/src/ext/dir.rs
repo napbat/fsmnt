@@ -4,7 +4,7 @@
 //! 1000-line ceiling; [`list`] is the body of
 //! [`ExtFilesystem::read_dir`](super::ExtFilesystem::read_dir).
 
-use std::path::PathBuf;
+use std::path::Path;
 
 use fs_ext::io::{Read, Seek};
 use fs_ext::{Ext, ExtError};
@@ -13,13 +13,14 @@ use fsmnt_parser_core::iter::FsTryIterator;
 use fsmnt_parser_core::traverse::{EntryKind, FsDirectory};
 use tracing::debug;
 
-use super::{Reader, map_ext_error, ts_to_utc};
+use super::{Reader, map_ext_error, metadata_of};
+use crate::adapter::string_from_bytes;
 
 /// Directory-entry `file_type` byte for a directory (`EXT4_FT_DIR`).
 ///
 /// On filesystems without the `FILETYPE` feature this byte is always 0 and
 /// the kind must come from the child inode instead.
-const EXT4_FT_DIR: u8 = 2;
+pub(super) const EXT4_FT_DIR: u8 = 2;
 /// Directory-entry `file_type` byte for a symlink (`EXT4_FT_SYMLINK`).
 const EXT4_FT_SYMLINK: u8 = 7;
 
@@ -47,23 +48,11 @@ fn describe<R: Read + Seek>(
         return (metadata, flags);
     };
 
-    let is_dir = inode.is_directory();
     let mut flags = FsEntryFlags::empty();
     if inode.is_symlink() {
         flags |= FsEntryFlags::REPARSE_POINT;
     }
-
-    let metadata = FsMetadata {
-        size: if is_dir { 0 } else { inode.size() },
-        is_dir,
-        created: inode.crtime().and_then(ts_to_utc),
-        modified: ts_to_utc(inode.mtime()),
-        accessed: ts_to_utc(inode.atime()),
-        readonly: false,
-        hidden: false,
-        system: false,
-    };
-    (metadata, flags)
+    (metadata_of(&inode), flags)
 }
 
 /// List the directory at `inum`, reporting entry paths under `path`.
@@ -85,14 +74,13 @@ pub(super) fn list<R: Read + Seek>(
 ) -> FsResult<Vec<FsEntry>> {
     // Entries inherit the caller's path verbatim, matching the NTFS
     // adapter: read_dir("C:\\Windows") reports "C:\\Windows\\foo".
-    let parent_path = PathBuf::from(path);
+    let parent_path = Path::new(path);
 
     let raw = names(ext, reader, inum, path)?;
 
     let mut entries = Vec::with_capacity(raw.len());
     for (name_bytes, entry_inum, file_type) in raw {
-        let name = String::from_utf8(name_bytes)
-            .unwrap_or_else(|invalid| String::from_utf8_lossy(invalid.as_bytes()).into_owned());
+        let name = string_from_bytes(name_bytes);
         let (metadata, flags) = describe(ext, reader, entry_inum, file_type);
 
         entries.push(FsEntry {

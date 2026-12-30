@@ -8,8 +8,10 @@ use clap::{ArgGroup, Args, Parser, Subcommand};
 use super::logging::LogOptions;
 use super::size::{SignedSizeExpr, parse_sector_size, parse_signed_size_expr};
 
-/// Mount filesystem sources as read-only virtual volumes (FUSE on Unix,
-/// Dokan on Windows).
+/// Mount filesystem sources as virtual volumes (FUSE on Unix, Dokan on
+/// Windows).
+///
+/// A mount is read-only unless `mount --read-write` says otherwise.
 #[derive(Parser)]
 #[command(version, about)]
 pub(crate) struct Cli {
@@ -143,7 +145,7 @@ pub(crate) enum Commands {
     /// when the primary is gone.
     Scan(ScanArgs),
 
-    /// Mount a directory, a disk image, or a drive as a read-only volume.
+    /// Mount a directory, a disk image, or a drive as a volume.
     ///
     /// Images are raw, EWF (`.E01`/`.Ex01`), VHD or VHDX; drives are read
     /// through the operating system's logical volume unless `--raw` says
@@ -281,6 +283,11 @@ pub(crate) struct MountArgs {
         default_missing_value = "/etc/fstab"
     )]
     pub(crate) fstab: Option<String>,
+
+    /// Let programs change the files of SOURCE through the volume.
+    /// Directories only: no driver can write to an image or a drive yet.
+    #[arg(long)]
+    pub(crate) read_write: bool,
 
     /// Volume label shown in the OS file manager. Defaults to the directory
     /// name, the image file stem, or the drive model.

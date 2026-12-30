@@ -224,34 +224,6 @@ impl LzxDecodeTable {
 
 #[cold]
 #[inline(never)]
-pub(super) fn err_invalid_data(offset: usize, detail: &str) -> Error {
-    Error::InvalidData {
-        offset,
-        reason: alloc::string::String::from(detail),
-    }
-}
-
-#[cold]
-#[inline(never)]
-pub(super) fn err_output_too_small(needed: usize, available: usize) -> Error {
-    Error::OutputTooSmall {
-        expected: needed,
-        actual: available,
-    }
-}
-
-#[cold]
-#[inline(never)]
-pub(super) fn err_input_truncated(offset: usize, expected: usize, actual: usize) -> Error {
-    Error::InputTruncated {
-        offset,
-        expected,
-        actual,
-    }
-}
-
-#[cold]
-#[inline(never)]
 pub(super) fn err_match_offset_exceeds(
     offset: usize,
     match_offset: usize,

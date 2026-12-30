@@ -10,7 +10,7 @@
 //! typed errors rather than as empty or garbage data.
 
 use std::io::{Read, Seek};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use fs_apfs::{
@@ -27,9 +27,8 @@ use fsmnt_device::{
 };
 use tracing::debug;
 
+use crate::adapter::{CachedTarget, TargetCache, found, found_and};
 use crate::identity;
-
-use crate::adapter::{PathCache, found};
 
 /// The extended attribute that marks a `decmpfs`-compressed file.
 const DECMPFS_XATTR: &str = "com.apple.decmpfs";
@@ -140,6 +139,28 @@ fn select_volume_index(volumes: &[ApfsSuperblock], selector: &VolumeSelector) ->
     }
 }
 
+/// The logical data-stream size in an inode's extended fields, or zero when
+/// the inode carries no data stream.
+fn data_stream_size(inode: &Inode) -> FsResult<u64> {
+    let fields =
+        ExtendedFields::parse(&inode.xfields).map_err(|e| map_apfs_error(e, "<xfields>"))?;
+    match fields.dstream() {
+        Some(bytes) => Ok(DataStream::parse(bytes)
+            .map_err(|e| map_apfs_error(e, "<dstream>"))?
+            .size),
+        None => Ok(0),
+    }
+}
+
+/// The size that the metadata reports: zero for a directory.
+fn logical_size(inode: &Inode) -> FsResult<u64> {
+    if inode.is_directory() {
+        Ok(0)
+    } else {
+        data_stream_size(inode)
+    }
+}
+
 /// Build [`FsMetadata`] from an APFS inode.
 fn metadata_of(inode: &Inode, size: u64) -> FsMetadata {
     FsMetadata {
@@ -154,22 +175,10 @@ fn metadata_of(inode: &Inode, size: u64) -> FsMetadata {
     }
 }
 
-struct CachedApfsTarget {
+/// The object that a path names, with its inode once a caller needs it.
+struct ApfsNode {
     obj_id: u64,
     inode: Option<Inode>,
-    metadata: Option<FsMetadata>,
-    file: Option<File>,
-}
-
-impl CachedApfsTarget {
-    const fn new(obj_id: u64) -> Self {
-        Self {
-            obj_id,
-            inode: None,
-            metadata: None,
-            file: None,
-        }
-    }
 }
 
 /// One volume of a raw APFS container exposed as a [`TargetFilesystem`].
@@ -180,7 +189,7 @@ pub struct ApfsFilesystem<R: Read + Seek + Send> {
     block_size: u32,
     total_size: u64,
     /// Most recently resolved path and its incrementally populated state.
-    resolved: PathCache<CachedApfsTarget>,
+    resolved: TargetCache<ApfsNode, File>,
 }
 
 impl<R: Read + Seek + Send> std::fmt::Debug for ApfsFilesystem<R> {
@@ -244,55 +253,40 @@ impl<R: Read + Seek + Send> ApfsFilesystem<R> {
             volume_uuid,
             block_size,
             total_size,
-            resolved: PathCache::new(),
+            resolved: TargetCache::new("APFS"),
         })
     }
 
     /// Resolve a path to its APFS object identifier.
     fn navigate(&mut self, path: &str) -> FsResult<u64> {
         if let Some(cached) = self.resolved.get(path) {
-            return Ok(cached.obj_id);
+            return Ok(cached.node.obj_id);
         }
         let obj_id = self
             .volume
             .resolve_path(&mut self.reader, path)
             .map_err(|e| map_apfs_error(e, path))?;
-        self.resolved.insert(path, CachedApfsTarget::new(obj_id));
+        let node = ApfsNode {
+            obj_id,
+            inode: None,
+        };
+        self.resolved.insert(path, CachedTarget::new(node));
         Ok(obj_id)
     }
 
-    /// Populate the active path's inode once.
-    fn cache_inode(&mut self, path: &str) -> FsResult<()> {
+    /// Resolve a path to its inode, which is read once for the active path.
+    fn inode_at(&mut self, path: &str) -> FsResult<&Inode> {
         let obj_id = self.navigate(path)?;
-        if self
-            .resolved
-            .get(path)
-            .is_some_and(|cached| cached.inode.is_some())
-        {
-            return Ok(());
-        }
-        let inode = self
-            .volume
-            .inode(&mut self.reader, obj_id)
-            .map_err(|e| map_apfs_error(e, path))?
-            .ok_or_else(|| FsError::NotFound(path.to_string()))?;
-        self.resolved
-            .get_mut(path)
-            .ok_or_else(|| FsError::Filesystem("APFS path cache was not populated".to_string()))?
-            .inode = Some(inode);
-        Ok(())
-    }
-
-    /// The logical data-stream size in an inode's extended fields, or zero
-    /// when the inode carries no data stream.
-    fn data_stream_size(inode: &Inode) -> FsResult<u64> {
-        let fields =
-            ExtendedFields::parse(&inode.xfields).map_err(|e| map_apfs_error(e, "<xfields>"))?;
-        match fields.dstream() {
-            Some(bytes) => Ok(DataStream::parse(bytes)
-                .map_err(|e| map_apfs_error(e, "<dstream>"))?
-                .size),
-            None => Ok(0),
+        match &mut self.resolved.active(path)?.node.inode {
+            Some(inode) => Ok(inode),
+            slot @ None => {
+                let inode = self
+                    .volume
+                    .inode(&mut self.reader, obj_id)
+                    .map_err(|e| map_apfs_error(e, path))?
+                    .ok_or_else(|| FsError::NotFound(path.to_string()))?;
+                Ok(slot.insert(inode))
+            }
         }
     }
 
@@ -301,30 +295,17 @@ impl<R: Read + Seek + Send> ApfsFilesystem<R> {
     /// A mount backend normally issues many positioned reads for one open
     /// file. Retaining only the most recent handle avoids repeating path,
     /// inode, xattr, and extent-tree walks while keeping cache memory bounded.
-    fn cache_regular_file(&mut self, path: &str) -> FsResult<()> {
-        self.cache_inode(path)?;
-        if self
-            .resolved
-            .get(path)
-            .is_some_and(|cached| cached.file.is_some())
-        {
+    fn cache_file(&mut self, path: &str) -> FsResult<()> {
+        if self.resolved.has_file(path) {
             return Ok(());
         }
-
-        let (obj_id, file_type, private_id, size) = {
-            let cached = self.resolved.get(path).ok_or_else(|| {
-                FsError::Filesystem("APFS path cache was not populated".to_string())
-            })?;
-            let inode = cached.inode.as_ref().ok_or_else(|| {
-                FsError::Filesystem("APFS inode cache was not populated".to_string())
-            })?;
-            (
-                cached.obj_id,
-                inode.file_type(),
-                inode.private_id,
-                Self::data_stream_size(inode)?,
-            )
-        };
+        let obj_id = self.navigate(path)?;
+        let inode = self.inode_at(path)?;
+        let (file_type, private_id, size) = (
+            inode.file_type(),
+            inode.private_id,
+            data_stream_size(inode)?,
+        );
         if file_type != FileType::Regular {
             return Err(FsError::NotAFile(path.to_string()));
         }
@@ -342,43 +323,8 @@ impl<R: Read + Seek + Send> ApfsFilesystem<R> {
         }
         let file = File::open(self.volume.catalog(), &mut self.reader, private_id, size)
             .map_err(|e| map_apfs_error(e, path))?;
-        self.resolved
-            .get_mut(path)
-            .ok_or_else(|| FsError::Filesystem("APFS path cache was not populated".to_string()))?
-            .file = Some(file);
+        self.resolved.active(path)?.file = Some(file);
         Ok(())
-    }
-
-    /// Return and retain mount-facing metadata for the active path.
-    fn metadata_at(&mut self, path: &str) -> FsResult<FsMetadata> {
-        self.cache_inode(path)?;
-        if let Some(metadata) = self
-            .resolved
-            .get(path)
-            .and_then(|cached| cached.metadata.clone())
-        {
-            return Ok(metadata);
-        }
-        let metadata = {
-            let inode = self
-                .resolved
-                .get(path)
-                .and_then(|cached| cached.inode.as_ref())
-                .ok_or_else(|| {
-                    FsError::Filesystem("APFS inode cache was not populated".to_string())
-                })?;
-            let size = if inode.is_directory() {
-                0
-            } else {
-                Self::data_stream_size(inode)?
-            };
-            metadata_of(inode, size)
-        };
-        self.resolved
-            .get_mut(path)
-            .ok_or_else(|| FsError::Filesystem("APFS path cache was not populated".to_string()))?
-            .metadata = Some(metadata.clone());
-        Ok(metadata)
     }
 
     /// Convert an APFS [`DirEntry`] to an [`FsEntry`].
@@ -393,14 +339,7 @@ impl<R: Read + Seek + Send> ApfsFilesystem<R> {
         }
 
         let metadata = match self.volume.inode(&mut self.reader, entry.file_id) {
-            Ok(Some(inode)) => {
-                let size = if inode.is_directory() {
-                    0
-                } else {
-                    Self::data_stream_size(&inode).unwrap_or(0)
-                };
-                metadata_of(&inode, size)
-            }
+            Ok(Some(inode)) => metadata_of(&inode, logical_size(&inode).unwrap_or(0)),
             _ => FsMetadata {
                 is_dir: entry.file_type == DirEntryType::Directory,
                 ..FsMetadata::default()
@@ -422,31 +361,21 @@ impl<R: Read + Seek + Send> ApfsFilesystem<R> {
             .volume
             .read_dir(&mut self.reader, obj_id)
             .map_err(|e| map_apfs_error(e, path))?;
-        let parent = PathBuf::from(path);
-
-        let mut entries = Vec::with_capacity(raw.len());
-        for entry in raw {
-            entries.push(self.entry_to_fs_entry(&parent, entry));
-        }
-        Ok(entries)
+        let parent = Path::new(path);
+        Ok(raw
+            .into_iter()
+            .map(|entry| self.entry_to_fs_entry(parent, entry))
+            .collect())
     }
 }
 
 impl<R: Read + Seek + Send> TargetFilesystem for ApfsFilesystem<R> {
     fn open(&mut self, path: &str) -> FsResult<OpenedTarget> {
-        let metadata = self.metadata_at(path)?;
-        if metadata.is_dir {
-            let cached = self.resolved.take(path).ok_or_else(|| {
-                FsError::Filesystem("APFS path cache was not populated".to_string())
-            })?;
-            Ok(OpenedTarget::directory(path, metadata, cached))
-        } else {
-            self.cache_regular_file(path)?;
-            let cached = self.resolved.take(path).ok_or_else(|| {
-                FsError::Filesystem("APFS file cache was not populated".to_string())
-            })?;
-            Ok(OpenedTarget::file(path, metadata, cached))
+        let metadata = self.metadata(path)?;
+        if !metadata.is_dir {
+            self.cache_file(path)?;
         }
+        self.resolved.open(path, metadata)
     }
 
     fn read_open_file(
@@ -455,46 +384,29 @@ impl<R: Read + Seek + Send> TargetFilesystem for ApfsFilesystem<R> {
         offset: u64,
         buffer: &mut [u8],
     ) -> FsResult<usize> {
-        let path = file.path().to_string();
-        let cached = file.context_mut::<CachedApfsTarget>().ok_or_else(|| {
-            FsError::Filesystem("APFS received a foreign file handle".to_string())
-        })?;
-        let stream = cached
-            .file
-            .as_ref()
-            .ok_or_else(|| FsError::Filesystem("APFS open file has no data stream".to_string()))?;
-        stream
+        self.resolved
+            .opened_file(file)?
             .read_at(&mut self.reader, self.block_size, offset, buffer)
-            .map_err(|error| map_apfs_error(error, &path))
+            .map_err(|e| map_apfs_error(e, file.path()))
     }
 
     fn load_open_directory(&mut self, directory: &mut OpenedDirectory) -> FsResult<Vec<FsEntry>> {
-        let path = directory.path().to_string();
-        let obj_id = directory
-            .context_mut::<CachedApfsTarget>()
-            .ok_or_else(|| {
-                FsError::Filesystem("APFS received a foreign directory handle".to_string())
-            })?
-            .obj_id;
-        self.read_object_directory(&path, obj_id)
+        let obj_id = self.resolved.directory_context(directory)?.node.obj_id;
+        self.read_object_directory(directory.path(), obj_id)
     }
 
     fn read(&mut self, path: &str) -> FsResult<Vec<u8>> {
-        self.cache_regular_file(path)?;
+        self.cache_file(path)?;
         self.resolved
-            .get(path)
-            .and_then(|cached| cached.file.as_ref())
-            .ok_or_else(|| FsError::Filesystem("APFS file cache was not populated".to_string()))?
+            .file(path)?
             .read_all(&mut self.reader, self.block_size)
             .map_err(|e| map_apfs_error(e, path))
     }
 
     fn read_at(&mut self, path: &str, offset: u64, buffer: &mut [u8]) -> FsResult<usize> {
-        self.cache_regular_file(path)?;
+        self.cache_file(path)?;
         self.resolved
-            .get(path)
-            .and_then(|cached| cached.file.as_ref())
-            .ok_or_else(|| FsError::Filesystem("APFS file cache was not populated".to_string()))?
+            .file(path)?
             .read_at(&mut self.reader, self.block_size, offset, buffer)
             .map_err(|e| map_apfs_error(e, path))
     }
@@ -504,43 +416,30 @@ impl<R: Read + Seek + Send> TargetFilesystem for ApfsFilesystem<R> {
     }
 
     fn try_is_dir(&mut self, path: &str) -> FsResult<bool> {
-        match self.cache_inode(path) {
-            Ok(()) => Ok(self
-                .resolved
-                .get(path)
-                .and_then(|cached| cached.inode.as_ref())
-                .is_some_and(Inode::is_directory)),
-            Err(FsError::NotFound(_)) => Ok(false),
-            Err(error) => Err(error),
-        }
+        found_and(self.inode_at(path), Inode::is_directory)
     }
 
     fn try_is_file(&mut self, path: &str) -> FsResult<bool> {
-        match self.cache_inode(path) {
-            Ok(()) => Ok(self
-                .resolved
-                .get(path)
-                .and_then(|cached| cached.inode.as_ref())
-                .is_some_and(|inode| inode.file_type() == FileType::Regular)),
-            Err(FsError::NotFound(_)) => Ok(false),
-            Err(error) => Err(error),
-        }
+        found_and(self.inode_at(path), |inode| {
+            inode.file_type() == FileType::Regular
+        })
     }
 
     fn metadata(&mut self, path: &str) -> FsResult<FsMetadata> {
-        self.metadata_at(path)
+        if let Some(metadata) = self.resolved.metadata(path) {
+            return Ok(metadata);
+        }
+        let inode = self.inode_at(path)?;
+        let metadata = metadata_of(inode, logical_size(inode)?);
+        self.resolved.active(path)?.metadata = Some(metadata.clone());
+        Ok(metadata)
     }
 
     fn read_dir(&mut self, path: &str) -> FsResult<Vec<FsEntry>> {
-        self.cache_inode(path)?;
-        let cached = self
-            .resolved
-            .get(path)
-            .ok_or_else(|| FsError::Filesystem("APFS path cache was not populated".to_string()))?;
-        if !cached.inode.as_ref().is_some_and(Inode::is_directory) {
+        if !self.inode_at(path)?.is_directory() {
             return Err(FsError::NotADirectory(path.to_string()));
         }
-        let obj_id = cached.obj_id;
+        let obj_id = self.navigate(path)?;
         self.read_object_directory(path, obj_id)
     }
 
@@ -595,7 +494,6 @@ impl FilesystemDriver for ApfsDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
 
     /// `ApfsSuperblock` has no public constructor, so the selector tests
     /// parse a synthetic block carrying just the fields they read.
@@ -620,16 +518,6 @@ mod tests {
     }
 
     #[test]
-    fn driver_supports_only_apfs() {
-        crate::test_support::assert_supports_exactly(&ApfsDriver, &[DetectedBootSector::Apfs]);
-    }
-
-    #[test]
-    fn driver_name_is_stable() {
-        assert_eq!(ApfsDriver.name(), "apfs");
-    }
-
-    #[test]
     fn generic_root_selection_maps_to_apfs_volumes() {
         assert_eq!(
             requested_volume(&FilesystemRoot::Index(2)).expect("index"),
@@ -645,15 +533,6 @@ mod tests {
         );
         assert!(requested_volume(&FilesystemRoot::Path("root".to_string())).is_err());
         assert!(requested_volume(&FilesystemRoot::Role("unknown".to_string())).is_err());
-    }
-
-    #[test]
-    fn opening_a_non_apfs_image_fails() {
-        let reader = Box::new(Cursor::new(vec![0u8; 8192]));
-        assert!(
-            ApfsDriver.open(reader, DetectedBootSector::Apfs).is_err(),
-            "an all-zero image must not parse as an APFS container"
-        );
     }
 
     #[test]

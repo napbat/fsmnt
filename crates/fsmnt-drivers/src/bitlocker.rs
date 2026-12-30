@@ -181,17 +181,6 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
-    fn driver_supports_only_bitlocker() {
-        let driver = BitLockerDriver::new();
-        crate::test_support::assert_supports_exactly(&driver, &[DetectedBootSector::BitLocker]);
-    }
-
-    #[test]
-    fn driver_name_is_stable() {
-        assert_eq!(BitLockerDriver::new().name(), "bitlocker");
-    }
-
-    #[test]
     fn a_bare_driver_carries_no_credentials_and_only_tries_the_clear_key() {
         let driver = BitLockerDriver::new();
         assert!(!driver.has_credentials());

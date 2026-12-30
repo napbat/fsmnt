@@ -11,6 +11,8 @@ extern crate alloc;
 #[cfg(any(test, feature = "lzx", feature = "lzxd", feature = "lzx-cab"))]
 pub(crate) mod bitstream;
 #[cfg(any(feature = "lzx", feature = "lzxd", feature = "lzx-cab"))]
+pub(crate) mod block;
+#[cfg(any(feature = "lzx", feature = "lzxd", feature = "lzx-cab"))]
 pub(crate) mod e8;
 mod error;
 #[cfg(any(

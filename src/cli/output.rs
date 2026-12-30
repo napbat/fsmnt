@@ -32,7 +32,8 @@ use serde::{Serialize, Serializer};
 
 use fsmnt::device::{DetectedBootSector, HostDriveBusType, HostDriveInfo, ReadSubstitutions};
 use fsmnt::{
-    DriveLayout, ImageFormat, ImageLayout, LayoutKind, LayoutOrigin, LayoutPartition, ScanHit,
+    DriveLayout, ImageFormat, ImageLayout, LayoutKind, LayoutOrigin, LayoutPartition, MountAccess,
+    ScanHit,
 };
 
 use super::source::Source;
@@ -726,6 +727,8 @@ pub(crate) struct MountReport {
     pub(crate) partition: Option<usize>,
     /// Length of the opened volume.
     pub(crate) size_bytes: Option<u64>,
+    /// Whether programs can change the volume.
+    pub(crate) access: MountAccess,
     /// How the extent was located.
     pub(crate) layout_origin: Option<LayoutOrigin>,
     /// Bytes the filesystem claims that the medium does not carry.

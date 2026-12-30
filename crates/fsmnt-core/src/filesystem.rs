@@ -6,6 +6,10 @@
 //! ([`crate::DirFilesystem`]), a raw partition image parsed in userspace, a
 //! remote system, and so on.
 
+mod write;
+
+pub use write::{MetadataChange, WritableFilesystem};
+
 use std::any::Any;
 use std::borrow::Cow;
 use std::io;
@@ -39,6 +43,22 @@ pub enum FsError {
     /// The path is malformed or escapes the filesystem root.
     #[error("Invalid path: {0}")]
     InvalidPath(String),
+
+    /// The path to create exists already.
+    #[error("Already exists: {0}")]
+    AlreadyExists(String),
+
+    /// The directory to remove has entries.
+    #[error("Directory not empty: {0}")]
+    DirectoryNotEmpty(String),
+
+    /// The source of the path cannot change.
+    #[error("Read-only: {0}")]
+    ReadOnly(String),
+
+    /// The filesystem does not implement an operation.
+    #[error("Not supported: {0}")]
+    Unsupported(&'static str),
 
     /// Backend-specific filesystem failure.
     #[error("Filesystem error: {0}")]
@@ -316,7 +336,10 @@ impl OpenedTarget {
     }
 }
 
-/// Unified read-only filesystem interface.
+/// Unified filesystem interface.
+///
+/// The interface reads. A filesystem that can also change its source returns
+/// the write side from [`writer`](Self::writer).
 ///
 /// This trait abstracts over different filesystem sources: live directories
 /// (via `std::fs`), raw filesystem images parsed in userspace, remote
@@ -328,6 +351,14 @@ impl OpenedTarget {
 /// Methods take `&mut self` because some backends require mutable access to
 /// an underlying reader.
 pub trait TargetFilesystem: Send {
+    /// Return the write side of this filesystem.
+    ///
+    /// The default is `None`: the filesystem is read-only. A backend asks for
+    /// it only for a mount with [`MountAccess::ReadWrite`](crate::MountAccess).
+    fn writer(&mut self) -> Option<&mut dyn WritableFilesystem> {
+        None
+    }
+
     /// Resolve a path and create state owned by one open handle.
     ///
     /// The default retains only the path and metadata. Parser-backed

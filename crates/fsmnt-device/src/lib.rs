@@ -52,9 +52,9 @@ pub use drive::{
     HostDriveResult,
 };
 pub use driver::{
-    DeviceReader, DriverRegistry, FilesystemDriver, FilesystemMemberDiscovery, FilesystemMemberId,
-    FilesystemOpenOptions, FilesystemRoot, FilesystemRootParseError, ResolvedFilesystem,
-    ResolvedMemberDiscovery, reject_unsupported_recovery,
+    DeviceReader, DeviceWriter, DriverRegistry, FilesystemDriver, FilesystemMemberDiscovery,
+    FilesystemMemberId, FilesystemOpenOptions, FilesystemRoot, FilesystemRootParseError,
+    ResolvedFilesystem, ResolvedMemberDiscovery, reject_unsupported_recovery,
 };
 pub use fscrypt::{FscryptKeySpec, FscryptKeySpecParseError};
 pub use fsmnt_parser_core::boot_sector::{

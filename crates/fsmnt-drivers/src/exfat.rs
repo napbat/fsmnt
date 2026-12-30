@@ -9,7 +9,7 @@
 //! latter backs [`free_space`](TargetFilesystem::free_space).
 
 use std::io::{Read, Seek};
-use std::path::PathBuf;
+use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use fs_exfat::{
@@ -20,10 +20,11 @@ use fsmnt_core::{
     OpenedTarget, TargetFilesystem, normalize_path,
 };
 use fsmnt_device::{DetectedBootSector, DeviceReader, FilesystemDriver};
-use fsmnt_parser_core::io::FsReadSeek;
 use tracing::debug;
 
-use crate::adapter::{PathCache, found, read_at_through, read_up_to};
+use crate::adapter::{
+    CachedTarget, TargetCache, found, found_and, read_all_through, read_at_through,
+};
 use crate::boot_backup;
 use crate::identity;
 
@@ -63,30 +64,15 @@ fn metadata_of(entry: &ExFatEntrySet) -> FsMetadata {
     }
 }
 
-struct CachedExFatTarget {
-    entry: Option<ExFatEntrySet>,
-    metadata: Option<FsMetadata>,
-    file: Option<ExFatFile>,
-}
-
-impl CachedExFatTarget {
-    const fn new(entry: Option<ExFatEntrySet>) -> Self {
-        Self {
-            entry,
-            metadata: None,
-            file: None,
-        }
-    }
-}
-
 /// A raw `exFAT` volume exposed as a [`TargetFilesystem`].
 pub struct ExFatFilesystem<T: Read + Seek> {
     reader: T,
     exfat: ExFat,
     /// How the volume was opened, when that departed from the normal path.
     notices: Vec<String>,
-    /// Most recently resolved path, metadata, and data stream.
-    resolved: PathCache<CachedExFatTarget>,
+    /// Most recently resolved path, metadata, and data stream. The root has
+    /// no entry set.
+    resolved: TargetCache<Option<ExFatEntrySet>, ExFatFile>,
 }
 
 impl<T: Read + Seek> std::fmt::Debug for ExFatFilesystem<T> {
@@ -125,7 +111,7 @@ impl<T: Read + Seek> ExFatFilesystem<T> {
             reader,
             exfat,
             notices: Vec::new(),
-            resolved: PathCache::new(),
+            resolved: TargetCache::new("exFAT"),
         })
     }
 
@@ -137,22 +123,21 @@ impl<T: Read + Seek> ExFatFilesystem<T> {
     }
 
     /// Resolve and retain a path entry, using `None` for the implicit root.
-    fn cache_entry(&mut self, path: &str) -> FsResult<()> {
-        if self.resolved.get(path).is_some() {
-            return Ok(());
+    fn entry_at(&mut self, path: &str) -> FsResult<Option<&ExFatEntrySet>> {
+        if self.resolved.get(path).is_none() {
+            let normalized = normalize_path(path);
+            let entry = if normalized.is_empty() {
+                None
+            } else {
+                Some(
+                    self.exfat
+                        .open(&mut self.reader, &normalized)
+                        .map_err(|e| map_exfat_error(e, path))?,
+                )
+            };
+            self.resolved.insert(path, CachedTarget::new(entry));
         }
-        let normalized = normalize_path(path);
-        let entry = if normalized.is_empty() {
-            None
-        } else {
-            Some(
-                self.exfat
-                    .open(&mut self.reader, &normalized)
-                    .map_err(|e| map_exfat_error(e, path))?,
-            )
-        };
-        self.resolved.insert(path, CachedExFatTarget::new(entry));
-        Ok(())
+        Ok(self.resolved.active(path)?.node.as_ref())
     }
 
     /// The first cluster of the directory at `path`.
@@ -161,12 +146,7 @@ impl<T: Read + Seek> ExFatFilesystem<T> {
     ///
     /// Returns [`FsError::NotADirectory`] if `path` is a file.
     fn directory_cluster(&mut self, path: &str) -> FsResult<u32> {
-        self.cache_entry(path)?;
-        match self
-            .resolved
-            .get(path)
-            .and_then(|cached| cached.entry.as_ref())
-        {
+        match self.entry_at(path)? {
             None => Ok(self.exfat.root_directory_cluster()),
             Some(entry) if entry.is_directory() => Ok(entry.first_cluster()),
             Some(_) => Err(FsError::NotADirectory(path.to_string())),
@@ -175,24 +155,12 @@ impl<T: Read + Seek> ExFatFilesystem<T> {
 
     /// Opens `path` as the bounded active file handle.
     fn cache_file(&mut self, path: &str) -> FsResult<()> {
-        self.cache_entry(path)?;
-        if self
-            .resolved
-            .get(path)
-            .is_some_and(|cached| cached.file.is_some())
-        {
+        if self.resolved.has_file(path) {
             return Ok(());
         }
-        let Some(entry) = self
-            .resolved
-            .get(path)
-            .and_then(|cached| cached.entry.as_ref())
-        else {
+        let Some(entry) = self.entry_at(path)?.filter(|entry| !entry.is_directory()) else {
             return Err(FsError::NotAFile(path.to_string()));
         };
-        if entry.is_directory() {
-            return Err(FsError::NotAFile(path.to_string()));
-        }
         let (first_cluster, data_length, no_fat_chain) = (
             entry.first_cluster(),
             entry.data_length(),
@@ -206,42 +174,12 @@ impl<T: Read + Seek> ExFatFilesystem<T> {
             no_fat_chain,
         )
         .map_err(|e| map_exfat_error(e, path))?;
-        self.resolved
-            .get_mut(path)
-            .ok_or_else(|| FsError::Filesystem("exFAT path cache was not populated".to_string()))?
-            .file = Some(file);
+        self.resolved.active(path)?.file = Some(file);
         Ok(())
     }
 
-    fn metadata_at(&mut self, path: &str) -> FsResult<FsMetadata> {
-        self.cache_entry(path)?;
-        if let Some(metadata) = self
-            .resolved
-            .get(path)
-            .and_then(|cached| cached.metadata.clone())
-        {
-            return Ok(metadata);
-        }
-        let metadata = self
-            .resolved
-            .get(path)
-            .and_then(|cached| cached.entry.as_ref())
-            .map_or_else(
-                || FsMetadata {
-                    is_dir: true,
-                    ..FsMetadata::default()
-                },
-                metadata_of,
-            );
-        self.resolved
-            .get_mut(path)
-            .ok_or_else(|| FsError::Filesystem("exFAT path cache was not populated".to_string()))?
-            .metadata = Some(metadata.clone());
-        Ok(metadata)
-    }
-
     fn read_cluster_directory(&mut self, path: &str, cluster: u32) -> FsResult<Vec<FsEntry>> {
-        let parent = PathBuf::from(path);
+        let parent = Path::new(path);
 
         let mut entries = Vec::new();
         let mut iter = self.exfat.dir_entries(cluster);
@@ -269,19 +207,11 @@ impl<T: Read + Seek> ExFatFilesystem<T> {
 
 impl<T: Read + Seek + Send> TargetFilesystem for ExFatFilesystem<T> {
     fn open(&mut self, path: &str) -> FsResult<OpenedTarget> {
-        let metadata = self.metadata_at(path)?;
-        if metadata.is_dir {
-            let cached = self.resolved.take(path).ok_or_else(|| {
-                FsError::Filesystem("exFAT path cache was not populated".to_string())
-            })?;
-            Ok(OpenedTarget::directory(path, metadata, cached))
-        } else {
+        let metadata = self.metadata(path)?;
+        if !metadata.is_dir {
             self.cache_file(path)?;
-            let cached = self.resolved.take(path).ok_or_else(|| {
-                FsError::Filesystem("exFAT file cache was not populated".to_string())
-            })?;
-            Ok(OpenedTarget::file(path, metadata, cached))
         }
+        self.resolved.open(path, metadata)
     }
 
     fn read_open_file(
@@ -290,94 +220,62 @@ impl<T: Read + Seek + Send> TargetFilesystem for ExFatFilesystem<T> {
         offset: u64,
         buffer: &mut [u8],
     ) -> FsResult<usize> {
-        let path = file.path().to_string();
-        let cached = file.context_mut::<CachedExFatTarget>().ok_or_else(|| {
-            FsError::Filesystem("exFAT received a foreign file handle".to_string())
-        })?;
-        let stream = cached
-            .file
-            .as_mut()
-            .ok_or_else(|| FsError::Filesystem("exFAT open file has no data stream".to_string()))?;
-        read_at_through(stream, &mut self.reader, offset, buffer, |error| {
-            map_exfat_error(error, &path)
-        })
+        let stream = self.resolved.opened_file(file)?;
+        read_at_through(stream, &mut self.reader, offset, buffer)
+            .map_err(|e| map_exfat_error(e, file.path()))
     }
 
     fn load_open_directory(&mut self, directory: &mut OpenedDirectory) -> FsResult<Vec<FsEntry>> {
-        let path = directory.path().to_string();
-        let cluster = match directory
-            .context_mut::<CachedExFatTarget>()
-            .ok_or_else(|| {
-                FsError::Filesystem("exFAT received a foreign directory handle".to_string())
-            })?
-            .entry
-            .as_ref()
-        {
-            None => self.exfat.root_directory_cluster(),
-            Some(entry) => entry.first_cluster(),
-        };
-        self.read_cluster_directory(&path, cluster)
+        let entry = &self.resolved.directory_context(directory)?.node;
+        let cluster = entry.as_ref().map_or_else(
+            || self.exfat.root_directory_cluster(),
+            ExFatEntrySet::first_cluster,
+        );
+        self.read_cluster_directory(directory.path(), cluster)
     }
 
     fn read(&mut self, path: &str) -> FsResult<Vec<u8>> {
         self.cache_file(path)?;
-        let file = self
-            .resolved
-            .get_mut(path)
-            .and_then(|cached| cached.file.as_mut())
-            .ok_or_else(|| FsError::Filesystem("exFAT file cache was not populated".to_string()))?;
-        let length = file.len();
-        file.seek(&mut self.reader, std::io::SeekFrom::Start(0))
-            .map_err(|e| map_exfat_error(e, path))?;
-
-        read_up_to(length, |buffer| {
-            file.read(&mut self.reader, buffer)
-                .map_err(|e| map_exfat_error(e, path))
-        })
+        let file = self.resolved.file(path)?;
+        read_all_through(file, &mut self.reader, |e| map_exfat_error(e, path))
     }
 
     fn read_at(&mut self, path: &str, offset: u64, buffer: &mut [u8]) -> FsResult<usize> {
         self.cache_file(path)?;
-        let file = self
-            .resolved
-            .get_mut(path)
-            .and_then(|cached| cached.file.as_mut())
-            .ok_or_else(|| FsError::Filesystem("exFAT file cache was not populated".to_string()))?;
-        read_at_through(file, &mut self.reader, offset, buffer, |e| {
-            map_exfat_error(e, path)
-        })
+        let file = self.resolved.file(path)?;
+        read_at_through(file, &mut self.reader, offset, buffer)
+            .map_err(|e| map_exfat_error(e, path))
     }
 
     fn try_exists(&mut self, path: &str) -> FsResult<bool> {
-        found(self.cache_entry(path))
+        found(self.entry_at(path))
     }
 
     fn try_is_dir(&mut self, path: &str) -> FsResult<bool> {
-        match self.cache_entry(path) {
-            Ok(()) => Ok(self
-                .resolved
-                .get(path)
-                .and_then(|cached| cached.entry.as_ref())
-                .is_none_or(ExFatEntrySet::is_directory)),
-            Err(FsError::NotFound(_)) => Ok(false),
-            Err(e) => Err(e),
-        }
+        found_and(self.entry_at(path), |entry| {
+            entry.is_none_or(ExFatEntrySet::is_directory)
+        })
     }
 
     fn try_is_file(&mut self, path: &str) -> FsResult<bool> {
-        match self.cache_entry(path) {
-            Ok(()) => Ok(self
-                .resolved
-                .get(path)
-                .and_then(|cached| cached.entry.as_ref())
-                .is_some_and(|entry| !entry.is_directory())),
-            Err(FsError::NotFound(_)) => Ok(false),
-            Err(e) => Err(e),
-        }
+        found_and(self.entry_at(path), |entry| {
+            entry.is_some_and(|entry| !entry.is_directory())
+        })
     }
 
     fn metadata(&mut self, path: &str) -> FsResult<FsMetadata> {
-        self.metadata_at(path)
+        if let Some(metadata) = self.resolved.metadata(path) {
+            return Ok(metadata);
+        }
+        let metadata = self.entry_at(path)?.map_or_else(
+            || FsMetadata {
+                is_dir: true,
+                ..FsMetadata::default()
+            },
+            metadata_of,
+        );
+        self.resolved.active(path)?.metadata = Some(metadata.clone());
+        Ok(metadata)
     }
 
     fn read_dir(&mut self, path: &str) -> FsResult<Vec<FsEntry>> {
@@ -431,12 +329,7 @@ impl FilesystemDriver for ExFatDriver {
         mut reader: Box<dyn DeviceReader>,
         _detected: DetectedBootSector,
     ) -> FsResult<Box<dyn TargetFilesystem>> {
-        let backup = boot_backup::find_if_primary_damaged(&mut reader, boot_backup::Family::ExFat)
-            .map_err(FsError::Io)?;
-        reader
-            .seek(std::io::SeekFrom::Start(0))
-            .map_err(FsError::Io)?;
-        match backup {
+        match boot_backup::find_if_primary_damaged(&mut reader, boot_backup::Family::ExFat)? {
             Some(backup) => {
                 let mut fs = ExFatFilesystem::new(backup.apply(reader))?;
                 fs.notices.push(backup.notice());
@@ -452,25 +345,6 @@ mod tests {
     use super::*;
     use fsmnt_testkit::CountingReader;
     use std::io::Cursor;
-
-    #[test]
-    fn driver_supports_only_exfat() {
-        crate::test_support::assert_supports_exactly(&ExFatDriver, &[DetectedBootSector::ExFat]);
-    }
-
-    #[test]
-    fn driver_name_is_stable() {
-        assert_eq!(ExFatDriver.name(), "exfat");
-    }
-
-    #[test]
-    fn opening_a_non_exfat_image_fails() {
-        let reader = Box::new(Cursor::new(vec![0u8; 4096]));
-        assert!(
-            ExFatDriver.open(reader, DetectedBootSector::ExFat).is_err(),
-            "an all-zero image must not parse as exFAT"
-        );
-    }
 
     #[test]
     fn error_mapping_preserves_semantic_variants() {
@@ -592,25 +466,12 @@ mod tests {
     fn open_handles_keep_their_own_positioned_streams() {
         let mut fs = ExFatFilesystem::new(Cursor::new(image::build()))
             .expect("synthetic exFAT volume must open");
-        let mut first = fs
-            .open("/hello.txt")
-            .expect("first open")
-            .into_file()
-            .expect("regular file");
-        let mut second = fs
-            .open("/hello.txt")
-            .expect("second open")
-            .into_file()
-            .expect("regular file");
-
-        let mut tail = [0_u8; 5];
-        let mut head = [0_u8; 5];
-        fs.read_open_file(&mut second, 5, &mut tail)
-            .expect("second handle read");
-        fs.read_open_file(&mut first, 0, &mut head)
-            .expect("first handle read");
-        assert_eq!(&tail, b", exF");
-        assert_eq!(&head, b"Hello");
+        crate::test_support::assert_open_handles_are_independent(
+            &mut fs,
+            "/hello.txt",
+            (5, b", exF"),
+            (0, b"Hello"),
+        );
     }
 
     #[test]

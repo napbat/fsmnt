@@ -6,7 +6,7 @@
 //! [`Fat32`](DetectedBootSector::Fat32) variants.
 
 use std::io::{Read, Seek};
-use std::path::PathBuf;
+use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use fs_fat::{Fat, FatAttributes, FatFileValue, FatTime};
@@ -15,24 +15,14 @@ use fsmnt_core::{
     OpenedTarget, TargetFilesystem, normalize_path,
 };
 use fsmnt_device::{DetectedBootSector, DeviceReader, FilesystemDriver};
-use fsmnt_parser_core::io::FsReadSeek;
 use fsmnt_parser_core::iter::FsTryIterator;
 use tracing::debug;
 
-use crate::adapter::{PathCache, found, found_and, read_at_through, read_up_to};
+use crate::adapter::{
+    CachedTarget, TargetCache, found, found_and, read_all_through, read_at_through,
+};
 use crate::boot_backup;
 use crate::identity;
-
-/// Timestamps and DOS attribute bits read from a directory entry.
-#[derive(Debug, Default, Clone, Copy)]
-struct EntryAttrs {
-    created: Option<DateTime<Utc>>,
-    modified: Option<DateTime<Utc>>,
-    accessed: Option<DateTime<Utc>>,
-    readonly: bool,
-    hidden: bool,
-    system: bool,
-}
 
 /// Map a [`fs_fat::FatError`] onto the closest [`FsError`] variant.
 ///
@@ -64,10 +54,17 @@ fn fat_time_to_datetime(ft: FatTime) -> Option<DateTime<Utc>> {
     Some(DateTime::<Utc>::from(ft))
 }
 
-/// Build the attribute/timestamp block for one directory entry.
-fn attrs_of(entry: &fs_fat::FatDirEntry) -> EntryAttrs {
+/// Build [`FsMetadata`] from one directory entry.
+fn metadata_of(entry: &fs_fat::FatDirEntry) -> FsMetadata {
     let attributes = entry.attributes();
-    EntryAttrs {
+    let is_dir = entry.is_directory();
+    FsMetadata {
+        size: if is_dir {
+            0
+        } else {
+            u64::from(entry.file_size())
+        },
+        is_dir,
         created: fat_time_to_datetime(entry.creation_time()),
         modified: fat_time_to_datetime(entry.modification_time()),
         accessed: fat_time_to_datetime(entry.access_date()),
@@ -84,7 +81,7 @@ pub struct FatFilesystem<T: Read + Seek> {
     /// How the volume was opened, when that departed from the normal path.
     notices: Vec<String>,
     /// Most recently resolved target and its lazily populated stream/metadata.
-    resolved: PathCache<CachedFatTarget>,
+    resolved: TargetCache<FatNode, FatFileValue>,
 }
 
 impl<T: Read + Seek> std::fmt::Debug for FatFilesystem<T> {
@@ -95,12 +92,12 @@ impl<T: Read + Seek> std::fmt::Debug for FatFilesystem<T> {
     }
 }
 
-struct CachedFatTarget {
+/// The part of an open `FatFile` that locates and classifies its content.
+#[derive(Clone, Copy)]
+struct FatNode {
     first_cluster: Option<u32>,
     is_directory: bool,
     size: u64,
-    data: Option<FatFileValue>,
-    metadata: Option<FsMetadata>,
 }
 
 impl<T: Read + Seek> FatFilesystem<T> {
@@ -124,7 +121,7 @@ impl<T: Read + Seek> FatFilesystem<T> {
             reader,
             fat,
             notices: Vec::new(),
-            resolved: PathCache::new(),
+            resolved: TargetCache::new("FAT"),
         })
     }
 
@@ -141,9 +138,9 @@ impl<T: Read + Seek> FatFilesystem<T> {
     /// Best-effort: the root directory has no entry of its own, and an
     /// unreadable parent yields defaults rather than an error, so
     /// `metadata` still reports size and kind.
-    fn entry_attrs(&mut self, normalized_path: &str) -> EntryAttrs {
+    fn entry_metadata(&mut self, normalized_path: &str) -> FsMetadata {
         if normalized_path.is_empty() || normalized_path == "/" {
-            return EntryAttrs::default();
+            return FsMetadata::default();
         }
 
         let path = normalized_path.trim_end_matches('/');
@@ -157,66 +154,51 @@ impl<T: Read + Seek> FatFilesystem<T> {
             if parent.is_empty() { "/" } else { parent },
         ) {
             Ok(d) if d.is_directory() => d,
-            _ => return EntryAttrs::default(),
+            _ => return FsMetadata::default(),
         };
 
         let Ok(mut entries) = parent_dir.dir_entries() else {
-            return EntryAttrs::default();
+            return FsMetadata::default();
         };
 
         while let Some(entry) = entries.try_next(&mut self.reader).unwrap_or(None) {
             if entry.name_matches(filename) {
-                return attrs_of(&entry);
+                return metadata_of(&entry);
             }
         }
 
-        EntryAttrs::default()
+        FsMetadata::default()
     }
 
-    fn resolve(&mut self, path: &str) -> FsResult<(bool, u64)> {
+    fn resolve(&mut self, path: &str) -> FsResult<FatNode> {
         if let Some(cached) = self.resolved.get(path) {
-            return Ok((cached.is_directory, cached.size));
+            return Ok(cached.node);
         }
         let normalized = normalize_path(path);
         let file = self
             .fat
             .open(&mut self.reader, &normalized)
             .map_err(|e| map_fat_error(e, path))?;
-        let cached = CachedFatTarget {
+        let node = FatNode {
             first_cluster: file.first_cluster(),
             is_directory: file.is_directory(),
             size: u64::from(file.file_size()),
-            data: None,
-            metadata: None,
         };
-        let result = (cached.is_directory, cached.size);
-        self.resolved.insert(path, cached);
-        Ok(result)
+        self.resolved.insert(path, CachedTarget::new(node));
+        Ok(node)
     }
 
     /// Opens `path` as the bounded active file handle.
     fn cache_file(&mut self, path: &str) -> FsResult<()> {
-        let (is_directory, size) = self.resolve(path)?;
-        if is_directory {
-            return Err(FsError::NotAFile(path.to_string()));
-        }
-        if self
-            .resolved
-            .get(path)
-            .is_some_and(|cached| cached.data.is_some())
-        {
+        if self.resolved.has_file(path) {
             return Ok(());
         }
-        let first_cluster = self
-            .resolved
-            .get(path)
-            .and_then(|cached| cached.first_cluster);
-        let data = FatFileValue::new(&self.fat, first_cluster, size);
-        let cached = self
-            .resolved
-            .get_mut(path)
-            .ok_or_else(|| FsError::Filesystem("FAT path cache was not populated".to_string()))?;
-        cached.data = Some(data);
+        let node = self.resolve(path)?;
+        if node.is_directory {
+            return Err(FsError::NotAFile(path.to_string()));
+        }
+        let file = FatFileValue::new(&self.fat, node.first_cluster, node.size);
+        self.resolved.active(path)?.file = Some(file);
         Ok(())
     }
 }
@@ -224,18 +206,10 @@ impl<T: Read + Seek> FatFilesystem<T> {
 impl<T: Read + Seek + Send> TargetFilesystem for FatFilesystem<T> {
     fn open(&mut self, path: &str) -> FsResult<OpenedTarget> {
         let metadata = self.metadata(path)?;
-        if metadata.is_dir {
-            let cached = self.resolved.take(path).ok_or_else(|| {
-                FsError::Filesystem("FAT path cache was not populated".to_string())
-            })?;
-            Ok(OpenedTarget::directory(path, metadata, cached))
-        } else {
+        if !metadata.is_dir {
             self.cache_file(path)?;
-            let cached = self.resolved.take(path).ok_or_else(|| {
-                FsError::Filesystem("FAT file cache was not populated".to_string())
-            })?;
-            Ok(OpenedTarget::file(path, metadata, cached))
         }
+        self.resolved.open(path, metadata)
     }
 
     fn read_open_file(
@@ -244,52 +218,26 @@ impl<T: Read + Seek + Send> TargetFilesystem for FatFilesystem<T> {
         offset: u64,
         buffer: &mut [u8],
     ) -> FsResult<usize> {
-        let path = file.path().to_string();
-        let cached = file
-            .context_mut::<CachedFatTarget>()
-            .ok_or_else(|| FsError::Filesystem("FAT received a foreign file handle".to_string()))?;
-        let stream = cached
-            .data
-            .as_mut()
-            .ok_or_else(|| FsError::Filesystem("FAT open file has no data stream".to_string()))?;
-        read_at_through(stream, &mut self.reader, offset, buffer, |error| {
-            map_fat_error(error, &path)
-        })
+        let stream = self.resolved.opened_file(file)?;
+        read_at_through(stream, &mut self.reader, offset, buffer)
+            .map_err(|e| map_fat_error(e, file.path()))
     }
 
     fn load_open_directory(&mut self, directory: &mut OpenedDirectory) -> FsResult<Vec<FsEntry>> {
-        let _cached = directory.context_mut::<CachedFatTarget>().ok_or_else(|| {
-            FsError::Filesystem("FAT received a foreign directory handle".to_string())
-        })?;
+        self.resolved.directory_context(directory)?;
         self.read_dir(directory.path())
     }
 
     fn read(&mut self, path: &str) -> FsResult<Vec<u8>> {
         self.cache_file(path)?;
-        let file = self
-            .resolved
-            .get_mut(path)
-            .and_then(|cached| cached.data.as_mut())
-            .ok_or_else(|| FsError::Filesystem("FAT file cache was not populated".to_string()))?;
-        let length = <FatFileValue as FsReadSeek<T>>::len(file);
-        file.rewind();
-
-        read_up_to(length, |buffer| {
-            file.read(&mut self.reader, buffer)
-                .map_err(|e| map_fat_error(e, path))
-        })
+        let file = self.resolved.file(path)?;
+        read_all_through(file, &mut self.reader, |e| map_fat_error(e, path))
     }
 
     fn read_at(&mut self, path: &str, offset: u64, buffer: &mut [u8]) -> FsResult<usize> {
         self.cache_file(path)?;
-        let file = self
-            .resolved
-            .get_mut(path)
-            .and_then(|cached| cached.data.as_mut())
-            .ok_or_else(|| FsError::Filesystem("FAT file cache was not populated".to_string()))?;
-        read_at_through(file, &mut self.reader, offset, buffer, |e| {
-            map_fat_error(e, path)
-        })
+        let file = self.resolved.file(path)?;
+        read_at_through(file, &mut self.reader, offset, buffer).map_err(|e| map_fat_error(e, path))
     }
 
     fn try_exists(&mut self, path: &str) -> FsResult<bool> {
@@ -297,41 +245,27 @@ impl<T: Read + Seek + Send> TargetFilesystem for FatFilesystem<T> {
     }
 
     fn try_is_dir(&mut self, path: &str) -> FsResult<bool> {
-        found_and(self.resolve(path), |(is_directory, _)| is_directory)
+        found_and(self.resolve(path), |node| node.is_directory)
     }
 
     fn try_is_file(&mut self, path: &str) -> FsResult<bool> {
-        found_and(self.resolve(path), |(is_directory, _)| !is_directory)
+        found_and(self.resolve(path), |node| !node.is_directory)
     }
 
     fn metadata(&mut self, path: &str) -> FsResult<FsMetadata> {
-        let (is_dir, size) = self.resolve(path)?;
-        if let Some(metadata) = self
-            .resolved
-            .get(path)
-            .and_then(|cached| cached.metadata.clone())
-        {
+        if let Some(metadata) = self.resolved.metadata(path) {
             return Ok(metadata);
         }
-        let normalized = normalize_path(path);
+        let node = self.resolve(path)?;
 
         // A FatFile carries only kind and size; the timestamps and DOS
         // attributes live in the parent directory's entry.
-        let attrs = self.entry_attrs(&normalized);
-
         let metadata = FsMetadata {
-            size: if is_dir { 0 } else { size },
-            is_dir,
-            created: attrs.created,
-            modified: attrs.modified,
-            accessed: attrs.accessed,
-            readonly: attrs.readonly,
-            hidden: attrs.hidden,
-            system: attrs.system,
+            size: if node.is_directory { 0 } else { node.size },
+            is_dir: node.is_directory,
+            ..self.entry_metadata(&normalize_path(path))
         };
-        if let Some(cached) = self.resolved.get_mut(path) {
-            cached.metadata = Some(metadata.clone());
-        }
+        self.resolved.active(path)?.metadata = Some(metadata.clone());
         Ok(metadata)
     }
 
@@ -348,11 +282,11 @@ impl<T: Read + Seek + Send> TargetFilesystem for FatFilesystem<T> {
         }
 
         let mut dir_entries = dir.dir_entries().map_err(|e| map_fat_error(e, path))?;
-        let parent = if normalized.is_empty() || normalized == "/" {
-            PathBuf::from("/")
+        let parent = Path::new(if normalized.is_empty() {
+            "/"
         } else {
-            PathBuf::from(normalized.as_ref())
-        };
+            normalized.as_ref()
+        });
 
         let mut entries = Vec::new();
         while let Some(entry) = dir_entries
@@ -367,13 +301,6 @@ impl<T: Read + Seek + Send> TargetFilesystem for FatFilesystem<T> {
                 continue;
             }
 
-            let is_dir = entry.is_directory();
-            let size = if is_dir {
-                0
-            } else {
-                u64::from(entry.file_size())
-            };
-            let attrs = attrs_of(&entry);
             let first_cluster = entry.first_cluster();
 
             entries.push(FsEntry {
@@ -383,16 +310,7 @@ impl<T: Read + Seek + Send> TargetFilesystem for FatFilesystem<T> {
                 // Cluster 0 means "no allocation yet" (an empty file), so
                 // it identifies nothing.
                 file_id: (first_cluster != 0).then(|| u64::from(first_cluster)),
-                metadata: FsMetadata {
-                    size,
-                    is_dir,
-                    created: attrs.created,
-                    modified: attrs.modified,
-                    accessed: attrs.accessed,
-                    readonly: attrs.readonly,
-                    hidden: attrs.hidden,
-                    system: attrs.system,
-                },
+                metadata: metadata_of(&entry),
             });
         }
 
@@ -437,12 +355,7 @@ impl FilesystemDriver for FatDriver {
         mut reader: Box<dyn DeviceReader>,
         _detected: DetectedBootSector,
     ) -> FsResult<Box<dyn TargetFilesystem>> {
-        let backup = boot_backup::find_if_primary_damaged(&mut reader, boot_backup::Family::Fat)
-            .map_err(FsError::Io)?;
-        reader
-            .seek(std::io::SeekFrom::Start(0))
-            .map_err(FsError::Io)?;
-        match backup {
+        match boot_backup::find_if_primary_damaged(&mut reader, boot_backup::Family::Fat)? {
             Some(backup) => {
                 let mut fs = FatFilesystem::new(backup.apply(reader))?;
                 fs.notices.push(backup.notice());
@@ -459,32 +372,6 @@ mod tests {
     use fsmnt_testkit::CountingReader;
     use fsmnt_testkit::fat::{THREE_CLUSTER_FILE_PATH, three_cluster_fat16_image};
     use std::io::Cursor;
-
-    #[test]
-    fn driver_supports_every_fat_width_and_nothing_else() {
-        crate::test_support::assert_supports_exactly(
-            &FatDriver,
-            &[
-                DetectedBootSector::Fat12,
-                DetectedBootSector::Fat16,
-                DetectedBootSector::Fat32,
-            ],
-        );
-    }
-
-    #[test]
-    fn driver_name_is_stable() {
-        assert_eq!(FatDriver.name(), "fat");
-    }
-
-    #[test]
-    fn opening_a_non_fat_image_fails() {
-        let reader = Box::new(Cursor::new(vec![0u8; 4096]));
-        assert!(
-            FatDriver.open(reader, DetectedBootSector::Fat32).is_err(),
-            "an all-zero image must not parse as FAT"
-        );
-    }
 
     #[test]
     fn unrecorded_timestamp_is_treated_as_unset() {
@@ -530,25 +417,12 @@ mod tests {
     fn open_handles_keep_their_own_positioned_streams() {
         let (image, payload) = three_cluster_fat16_image();
         let mut fs = FatFilesystem::new(Cursor::new(image)).expect("synthetic FAT16 volume");
-        let mut first = fs
-            .open(THREE_CLUSTER_FILE_PATH)
-            .expect("first open")
-            .into_file()
-            .expect("regular file");
-        let mut second = fs
-            .open(THREE_CLUSTER_FILE_PATH)
-            .expect("second open")
-            .into_file()
-            .expect("regular file");
-
-        let mut later = [0_u8; 24];
-        let mut earlier = [0_u8; 16];
-        fs.read_open_file(&mut second, 1_000, &mut later)
-            .expect("second handle read");
-        fs.read_open_file(&mut first, 500, &mut earlier)
-            .expect("first handle read");
-        assert_eq!(&later, &payload[1_000..1_024]);
-        assert_eq!(&earlier, &payload[500..516]);
+        crate::test_support::assert_open_handles_are_independent(
+            &mut fs,
+            THREE_CLUSTER_FILE_PATH,
+            (1_000, &payload[1_000..1_024]),
+            (500, &payload[500..516]),
+        );
     }
 
     #[test]

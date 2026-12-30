@@ -1,7 +1,9 @@
-//! Mount any [`TargetFilesystem`] as a read-only virtual volume.
+//! Mount any [`TargetFilesystem`] as a virtual volume.
 //!
-//! Presents a filesystem implementation as a browsable read-only volume so
-//! users can inspect and copy files with standard OS tools.
+//! Presents a filesystem implementation as a browsable volume so users can
+//! inspect and copy files with standard OS tools. A mount is read-only unless
+//! its [`MountConfig`] asks for changes and the filesystem has a
+//! [`writer`](TargetFilesystem::writer).
 //!
 //! | Platform       | Backend  | Mount target                |
 //! |----------------|----------|-----------------------------|
@@ -11,15 +13,13 @@
 //! # Mounting a directory
 //!
 //! ```rust,no_run
-//! use fsmnt::{DirFilesystem, mount};
+//! use fsmnt::{DirFilesystem, MountConfig, mount};
 //!
 //! let fs = DirFilesystem::new("./export");
 //! mount(
 //!     Box::new(fs),
 //!     "Z:",
-//!     "fsmnt",
-//!     "Evidence",
-//!     0,
+//!     &MountConfig::new("fsmnt", "Evidence"),
 //!     || println!("mounted"),
 //! )
 //! .unwrap();
@@ -50,11 +50,12 @@
 //!
 //! ```rust,no_run
 //! use fsmnt::device::HostDriveId;
-//! use fsmnt::{HostDrives, drivers, mount, open_device_partition};
+//! use fsmnt::{HostDrives, MountConfig, drivers, mount, open_device_partition};
 //!
 //! let drive = HostDriveId::new("0");
 //! let opened = open_device_partition::<HostDrives>(&drive, 0, &drivers::default_registry())?;
-//! mount(opened.filesystem, "Z:", "ntfs", "Evidence", opened.size_bytes, || {})?;
+//! let config = MountConfig::new("ntfs", "Evidence").with_total_bytes(opened.size_bytes);
+//! mount(opened.filesystem, "Z:", &config, || {})?;
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
@@ -118,7 +119,8 @@
 
 pub use fsmnt_core::{
     DirFilesystem, FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, Fstab, FstabEntry,
-    FstabParseError, FstabSource, MountNamespace, TargetFilesystem, filter_entries, normalize_path,
+    FstabParseError, FstabSource, MetadataChange, MountAccess, MountConfig, MountNamespace,
+    TargetFilesystem, WritableFilesystem, filter_entries, normalize_path,
 };
 
 pub use fsmnt_device as device;

@@ -1,7 +1,6 @@
-//! Bounded path-derived state for the ext adapter.
+//! Path-derived state for the ext adapter.
 
-use fs_ext::{ExtFileKind, ExtPositionedFile};
-use fsmnt_core::FsMetadata;
+use fs_ext::ExtFileKind;
 
 use super::EXT4_ROOT_INO;
 
@@ -30,22 +29,8 @@ impl Target {
     }
 }
 
-/// Reusable state derived from the active ext path's inode.
-pub(super) struct CachedExtTarget {
+/// What a path names, with the inode's kind once a caller needs it.
+pub(super) struct ExtNode {
     pub(super) target: Target,
     pub(super) kind: Option<ExtFileKind>,
-    pub(super) metadata: Option<FsMetadata>,
-    pub(super) file: Option<ExtPositionedFile>,
-}
-
-impl CachedExtTarget {
-    /// Starts a cache entry before any inode-derived state has been read.
-    pub(super) const fn new(target: Target) -> Self {
-        Self {
-            target,
-            kind: None,
-            metadata: None,
-            file: None,
-        }
-    }
 }

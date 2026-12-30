@@ -120,6 +120,48 @@ pub fn registry_with_bitlocker(driver: BitLockerDriver) -> DriverRegistry {
 mod tests {
     use super::*;
     use fsmnt_device::DetectedBootSector as D;
+    use fsmnt_device::FilesystemDriver;
+
+    #[test]
+    fn each_driver_has_a_stable_name_and_supports_only_its_own_types() {
+        let bitlocker = BitLockerDriver::new();
+        let drivers: [(&dyn FilesystemDriver, &str, &[D]); 8] = [
+            (&NtfsDriver, "ntfs", &[D::Ntfs]),
+            (&FatDriver, "fat", &[D::Fat12, D::Fat16, D::Fat32]),
+            (&ExFatDriver, "exfat", &[D::ExFat]),
+            (&ExtDriver, "ext", &[D::Ext]),
+            (&ApfsDriver, "apfs", &[D::Apfs]),
+            (&BtrfsDriver, "btrfs", &[D::Btrfs]),
+            (&Qnx6Driver, "qnx6", &[D::Qnx6]),
+            (&bitlocker, "bitlocker", &[D::BitLocker]),
+        ];
+        for (driver, name, supported) in drivers {
+            assert_eq!(driver.name(), name);
+            for detected in D::ALL {
+                assert_eq!(
+                    driver.supports(detected),
+                    supported.contains(&detected),
+                    "driver {name} has the wrong support result for {detected:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn opening_an_all_zero_image_fails() {
+        for (detected, length) in [
+            (D::Fat32, 4096),
+            (D::ExFat, 4096),
+            (D::Ext, 8192),
+            (D::Apfs, 8192),
+        ] {
+            let reader = Box::new(std::io::Cursor::new(vec![0u8; length]));
+            assert!(
+                default_registry().open(reader, detected).is_err(),
+                "an all-zero image must not parse as {detected:?}"
+            );
+        }
+    }
 
     #[test]
     fn default_registry_lists_every_plaintext_driver() {

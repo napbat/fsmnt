@@ -10,7 +10,7 @@ use std::path::Path;
 
 use tracing::info;
 
-use fsmnt::DirFilesystem;
+use fsmnt::{DirFilesystem, MountAccess};
 
 use super::output::{MountReport, Output, SourceRef, media_size};
 use super::size::DEFAULT_SECTOR_SIZE;
@@ -28,6 +28,9 @@ const MEDIA: &[SourceKind] = &[SourceKind::Image, SourceKind::Drive];
 /// Options that only exist because an operating system has its own view of
 /// a drive's partitions.
 const DRIVE_ONLY: &[SourceKind] = &[SourceKind::Drive];
+
+/// Options that change the source. No format driver can write yet.
+const DIRECTORY: &[SourceKind] = &[SourceKind::Directory];
 
 /// Mount whatever `SOURCE` names, and block until the volume is released.
 ///
@@ -62,6 +65,7 @@ pub(super) fn check_options(
     check_applicability(
         source,
         &[
+            ("--read-write", args.read_write, DIRECTORY),
             ("--partition", args.partition.is_some(), MEDIA),
             ("--offset", args.offset.is_some(), MEDIA),
             ("--scan", args.scan, MEDIA),
@@ -117,6 +121,11 @@ fn mount_directory(
             |name| name.to_string_lossy().into_owned(),
         )
     });
+    let (fs, access) = if args.read_write {
+        (DirFilesystem::new_writable(path), MountAccess::ReadWrite)
+    } else {
+        (DirFilesystem::new(path), MountAccess::ReadOnly)
+    };
     // A directory is already a filesystem, so none of the questions a medium
     // raises — where the filesystem starts, which table said so, how much of
     // it is present — has an answer here.
@@ -131,17 +140,12 @@ fn mount_directory(
         offset: None,
         partition: None,
         size_bytes: None,
+        access,
         layout_origin: None,
         truncated_by: None,
         head_absent: None,
     };
-    block_on_mount(
-        Box::new(DirFilesystem::new(path)),
-        &args.mountpoint,
-        &report,
-        None,
-        output,
-    )
+    block_on_mount(Box::new(fs), &args.mountpoint, &report, None, output)
 }
 
 /// Mount a filesystem inside a raw, EWF, VHD, or VHDX image.
@@ -209,6 +213,7 @@ fn mount_image(
         offset: Some(opened.offset),
         partition: args.partition,
         size_bytes: media_size(opened.size_bytes),
+        access: MountAccess::ReadOnly,
         layout_origin: opened.layout_origin,
         truncated_by: opened.truncated_by,
         head_absent: location.head_absent(),
@@ -355,6 +360,7 @@ fn mount_drive(
         offset: args.offset.and(location.offset()),
         partition: args.partition,
         size_bytes: media_size(opened.size_bytes),
+        access: MountAccess::ReadOnly,
         layout_origin: opened.layout_origin,
         truncated_by: opened.truncated_by,
         head_absent: location.head_absent(),

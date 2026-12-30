@@ -1,16 +1,27 @@
 //! Composition of independent filesystems into one mounted namespace.
 
+mod write;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::{
     FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, OpenedDirectory, OpenedFile,
-    OpenedTarget, TargetFilesystem, normalize_path,
+    OpenedTarget, TargetFilesystem, WritableFilesystem, normalize_path,
 };
 
 struct NamespaceFile {
     mount_point: Option<String>,
     file: OpenedFile,
+}
+
+impl NamespaceFile {
+    /// The state that this namespace put in `file`.
+    fn of(file: &mut OpenedFile) -> FsResult<&mut Self> {
+        file.context_mut().ok_or_else(|| {
+            FsError::Filesystem("mount namespace received a foreign file handle".to_string())
+        })
+    }
 }
 
 enum NamespaceDirectory {
@@ -219,6 +230,13 @@ impl MountNamespace {
 }
 
 impl TargetFilesystem for MountNamespace {
+    /// The namespace is writable if one of its filesystems is.
+    fn writer(&mut self) -> Option<&mut dyn WritableFilesystem> {
+        let writable = self.root.writer().is_some()
+            || self.mounts.values_mut().any(|fs| fs.writer().is_some());
+        writable.then_some(self)
+    }
+
     fn open(&mut self, path: &str) -> FsResult<OpenedTarget> {
         let path = canonical_path(path)?;
         let route = self.route(&path);
@@ -263,9 +281,7 @@ impl TargetFilesystem for MountNamespace {
         offset: u64,
         buffer: &mut [u8],
     ) -> FsResult<usize> {
-        let context = file.context_mut::<NamespaceFile>().ok_or_else(|| {
-            FsError::Filesystem("mount namespace received a foreign file handle".to_string())
-        })?;
+        let context = NamespaceFile::of(file)?;
         self.filesystem_mut(context.mount_point.as_deref())
             .read_open_file(&mut context.file, offset, buffer)
     }
@@ -435,142 +451,4 @@ fn directory_metadata() -> FsMetadata {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::fs;
-
-    use tempfile::TempDir;
-
-    use super::*;
-    use crate::DirFilesystem;
-
-    fn create_directory_fs(files: &[(&str, &str)]) -> (TempDir, Box<dyn TargetFilesystem>) {
-        let directory = tempfile::tempdir().expect("temporary filesystem");
-        for (path, contents) in files {
-            let path = directory.path().join(path);
-            fs::create_dir_all(path.parent().expect("fixture file parent"))
-                .expect("fixture directories");
-            fs::write(path, contents).expect("fixture file");
-        }
-        let filesystem = Box::new(DirFilesystem::new(directory.path()));
-        (directory, filesystem)
-    }
-
-    #[test]
-    fn routes_to_the_longest_attached_mount_point() {
-        let (_root_dir, root) = create_directory_fs(&[
-            ("etc/root.txt", "root"),
-            ("home/covered.txt", "covered"),
-            ("boot/covered.txt", "covered"),
-            ("boot/efi/covered.txt", "covered"),
-        ]);
-        let (_home_dir, home) = create_directory_fs(&[("alice.txt", "home")]);
-        let (_boot_dir, boot) =
-            create_directory_fs(&[("kernel.txt", "boot"), ("efi/covered.txt", "covered")]);
-        let (_efi_dir, efi) = create_directory_fs(&[("bootx64.efi", "efi")]);
-
-        let mut namespace = MountNamespace::new(root);
-        namespace.attach("/home", home).expect("attach home");
-        namespace.attach("/boot", boot).expect("attach boot");
-        namespace.attach("/boot/efi", efi).expect("attach EFI");
-
-        assert_eq!(namespace.read("/etc/root.txt").expect("root file"), b"root");
-        assert_eq!(
-            namespace.read("/home/alice.txt").expect("home file"),
-            b"home"
-        );
-        assert_eq!(
-            namespace.read("/boot/kernel.txt").expect("boot file"),
-            b"boot"
-        );
-        assert_eq!(
-            namespace
-                .read("/boot/efi/bootx64.efi")
-                .expect("nested EFI file"),
-            b"efi"
-        );
-        let mut range = [0_u8; 2];
-        assert_eq!(
-            namespace
-                .read_at("/boot/efi/bootx64.efi", 1, &mut range)
-                .expect("nested EFI range"),
-            2
-        );
-        assert_eq!(&range, b"fi");
-        assert!(!namespace.exists("/home/covered.txt"));
-        assert!(!namespace.exists("/boot/efi/covered.txt"));
-    }
-
-    #[test]
-    fn directory_listings_overlay_mount_points_and_rebase_paths() {
-        let (_root_dir, root) = create_directory_fs(&[
-            ("home/covered.txt", "covered"),
-            ("boot/root.txt", "root"),
-            ("boot/efi/covered.txt", "covered"),
-        ]);
-        let (_home_dir, home) = create_directory_fs(&[("alice.txt", "home")]);
-        let (_efi_dir, efi) = create_directory_fs(&[("bootx64.efi", "efi")]);
-
-        let mut namespace = MountNamespace::new(root);
-        namespace.attach("/home", home).expect("attach home");
-        namespace
-            .attach("/boot/efi", efi)
-            .expect("attach nested EFI");
-
-        let root_entries = namespace.read_dir("/").expect("root listing");
-        let home_entry = root_entries
-            .iter()
-            .find(|entry| entry.name == "home")
-            .expect("home mount entry");
-        assert!(home_entry.metadata.is_dir);
-        assert_eq!(home_entry.path, PathBuf::from("/home"));
-
-        let boot_entries = namespace.read_dir("/boot").expect("boot listing");
-        let efi_entry = boot_entries
-            .iter()
-            .find(|entry| entry.name == "efi")
-            .expect("EFI mount entry");
-        assert!(efi_entry.metadata.is_dir);
-        assert_eq!(efi_entry.path, PathBuf::from("boot/efi"));
-
-        let home_entries = namespace.read_dir("/home").expect("home listing");
-        assert_eq!(home_entries.len(), 1);
-        assert_eq!(home_entries[0].path, PathBuf::from("home/alice.txt"));
-
-        let mut opened_root = namespace
-            .open("/")
-            .expect("open namespace root")
-            .into_directory()
-            .expect("root directory");
-        let opened_entries = namespace
-            .opened_directory_entries(&mut opened_root)
-            .expect("opened root listing");
-        assert!(
-            opened_entries.iter().any(|entry| entry.name == "boot"),
-            "backing root entries remain visible"
-        );
-        assert!(
-            opened_entries.iter().any(|entry| entry.name == "home"),
-            "mounted root entries are overlaid"
-        );
-    }
-
-    #[test]
-    fn rejects_invalid_duplicate_and_non_directory_mount_points() {
-        let (_root_dir, root) =
-            create_directory_fs(&[("directory/placeholder", ""), ("file", "contents")]);
-        let (_child_dir, child) = create_directory_fs(&[("child", "contents")]);
-        let (_duplicate_dir, duplicate) = create_directory_fs(&[("child", "contents")]);
-        let (_file_root_dir, file_root) = create_directory_fs(&[("child", "contents")]);
-        let mut namespace = MountNamespace::new(root);
-
-        assert!(namespace.attach("/", child).is_err());
-        assert!(namespace.attach("/file", file_root).is_err());
-
-        let (_mounted_dir, mounted) = create_directory_fs(&[("child", "contents")]);
-        namespace
-            .attach("/directory", mounted)
-            .expect("valid mount point");
-        assert!(namespace.attach("/directory", duplicate).is_err());
-        assert!(namespace.try_exists("../../escape").is_err());
-    }
-}
+mod tests;
