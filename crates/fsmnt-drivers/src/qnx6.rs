@@ -68,6 +68,15 @@ pub struct Qnx6Filesystem<R: Read + Seek> {
     resolved: PathCache<Qnx6Inode>,
 }
 
+impl<R: Read + Seek> std::fmt::Debug for Qnx6Filesystem<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Qnx6Filesystem")
+            .field("volume", &self.volume)
+            .field("notices", &self.notices)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<R: Read + Seek> Qnx6Filesystem<R> {
     /// Open the newest valid QNX6 snapshot over `reader`.
     ///

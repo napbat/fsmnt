@@ -254,6 +254,14 @@ pub struct ResolvedFilesystem {
     pub detected: DetectedBootSector,
 }
 
+impl fmt::Debug for ResolvedFilesystem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedFilesystem")
+            .field("detected", &self.detected)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Opaque identity of one member in a filesystem-owned multi-device layout.
 ///
 /// The bytes are interpreted only by the driver that produced them. The
@@ -533,6 +541,14 @@ pub fn reject_unsupported_recovery(driver: &str, options: &FilesystemOpenOptions
 #[derive(Default)]
 pub struct DriverRegistry {
     drivers: Vec<Box<dyn FilesystemDriver>>,
+}
+
+impl fmt::Debug for DriverRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DriverRegistry")
+            .field("drivers", &self.drivers.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl DriverRegistry {

@@ -51,6 +51,14 @@ pub struct ContentCipher {
     data_unit_size: usize,
 }
 
+impl core::fmt::Debug for ContentCipher {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ContentCipher")
+            .field("data_unit_size", &self.data_unit_size)
+            .finish_non_exhaustive()
+    }
+}
+
 enum ContentCipherInner {
     AesXts(Box<Xts128<Aes256>>),
     Sm4Xts(Box<Xts128<Sm4>>),

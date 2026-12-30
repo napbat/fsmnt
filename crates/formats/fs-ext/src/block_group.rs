@@ -213,7 +213,6 @@ pub(crate) struct GroupDescriptor {
         expect(dead_code, reason = "parsed for group descriptor accounting")
     )]
     pub free_inodes_count: u32,
-    #[expect(dead_code, reason = "consumed by fast-commit replay")]
     pub flags: u16,
     pub checksum: crate::checksum::ChecksumState,
 }
@@ -228,7 +227,6 @@ fn combine_u64(lo: u32, hi: u32) -> u64 {
 /// Mirrors the kernel shape in Linux v6.12 `fs/ext4/balloc.c`
 /// `ext4_free_clusters_after_init`: start with this group's cluster count and
 /// subtract metadata clusters resident in the group.
-#[expect(dead_code, reason = "consumed by fast-commit replay")]
 pub(crate) fn free_clusters_after_init(ext: &Ext, group: u32, gdp: &GroupDescriptor) -> u32 {
     let mut reserved = alloc::collections::BTreeSet::new();
     reserve_metadata_allocation_units(ext, group, gdp, &mut reserved);
@@ -242,7 +240,6 @@ pub(crate) fn free_clusters_after_init(ext: &Ext, group: u32, gdp: &GroupDescrip
     .expect("one block group cannot contain more than u32::MAX allocation units")
 }
 
-#[expect(dead_code, reason = "consumed by fast-commit replay")]
 pub(crate) fn reserve_metadata_allocation_units(
     ext: &Ext,
     group: u32,

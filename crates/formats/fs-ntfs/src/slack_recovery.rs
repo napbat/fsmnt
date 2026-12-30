@@ -213,6 +213,17 @@ pub struct NtfsSlackEntryScanner<'s> {
     parent_record_number: u64,
 }
 
+impl core::fmt::Debug for NtfsSlackEntryScanner<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("NtfsSlackEntryScanner")
+            .field("position", &self.position)
+            .field("offset", &self.offset)
+            .field("config", &self.config)
+            .field("parent_record_number", &self.parent_record_number)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<'s> NtfsSlackEntryScanner<'s> {
     /// Creates a new scanner over the given slack space data.
     ///

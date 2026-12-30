@@ -202,6 +202,16 @@ pub struct QuotaIter {
     pending_cursor: usize,
 }
 
+impl core::fmt::Debug for QuotaIter {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("QuotaIter")
+            .field("inode", &self.inode)
+            .field("next_leaf", &self.next_leaf)
+            .field("pending_cursor", &self.pending_cursor)
+            .finish_non_exhaustive()
+    }
+}
+
 impl QuotaIter {
     /// Empty iterator. Used for zero quota-inum (feature set but tree
     /// not allocated for this kind).

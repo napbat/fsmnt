@@ -6,11 +6,8 @@
 //! `OSS-Fuzz` crash reproducers are sourced from the same repository.
 //! `LZNT1` "Beethoven" vectors and binary fixtures are independently authored.
 
-extern crate alloc;
-
 #[cfg(feature = "xpress")]
 mod xpress {
-    use alloc::vec;
     use nt_compression::xpress;
 
     // ---------------------------------------------------------------
@@ -175,7 +172,6 @@ mod xpress {
 
 #[cfg(feature = "lznt1")]
 mod lznt1 {
-    use alloc::vec;
     use nt_compression::lznt1;
 
     // ---------------------------------------------------------------

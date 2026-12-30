@@ -18,6 +18,7 @@ pub mod server;
 ///
 /// Holds an open named pipe to the server.  Call [`open`](Self::open) to
 /// request device handles — each one comes back as a standard [`File`].
+#[derive(Debug)]
 pub struct ProxyClient {
     pipe: File,
 }
@@ -59,6 +60,10 @@ impl ProxyClient {
     /// Returns an I/O error if `path` exceeds the protocol limit, the request
     /// or response cannot be transferred, the response is invalid, or the
     /// server cannot open the path.
+    #[expect(
+        unsafe_code,
+        reason = "the server sends the duplicated handle as a raw value"
+    )]
     pub fn open_with(&mut self, path: &str, mode: OpenMode, flags: i32) -> io::Result<OpenedFile> {
         let path_bytes = path.as_bytes();
         if path_bytes.len() > usize::from(MAX_PATH_LEN) {
@@ -108,7 +113,10 @@ impl ProxyClient {
             .map_err(|_| io::Error::other("server returned an invalid handle"))?;
         let raw_handle = std::ptr::without_provenance_mut::<std::ffi::c_void>(handle_address);
 
-        // SAFETY: The server duplicated a valid handle into our process.
+        // SAFETY: On `STATUS_OK` the protocol makes the server duplicate the
+        // file handle into this process and give up ownership of the
+        // duplicate, so this `File` is the only owner. The client cannot
+        // verify the value. It trusts the server that owns the endpoint.
         let file = unsafe { File::from_raw_handle(raw_handle) };
         Ok(OpenedFile { file, size })
     }

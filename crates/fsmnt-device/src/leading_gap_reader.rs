@@ -116,6 +116,16 @@ pub struct LeadingGapReader<R> {
     position: u64,
 }
 
+impl<R> std::fmt::Debug for LeadingGapReader<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LeadingGapReader")
+            .field("gap", &self.gap)
+            .field("inner_len", &self.inner_len)
+            .field("position", &self.position)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<R: Read + Seek> LeadingGapReader<R> {
     /// Present `inner` as the bytes from `gap` onwards of a longer volume.
     ///

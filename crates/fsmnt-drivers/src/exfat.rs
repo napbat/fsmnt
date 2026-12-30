@@ -89,6 +89,14 @@ pub struct ExFatFilesystem<T: Read + Seek> {
     resolved: PathCache<CachedExFatTarget>,
 }
 
+impl<T: Read + Seek> std::fmt::Debug for ExFatFilesystem<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExFatFilesystem")
+            .field("notices", &self.notices)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<T: Read + Seek> ExFatFilesystem<T> {
     /// Open an `exFAT` volume from `reader` (offset 0 = start of the
     /// volume).
@@ -402,6 +410,7 @@ impl<T: Read + Seek + Send> TargetFilesystem for ExFatFilesystem<T> {
 }
 
 /// [`FilesystemDriver`] for `exFAT` volumes.
+#[derive(Debug)]
 pub struct ExFatDriver;
 
 impl FilesystemDriver for ExFatDriver {

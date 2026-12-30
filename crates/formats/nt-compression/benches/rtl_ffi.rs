@@ -3,53 +3,42 @@
 //! Used by both `tests/windows_rtl.rs` and `benches/rtl_compare.rs`.
 #![cfg(target_os = "windows")]
 
-extern crate alloc;
-
-use alloc::vec;
-
 /// Windows native status code returned by RTL compression routines.
-pub type NtStatus = i32;
-
-/// Status indicating that an RTL operation completed successfully.
-pub const STATUS_SUCCESS: NtStatus = 0;
-#[expect(dead_code)]
-/// Status indicating that the caller-provided buffer was too small.
-pub const STATUS_BUFFER_TOO_SMALL: NtStatus = -0x3FFF_FFFA; // 0xC0000023
-#[expect(dead_code)]
-/// Status indicating malformed compressed input.
-pub const STATUS_BAD_COMPRESSION_BUFFER: NtStatus = -0x3FFF_FD9C; // 0xC0000242
+type NtStatus = i32;
 
 /// Check whether an NTSTATUS code indicates success (severity = 0).
-#[expect(dead_code)]
-#[must_use]
-pub fn nt_success(status: NtStatus) -> bool {
+fn nt_success(status: NtStatus) -> bool {
     status >= 0
 }
 
 /// Native LZNT1 compression format identifier.
+#[cfg(feature = "compress-lznt1")]
 pub const COMPRESSION_FORMAT_LZNT1: u16 = 2;
 /// Native XPRESS compression format identifier.
+#[cfg(feature = "compress-xpress")]
 pub const COMPRESSION_FORMAT_XPRESS: u16 = 3;
 /// Native XPRESS Huffman compression format identifier.
+#[cfg(feature = "compress-xpress-huffman")]
 pub const COMPRESSION_FORMAT_XPRESS_HUFF: u16 = 4;
 
-#[expect(dead_code)]
-/// Native standard-compression engine selector.
-pub const COMPRESSION_ENGINE_STANDARD: u16 = 0x0000;
 /// Native maximum-compression engine selector.
-pub const COMPRESSION_ENGINE_MAXIMUM: u16 = 0x0100;
+const COMPRESSION_ENGINE_MAXIMUM: u16 = 0x0100;
 
+#[expect(
+    unsafe_code,
+    reason = "ntdll.dll is a C library, so its functions need an extern block"
+)]
 #[link(name = "ntdll")]
 unsafe extern "system" {
     /// Query workspace sizes for an RTL compression format.
-    pub fn RtlGetCompressionWorkSpaceSize(
+    fn RtlGetCompressionWorkSpaceSize(
         format: u16,
         workspace_buf_size: *mut u32,
         fragment_workspace_size: *mut u32,
     ) -> NtStatus;
 
     /// Compress a buffer with an RTL compression format.
-    pub fn RtlCompressBuffer(
+    fn RtlCompressBuffer(
         format: u16,
         uncompressed: *const u8,
         uncompressed_len: u32,
@@ -61,7 +50,7 @@ unsafe extern "system" {
     ) -> NtStatus;
 
     /// Decompress a buffer with an RTL compression format and workspace.
-    pub fn RtlDecompressBufferEx(
+    fn RtlDecompressBufferEx(
         format: u16,
         uncompressed: *mut u8,
         uncompressed_buf_len: u32,
@@ -72,94 +61,114 @@ unsafe extern "system" {
     ) -> NtStatus;
 }
 
-/// Allocate compress and decompress workspaces for the given RTL format.
-///
-/// # Panics
-///
-/// Panics if Windows rejects the format or cannot report its workspace sizes.
-#[must_use]
-pub fn rtl_workspace(format: u16) -> (vec::Vec<u8>, vec::Vec<u8>) {
-    let mut compress_size: u32 = 0;
-    let mut decompress_size: u32 = 0;
-    let status = unsafe {
-        RtlGetCompressionWorkSpaceSize(
-            format | COMPRESSION_ENGINE_MAXIMUM,
-            &raw mut compress_size,
-            &raw mut decompress_size,
-        )
-    };
-    assert_eq!(
-        status, STATUS_SUCCESS,
-        "RtlGetCompressionWorkSpaceSize failed: 0x{status:08X}"
-    );
-    (
-        vec![0u8; compress_size as usize],
-        vec![0u8; decompress_size as usize],
-    )
-}
-
-/// Compress `input` using the RTL API with maximum compression.
-///
-/// # Panics
-///
-/// Panics if the native compressor rejects the input or output allocation.
-pub fn rtl_compress(format: u16, input: &[u8], workspace: &mut [u8]) -> vec::Vec<u8> {
-    let mut compressed = vec![0u8; input.len() * 2 + 4096];
-    let mut final_size: u32 = 0;
-    let status = unsafe {
-        RtlCompressBuffer(
-            format | COMPRESSION_ENGINE_MAXIMUM,
-            input.as_ptr(),
-            u32::try_from(input.len()).expect("the RTL API accepts buffers smaller than 4 GiB"),
-            compressed.as_mut_ptr(),
-            u32::try_from(compressed.len())
-                .expect("the RTL API accepts buffers smaller than 4 GiB"),
-            4096,
-            &raw mut final_size,
-            workspace.as_mut_ptr(),
-        )
-    };
-    assert!(
-        nt_success(status),
-        "RtlCompressBuffer failed: 0x{status:08X}"
-    );
-    compressed.truncate(final_size as usize);
-    compressed
-}
-
-/// Decompress RTL-compressed data.
-///
-/// # Panics
-///
-/// Panics if the native decompressor rejects the stream or expected size.
-#[expect(
-    dead_code,
-    reason = "the shared FFI module is compiled as targets that do not all decompress data"
-)]
-pub fn rtl_decompress(
+/// An RTL compression format with a workspace of the size it needs.
+#[derive(Debug)]
+pub struct RtlCodec {
     format: u16,
-    compressed: &[u8],
-    expected_size: usize,
-    workspace: &mut [u8],
-) -> vec::Vec<u8> {
-    let mut output = vec![0u8; expected_size];
-    let mut final_size: u32 = 0;
-    let status = unsafe {
-        RtlDecompressBufferEx(
+    /// At least as large as both sizes that Windows reports for `format`.
+    /// The element type gives the allocation the alignment of a heap block.
+    workspace: Vec<u128>,
+}
+
+impl RtlCodec {
+    /// Allocate the workspace for the given RTL format.
+    ///
+    /// # Panics
+    ///
+    /// Panics if Windows rejects the format or cannot report its workspace
+    /// sizes.
+    #[must_use]
+    #[expect(unsafe_code, reason = "the workspace query is an ntdll.dll call")]
+    pub fn new(format: u16) -> Self {
+        let mut compress_size: u32 = 0;
+        let mut fragment_size: u32 = 0;
+        // SAFETY: both pointers come from live, exclusively borrowed `u32`
+        // locals. The function writes one `u32` through each of them.
+        let status = unsafe {
+            RtlGetCompressionWorkSpaceSize(
+                format | COMPRESSION_ENGINE_MAXIMUM,
+                &raw mut compress_size,
+                &raw mut fragment_size,
+            )
+        };
+        assert!(
+            nt_success(status),
+            "RtlGetCompressionWorkSpaceSize failed: 0x{status:08X}"
+        );
+        // The documentation does not say which of the two sizes applies to
+        // `RtlDecompressBufferEx`, so take the larger one.
+        let bytes = compress_size.max(fragment_size) as usize;
+        Self {
             format,
-            output.as_mut_ptr(),
-            u32::try_from(output.len()).expect("the RTL API accepts buffers smaller than 4 GiB"),
-            compressed.as_ptr(),
-            u32::try_from(compressed.len())
-                .expect("the RTL API accepts buffers smaller than 4 GiB"),
-            &raw mut final_size,
-            workspace.as_mut_ptr(),
-        )
-    };
-    assert!(
-        nt_success(status),
-        "RtlDecompressBufferEx failed: 0x{status:08X}"
-    );
-    output.truncate(final_size as usize);
-    output
+            workspace: vec![0; bytes.div_ceil(size_of::<u128>())],
+        }
+    }
+
+    /// Compress `input` using the RTL API with maximum compression.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the native compressor rejects the input or output allocation.
+    #[expect(unsafe_code, reason = "the native compressor is an ntdll.dll call")]
+    pub fn compress(&mut self, input: &[u8]) -> Vec<u8> {
+        let mut compressed = vec![0u8; input.len() * 2 + 4096];
+        let mut final_size: u32 = 0;
+        // SAFETY: each buffer pointer is passed with the length of its slice,
+        // and the output buffer is exclusively borrowed. `new` sized the
+        // workspace for this format and engine, and the call holds it
+        // exclusively. `final_size` is a live local.
+        let status = unsafe {
+            RtlCompressBuffer(
+                self.format | COMPRESSION_ENGINE_MAXIMUM,
+                input.as_ptr(),
+                u32::try_from(input.len()).expect("the RTL API accepts buffers smaller than 4 GiB"),
+                compressed.as_mut_ptr(),
+                u32::try_from(compressed.len())
+                    .expect("the RTL API accepts buffers smaller than 4 GiB"),
+                4096,
+                &raw mut final_size,
+                self.workspace.as_mut_ptr().cast(),
+            )
+        };
+        assert!(
+            nt_success(status),
+            "RtlCompressBuffer failed: 0x{status:08X}"
+        );
+        compressed.truncate(final_size as usize);
+        compressed
+    }
+
+    /// Decompress RTL-compressed data into `output`.
+    ///
+    /// Returns the number of bytes written.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the native decompressor rejects the stream or output size.
+    #[expect(unsafe_code, reason = "the native decompressor is an ntdll.dll call")]
+    pub fn decompress(&mut self, compressed: &[u8], output: &mut [u8]) -> usize {
+        let mut final_size: u32 = 0;
+        // SAFETY: each buffer pointer is passed with the length of its slice,
+        // and `output` is exclusively borrowed. The workspace is at least as
+        // large as each size that Windows reports for this format, and the
+        // call holds it exclusively. `final_size` is a live local.
+        let status = unsafe {
+            RtlDecompressBufferEx(
+                self.format,
+                output.as_mut_ptr(),
+                u32::try_from(output.len())
+                    .expect("the RTL API accepts buffers smaller than 4 GiB"),
+                compressed.as_ptr(),
+                u32::try_from(compressed.len())
+                    .expect("the RTL API accepts buffers smaller than 4 GiB"),
+                &raw mut final_size,
+                self.workspace.as_mut_ptr().cast(),
+            )
+        };
+        assert!(
+            nt_success(status),
+            "RtlDecompressBufferEx failed: 0x{status:08X}"
+        );
+        final_size as usize
+    }
 }

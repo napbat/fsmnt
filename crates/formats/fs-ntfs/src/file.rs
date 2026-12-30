@@ -138,7 +138,7 @@ bitflags! {
 }
 
 impl fmt::Display for NtfsFileFlags {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.0, f)
     }
 }
@@ -276,9 +276,9 @@ impl<'n> NtfsFile<'n> {
 
         let equal = if data_stream_name.is_empty() {
             // Use a simpler "comparison" that doesn't require the $UpCase table.
-            |_ntfs: &Ntfs, name: &U16StrLe, _data_stream_name: &str| name.is_empty()
+            |_ntfs: &Ntfs, name: &U16StrLe<'_>, _data_stream_name: &str| name.is_empty()
         } else {
-            |ntfs: &Ntfs, name: &U16StrLe, data_stream_name: &str| {
+            |ntfs: &Ntfs, name: &U16StrLe<'_>, data_stream_name: &str| {
                 name.upcase_cmp(ntfs, &data_stream_name) == Ordering::Equal
             }
         };
@@ -346,7 +346,7 @@ impl<'n> NtfsFile<'n> {
         let index_root_item =
             self.find_attribute(fs, NtfsAttributeType::IndexRoot, Some(index_name))?;
         let index_root_attribute = index_root_item.to_attribute()?;
-        let index_root = index_root_attribute.resident_structured_value::<NtfsIndexRoot>()?;
+        let index_root = index_root_attribute.resident_structured_value::<NtfsIndexRoot<'_>>()?;
 
         let mut index_allocation_item = None;
         if index_root.is_large_index() {
@@ -463,7 +463,7 @@ impl<'n> NtfsFile<'n> {
         let index_root_item =
             self.find_attribute(fs, NtfsAttributeType::IndexRoot, Some(directory_index_name))?;
         let index_root_attribute = index_root_item.to_attribute()?;
-        let index_root = index_root_attribute.resident_structured_value::<NtfsIndexRoot>()?;
+        let index_root = index_root_attribute.resident_structured_value::<NtfsIndexRoot<'_>>()?;
 
         // Scan INDEX_ROOT slack space.
         let scanner = NtfsSlackEntryScanner::new(
@@ -485,7 +485,7 @@ impl<'n> NtfsFile<'n> {
             )?;
             let index_alloc_attribute = index_alloc_item.to_attribute()?;
             let index_alloc =
-                index_alloc_attribute.structured_value::<_, NtfsIndexAllocation>(fs)?;
+                index_alloc_attribute.structured_value::<_, NtfsIndexAllocation<'_, '_>>(fs)?;
 
             let mut record_iter = index_alloc.records(index_record_size);
             loop {

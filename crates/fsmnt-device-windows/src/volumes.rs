@@ -88,6 +88,10 @@ impl VolumeInfo {
 /// Returns volumes that have at least one disk extent (skips volumes that
 /// cannot be opened or whose extents cannot be queried).
 #[must_use]
+#[expect(
+    unsafe_code,
+    reason = "std has no API that enumerates the volumes of the host"
+)]
 pub fn enumerate_volumes() -> Vec<VolumeInfo> {
     let mut results = Vec::new();
     let mut buf = [0u16; 260];
@@ -156,6 +160,7 @@ pub fn find_volumes_for_extent(extent: &PhysicalExtent) -> Vec<VolumeInfo> {
 ///
 /// Returns `None` if the volume cannot be opened, its extents cannot be
 /// queried, or it has no extents.
+#[expect(unsafe_code, reason = "`DeviceIoControl` is a raw Win32 call")]
 fn query_volume(vol_path: &str) -> Option<VolumeInfo> {
     // Open the volume (strip the trailing backslash for CreateFile).
     let device_path = vol_path.trim_end_matches('\\');
@@ -225,6 +230,10 @@ fn parse_extents(buffer: &[u8]) -> Option<Vec<PhysicalExtent>> {
 
 /// Get all mount points (drive letters and mounted folders) for a volume
 /// GUID path.
+#[expect(
+    unsafe_code,
+    reason = "std has no API that lists the mount points of a volume"
+)]
 fn get_volume_mount_points(vol_path: &str) -> Vec<String> {
     let vol_wide: Vec<u16> = vol_path.encode_utf16().chain(std::iter::once(0)).collect();
 

@@ -106,8 +106,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-#[expect(clippy::print_literal)]
-fn attr<T>(with_runs: bool, arg: &str, info: &mut CommandInfo<T>) -> Result<()>
+fn attr<T>(with_runs: bool, arg: &str, info: &mut CommandInfo<'_, T>) -> Result<()>
 where
     T: Read + Seek,
 {
@@ -115,8 +114,8 @@ where
 
     println!("{:=<110}", "");
     println!(
-        "{:<10} | {:<20} | {:<8} | {:<13} | {:<18} | {:<13} | {}",
-        "INSTANCE", "TYPE", "RESIDENT", "RECORD NUMBER", "START", "LENGTH", "NAME"
+        "{:<10} | {:<20} | {:<8} | {:<13} | {:<18} | {:<13} | NAME",
+        "INSTANCE", "TYPE", "RESIDENT", "RECORD NUMBER", "START", "LENGTH"
     );
     println!("{:=<110}", "");
 
@@ -135,7 +134,7 @@ where
         )?;
 
         if ty == NtfsAttributeType::AttributeList {
-            let list = attribute.structured_value::<_, NtfsAttributeList>(&mut info.fs)?;
+            let list = attribute.structured_value::<_, NtfsAttributeList<'_, '_>>(&mut info.fs)?;
             let mut list_iter = list.entries();
 
             while let Some(entry) = list_iter.try_next(&mut info.fs)? {
@@ -162,11 +161,10 @@ where
     Ok(())
 }
 
-#[expect(clippy::uninlined_format_args)]
 fn attr_print_attribute<T>(
-    info: &mut CommandInfo<T>,
+    info: &mut CommandInfo<'_, T>,
     with_runs: bool,
-    attribute: &NtfsAttribute,
+    attribute: &NtfsAttribute<'_, '_>,
     record_number: u64,
     attribute_prefix: &str,
     data_run_prefix: &str,
@@ -182,8 +180,7 @@ where
     let name = attribute.name()?.to_string_lossy();
 
     println!(
-        "{:<10} | {:<20} | {:<8} | {:>#13x} | {:>#18x} | {:>13} | \"{}\"",
-        instance, ty, resident, record_number, start, length, name
+        "{instance:<10} | {ty:<20} | {resident:<8} | {record_number:>#13x} | {start:>#18x} | {length:>13} | \"{name}\""
     );
 
     if with_runs {
@@ -197,8 +194,8 @@ where
                 let length = data_run.allocated_size();
 
                 println!(
-                    "{:<10} | {:<20} | {:<8} | {:>13} | {:>#18x} | {:>13} |",
-                    instance, "DataRun", "", "", start, length
+                    "{instance:<10} | {:<20} | {:<8} | {:>13} | {start:>#18x} | {length:>13} |",
+                    "DataRun", "", ""
                 );
             }
         }
@@ -208,8 +205,8 @@ where
 }
 
 fn best_file_name<T>(
-    info: &mut CommandInfo<T>,
-    file: &NtfsFile,
+    info: &mut CommandInfo<'_, T>,
+    file: &NtfsFile<'_>,
     parent_record_number: u64,
 ) -> Result<NtfsFileName>
 where
@@ -239,7 +236,7 @@ where
     )
 }
 
-fn cd<T>(arg: &str, info: &mut CommandInfo<T>) -> Result<()>
+fn cd<T>(arg: &str, info: &mut CommandInfo<'_, T>) -> Result<()>
 where
     T: Read + Seek,
 {
@@ -297,7 +294,7 @@ where
     Ok(())
 }
 
-fn dir<T>(info: &mut CommandInfo<T>) -> Result<()>
+fn dir<T>(info: &mut CommandInfo<'_, T>) -> Result<()>
 where
     T: Read + Seek,
 {
@@ -324,7 +321,7 @@ where
     Ok(())
 }
 
-fn fileinfo<T>(arg: &str, info: &mut CommandInfo<T>) -> Result<()>
+fn fileinfo<T>(arg: &str, info: &mut CommandInfo<'_, T>) -> Result<()>
 where
     T: Read + Seek,
 {
@@ -354,8 +351,8 @@ where
     Ok(())
 }
 
-fn fileinfo_std(attribute: &NtfsAttribute) -> Result<()> {
-    const TIME_FORMAT: &[FormatItem] =
+fn fileinfo_std(attribute: &NtfsAttribute<'_, '_>) -> Result<()> {
+    const TIME_FORMAT: &[FormatItem<'_>] =
         format_description!("[year]-[month]-[day] [hour]:[minute]:[second] UTC");
 
     println!();
@@ -404,7 +401,10 @@ fn fileinfo_std(attribute: &NtfsAttribute) -> Result<()> {
     Ok(())
 }
 
-fn fileinfo_filename<T>(info: &mut CommandInfo<T>, attribute: &NtfsAttribute) -> Result<()>
+fn fileinfo_filename<T>(
+    info: &mut CommandInfo<'_, T>,
+    attribute: &NtfsAttribute<'_, '_>,
+) -> Result<()>
 where
     T: Read + Seek,
 {
@@ -424,7 +424,7 @@ where
     Ok(())
 }
 
-fn fileinfo_data(attribute: &NtfsAttribute) -> Result<()> {
+fn fileinfo_data(attribute: &NtfsAttribute<'_, '_>) -> Result<()> {
     println!();
     println!("{:=^72}", " DATA STREAM ");
 
@@ -434,7 +434,7 @@ fn fileinfo_data(attribute: &NtfsAttribute) -> Result<()> {
     Ok(())
 }
 
-fn fsinfo<T>(info: &mut CommandInfo<T>) -> Result<()>
+fn fsinfo<T>(info: &mut CommandInfo<'_, T>) -> Result<()>
 where
     T: Read + Seek,
 {
@@ -464,7 +464,7 @@ where
     Ok(())
 }
 
-fn get<T>(arg: &str, info: &mut CommandInfo<T>) -> Result<()>
+fn get<T>(arg: &str, info: &mut CommandInfo<'_, T>) -> Result<()>
 where
     T: Read + Seek,
 {
@@ -614,7 +614,6 @@ fn help_file(command: &str) {
     println!("      ○ {command} /0xa299");
 }
 
-#[expect(clippy::from_str_radix_10)]
 fn parse_file_arg<'n, T>(arg: &str, info: &mut CommandInfo<'n, T>) -> Result<NtfsFile<'n>>
 where
     T: Read + Seek,
@@ -626,7 +625,7 @@ where
     if let Some(record_number_arg) = arg.strip_prefix('/') {
         let record_number = match record_number_arg.strip_prefix("0x") {
             Some(hex_record_number_arg) => u64::from_str_radix(hex_record_number_arg, 16),
-            None => u64::from_str_radix(record_number_arg, 10),
+            None => record_number_arg.parse(),
         };
 
         if let Ok(record_number) = record_number {

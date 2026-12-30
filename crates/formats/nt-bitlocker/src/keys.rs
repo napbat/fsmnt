@@ -13,6 +13,7 @@ pub type SecretBytes = SecretBox<[u8]>;
 /// User-facing authentication material.
 ///
 /// Secret-bearing variants use `secrecy` wrappers for zeroize-on-drop.
+#[derive(Debug)]
 pub enum Credential {
     /// VMK stored unencrypted in metadata (protector type 0x0000).
     ClearKey,
@@ -25,6 +26,7 @@ pub enum Credential {
 }
 
 /// Resolved key material for forensic short-circuit or credential-based unlock.
+#[derive(Debug)]
 pub enum UnlockMethod {
     /// Derive keys from a user credential.
     Credential(Credential),

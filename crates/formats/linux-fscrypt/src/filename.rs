@@ -51,6 +51,12 @@ pub struct FilenameCipher {
     iv: IvDerivation,
 }
 
+impl core::fmt::Debug for FilenameCipher {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FilenameCipher").finish_non_exhaustive()
+    }
+}
+
 enum FilenameCipherInner {
     AesCts256(Zeroizing<[u8; 32]>),
     AesCts128(Zeroizing<[u8; 16]>),

@@ -97,6 +97,14 @@ pub struct DatumIter<'a> {
     offset: usize,
 }
 
+impl std::fmt::Debug for DatumIter<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DatumIter")
+            .field("offset", &self.offset)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<'a> DatumIter<'a> {
     /// Creates an iterator over consecutive valid datums in `data`.
     #[must_use]

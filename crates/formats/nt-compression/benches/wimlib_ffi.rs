@@ -15,9 +15,6 @@ pub enum WimlibCompressionType {
     Xpress = 1,
     /// LZX compression.
     Lzx = 2,
-    #[expect(dead_code, reason = "will be used by LZMS cross-validation (#66)")]
-    /// LZMS compression.
-    Lzms = 3,
 }
 
 #[derive(Debug)]
@@ -67,6 +64,10 @@ type DecompressFn = unsafe extern "C" fn(
 type FreeDecompressorFn = unsafe extern "C" fn(decompressor: *mut c_void);
 
 /// Dynamically loaded wimlib API.
+///
+/// The function pointers stay valid because the struct also owns the
+/// library that they point into.
+#[derive(Debug)]
 pub struct Wimlib {
     _library: libloading::Library,
     create_compressor: CreateCompressorFn,
@@ -76,13 +77,6 @@ pub struct Wimlib {
     decompress: DecompressFn,
     free_decompressor: FreeDecompressorFn,
 }
-
-// SAFETY: `Wimlib` holds a loaded shared library and resolved function
-// pointers. The wimlib C library is stateless at the library level
-// (all mutable state lives in per-compressor/decompressor handles),
-// so sharing the `Wimlib` struct across threads is safe.
-unsafe impl Send for Wimlib {}
-unsafe impl Sync for Wimlib {}
 
 fn library_candidates() -> &'static [&'static str] {
     if cfg!(target_os = "linux") {
@@ -104,11 +98,22 @@ fn library_candidates() -> &'static [&'static str] {
 impl Wimlib {
     /// Load the first available platform-specific wimlib shared library.
     #[must_use]
+    #[expect(
+        unsafe_code,
+        reason = "loading a shared library and resolving its symbols are unchecked operations"
+    )]
     pub fn load() -> Option<Arc<Self>> {
-        let library = library_candidates()
-            .iter()
-            .find_map(|name| unsafe { libloading::Library::new(*name).ok() })?;
+        let library = library_candidates().iter().find_map(|name| {
+            // SAFETY: each candidate is a file name of wimlib. The load runs
+            // only the C runtime initializers of that library, and they have
+            // no preconditions.
+            unsafe { libloading::Library::new(*name).ok() }
+        })?;
 
+        // SAFETY: each symbol is looked up by its wimlib name, and the
+        // matching function type repeats the declaration in `wimlib.h`. The
+        // pointers are copied out of the library borrow, but the returned
+        // struct owns the library, so it stays loaded while they exist.
         unsafe {
             let create_compressor = *library
                 .get::<CreateCompressorFn>(b"wimlib_create_compressor")
@@ -139,16 +144,14 @@ impl Wimlib {
 }
 
 /// Owned wimlib compressor handle.
+///
+/// The raw pointer makes the type neither `Send` nor `Sync`, so one thread
+/// owns the handle and the calls on it cannot overlap.
+#[derive(Debug)]
 pub struct WimlibCompressor {
     wimlib: Arc<Wimlib>,
     handle: *mut c_void,
 }
-
-// SAFETY: The wimlib compressor handle is an opaque, self-contained
-// allocation with no thread-local state. It is safe to move between
-// threads as long as it is not used concurrently (enforced by `&self`
-// requiring exclusive logical access in single-threaded bench loops).
-unsafe impl Send for WimlibCompressor {}
 
 impl WimlibCompressor {
     /// Create a compressor for `ctype` and the requested maximum block size.
@@ -156,12 +159,19 @@ impl WimlibCompressor {
     /// # Errors
     ///
     /// Returns the native wimlib error when the compressor cannot be created.
+    #[expect(
+        unsafe_code,
+        reason = "the constructor calls wimlib through a function pointer"
+    )]
     pub fn new(
         wimlib: &Arc<Wimlib>,
         ctype: WimlibCompressionType,
         max_block_size: usize,
     ) -> Result<Self, WimlibError> {
         let mut handle: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `wimlib` keeps the library loaded. `ctype` is a valid
+        // `wimlib_compression_type`, and the function writes one pointer
+        // through `handle`, which is a live local.
         let ret =
             unsafe { (wimlib.create_compressor)(ctype as i32, max_block_size, 0, &raw mut handle) };
         if ret != 0 {
@@ -174,7 +184,16 @@ impl WimlibCompressor {
     }
 
     /// Compress `src` into `dst`, returning the number of bytes written.
+    #[expect(
+        unsafe_code,
+        reason = "the compressor calls wimlib through a function pointer"
+    )]
     pub fn compress(&self, src: &[u8], dst: &mut [u8]) -> usize {
+        // SAFETY: each buffer pointer is passed with the length of its
+        // slice, and `dst` is exclusively borrowed. `new` created the handle
+        // and only `drop` frees it. This type is not `Sync`, so no other
+        // call uses the handle now. wimlib returns 0 for a `src` that
+        // exceeds the block size of the handle.
         unsafe {
             (self.wimlib.compress)(
                 src.as_ptr(),
@@ -188,7 +207,14 @@ impl WimlibCompressor {
 }
 
 impl Drop for WimlibCompressor {
+    #[expect(
+        unsafe_code,
+        reason = "the destructor calls wimlib through a function pointer"
+    )]
     fn drop(&mut self) {
+        // SAFETY: `new` created the handle, and nothing can use it after
+        // this drop. The `wimlib` field drops later, so the library is
+        // still loaded.
         unsafe {
             (self.wimlib.free_compressor)(self.handle);
         }
@@ -196,14 +222,14 @@ impl Drop for WimlibCompressor {
 }
 
 /// Owned wimlib decompressor handle.
+///
+/// The raw pointer makes the type neither `Send` nor `Sync`, so one thread
+/// owns the handle and the calls on it cannot overlap.
+#[derive(Debug)]
 pub struct WimlibDecompressor {
     wimlib: Arc<Wimlib>,
     handle: *mut c_void,
 }
-
-// SAFETY: Same rationale as WimlibCompressor — the decompressor handle
-// is a self-contained allocation with no thread-local state.
-unsafe impl Send for WimlibDecompressor {}
 
 impl WimlibDecompressor {
     /// Create a decompressor for `ctype` and the requested maximum block size.
@@ -211,12 +237,19 @@ impl WimlibDecompressor {
     /// # Errors
     ///
     /// Returns the native wimlib error when the decompressor cannot be created.
+    #[expect(
+        unsafe_code,
+        reason = "the constructor calls wimlib through a function pointer"
+    )]
     pub fn new(
         wimlib: &Arc<Wimlib>,
         ctype: WimlibCompressionType,
         max_block_size: usize,
     ) -> Result<Self, WimlibError> {
         let mut handle: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `wimlib` keeps the library loaded. `ctype` is a valid
+        // `wimlib_compression_type`, and the function writes one pointer
+        // through `handle`, which is a live local.
         let ret =
             unsafe { (wimlib.create_decompressor)(ctype as i32, max_block_size, &raw mut handle) };
         if ret != 0 {
@@ -233,7 +266,16 @@ impl WimlibDecompressor {
     /// # Errors
     ///
     /// Returns the native wimlib error when the stream cannot be decoded.
+    #[expect(
+        unsafe_code,
+        reason = "the decompressor calls wimlib through a function pointer"
+    )]
     pub fn decompress(&self, src: &[u8], dst: &mut [u8]) -> Result<usize, WimlibError> {
+        // SAFETY: each buffer pointer is passed with the length of its
+        // slice, and `dst` is exclusively borrowed. `new` created the handle
+        // and only `drop` frees it. This type is not `Sync`, so no other
+        // call uses the handle now. wimlib returns an error for a `dst`
+        // that exceeds the block size of the handle.
         let ret = unsafe {
             (self.wimlib.decompress)(
                 src.as_ptr(),
@@ -251,7 +293,14 @@ impl WimlibDecompressor {
 }
 
 impl Drop for WimlibDecompressor {
+    #[expect(
+        unsafe_code,
+        reason = "the destructor calls wimlib through a function pointer"
+    )]
     fn drop(&mut self) {
+        // SAFETY: `new` created the handle, and nothing can use it after
+        // this drop. The `wimlib` field drops later, so the library is
+        // still loaded.
         unsafe {
             (self.wimlib.free_decompressor)(self.handle);
         }

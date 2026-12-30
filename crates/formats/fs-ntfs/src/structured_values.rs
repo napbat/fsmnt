@@ -44,22 +44,31 @@ pub mod wof;
 
 use core::fmt;
 
-pub use attribute_list::*;
-pub use ea::*;
-pub use efs::*;
-pub use file_name::*;
-pub use index_allocation::*;
-pub use index_root::*;
-pub use logged_utility_stream::*;
-pub use object_id::*;
-pub use property_set::*;
-pub use reparse::cloud;
-pub use reparse::*;
-pub use security::*;
-pub use standard_information::*;
-pub use txf::*;
-pub use volume_information::*;
-pub use volume_name::*;
+pub use attribute_list::{NtfsAttributeList, NtfsAttributeListEntries, NtfsAttributeListEntry};
+pub use ea::{FILE_NEED_EA, NtfsEa, NtfsEaEntries, NtfsEaEntry, NtfsEaInformation};
+pub use efs::{
+    EfsAlgorithm, EfsCertificateData, EfsKeyList, EfsKeyListEntry, EfsMetadataV1, EfsMetadataV2,
+    EfsPublicKeyInfo, EfsxDatum, FekEncryptionMethod, NtfsEfsMetadata,
+};
+pub use file_name::{NtfsFileName, NtfsFileNameRef, NtfsFileNamespace};
+pub use index_allocation::{NtfsIndexAllocation, NtfsIndexRecords, NtfsIndexRecordsAttached};
+pub use index_root::NtfsIndexRoot;
+pub use logged_utility_stream::NtfsLoggedUtilityStream;
+pub use object_id::NtfsObjectId;
+pub use property_set::NtfsPropertySet;
+pub use reparse::{
+    NtfsAppExecLink, NtfsLxSymlink, NtfsMountPoint, NtfsNfsReparsePoint, NtfsReparsePoint,
+    NtfsReparseTag, NtfsSymbolicLink, cloud, hsm, nfs_types, projfs, reparse_tags, symlink_flags,
+    wci,
+};
+pub use security::{
+    NtfsAce, NtfsAceFlags, NtfsAceIterator, NtfsAceType, NtfsAcl, NtfsSecurityDescriptor,
+    NtfsSecurityDescriptorControl, NtfsSid,
+};
+pub use standard_information::NtfsStandardInformation;
+pub use txf::{ClfsLsn, NtfsTxfData};
+pub use volume_information::{NtfsVolumeFlags, NtfsVolumeInformation};
+pub use volume_name::NtfsVolumeName;
 
 use bitflags::bitflags;
 
@@ -89,7 +98,7 @@ bitflags! {
         const SYSTEM = 0x0004;
         /// Item is a directory (from `$STANDARD_INFORMATION`).
         ///
-        /// Distinct from [`IS_DIRECTORY`](Self::IS_DIRECTORY) (0x1000_0000),
+        /// Distinct from [`IS_DIRECTORY`](Self::IS_DIRECTORY) (`0x1000_0000`),
         /// which is returned only from `$FILE_NAME` attributes.
         const DIRECTORY = 0x0010;
         /// File is marked for archival (cf. <https://en.wikipedia.org/wiki/Archive_bit>).
@@ -114,7 +123,7 @@ bitflags! {
         /// File is encrypted via EFS.
         /// For directories, this attribute denotes that encryption is enabled by default for new files inside that directory.
         const ENCRYPTED = 0x4000;
-        /// File or directory has integrity support (ReFS, NTFS 3.1+).
+        /// File or directory has integrity support (`ReFS`, NTFS 3.1+).
         /// For directories, integrity is the default for newly created children.
         const INTEGRITY_STREAM = 0x8000;
         /// Excluded from the data integrity scan.
@@ -138,7 +147,7 @@ bitflags! {
 }
 
 impl fmt::Display for NtfsFileAttributeFlags {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.0, f)
     }
 }

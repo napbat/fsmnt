@@ -67,6 +67,15 @@ pub struct UnlockedVolume<R> {
     chunk_sectors: usize,
 }
 
+impl<R> std::fmt::Debug for UnlockedVolume<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnlockedVolume")
+            .field("sector_size", &self.sector_size)
+            .field("position", &self.position)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Minimum sectors per fill (8 sectors × 512 = 4 KiB).
 /// Small enough that random-access MFT lookups don't waste time
 /// decrypting sectors that will be discarded.

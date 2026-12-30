@@ -1,3 +1,38 @@
 [tools]
-rust = "latest"
+rust = "stable"
 prek = "latest"
+"cargo:cargo-nextest" = "latest"
+python = "latest"
+
+# The pre-push hooks of prek.toml run these commands.
+[tasks.lint]
+description = "Formatting, Clippy and the layer policy"
+shell = "sh -c"
+run = [
+  'cargo fmt --all -- --check',
+  'python scripts/lint_cargo.py clippy --workspace --all-targets --all-features -- -D warnings',
+  'python scripts/check_layer_policy.py',
+]
+
+# The arguments after `--` go to the script, for example
+# `mise run check-changed -- -p fs-ext`.
+[tasks.check-changed]
+description = "Lint, and test the packages that the changes reach"
+run = 'python scripts/check_changed.py'
+
+# Every check before a merge. `check_layer_policy.py` checks the `[lints]`
+# table of each package and the 1,000-line limit of napbat/standards.
+[tasks.ci]
+description = "Every check"
+shell = "sh -c"
+run = [
+  'python scripts/check_layer_policy.py --self-test',
+  'python scripts/check_layer_policy.py',
+  'cargo fmt --all -- --check',
+  'cargo clippy --workspace --all-targets -- -D warnings',
+  'cargo clippy --workspace --all-targets --all-features -- -D warnings',
+  'python scripts/check_formats_no_std.py',
+  'cargo nextest run --workspace --all-features --no-fail-fast',
+  'cargo test --workspace --all-features --doc',
+  'cargo doc --workspace --all-features --no-deps',
+]

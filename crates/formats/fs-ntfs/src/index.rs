@@ -90,7 +90,7 @@ where
     ) -> Result<Self> {
         let index_root_attribute = index_root_item.to_attribute()?;
         index_root_attribute.ensure_ty(NtfsAttributeType::IndexRoot)?;
-        let index_root = index_root_attribute.resident_structured_value::<NtfsIndexRoot>()?;
+        let index_root = index_root_attribute.resident_structured_value::<NtfsIndexRoot<'_>>()?;
         let index_record_size = index_root.index_record_size();
         validate_index_record_size(index_record_size, index_root.position())?;
 
@@ -553,6 +553,15 @@ where
 {
     index: &'i NtfsIndex<'n, E>,
     inner_iterator: IndexNodeEntryRanges<E>,
+}
+
+impl<E> core::fmt::Debug for NtfsIndexFinder<'_, '_, E>
+where
+    E: NtfsIndexEntryType,
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("NtfsIndexFinder").finish_non_exhaustive()
+    }
 }
 
 impl<'n, 'i, E> NtfsIndexFinder<'n, 'i, E>

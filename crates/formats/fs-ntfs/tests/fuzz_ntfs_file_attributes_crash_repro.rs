@@ -10,11 +10,6 @@ use fsmnt_testkit::read_required_fixture;
 /// attribute-iteration path as the `fuzz_ntfs_file_attributes` fuzz target so
 /// you can debug it under `cargo test`.
 fn run_fuzz_ntfs_file_attributes_artifact(file_name: &str) {
-    // Ensure a full backtrace is printed if this test panics.
-    unsafe {
-        std::env::set_var("RUST_BACKTRACE", "1");
-    }
-
     let data = read_required_fixture(
         env!("CARGO_MANIFEST_DIR"),
         format!("../../../crashes/libfuzzer/fuzz_ntfs_file_attributes/{file_name}"),

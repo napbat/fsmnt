@@ -90,7 +90,7 @@ const HAS_SUBNODES_FLAG: u8 = 0x01;
 impl NtfsIndexRecord {
     pub(crate) fn new<T>(
         fs: &mut T,
-        mut value: NtfsAttributeValue,
+        mut value: NtfsAttributeValue<'_, '_>,
         index_record_size: u32,
     ) -> Result<Self>
     where
@@ -548,14 +548,14 @@ mod tests {
         let index_root_item = index_root_item.unwrap();
         let index_root_attr = index_root_item.to_attribute().unwrap();
         let index_root = index_root_attr
-            .resident_structured_value::<NtfsIndexRoot>()
+            .resident_structured_value::<NtfsIndexRoot<'_>>()
             .unwrap();
         let index_record_size = index_root.index_record_size();
 
         let index_alloc_item = index_alloc_item.unwrap();
         let alloc_attr = index_alloc_item.to_attribute().unwrap();
         let index_alloc = alloc_attr
-            .structured_value::<_, NtfsIndexAllocation>(&mut testfs1)
+            .structured_value::<_, NtfsIndexAllocation<'_, '_>>(&mut testfs1)
             .unwrap();
 
         let mut record_iter = index_alloc.records(index_record_size);

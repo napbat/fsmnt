@@ -809,7 +809,11 @@ impl ExFatBootSector {
 }
 
 mod detection;
-pub use detection::*;
+pub use detection::{
+    BootSectorDiagnosis, BootSectorUnknownReason, DetectedBootSector, Fat16BootSector,
+    Fat32BootSector, FilesystemType, NtfsBootSector, ParseError, ParsedBootSector,
+    diagnose_boot_sector, parse_boot_sector,
+};
 
 #[cfg(test)]
 #[path = "boot_sector_tests.rs"]

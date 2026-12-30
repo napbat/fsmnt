@@ -82,12 +82,15 @@ mod reparse_point;
 mod security_hash;
 mod security_id;
 
-pub use file_name::*;
-pub use object_id::*;
-pub use quota::*;
-pub use reparse_point::*;
-pub use security_hash::*;
-pub use security_id::*;
+pub use file_name::NtfsFileNameIndex;
+pub use object_id::{NtfsObjectIdIndex, NtfsObjectIdIndexData, NtfsObjectIdIndexKey};
+pub use quota::{
+    NtfsQuotaControlData, NtfsQuotaOIndex, NtfsQuotaOwnerIdData, NtfsQuotaOwnerIdKey,
+    NtfsQuotaQIndex, NtfsQuotaSidKey,
+};
+pub use reparse_point::{NtfsReparsePointIndex, NtfsReparsePointIndexKey};
+pub use security_hash::{NtfsSecurityHashData, NtfsSecurityHashIndex, NtfsSecurityHashKey};
+pub use security_id::{NtfsSecurityIdData, NtfsSecurityIdIndex, NtfsSecurityIdKey};
 
 /// Indicates that the Index Entry type has additional data (of [`NtfsIndexEntryData`] datatype).
 ///

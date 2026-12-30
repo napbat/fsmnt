@@ -8,7 +8,7 @@
 //! through the `IOService` plane to the `IOBlockStorageDevice` ancestor,
 //! reading "Device Characteristics" and "Protocol Characteristics".
 
-use std::ffi::{c_char, c_void};
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr;
 
 use fsmnt_device::{HostDriveBusType, PhysicalExtent};
@@ -22,7 +22,7 @@ type CFDictionaryRef = *const c_void;
 type CFMutableDictionaryRef = *mut c_void;
 type CFAllocatorRef = *const c_void;
 type CFIndex = isize;
-type CFNumberType = i32;
+type CFNumberType = CFIndex;
 
 type IOReturn = i32;
 type MachPort = u32;
@@ -40,12 +40,12 @@ const K_CFSTRING_ENCODING_UTF8: u32 = 0x0800_0100;
 /// Signed 64-bit integer representation accepted by `CFNumberGetValue`.
 const K_CFNUMBER_SINT64_TYPE: CFNumberType = 4;
 
+// SAFETY: These declarations match the CoreFoundation headers. `Boolean` is
+// an `unsigned char`, and each function here documents `true` or `false` as
+// its only results, so `bool` is a valid return type.
+#[expect(unsafe_code, reason = "the CoreFoundation framework has a C interface")]
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
-    #[allow(
-        non_upper_case_globals,
-        reason = "CoreFoundation symbol name is fixed by the framework"
-    )]
     static kCFAllocatorDefault: CFAllocatorRef;
 
     fn CFStringCreateWithCString(
@@ -61,6 +61,7 @@ unsafe extern "C" {
     ) -> bool;
     fn CFStringGetLength(the_string: CFStringRef) -> CFIndex;
     fn CFDictionaryGetValue(dict: CFDictionaryRef, key: CFTypeRef) -> CFTypeRef;
+    fn CFDictionaryGetTypeID() -> u64;
     fn CFGetTypeID(cf: CFTypeRef) -> u64;
     fn CFStringGetTypeID() -> u64;
     fn CFBooleanGetValue(boolean: CFTypeRef) -> bool;
@@ -70,6 +71,9 @@ unsafe extern "C" {
     fn CFRelease(cf: CFTypeRef);
 }
 
+// SAFETY: These declarations match the IOKit headers. Handles are Mach port
+// names, and `boolean_t` is a C `int`.
+#[expect(unsafe_code, reason = "the IOKit framework has a C interface")]
 #[link(name = "IOKit", kind = "framework")]
 unsafe extern "C" {
     fn IOServiceMatching(name: *const c_char) -> CFMutableDictionaryRef;
@@ -95,7 +99,7 @@ unsafe extern "C" {
         plane: *const c_char,
         iterator: *mut IOIterator,
     ) -> IOReturn;
-    fn IOObjectConformsTo(object: IOObject, class_name: *const c_char) -> bool;
+    fn IOObjectConformsTo(object: IOObject, class_name: *const c_char) -> c_int;
     fn IOObjectRelease(object: IOObject) -> IOReturn;
 }
 
@@ -137,6 +141,7 @@ pub(crate) struct LogicalMedia {
 /// reads its `Removable` property, then traverses up the `IOService` plane
 /// to the `IOBlockStorageDevice` ancestor and reads "Device Characteristics"
 /// (model, serial) and "Protocol Characteristics" (bus type).
+#[expect(unsafe_code, reason = "the function calls the IOKit C interface")]
 pub(crate) fn disk_properties(bsd_name: &str) -> Option<DiskProperties> {
     let class_name = c"IOMedia".as_ptr();
     // SAFETY: `class_name` is a valid NUL-terminated C string.  The returned
@@ -169,6 +174,7 @@ pub(crate) fn disk_properties(bsd_name: &str) -> Option<DiskProperties> {
 /// A normal partition resolves to its own slice. Stacked storage such as an
 /// APFS container resolves to the synthesized leaf `IOMedia` nodes beneath
 /// that slice, preserving ambiguity rather than choosing a volume silently.
+#[expect(unsafe_code, reason = "the function calls the IOKit C interface")]
 pub(crate) fn logical_media_for_extent(extent: &PhysicalExtent) -> Vec<LogicalMedia> {
     let class_name = c"IOMedia".as_ptr();
     // SAFETY: `class_name` is a valid NUL-terminated C string. The matching
@@ -247,7 +253,17 @@ pub(crate) fn interconnect_to_bus_type(interconnect: &str) -> HostDriveBusType {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
+/// Check whether `object` is an instance of the given `IOKit` class or of a
+/// subclass.
+#[expect(unsafe_code, reason = "the function calls the IOKit C interface")]
+fn conforms_to(object: IOObject, class_name: &CStr) -> bool {
+    // SAFETY: `class_name` is a valid NUL-terminated C string. IOKit checks
+    // the `object` handle itself and does not retain it.
+    unsafe { IOObjectConformsTo(object, class_name.as_ptr()) != 0 }
+}
+
 /// Iterate over `IOMedia` entries to find the one matching `bsd_name`.
+#[expect(unsafe_code, reason = "the function calls the IOKit C interface")]
 fn find_media_entry(iterator: IOIterator, bsd_name: &str) -> Option<DiskProperties> {
     loop {
         // SAFETY: `iterator` is a live iterator handle.
@@ -279,6 +295,7 @@ fn media_matches_extent(entry: IOObject, extent: &PhysicalExtent) -> bool {
     correct_device && properties.base == extent.offset() && correct_length
 }
 
+#[expect(unsafe_code, reason = "the function calls the IOKit C interface")]
 fn collect_leaf_media(entry: IOObject, media: &mut Vec<LogicalMedia>) -> bool {
     let current = read_media_properties(entry);
     let plane = c"IOService".as_ptr();
@@ -328,9 +345,12 @@ struct MediaProperties {
     sector_size: Option<u32>,
 }
 
+#[expect(
+    unsafe_code,
+    reason = "the function calls the IOKit and CoreFoundation C interfaces"
+)]
 fn read_media_properties(entry: IOObject) -> Option<MediaProperties> {
-    // SAFETY: `entry` is a live object. This check does not retain it.
-    if !unsafe { IOObjectConformsTo(entry, c"IOMedia".as_ptr()) } {
+    if !conforms_to(entry, c"IOMedia") {
         return None;
     }
 
@@ -366,6 +386,10 @@ fn read_media_properties(entry: IOObject) -> Option<MediaProperties> {
 }
 
 /// Read properties from a single `IOMedia` entry if its BSD Name matches.
+#[expect(
+    unsafe_code,
+    reason = "the function calls the IOKit and CoreFoundation C interfaces"
+)]
 fn read_entry_properties(entry: IOObject, bsd_name: &str) -> Option<DiskProperties> {
     let mut props_dict: CFMutableDictionaryRef = ptr::null_mut();
     // SAFETY: `entry` is a live registry entry and `props_dict` is a valid
@@ -424,7 +448,8 @@ fn read_entry_properties(entry: IOObject, bsd_name: &str) -> Option<DiskProperti
 
 /// Check whether the immediate parent of `entry` in the `IOService` plane
 /// conforms to the given class (e.g. `c"IOBlockStorageDriver"`).
-fn parent_conforms_to(entry: IOObject, class_name: &std::ffi::CStr) -> bool {
+#[expect(unsafe_code, reason = "the function calls the IOKit C interface")]
+fn parent_conforms_to(entry: IOObject, class_name: &CStr) -> bool {
     let plane = c"IOService".as_ptr();
     let mut parent: IOObject = IO_OBJECT_NULL;
     // SAFETY: `entry` is a live registry entry, `plane` is a valid
@@ -433,9 +458,7 @@ fn parent_conforms_to(entry: IOObject, class_name: &std::ffi::CStr) -> bool {
     if kr != KERN_SUCCESS || parent == IO_OBJECT_NULL {
         return false;
     }
-    // SAFETY: `parent` is a live object handle and `class_name` is a valid
-    // NUL-terminated C string.
-    let result = unsafe { IOObjectConformsTo(parent, class_name.as_ptr()) };
+    let result = conforms_to(parent, class_name);
     // SAFETY: `parent` was returned with a retain by
     // `IORegistryEntryGetParentEntry`; this function owns it.
     unsafe { IOObjectRelease(parent) };
@@ -444,7 +467,8 @@ fn parent_conforms_to(entry: IOObject, class_name: &std::ffi::CStr) -> bool {
 
 /// Check whether any ancestor of `entry` in the `IOService` plane conforms
 /// to the given class.
-fn ancestor_conforms_to(entry: IOObject, class_name: &std::ffi::CStr) -> bool {
+#[expect(unsafe_code, reason = "the function calls the IOKit C interface")]
+fn ancestor_conforms_to(entry: IOObject, class_name: &CStr) -> bool {
     let plane = c"IOService".as_ptr();
     let mut current = entry;
     // Don't release `entry` — the caller owns it.
@@ -463,9 +487,7 @@ fn ancestor_conforms_to(entry: IOObject, class_name: &std::ffi::CStr) -> bool {
         if kr != KERN_SUCCESS || parent == IO_OBJECT_NULL {
             return false;
         }
-        // SAFETY: `parent` is a live object handle and `class_name` is a
-        // valid NUL-terminated C string.
-        if unsafe { IOObjectConformsTo(parent, class_name.as_ptr()) } {
+        if conforms_to(parent, class_name) {
             // SAFETY: `parent` is owned by this loop (see above).
             unsafe { IOObjectRelease(parent) };
             return true;
@@ -478,20 +500,18 @@ fn ancestor_conforms_to(entry: IOObject, class_name: &std::ffi::CStr) -> bool {
 /// Walk up the `IOService` plane from an `IOMedia` entry to find the
 /// `IOBlockStorageDevice` ancestor, then read "Device Characteristics"
 /// and "Protocol Characteristics".
+#[expect(unsafe_code, reason = "the function calls the IOKit C interface")]
 fn walk_to_storage_device(
     start: IOObject,
 ) -> (Option<String>, Option<String>, Option<HostDriveBusType>) {
     let plane = c"IOService".as_ptr();
-    let target_class = c"IOBlockStorageDevice".as_ptr();
 
     let mut current = start;
     // Don't release `start` — the caller owns it.
     let mut owned = false;
 
     loop {
-        // SAFETY: `current` is a live object handle and `target_class` is a
-        // valid NUL-terminated C string.
-        if unsafe { IOObjectConformsTo(current, target_class) } {
+        if conforms_to(current, c"IOBlockStorageDevice") {
             let result = read_storage_device_props(current);
             if owned {
                 // SAFETY: `current` was retained by
@@ -524,6 +544,10 @@ fn walk_to_storage_device(
 
 /// Read "Device Characteristics" and "Protocol Characteristics" from an
 /// `IOBlockStorageDevice` entry.
+#[expect(
+    unsafe_code,
+    reason = "the function calls the IOKit and CoreFoundation C interfaces"
+)]
 fn read_storage_device_props(
     entry: IOObject,
 ) -> (Option<String>, Option<String>, Option<HostDriveBusType>) {
@@ -558,6 +582,10 @@ fn read_storage_device_props(
 
 /// Create a `CFStringRef` from a Rust `&str`.  Returns null on failure.
 /// On success the caller owns the string and must `CFRelease` it.
+#[expect(
+    unsafe_code,
+    reason = "the function calls the CoreFoundation C interface"
+)]
 fn cf_string(s: &str) -> CFStringRef {
     let Ok(c) = std::ffi::CString::new(s) else {
         return ptr::null();
@@ -568,6 +596,10 @@ fn cf_string(s: &str) -> CFStringRef {
 }
 
 /// Convert a `CFStringRef` to a Rust `String`.  Does not release `cf`.
+#[expect(
+    unsafe_code,
+    reason = "the function calls the CoreFoundation C interface"
+)]
 fn cfstring_to_string(cf: CFStringRef) -> Option<String> {
     if cf.is_null() {
         return None;
@@ -600,6 +632,10 @@ fn cfstring_to_string(cf: CFStringRef) -> Option<String> {
 }
 
 /// Look up a string value in a `CFDictionary`.
+#[expect(
+    unsafe_code,
+    reason = "the function calls the CoreFoundation C interface"
+)]
 fn cf_dict_get_string(dict: CFDictionaryRef, key: &str) -> Option<String> {
     let cf_key = cf_string(key);
     if cf_key.is_null() {
@@ -615,6 +651,10 @@ fn cf_dict_get_string(dict: CFDictionaryRef, key: &str) -> Option<String> {
 }
 
 /// Look up a boolean value in a `CFDictionary`.
+#[expect(
+    unsafe_code,
+    reason = "the function calls the CoreFoundation C interface"
+)]
 fn cf_dict_get_bool(dict: CFDictionaryRef, key: &str) -> Option<bool> {
     let cf_key = cf_string(key);
     if cf_key.is_null() {
@@ -637,6 +677,10 @@ fn cf_dict_get_bool(dict: CFDictionaryRef, key: &str) -> Option<bool> {
 }
 
 /// Look up a non-negative integer value in a `CFDictionary`.
+#[expect(
+    unsafe_code,
+    reason = "the function calls the CoreFoundation C interface"
+)]
 fn cf_dict_get_u64(dict: CFDictionaryRef, key: &str) -> Option<u64> {
     let cf_key = cf_string(key);
     if cf_key.is_null() {
@@ -669,6 +713,10 @@ fn cf_dict_get_u64(dict: CFDictionaryRef, key: &str) -> Option<u64> {
 }
 
 /// Look up a string inside a nested `CFDictionary`.
+#[expect(
+    unsafe_code,
+    reason = "the function calls the CoreFoundation C interface"
+)]
 fn cf_dict_get_nested_string(
     dict: CFDictionaryRef,
     outer_key: &str,
@@ -684,6 +732,10 @@ fn cf_dict_get_nested_string(
     // SAFETY: `cf_outer` was created by `cf_string`, so this function owns it.
     unsafe { CFRelease(cf_outer) };
     if sub.is_null() {
+        return None;
+    }
+    // SAFETY: `sub` is a live, non-null CF object that `dict` owns.
+    if unsafe { CFGetTypeID(sub) != CFDictionaryGetTypeID() } {
         return None;
     }
     cf_dict_get_string(sub, inner_key)

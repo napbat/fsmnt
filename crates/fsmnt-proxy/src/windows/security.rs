@@ -28,6 +28,10 @@ impl PipeSecurity {
     ///
     /// Returns an I/O error if Windows rejects the SDDL descriptor or a
     /// structure size cannot be represented by the Windows API.
+    #[expect(
+        unsafe_code,
+        reason = "only a Win32 call converts SDDL to a security descriptor"
+    )]
     pub(super) fn local_interactive() -> io::Result<Self> {
         const SDDL: &str = "D:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)S:(ML;;NW;;;ME)";
 

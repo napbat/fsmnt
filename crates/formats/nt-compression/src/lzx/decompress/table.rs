@@ -10,6 +10,14 @@ use super::{
 /// Root table: `2^table_bits` entries (direct lookup).
 /// Overflow: flat subtables indexed by remaining bits after root lookup.
 /// Worst-case decode = exactly 2 array lookups (no loops, no tree walk).
+///
+/// `build` establishes these invariants for the unchecked lookups:
+///
+/// - `table_bits` is in `1..=11`, so a root index is below
+///   `MAX_ROOT_SIZE`.
+/// - Each root slot is a leaf with a nonzero code length, or it points to
+///   `2^subtable_bits_map[slot]` entries that are inside `overflow`, with
+///   `subtable_bits_map[slot]` in `1..=15`.
 pub(super) struct LzxDecodeTable {
     /// Root direct-lookup table.
     direct: [PackedEntry; MAX_ROOT_SIZE],
@@ -123,13 +131,20 @@ impl LzxDecodeTable {
 
         // Fill unused root entries with a valid entry (avoids
         // undefined behavior on malformed but parseable streams).
-        if let Some(fill) = first_direct_entry {
-            for (slot, &extra) in tbl.direct[..root_size]
-                .iter_mut()
-                .zip(&max_extra_per_prefix[..root_size])
-            {
-                if *slot == 0 && extra == 0 {
-                    *slot = fill;
+        for ((slot, sub_bits), &extra) in tbl.direct[..root_size]
+            .iter_mut()
+            .zip(&mut tbl.subtable_bits_map[..root_size])
+            .zip(&max_extra_per_prefix[..root_size])
+        {
+            if *slot == 0 && extra == 0 {
+                match first_direct_entry {
+                    Some(fill) => *slot = fill,
+                    // Each code is longer than the root table. The slot
+                    // stays a pointer to overflow entry 0, so give it a
+                    // width of one bit. A width of zero makes the shift in
+                    // `decode_subtable` overflow, and the index is then
+                    // out of bounds.
+                    None => *sub_bits = 1,
                 }
             }
         }
@@ -142,10 +157,16 @@ impl LzxDecodeTable {
     ///
     /// Worst case: exactly 2 array lookups (root + subtable).
     #[inline]
+    #[expect(
+        unsafe_code,
+        reason = "the shift bounds the index, so the per-symbol table lookup skips its check"
+    )]
     pub(super) fn decode(&self, next_bits: u32) -> (u16, u32) {
         let index = (next_bits >> (32 - self.table_bits)) as usize;
-        // SAFETY: index = next_bits >> (32 - table_bits).
-        // For table_bits <= 11, index < 2048 = MAX_ROOT_SIZE.
+        // SAFETY: a `u32` shifted right by `32 - table_bits` is less than
+        // `1 << table_bits`. `build` gets a `table_bits` of at most 11, so
+        // the index is below 2048, which is `MAX_ROOT_SIZE`, the length of
+        // `direct`.
         let entry = unsafe { *self.direct.get_unchecked(index) };
         let code_len = u32::from(entry & 0xF);
         if code_len != 0 {
@@ -155,7 +176,14 @@ impl LzxDecodeTable {
         self.decode_subtable(next_bits, index, entry)
     }
 
+    /// Finish a decode whose root slot points to a subtable.
+    ///
+    /// `root_index` and `root_entry` come from the root lookup in `decode`.
     #[inline]
+    #[expect(
+        unsafe_code,
+        reason = "`build` bounds each subtable, so the second lookup skips its checks"
+    )]
     fn decode_subtable(
         &self,
         next_bits: u32,
@@ -163,12 +191,16 @@ impl LzxDecodeTable {
         root_entry: PackedEntry,
     ) -> (u16, u32) {
         let sub_offset = (root_entry >> 4) as usize;
-        // SAFETY: subtable_bits_map has MAX_ROOT_SIZE entries,
-        // root_index < MAX_ROOT_SIZE (checked by caller).
+        // SAFETY: `decode` is the only caller. Its root index is below
+        // `MAX_ROOT_SIZE`, which is the length of `subtable_bits_map`.
         let sub_bits = u32::from(unsafe { *self.subtable_bits_map.get_unchecked(root_index) });
         // Extract the next `sub_bits` after the root bits.
         let sub_index = ((next_bits << self.table_bits) >> (32 - sub_bits)) as usize;
-        // SAFETY: sub_offset + sub_index < overflow_len (guaranteed by build).
+        // SAFETY: this path runs only for a root slot with a code length of
+        // zero. `build` gives each such slot a `sub_bits` of at least one,
+        // so `sub_index < 1 << sub_bits`. `build` also checks that
+        // `sub_offset + (1 << sub_bits)` is at most `MAX_OVERFLOW`, the
+        // length of `overflow`. An unused slot reads entry 0 or 1.
         let sub_entry = unsafe { *self.overflow.get_unchecked(sub_offset + sub_index) };
         (sub_entry >> 4, u32::from(sub_entry & 0xF))
     }

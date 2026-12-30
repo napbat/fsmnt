@@ -132,6 +132,17 @@ pub struct Btrfs<R> {
     initialized: bool,
 }
 
+impl<R> core::fmt::Debug for Btrfs<R> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Btrfs")
+            .field("default_tree_id", &self.default_tree_id)
+            .field("active_generation", &self.active_generation)
+            .field("active_total_bytes", &self.active_total_bytes)
+            .field("initialized", &self.initialized)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<R: Read + Seek> Btrfs<R> {
     /// Open a single-device Btrfs volume and select its best superblock mirror.
     ///

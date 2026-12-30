@@ -71,6 +71,19 @@ pub struct OpenedImage {
     pub layout_origin: Option<LayoutOrigin>,
 }
 
+impl std::fmt::Debug for OpenedImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenedImage")
+            .field("detected", &self.detected)
+            .field("offset", &self.offset)
+            .field("size_bytes", &self.size_bytes)
+            .field("declared_size_bytes", &self.declared_size_bytes)
+            .field("truncated_by", &self.truncated_by)
+            .field("format", &self.format)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Failure to decode an image or open a filesystem within its virtual media.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]

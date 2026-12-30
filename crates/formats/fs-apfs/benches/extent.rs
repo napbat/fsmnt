@@ -12,7 +12,7 @@ fn main() {
 }
 
 #[divan::bench(args = [1, 64, 1024, 16384])]
-fn read_last_fragment(bencher: Bencher, extent_count: usize) {
+fn read_last_fragment(bencher: Bencher<'_, '_>, extent_count: usize) {
     let extents = (0..extent_count)
         .map(|index| FileExtent {
             logical_addr: u64::try_from(index).expect("benchmark index fits u64") * 2,

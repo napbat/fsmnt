@@ -185,6 +185,17 @@ pub struct TolerantReader<R> {
     substituted: bool,
 }
 
+impl<R> std::fmt::Debug for TolerantReader<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TolerantReader")
+            .field("inner_len", &self.inner_len)
+            .field("length", &self.length)
+            .field("position", &self.position)
+            .field("substituted", &self.substituted)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<R: Read + Seek> TolerantReader<R> {
     /// Wrap `inner`, presenting at least `declared_length` bytes.
     ///

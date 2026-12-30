@@ -24,6 +24,16 @@ pub struct DeviceMember {
     zone_reporter: Option<Box<dyn BlockZoneReporter>>,
 }
 
+impl std::fmt::Debug for DeviceMember {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceMember")
+            .field("identity", &self.identity)
+            .field("length", &self.length)
+            .field("sector_size", &self.sector_size)
+            .finish_non_exhaustive()
+    }
+}
+
 impl DeviceMember {
     /// Create a device member with its source geometry.
     ///
@@ -99,6 +109,7 @@ impl DeviceMember {
 }
 
 /// An ordered collection of raw members, with the selected partition first.
+#[derive(Debug)]
 pub struct DeviceSet {
     primary: DeviceMember,
     additional: Vec<DeviceMember>,

@@ -297,11 +297,17 @@ fn ino(v: u64) -> fuser::INodeNo {
     fuser::INodeNo(v)
 }
 
+#[expect(unsafe_code, reason = "std has no API for the user ID of the process")]
 fn current_uid() -> u32 {
+    // SAFETY: `getuid` takes no arguments, always succeeds, and does not
+    // touch the memory of the process.
     unsafe { libc::getuid() }
 }
 
+#[expect(unsafe_code, reason = "std has no API for the group ID of the process")]
 fn current_gid() -> u32 {
+    // SAFETY: `getgid` takes no arguments, always succeeds, and does not
+    // touch the memory of the process.
     unsafe { libc::getgid() }
 }
 

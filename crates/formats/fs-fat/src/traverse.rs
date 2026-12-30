@@ -59,6 +59,7 @@ impl<'n, R: Read + Seek> FsDirectory<R> for FatDirectory<'n> {
 ///
 /// Yields [`FatDirectoryEntry`] items that carry the [`Fat`] reference
 /// needed for directory traversal.
+#[derive(Debug)]
 pub struct FatDirectoryIter<'n> {
     inner: FatDirEntries<'n>,
 }
@@ -97,6 +98,14 @@ impl<'n, R: Read + Seek> FsTryIterator<R> for FatDirectoryIter<'n> {
 pub struct FatDirectoryEntry<'n> {
     entry: FatDirEntry,
     fat: &'n Fat,
+}
+
+impl core::fmt::Debug for FatDirectoryEntry<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FatDirectoryEntry")
+            .field("entry", &self.entry)
+            .finish_non_exhaustive()
+    }
 }
 
 impl FatDirectoryEntry<'_> {
@@ -171,7 +180,10 @@ mod tests {
 
     /// Verify that the trait bounds required by `walk_dir` are
     /// satisfied for our types. This is a compile-time check only.
-    #[expect(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "the body is empty, and a successful build is the check"
+    )]
     fn assert_fs_directory_bound<'n, R: Read + Seek>()
     where
         FatDirectory<'n>: FsDirectory<R>,
@@ -180,7 +192,10 @@ mod tests {
 
     /// Verify that `FatDirectoryEntry` satisfies `FsDirEntry` with
     /// the correct `Dir` associated type.
-    #[expect(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "the body is empty, and a successful build is the check"
+    )]
     fn assert_fs_dir_entry_bound<'n, R: Read + Seek>()
     where
         FatDirectoryEntry<'n>: FsDirEntry<R, Dir = FatDirectory<'n>>,

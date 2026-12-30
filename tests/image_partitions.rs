@@ -311,9 +311,7 @@ fn selecting_a_partition_opens_it_bounded_to_its_own_extent() {
 fn an_unselected_whole_disk_image_points_at_the_partition_options() {
     let (_directory, path) = image_file(&mbr_partitioned_media());
 
-    let error = open_image(&path, &registry())
-        .err()
-        .expect("a partition table is not a filesystem");
+    let error = open_image(&path, &registry()).expect_err("a partition table is not a filesystem");
 
     assert!(matches!(
         error,
@@ -334,8 +332,7 @@ fn an_out_of_range_partition_reports_what_the_image_holds() {
     let options = ImageOpenOptions::new().with_partition(9);
 
     let error = open_image_with_options(&path, &registry(), options)
-        .err()
-        .expect("partition 9 does not exist");
+        .expect_err("partition 9 does not exist");
 
     assert!(matches!(
         error,

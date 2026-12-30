@@ -97,7 +97,6 @@ enum BlockClass {
     },
     /// A directory block. `parent_inum` is the inode that owns this directory;
     /// required for dir-tail checksum recompute in finalize.
-    #[expect(dead_code, reason = "consumed by fast-commit directory replay")]
     DirectoryBlock {
         block: u64,
         parent_inum: u32,
@@ -388,7 +387,6 @@ impl<'a> Mutator<'a> {
     /// Seed the scratch for `block` from the overlay and apply `f` to the
     /// full directory block content. Records the owning directory inode so
     /// `finalize` can recompute the dir-tail checksum.
-    #[expect(dead_code, reason = "consumed by fast-commit directory replay")]
     pub(crate) fn patch_directory_block<T, F>(
         &mut self,
         overlay: &mut T,
@@ -411,7 +409,6 @@ impl<'a> Mutator<'a> {
     /// Append one entry to a linear directory block by splitting the trailing
     /// entry's `rec_len` slack. Htree directories are intentionally skipped until
     /// fast-commit replay grows indexed-directory surgery.
-    #[expect(dead_code, reason = "consumed by fast-commit replay")]
     pub(crate) fn dir_append_entry<T: Read + Seek>(
         &mut self,
         fs: &mut T,
@@ -524,7 +521,6 @@ impl<'a> Mutator<'a> {
     /// Remove one entry from a linear directory block by merging its `rec_len`
     /// into the preceding entry. Htree directories are intentionally skipped
     /// until fast-commit replay grows indexed-directory surgery.
-    #[expect(dead_code, reason = "consumed by fast-commit replay")]
     pub(crate) fn dir_remove_entry<T: Read + Seek>(
         &mut self,
         fs: &mut T,
@@ -610,7 +606,6 @@ impl<'a> Mutator<'a> {
 
     /// Adjust only `i_links_count` for `inum`, preserving inode checksum
     /// recompute through the inode-scratch patch path.
-    #[expect(dead_code, reason = "consumed by fast-commit replay")]
     pub(crate) fn adjust_inode_links_count<T: Read + Seek>(
         &mut self,
         fs: &mut T,

@@ -22,8 +22,11 @@
 mod v1;
 mod v2;
 
-pub use v1::*;
-pub use v2::*;
+pub use v1::{
+    EfsCertificateData, EfsKeyList, EfsKeyListEntry, EfsMetadataV1, EfsPublicKeyInfo,
+    FekEncryptionMethod,
+};
+pub use v2::{EfsMetadataV2, EfsxDatum};
 
 use zerocopy::FromBytes;
 

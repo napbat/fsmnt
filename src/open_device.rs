@@ -64,6 +64,18 @@ pub struct OpenedPartition {
     pub layout_origin: Option<LayoutOrigin>,
 }
 
+impl std::fmt::Debug for OpenedPartition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenedPartition")
+            .field("detected", &self.detected)
+            .field("size_bytes", &self.size_bytes)
+            .field("truncated_by", &self.truncated_by)
+            .field("source", &self.source)
+            .field("layout_origin", &self.layout_origin)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Independent source-layer, geometry and filesystem-root choices for
 /// opening a partition.
 #[derive(Clone, Debug)]

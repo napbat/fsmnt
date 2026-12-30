@@ -41,6 +41,18 @@ pub struct ExFatDirEntries<'e> {
     include_benign: bool,
 }
 
+impl core::fmt::Debug for ExFatDirEntries<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ExFatDirEntries")
+            .field("current_cluster_offset", &self.current_cluster_offset)
+            .field("buffer_offset", &self.buffer_offset)
+            .field("finished", &self.finished)
+            .field("include_deleted", &self.include_deleted)
+            .field("include_benign", &self.include_benign)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<'e> ExFatDirEntries<'e> {
     /// Creates a new directory entry iterator starting at the given
     /// cluster.

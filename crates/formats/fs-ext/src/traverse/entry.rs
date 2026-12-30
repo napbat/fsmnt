@@ -11,6 +11,16 @@ pub struct ExtTraversalEntry<'e, 'a> {
     pub(super) entry_kind: EntryKind,
 }
 
+impl core::fmt::Debug for ExtTraversalEntry<'_, '_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ExtTraversalEntry")
+            .field("name", &self.name)
+            .field("entry_inode", &self.entry_inode)
+            .field("entry_kind", &self.entry_kind)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<'e> ExtTraversalEntry<'e, '_> {
     /// Whether this entry is a file, directory, or other.
     #[must_use]

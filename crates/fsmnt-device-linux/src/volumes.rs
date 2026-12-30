@@ -109,14 +109,12 @@ fn collect_holder_leaves(name: &str, visited: &mut HashSet<String>, leaves: &mut
     }
 
     let holders_path = PathBuf::from("/sys/class/block").join(name).join("holders");
-    let holders: Vec<String> = fs::read_dir(holders_path)
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default();
+    let holders: Vec<String> = fs::read_dir(holders_path).map_or_default(|entries| {
+        entries
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect()
+    });
 
     if holders.is_empty() {
         leaves.push(name.to_string());

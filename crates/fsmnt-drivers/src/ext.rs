@@ -70,6 +70,15 @@ pub struct ExtFilesystem<R: Read + Seek + Send> {
     resolved: PathCache<CachedExtTarget>,
 }
 
+impl<R: Read + Seek + Send> std::fmt::Debug for ExtFilesystem<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExtFilesystem")
+            .field("salvage", &self.salvage)
+            .field("notices", &self.notices)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Which replay artifact, if any, serves overlay reads.
 ///
 /// The [`Ext`] handle in [`ExtFilesystem`] is always strict-opened through
@@ -884,6 +893,7 @@ impl<R: Read + Seek + Send> TargetFilesystem for ExtFilesystem<R> {
 }
 
 /// [`FilesystemDriver`] for ext2/ext3/ext4 volumes.
+#[derive(Debug)]
 pub struct ExtDriver;
 
 impl FilesystemDriver for ExtDriver {

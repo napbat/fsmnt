@@ -214,6 +214,14 @@ pub struct BtrfsDeviceSource<R> {
     zoned: Option<BtrfsZonedDevice>,
 }
 
+impl<R> core::fmt::Debug for BtrfsDeviceSource<R> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BtrfsDeviceSource")
+            .field("zoned", &self.zoned)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<R> BtrfsDeviceSource<R> {
     /// Wrap an ordinary file or non-zoned block-device reader.
     #[must_use]

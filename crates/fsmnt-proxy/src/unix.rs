@@ -17,6 +17,7 @@ pub mod server;
 /// Holds an open Unix socket to the server.  Call [`open`](Self::open) to
 /// request file descriptors — each one comes back as a standard [`File`]
 /// via `SCM_RIGHTS`.
+#[derive(Debug)]
 pub struct ProxyClient {
     stream: UnixStream,
 }
@@ -53,6 +54,10 @@ impl ProxyClient {
     /// Returns an I/O error if `path` exceeds the protocol limit, the request
     /// or response cannot be transferred, the response is invalid, or the
     /// server cannot open the path.
+    #[expect(
+        unsafe_code,
+        reason = "`SCM_RIGHTS` delivers the file descriptor as a raw value"
+    )]
     pub fn open_with(&mut self, path: &str, mode: OpenMode, flags: i32) -> io::Result<OpenedFile> {
         let path_bytes = path.as_bytes();
         if path_bytes.len() > usize::from(MAX_PATH_LEN) {
@@ -99,8 +104,10 @@ impl ProxyClient {
         // Success path — receive the fd + size via SCM_RIGHTS.
         let mut size_buf = [0u8; 8];
         let (bytes_read, fd) = scm::recv_fd(&self.stream, &mut size_buf)?;
-        // SAFETY: The server passed us a valid fd via SCM_RIGHTS. Construct
-        // the owner before validating the payload so an error still closes it.
+        // SAFETY: `recv_fd` returns only a descriptor that the kernel
+        // installed in this process for this message. Nothing else owns it.
+        // Construct the owner before validating the payload so an error still
+        // closes it.
         let file = unsafe { File::from_raw_fd(fd) };
         if bytes_read != size_buf.len() {
             return Err(io::Error::other("invalid size response"));

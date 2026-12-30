@@ -62,6 +62,16 @@ pub struct NtfsSdsEntry<'b> {
     pub(crate) slack_before: u64,
 }
 
+impl core::fmt::Debug for NtfsSdsEntry<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("NtfsSdsEntry")
+            .field("stream_offset", &self.stream_offset)
+            .field("mirror_status", &self.mirror_status)
+            .field("slack_before", &self.slack_before)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<'b> NtfsSdsEntry<'b> {
     /// Security descriptor hash from the entry header.
     #[must_use]
@@ -192,6 +202,16 @@ pub struct NtfsSdsEntries<'n, 'f> {
     current_offset: u64,
     prev_entry_end: u64,
     mirror_buf: Vec<u8>,
+}
+
+impl core::fmt::Debug for NtfsSdsEntries<'_, '_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("NtfsSdsEntries")
+            .field("stream_len", &self.stream_len)
+            .field("current_offset", &self.current_offset)
+            .field("prev_entry_end", &self.prev_entry_end)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'n, 'f> NtfsSdsEntries<'n, 'f> {

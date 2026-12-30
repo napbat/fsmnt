@@ -75,7 +75,7 @@ bitflags! {
 }
 
 impl fmt::Display for NtfsAttributeFlags {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.0, f)
     }
 }
@@ -761,7 +761,7 @@ impl<'n, 'f> NtfsAttributes<'n, 'f> {
             let attribute = iter_try!(self.raw_iter.next()?);
             if let Ok(NtfsAttributeType::AttributeList) = attribute.ty() {
                 let attribute_list =
-                    iter_try!(attribute.structured_value::<T, NtfsAttributeList>(fs));
+                    iter_try!(attribute.structured_value::<T, NtfsAttributeList<'_, '_>>(fs));
                 self.list_entries = Some(attribute_list.entries());
             } else {
                 let item = NtfsAttributeItem {

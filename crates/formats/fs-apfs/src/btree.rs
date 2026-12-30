@@ -575,6 +575,16 @@ pub struct NodeEntries<'a> {
     index: u32,
 }
 
+impl core::fmt::Debug for NodeEntries<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("NodeEntries")
+            .field("key_len", &self.key_len)
+            .field("val_len", &self.val_len)
+            .field("index", &self.index)
+            .finish_non_exhaustive()
+    }
+}
+
 impl fsmnt_parser_core::iter::FsTryIteratorType for NodeEntries<'_> {
     type Error = ApfsError;
     type Item<'b> = Entry<'b>;

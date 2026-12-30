@@ -25,6 +25,7 @@ use tracing::debug;
 ///
 /// Implements the [`HostDriveEnumerator`] trait for Linux systems.
 /// Drive IDs are kernel block-device names like `"sda"` or `"nvme0n1"`.
+#[derive(Debug)]
 pub struct LinuxHostDrives;
 
 impl LinuxHostDrives {

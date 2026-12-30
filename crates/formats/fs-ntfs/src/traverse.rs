@@ -51,6 +51,14 @@ pub struct NtfsDirectory<'n> {
     file_record_number: u64,
 }
 
+impl core::fmt::Debug for NtfsDirectory<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("NtfsDirectory")
+            .field("file_record_number", &self.file_record_number)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<'n> NtfsDirectory<'n> {
     /// Creates a directory handle from an [`Ntfs`] reference and
     /// MFT record number.
@@ -135,6 +143,12 @@ pub struct NtfsDirectoryIter<'n> {
     inner: NtfsOwnedIndexEntries<'n, NtfsFileNameIndex>,
 }
 
+impl core::fmt::Debug for NtfsDirectoryIter<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("NtfsDirectoryIter").finish_non_exhaustive()
+    }
+}
+
 impl<'n> FsTryIteratorType for NtfsDirectoryIter<'n> {
     type Error = NtfsError;
     type Item<'a> = NtfsTraversalEntry<'n, 'a>;
@@ -190,6 +204,16 @@ pub struct NtfsTraversalEntry<'n, 'a> {
     file_record_number: u64,
 }
 
+impl core::fmt::Debug for NtfsTraversalEntry<'_, '_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("NtfsTraversalEntry")
+            .field("name", &self.name)
+            .field("is_directory", &self.is_directory)
+            .field("file_record_number", &self.file_record_number)
+            .finish_non_exhaustive()
+    }
+}
+
 impl NtfsTraversalEntry<'_, '_> {
     /// Returns the MFT file record number of this entry.
     #[must_use]
@@ -235,7 +259,10 @@ mod tests {
 
     /// Verify that the trait bounds required by `walk_dir` are
     /// satisfied for our types. Compile-time check only.
-    #[expect(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "the body is empty, and a successful build is the check"
+    )]
     fn assert_fs_directory_bound<'n, R: Read + Seek>()
     where
         NtfsDirectory<'n>: FsDirectory<R>,
@@ -244,7 +271,10 @@ mod tests {
 
     /// Verify `NtfsTraversalEntry` satisfies `FsDirEntry` with
     /// the correct `Dir` associated type.
-    #[expect(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "the body is empty, and a successful build is the check"
+    )]
     fn assert_fs_dir_entry_bound<'n, 'a, R: Read + Seek>()
     where
         NtfsTraversalEntry<'n, 'a>: FsDirEntry<R, Dir = NtfsDirectory<'n>>,

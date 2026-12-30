@@ -49,6 +49,14 @@ pub struct ExtDirectory<'e> {
     inode_number: u32,
 }
 
+impl core::fmt::Debug for ExtDirectory<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ExtDirectory")
+            .field("inode_number", &self.inode_number)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Per-iterator crypto state for directory entry name decryption.
 ///
 /// Resolved once at iterator construction time so every entry gets the
@@ -561,6 +569,12 @@ fn build_inline_dirent_buf(inode: &crate::inode::ExtInode<'_>) -> Result<Vec<u8>
 /// inline iteration (directories with `INLINE_DATA_FL`).
 pub struct ExtDirectoryIter<'e> {
     variant: DirIterVariant<'e>,
+}
+
+impl core::fmt::Debug for ExtDirectoryIter<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ExtDirectoryIter").finish_non_exhaustive()
+    }
 }
 
 enum DirIterVariant<'e> {

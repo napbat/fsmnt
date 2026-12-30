@@ -28,7 +28,7 @@ struct VolumeInformationData {
 bitflags! {
     /// Flags returned by [`NtfsVolumeInformation::flags`].
     ///
-    /// Spec reference: MS-FSCC Section 2.5.10 (FileFsVolumeInformation).
+    /// Spec reference: MS-FSCC Section 2.5.10 (`FileFsVolumeInformation`).
     #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
     pub struct NtfsVolumeFlags: u16 {
         /// The volume needs to be checked by `chkdsk`.
@@ -51,7 +51,7 @@ bitflags! {
 }
 
 impl fmt::Display for NtfsVolumeFlags {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.0, f)
     }
 }

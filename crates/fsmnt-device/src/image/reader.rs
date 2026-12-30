@@ -24,6 +24,12 @@ pub struct ImageReader {
     inner: Box<dyn ImageContainer>,
 }
 
+impl std::fmt::Debug for ImageReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImageReader").finish_non_exhaustive()
+    }
+}
+
 impl ImageReader {
     /// Open a raw file or a supported disk-image container.
     ///

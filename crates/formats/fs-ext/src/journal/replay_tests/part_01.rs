@@ -337,10 +337,6 @@ fn journal_block_host_fs_block<T: Read + Seek>(
 #[test]
 fn stop_reason_is_non_exhaustive_compatible() {
     let reason = StopReason::BadMagic;
-    #[expect(
-        unreachable_patterns,
-        reason = "non_exhaustive catch-all is required by contract"
-    )]
     let _ = match reason {
         StopReason::BadMagic => 0,
         StopReason::SequenceMismatch { .. } => 1,

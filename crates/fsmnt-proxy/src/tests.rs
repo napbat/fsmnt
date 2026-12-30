@@ -48,6 +48,10 @@ mod platform {
         format!(r"\\.\pipe\fsmnt-test-{process}-{id}")
     }
 
+    #[expect(
+        unsafe_code,
+        reason = "the test owns a raw pipe handle until `PipeStream` takes it"
+    )]
     pub(super) fn start_test_server(endpoint: &str) -> JoinHandle<()> {
         let endpoint = endpoint.to_string();
         let (ready_sender, ready_receiver) = std::sync::mpsc::sync_channel(0);

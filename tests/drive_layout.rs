@@ -370,8 +370,7 @@ fn a_scanned_ordinal_past_the_end_says_how_many_the_scan_found() {
         &registry(),
         raw().with_scan(fsmnt::DEFAULT_STRIDE),
     )
-    .err()
-    .expect("there is no eighth scanned filesystem");
+    .expect_err("there is no eighth scanned filesystem");
     let message = error.to_string();
 
     assert!(message.contains("the scan found 1 filesystem"), "{message}");
@@ -391,8 +390,7 @@ fn a_scanned_ordinal_refuses_an_explicit_logical_volume() {
             .with_source(SourceSelection::Logical(LogicalVolumeId::new("C")))
             .with_scan(fsmnt::DEFAULT_STRIDE),
     )
-    .err()
-    .expect("a scanned offset is not a logical volume");
+    .expect_err("a scanned offset is not a logical volume");
 
     assert!(
         error.to_string().contains("no logical volume"),
@@ -428,8 +426,7 @@ fn a_byte_offset_on_a_partition_table_points_at_the_partition_list() {
         &registry(),
         PartitionOpenOptions::new(),
     )
-    .err()
-    .expect("offset 0 is the MBR, not a filesystem");
+    .expect_err("offset 0 is the MBR, not a filesystem");
     let message = error.to_string();
 
     assert!(message.contains("partition table"), "{message}");
@@ -448,8 +445,7 @@ fn a_byte_offset_past_the_end_says_how_large_the_drive_is() {
         &registry(),
         PartitionOpenOptions::new(),
     )
-    .err()
-    .expect("the drive ends there");
+    .expect_err("the drive ends there");
     let message = error.to_string();
 
     assert!(message.contains("at or past the end"), "{message}");
@@ -468,8 +464,7 @@ fn a_byte_offset_refuses_an_explicit_logical_volume() {
         PartitionOpenOptions::new()
             .with_source(SourceSelection::Logical(LogicalVolumeId::new("C"))),
     )
-    .err()
-    .expect("a byte offset is not a logical volume");
+    .expect_err("a byte offset is not a logical volume");
 
     assert!(
         error.to_string().contains("no logical volume"),

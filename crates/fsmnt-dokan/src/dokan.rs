@@ -73,7 +73,7 @@ const MOUNTPOINT_ATTRIBUTES: u32 = RAW_FILE_ATTRIBUTE_DIRECTORY | RAW_FILE_ATTRI
 /// else — can intercept.  The Dokan driver still drops the volume when the
 /// process dies, but a directory mountpoint can be left behind as a stale
 /// reparse point; [`unmount`] clears that.
-unsafe extern "system" fn ctrl_handler(ctrl_type: u32) -> i32 {
+extern "system" fn ctrl_handler(ctrl_type: u32) -> i32 {
     match ctrl_type {
         CTRL_C_EVENT | CTRL_BREAK_EVENT => {
             // The process keeps running, so the mount loop gets to unmount
@@ -97,6 +97,18 @@ unsafe extern "system" fn ctrl_handler(ctrl_type: u32) -> i32 {
             1 // handled
         }
         _ => 0,
+    }
+}
+
+/// Adds [`ctrl_handler`] to the console control handlers of this process, or
+/// removes it.
+#[expect(unsafe_code, reason = "`SetConsoleCtrlHandler` is a raw Win32 call")]
+fn set_ctrl_handler(add: bool) {
+    // SAFETY: `ctrl_handler` is a function with the signature that Windows
+    // expects. It is valid for the life of the process, and it uses only
+    // atomics and thread-safe calls, so Windows can run it on any thread.
+    unsafe {
+        SetConsoleCtrlHandler(Some(ctrl_handler), i32::from(add));
     }
 }
 
@@ -153,9 +165,7 @@ pub fn mount(
 
     STOP.store(false, Ordering::SeqCst);
     UNMOUNTED.store(false, Ordering::SeqCst);
-    unsafe {
-        SetConsoleCtrlHandler(Some(ctrl_handler), 1);
-    }
+    set_ctrl_handler(true);
 
     // Watch for the stop signal on a second thread, because dropping
     // `file_system` is what blocks until the volume is closed.  Waiting on
@@ -186,9 +196,7 @@ pub fn mount(
     clear_dangling_directory_mountpoint(mountpoint);
     debug!(mountpoint, "volume unmounted");
     UNMOUNTED.store(true, Ordering::SeqCst);
-    unsafe {
-        SetConsoleCtrlHandler(Some(ctrl_handler), 0);
-    }
+    set_ctrl_handler(false);
     Ok(())
 }
 

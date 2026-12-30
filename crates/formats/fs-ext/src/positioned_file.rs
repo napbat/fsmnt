@@ -27,6 +27,14 @@ pub struct ExtPositionedFile {
     size: u64,
 }
 
+impl core::fmt::Debug for ExtPositionedFile {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ExtPositionedFile")
+            .field("size", &self.size)
+            .finish_non_exhaustive()
+    }
+}
+
 enum PositionedBacking {
     Mapped {
         inode_number: u32,

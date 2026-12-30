@@ -38,6 +38,13 @@ pub struct Compressor {
     finder: MatchFinder,
 }
 
+// The fields are large scratch buffers, so the output omits them.
+impl core::fmt::Debug for Compressor {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Compressor").finish_non_exhaustive()
+    }
+}
+
 impl Compressor {
     /// Create a compressor with pre-allocated match-finder tables.
     #[must_use]

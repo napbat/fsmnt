@@ -234,6 +234,15 @@ pub struct NtfsDeletedFileScanner {
     cluster_size: u32,
 }
 
+impl core::fmt::Debug for NtfsDeletedFileScanner {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("NtfsDeletedFileScanner")
+            .field("config", &self.config)
+            .field("cluster_size", &self.cluster_size)
+            .finish_non_exhaustive()
+    }
+}
+
 impl NtfsDeletedFileScanner {
     /// Create a scanner with default configuration.
     ///

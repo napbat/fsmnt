@@ -228,8 +228,7 @@ fn a_key_that_fscrypt_cannot_use_is_refused_by_position_rather_than_ignored() {
         ]),
     );
     let error = open_image_with_options(&path, &drivers::default_registry(), options)
-        .err()
-        .expect("a v1 key of 32 bytes cannot be registered");
+        .expect_err("a v1 key of 32 bytes cannot be registered");
     let message = error.to_string();
     assert!(message.contains("fscrypt key #2"), "{message}");
     assert!(

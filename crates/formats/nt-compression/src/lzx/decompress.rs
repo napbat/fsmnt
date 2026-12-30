@@ -6,7 +6,6 @@
 //! Each chunk is independently decompressible with a 32 KB window.
 //! After decompression, E8 post-processing reverses x86 CALL target
 //! pre-processing applied before compression.
-#![allow(unsafe_code)]
 
 use crate::bitstream::BitReader;
 use crate::e8::undo_e8_preprocessing;
@@ -38,9 +37,6 @@ use table::{
 const MAIN_TABLE_BITS: u32 = 11;
 const LENGTH_TABLE_BITS: u32 = 9;
 const ALIGNED_TABLE_BITS: u32 = 7;
-/// Maximum code length in LZX.
-#[expect(dead_code, reason = "documents the spec constraint")]
-const MAX_CODE_BITS: u32 = 16;
 
 /// Maximum root table size (main tree at 11 bits).
 const MAX_ROOT_SIZE: usize = 1 << MAIN_TABLE_BITS; // 2048
@@ -459,9 +455,15 @@ fn literal_byte(symbol: u16) -> u8 {
 /// Refill the accumulator using unchecked reads.
 /// Loads one 16-bit LE word.
 ///
-/// SAFETY: caller must ensure `accum.byte_pos + 2 <= data.len()`.
+/// # Safety
+/// Caller must ensure `accum.byte_pos + 2 <= data.len()`.
 #[inline]
+#[expect(
+    unsafe_code,
+    reason = "`INPUT_GUARD` proves the headroom once per symbol, so a refill skips its check"
+)]
 unsafe fn refill_unchecked(data: &[u8], accum: &mut BitAccum) {
+    // SAFETY: the caller guarantees `accum.byte_pos + 2 <= data.len()`.
     let w = u32::from(unsafe { crate::raw::read_u16_le(data, accum.byte_pos) });
     accum.byte_pos += 2;
     let deficit = u32::try_from(-accum.extra_bit_count)
@@ -477,6 +479,13 @@ impl DecompressCtx<'_> {
     /// Uses a manual bit accumulator with a fast-path/slow-path
     /// split for performance. The fast path skips per-symbol
     /// bounds checks using guard margins.
+    ///
+    /// `decode_block` clamps `block_end` to `out_len`, and both entry
+    /// points set `out_len` to `output.len()`.
+    #[expect(
+        unsafe_code,
+        reason = "the guard margins prove the bounds once per symbol, so the hot loop skips repeated checks"
+    )]
     fn decode_compressed(
         &mut self,
         output: &mut [u8],
@@ -492,7 +501,6 @@ impl DecompressCtx<'_> {
 
         let mut a = init_accumulator(self.input, bit_pos);
         let data = self.input;
-        let data_len = data.len();
 
         // Extract ALL hot-path state into stack locals so the compiler
         // can keep everything in registers. Without this, &mut self and
@@ -514,7 +522,7 @@ impl DecompressCtx<'_> {
         //
         // The offset check is retained because it's a safety
         // precondition for the unsafe copy (prevents negative index).
-        while out_pos + OUTPUT_GUARD < block_end && a.byte_pos + INPUT_GUARD <= data_len {
+        while out_pos + OUTPUT_GUARD < block_end && a.byte_pos + INPUT_GUARD <= data.len() {
             let (symbol, code_len) = main_tbl.decode(a.next_bits);
 
             a.next_bits <<= code_len;
@@ -522,13 +530,16 @@ impl DecompressCtx<'_> {
                 i32::try_from(code_len).expect("LZX code lengths are at most 16 bits");
 
             if a.extra_bit_count < 0 {
-                // SAFETY: INPUT_GUARD ensures byte_pos + 2 <= data_len.
+                // SAFETY: the loop condition gives
+                // `byte_pos + INPUT_GUARD <= data.len()` at the start of the
+                // iteration. One iteration refills at most four times, two
+                // bytes each, so this read is in bounds.
                 unsafe { refill_unchecked(data, &mut a) };
             }
 
             if symbol < 256 {
-                // SAFETY: OUTPUT_GUARD ensures out_pos < block_end
-                // <= output.len().
+                // SAFETY: the loop condition gives `out_pos < block_end`,
+                // and `block_end <= output.len()`.
                 unsafe {
                     *output.get_unchecked_mut(out_pos) = literal_byte(symbol);
                 }
@@ -547,6 +558,9 @@ impl DecompressCtx<'_> {
                     a.extra_bit_count -=
                         i32::try_from(len_code_len).expect("LZX code lengths are at most 16 bits");
                     if a.extra_bit_count < 0 {
+                        // SAFETY: this is at most the second of four
+                        // two-byte refills in this iteration, and
+                        // `INPUT_GUARD` covers all four.
                         unsafe { refill_unchecked(data, &mut a) };
                     }
                     7 + len_sym as usize + MIN_MATCH_LEN
@@ -563,7 +577,13 @@ impl DecompressCtx<'_> {
                         r0 as usize
                     }
                     _ => {
-                        let off = read_offset_fast(position_slot, aligned_tbl, data, &mut a);
+                        // SAFETY: the main table has `MAIN_TREE_SIZE`
+                        // symbols, so `position_slot` is below
+                        // `NUM_POSITION_SLOTS`. At most two refills ran in
+                        // this iteration, so `INPUT_GUARD` leaves more than
+                        // the four bytes that the offset can need.
+                        let off =
+                            unsafe { read_offset_fast(position_slot, aligned_tbl, data, &mut a) };
                         r2 = r1;
                         r1 = r0;
                         r0 = u32::try_from(off)
@@ -580,9 +600,12 @@ impl DecompressCtx<'_> {
                     return Err(err_match_offset_exceeds(a.byte_pos, offset, out_pos));
                 }
 
-                // SAFETY: offset <= out_pos (checked above);
-                // OUTPUT_GUARD >= max match length, so
-                // out_pos + length <= block_end <= output.len().
+                // SAFETY: the check above gives `offset <= out_pos`. A
+                // length symbol is at most 249: the table has 249 symbols,
+                // and a packed 16-bit code sets the low bit of its symbol.
+                // So `length` is at most 7 + 249 + 2 = 258. The strict loop
+                // condition leaves at least `OUTPUT_GUARD + 1` = 258 bytes
+                // before `block_end`, and `block_end <= output.len()`.
                 unsafe {
                     crate::simd::copy_match_fast(output, out_pos, offset, length);
                 }
@@ -700,14 +723,18 @@ impl DecompressCtx<'_> {
 
 /// Read explicit offset in fast path (infallible).
 ///
-/// # Safety invariants (no runtime checks needed):
-/// - `position_slot < NUM_POSITION_SLOTS` is guaranteed because the
-///   decode table only produces symbols `0..MAIN_TREE_SIZE`, giving
-///   `position_slot` = (symbol - 256) / 8 in [0, 29].
-/// - `raw >= OFFSET_ADJUSTMENT` is guaranteed for slot >= 3 because
-///   `POSITION_BASE`[3] = 3 >= `OFFSET_ADJUSTMENT` = 2.
+/// The caller passes a slot of at least 3. `POSITION_BASE[3]` is 3, so the
+/// raw offset is at least `OFFSET_ADJUSTMENT`.
+///
+/// # Safety
+/// - `position_slot < NUM_POSITION_SLOTS`
+/// - `a.byte_pos + 4 <= data.len()` (at most two refills of two bytes)
 #[inline]
-fn read_offset_fast(
+#[expect(
+    unsafe_code,
+    reason = "the caller proves the slot and the headroom, so the hot path skips repeated checks"
+)]
+unsafe fn read_offset_fast(
     position_slot: usize,
     aligned_tbl: Option<&LzxDecodeTable>,
     data: &[u8],
@@ -715,8 +742,11 @@ fn read_offset_fast(
 ) -> usize {
     debug_assert!(position_slot < NUM_POSITION_SLOTS);
 
-    // SAFETY: position_slot < NUM_POSITION_SLOTS (see doc above).
+    // SAFETY: the caller guarantees `position_slot < NUM_POSITION_SLOTS`,
+    // which is the length of `FOOTER_BITS`.
     let extra = u32::from(unsafe { *FOOTER_BITS.get_unchecked(position_slot) });
+    // SAFETY: the caller guarantees `position_slot < NUM_POSITION_SLOTS`,
+    // which is the length of `POSITION_BASE`.
     let base = unsafe { *POSITION_BASE.get_unchecked(position_slot) };
 
     let verbatim_bits;
@@ -731,7 +761,8 @@ fn read_offset_fast(
                 a.extra_bit_count -=
                     i32::try_from(vb_count).expect("LZX offset fields use at most 17 bits");
                 if a.extra_bit_count < 0 {
-                    // SAFETY: INPUT_GUARD headroom.
+                    // SAFETY: this is the first refill in this function, and
+                    // the caller guarantees four bytes of headroom.
                     unsafe { refill_unchecked(data, a) };
                 }
                 v
@@ -745,6 +776,9 @@ fn read_offset_fast(
             a.extra_bit_count -=
                 i32::try_from(aligned_len).expect("aligned-tree codes use at most seven bits");
             if a.extra_bit_count < 0 {
+                // SAFETY: at most one refill ran before this one in this
+                // function, and the caller guarantees four bytes of
+                // headroom.
                 unsafe { refill_unchecked(data, a) };
             }
             aligned_bits = u32::from(aligned_sym);
@@ -754,6 +788,8 @@ fn read_offset_fast(
             a.extra_bit_count -=
                 i32::try_from(extra).expect("LZX offset fields use at most 17 bits");
             if a.extra_bit_count < 0 {
+                // SAFETY: this is the only refill on this path, and the
+                // caller guarantees four bytes of headroom.
                 unsafe { refill_unchecked(data, a) };
             }
             verbatim_bits = v;
@@ -764,6 +800,8 @@ fn read_offset_fast(
         a.next_bits <<= extra;
         a.extra_bit_count -= i32::try_from(extra).expect("LZX offset fields use at most 17 bits");
         if a.extra_bit_count < 0 {
+            // SAFETY: this is the only refill on this path, and the caller
+            // guarantees four bytes of headroom.
             unsafe { refill_unchecked(data, a) };
         }
         verbatim_bits = v;

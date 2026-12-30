@@ -59,7 +59,6 @@ pub(super) const LONG_RUN_BITS: u32 = 5;
 pub(super) const REPEAT_BITS: u32 = 1;
 
 /// Aligned offset codes are 3 bits max.
-#[expect(dead_code, reason = "used by aligned offset blocks")]
 pub(super) const ALIGNED_CODE_BITS: u32 = 3;
 
 /// Magic file size for E8 pre/post-processing.
@@ -77,7 +76,6 @@ pub(super) const LEN_HEADER_COUNT: usize = 8;
 
 /// Block types signaled in the bitstream.
 pub(super) const BLOCK_VERBATIM: u32 = 1;
-#[expect(dead_code, reason = "aligned blocks are a future optimization")]
 pub(super) const BLOCK_ALIGNED: u32 = 2;
 pub(super) const BLOCK_UNCOMPRESSED: u32 = 3;
 

@@ -31,6 +31,14 @@ pub struct MountNamespace {
     mounts: BTreeMap<String, Box<dyn TargetFilesystem>>,
 }
 
+impl std::fmt::Debug for MountNamespace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MountNamespace")
+            .field("mounts", &self.mounts.keys().collect::<Vec<_>>())
+            .finish_non_exhaustive()
+    }
+}
+
 impl MountNamespace {
     /// Create a namespace rooted at `root`.
     #[must_use]
@@ -143,12 +151,9 @@ impl MountNamespace {
                 };
                 remainder
             };
-            let Some((name, tail)) = remainder.split_once('/').map_or_else(
-                || Some((remainder, None)),
-                |(name, tail)| Some((name, Some(tail))),
-            ) else {
-                continue;
-            };
+            let (name, tail) = remainder
+                .split_once('/')
+                .map_or((remainder, None), |(name, tail)| (name, Some(tail)));
             if name.is_empty() {
                 continue;
             }

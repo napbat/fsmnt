@@ -38,10 +38,6 @@ pub(crate) struct JbdHeader {
 /// Raw jbd2 superblock. V1 images populate only the first fields up to
 /// `s_errno`; later fields (UUID, features, checksum) are valid only in V2.
 #[expect(
-    dead_code,
-    reason = "on-disk padding/reserved fields are populated but never read"
-)]
-#[expect(
     clippy::struct_field_names,
     reason = "field names preserve canonical jbd2 s_* on-disk identifiers"
 )]

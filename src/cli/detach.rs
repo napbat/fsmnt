@@ -53,6 +53,10 @@ const DETACHED_PROCESS: u32 = 0x0000_0008;
 /// only inheritance is affected.  Unix needs no equivalent, as the child's
 /// other descriptors are closed on exec.
 #[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "std has no API that changes the inheritance of a handle"
+)]
 fn drop_handle_inheritance() {
     use windows_sys::Win32::Foundation::{
         HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,

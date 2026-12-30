@@ -63,6 +63,14 @@ pub struct NtfsFilesystem<T: Read + Seek> {
     resolved: PathCache<CachedNtfsRecord>,
 }
 
+impl<T: Read + Seek> std::fmt::Debug for NtfsFilesystem<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NtfsFilesystem")
+            .field("notices", &self.notices)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<T: Read + Seek> NtfsFilesystem<T> {
     /// Open an NTFS volume from `reader` (offset 0 = start of the volume).
     ///
@@ -480,6 +488,7 @@ impl<T: Read + Seek + Send> TargetFilesystem for NtfsFilesystem<T> {
 }
 
 /// [`FilesystemDriver`] for NTFS volumes.
+#[derive(Debug)]
 pub struct NtfsDriver;
 
 impl FilesystemDriver for NtfsDriver {

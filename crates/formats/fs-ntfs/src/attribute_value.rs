@@ -9,14 +9,18 @@ mod resident;
 #[cfg(feature = "compression")]
 mod wof;
 
-pub use attribute_list_non_resident::*;
+pub use attribute_list_non_resident::NtfsAttributeListNonResidentAttributeValue;
 #[cfg(feature = "compression")]
-pub use compressed::*;
-pub use non_resident::*;
-pub use owned::*;
-pub use resident::*;
+pub use compressed::{CompressionRecoveryMode, NtfsCompressedNonResidentAttributeValue};
+pub use non_resident::{
+    NtfsDataRun, NtfsDataRuns, NtfsNonResidentAttributeValue, NtfsNonResidentAttributeValueAttached,
+};
+pub use owned::NtfsAttributeValueOwned;
+pub use resident::NtfsResidentAttributeValue;
 #[cfg(feature = "compression")]
-pub use wof::*;
+pub use wof::NtfsWofAttributeValue;
+
+use non_resident::{DataRunsState, StreamState};
 
 use fsmnt_parser_core::error::IoError;
 use fsmnt_parser_core::io::FsReadSeek;
@@ -29,7 +33,10 @@ use crate::types::NtfsPosition;
 /// Reader that abstracts over all attribute value types, returned by [`NtfsAttribute::value`].
 ///
 /// [`NtfsAttribute::value`]: crate::NtfsAttribute::value
-#[expect(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a box would cost one heap allocation for each value that a caller opens"
+)]
 #[derive(Clone, Debug)]
 pub enum NtfsAttributeValue<'n, 'f> {
     /// A resident attribute value (which is entirely contained in the NTFS File Record).

@@ -16,10 +16,19 @@ use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, PROCESS_
 ///
 /// Returns the raw handle value *in the client's handle table* as an
 /// `u64` suitable for sending over the wire.
+#[expect(
+    unsafe_code,
+    reason = "std has no API that duplicates a handle into another process"
+)]
 pub(crate) fn duplicate_to_pipe_client(
     pipe_handle: HANDLE,
     source_handle: HANDLE,
 ) -> io::Result<u64> {
+    // SAFETY: The caller keeps `pipe_handle` and `source_handle` open for the
+    // whole call. The two out pointers refer to live locals of the correct
+    // type. `OpenProcess` succeeded before `client_process` is used, and this
+    // block closes that handle exactly once, after its last use.
+    // `GetCurrentProcess` returns a pseudo handle that needs no close.
     unsafe {
         // Get the PID of the process connected to the named pipe.
         let mut client_pid: u32 = 0;

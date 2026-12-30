@@ -251,7 +251,6 @@ fn serialize_origin<S: Serializer>(
 /// Serialize the provenance of a mount, which may have consulted no table.
 #[expect(
     clippy::ref_option,
-    clippy::trivially_copy_pass_by_ref,
     reason = "serde hands a `serialize_with` helper the field by reference, whatever its size, \
               so the signature is prescribed rather than chosen"
 )]

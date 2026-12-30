@@ -12,6 +12,14 @@ pub struct Attached<'a, V, R> {
     reader: &'a mut R,
 }
 
+impl<V: core::fmt::Debug, R> core::fmt::Debug for Attached<'_, V, R> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Attached")
+            .field("value", &self.value)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<'a, V, R> Attached<'a, V, R> {
     /// Creates a new `Attached` adapter.
     pub fn new(value: V, reader: &'a mut R) -> Self {

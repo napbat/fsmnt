@@ -97,6 +97,15 @@ pub struct ExFatClusterIterator<'e> {
     fat_cache: BlockCache,
 }
 
+impl core::fmt::Debug for ExFatClusterIterator<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ExFatClusterIterator")
+            .field("current_cluster", &self.current_cluster)
+            .field("clusters_traversed", &self.clusters_traversed)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<'e> ExFatClusterIterator<'e> {
     /// Creates a new iterator starting at `start_cluster`.
     ///

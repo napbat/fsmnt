@@ -49,6 +49,14 @@ pub struct CountingReader<R> {
     stats: IoStats,
 }
 
+impl<R> std::fmt::Debug for CountingReader<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CountingReader")
+            .field("stats", &self.stats)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<R> CountingReader<R> {
     /// Wrap `inner` with zeroed operation counters.
     pub const fn new(inner: R) -> Self {
@@ -128,6 +136,14 @@ pub struct MutatingReader<R, F> {
     inner: R,
     position: u64,
     mutator: F,
+}
+
+impl<R, F> std::fmt::Debug for MutatingReader<R, F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MutatingReader")
+            .field("position", &self.position)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<R, F> MutatingReader<R, F> {
@@ -536,11 +552,6 @@ mod tests {
     #[test]
     fn absent_live_device_configuration_skips_cleanly() {
         let variable = "FSMNT_TESTKIT_UNSET_LIVE_DEVICE";
-        // SAFETY: This test owns a uniquely named environment variable and no
-        // other test in the process reads or writes it.
-        unsafe {
-            std::env::remove_var(variable);
-        }
         assert_eq!(super::live_device_id(variable), None);
     }
 }

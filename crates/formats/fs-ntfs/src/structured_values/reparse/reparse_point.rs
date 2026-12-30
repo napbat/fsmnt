@@ -25,11 +25,11 @@ mod links;
 mod nfs;
 mod point;
 
-pub use links::*;
+pub use links::{NtfsAppExecLink, NtfsLxSymlink, NtfsMountPoint, NtfsSymbolicLink};
+pub use nfs::NtfsNfsReparsePoint;
 pub(super) use nfs::decode_utf16le;
 use nfs::split_utf16le_null_terminated;
-pub use nfs::*;
-pub use point::*;
+pub use point::NtfsReparsePoint;
 
 const REPARSE_POINT_HEADER_SIZE: usize = 8;
 

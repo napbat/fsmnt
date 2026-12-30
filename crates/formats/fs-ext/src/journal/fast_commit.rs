@@ -20,10 +20,6 @@ mod plan;
 pub(crate) mod tlv;
 
 #[cfg(test)]
-#[expect(
-    unfulfilled_lint_expectations,
-    reason = "Task 11 scan tests exercise all current test-support helpers"
-)]
 pub(crate) mod test_support;
 
 pub use plan::{

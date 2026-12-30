@@ -3,10 +3,6 @@
 //! See spec section 10.2.
 
 #![cfg(test)]
-#![expect(
-    dead_code,
-    reason = "synthetic builders are consumed incrementally by later fast-commit tests"
-)]
 
 use alloc::vec::Vec;
 

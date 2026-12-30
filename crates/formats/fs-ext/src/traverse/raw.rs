@@ -11,6 +11,7 @@ use super::{
 /// only the structural dirent fields, so callers can separate
 /// "dirent parse errors" from "child inode read errors" and degrade
 /// the latter without aborting the listing.
+#[derive(Debug)]
 pub struct ExtRawDirEntry<'a> {
     pub(super) name: &'a [u8],
     pub(super) inode_number: u32,
@@ -113,6 +114,13 @@ impl<'a> ExtRawDirEntry<'a> {
 /// See [`ExtDirectory::raw_entries`].
 pub struct ExtRawDirectoryIter<'e> {
     pub(super) variant: RawDirIterVariant<'e>,
+}
+
+impl core::fmt::Debug for ExtRawDirectoryIter<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ExtRawDirectoryIter")
+            .finish_non_exhaustive()
+    }
 }
 
 pub(super) enum RawDirIterVariant<'e> {

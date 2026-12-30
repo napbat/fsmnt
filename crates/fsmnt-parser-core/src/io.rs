@@ -9,7 +9,7 @@ pub use std::io::{Error, ErrorKind, Read, Result, Seek, SeekFrom};
 #[cfg(not(feature = "std"))]
 mod no_std;
 #[cfg(not(feature = "std"))]
-pub use no_std::*;
+pub use no_std::{Error, ErrorKind, Read, Result, Seek, SeekFrom};
 
 #[cfg(all(not(feature = "std"), test))]
 mod std_compat;

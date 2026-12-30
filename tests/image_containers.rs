@@ -214,9 +214,8 @@ fn decoded_media_offsets_have_a_typed_error() {
     std::fs::write(&path, ntfs_media(0, 0x11)).expect("write raw image");
     let options = ImageOpenOptions::new().with_offset(32_768);
 
-    let error = open_image_with_options(&path, &registry(0x11), options)
-        .err()
-        .expect("end offset must fail");
+    let error =
+        open_image_with_options(&path, &registry(0x11), options).expect_err("end offset must fail");
 
     assert!(matches!(
         error,
@@ -268,9 +267,7 @@ fn invalid_e01_is_reported_as_an_ewf_error() {
     let path = directory.path().join("broken.E01");
     std::fs::write(&path, b"not EWF!").expect("write invalid EWF image");
 
-    let error = ImageReader::open(&path)
-        .err()
-        .expect("invalid EWF must fail");
+    let error = ImageReader::open(&path).expect_err("invalid EWF must fail");
 
     assert_eq!(error.path(), path);
     assert!(error.to_string().contains("EWF"));

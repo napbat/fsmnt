@@ -70,6 +70,15 @@ pub struct Disk<R> {
     sector_size: u32,
 }
 
+impl<R> std::fmt::Debug for Disk<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Disk")
+            .field("layout", &self.layout)
+            .field("sector_size", &self.sector_size)
+            .finish_non_exhaustive()
+    }
+}
+
 /// One mountable data extent resolved from an MBR or EBR entry.
 ///
 /// Raw [`MbrPartitionEntry`] LBAs are relative to the table containing the

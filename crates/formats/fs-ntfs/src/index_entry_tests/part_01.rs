@@ -29,7 +29,7 @@ fn test_index_node_entry_flags() {
     };
 
     let index_root = index_root_attr
-        .resident_structured_value::<NtfsIndexRoot>()
+        .resident_structured_value::<NtfsIndexRoot<'_>>()
         .unwrap();
 
     let entries = index_root.entries::<NtfsFileNameIndex>().unwrap();
@@ -131,7 +131,7 @@ fn test_index_entry_subnode_vcn_in_large_dir() {
         }
     };
     let index_root = index_root_attr
-        .resident_structured_value::<NtfsIndexRoot>()
+        .resident_structured_value::<NtfsIndexRoot<'_>>()
         .unwrap();
 
     // A large index should have entries with HAS_SUBNODE.
@@ -460,7 +460,7 @@ fn dir_entry_real_index_delegates_key() {
     assert_eq!(key.reparse_tag(), 0x8000_0012);
     assert!(dir_entry.key_ref().is_some());
 
-    let cur: NtfsDirEntry<NtfsReparsePointIndex> =
+    let cur: NtfsDirEntry<'_, NtfsReparsePointIndex> =
         NtfsDirEntry::CurrentDirectory(NtfsFileReference::new([0; 8]));
     assert!(cur.is_current_directory());
     assert!(!cur.is_parent_directory());
@@ -468,7 +468,7 @@ fn dir_entry_real_index_delegates_key() {
     assert!(cur.key().is_none());
     assert!(cur.key_ref().is_none());
 
-    let parent: NtfsDirEntry<NtfsReparsePointIndex> =
+    let parent: NtfsDirEntry<'_, NtfsReparsePointIndex> =
         NtfsDirEntry::ParentDirectory(NtfsFileReference::new([0; 8]));
     assert!(parent.is_parent_directory());
     assert!(!parent.is_current_directory());

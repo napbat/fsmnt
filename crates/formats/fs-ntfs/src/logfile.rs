@@ -49,7 +49,11 @@ use parser::{
     walk_resident_data_attrs,
 };
 use records::parse_file_name_fields;
-pub use records::*;
+pub use records::{
+    AttributeNameEntry, LfsRestartInfo, LogFileNameFields, LogRecordType, NtfsClientRestartArea,
+    NtfsLogOperation, NtfsLogOperationData, OpenAttributeEntry, ResidentDataPatch,
+    ResidentDataValue, TransactionEntry, TransactionState, TransactionTableDumpEntry,
+};
 use recovery::{
     build_transaction_states, parse_attribute_names_dump, parse_open_attribute_table_dump,
     parse_open_nonresident_attribute, parse_record_pages, parse_transaction_table_dump,
@@ -57,7 +61,7 @@ use recovery::{
 };
 #[cfg(test)]
 use recovery::{parse_single_log_record, parse_utf16le_name};
-pub use views::*;
+pub use views::{LogFileRecordView, LogIndexEntryView, NtfsLogRecord};
 
 const RESTART_PAGE_SIGNATURE: &[u8; 4] = b"RSTR";
 const RECORD_PAGE_SIGNATURE: &[u8; 4] = b"RCRD";
