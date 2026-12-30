@@ -1,7 +1,7 @@
 //! Fast-commit replay plan, stop, and warning types.
 //!
 //! These types are part of the crate's public API per spec section 11.1. They
-//! mirror the orphan-replay precedent at `crates/fs-ext/src/orphan/plan.rs`.
+//! mirror the orphan-replay precedent at `crates/formats/fs-ext/src/orphan/plan.rs`.
 
 use alloc::vec::Vec;
 

@@ -39,6 +39,8 @@ pub mod lzx_cab;
 #[cfg(feature = "lzxd")]
 /// Exchange Server LZXD delta decompression.
 pub mod lzxd;
+#[cfg(any(feature = "lzx", feature = "lzxd", feature = "lzx-cab"))]
+pub(crate) mod pretree;
 #[cfg(any(feature = "xpress", feature = "xpress-huffman", feature = "lzx"))]
 pub(crate) mod raw;
 #[cfg(any(feature = "xpress", feature = "xpress-huffman", feature = "lzx"))]

@@ -1,5 +1,6 @@
 //! Read-only VHDX transaction-log replay into a bounded in-memory overlay.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -14,6 +15,12 @@ const ENTRY_HEADER_SIZE: usize = 64;
 const DESCRIPTOR_SIZE: usize = 32;
 const FIRST_SECTOR_DESCRIPTOR_CAPACITY: usize = 126;
 const OTHER_SECTOR_DESCRIPTOR_CAPACITY: usize = 128;
+/// Limits the search for the active sequence to a multiple of the log length.
+///
+/// The entries of a sequence do not overlap, and only the remains of older
+/// sequences do. A hostile log can overlap thousands of entries. The search
+/// would then read the whole log for each of them.
+const LOG_SEARCH_FACTOR: usize = 16;
 
 #[derive(Debug)]
 enum OverlayRun {
@@ -95,7 +102,7 @@ pub(super) fn build_overlay(
     let mut log = vec![0_u8; log_length];
     read_exact_at(file, header.log_offset, &mut log)?;
 
-    let entries = scan_valid_entries(&log, header.log_guid);
+    let entries = scan_valid_entries(&log, header.log_guid)?;
     let active = find_active_sequence(&entries, log.len())
         .ok_or(VhdxError::Invalid("no valid active VHDX log sequence"))?;
     let head = active
@@ -124,28 +131,46 @@ pub(super) fn build_overlay(
     })
 }
 
-fn scan_valid_entries(log: &[u8], expected_guid: Guid) -> HashMap<usize, EntryInfo> {
+fn scan_valid_entries(
+    log: &[u8],
+    expected_guid: Guid,
+) -> Result<HashMap<usize, EntryInfo>, VhdxError> {
     let mut entries = HashMap::new();
+    let mut unchecked = log.len().saturating_mul(LOG_SEARCH_FACTOR);
     for offset in (0..log.len()).step_by(LOG_SECTOR_SIZE) {
-        if let Some(entry) = validate_entry(log, offset, expected_guid) {
+        let Some(entry_length) = stated_entry_length(log, offset) else {
+            continue;
+        };
+        unchecked = unchecked
+            .checked_sub(entry_length)
+            .ok_or(VhdxError::Invalid("too many VHDX log entries overlap"))?;
+        if let Some(entry) = validate_entry(log, offset, entry_length, expected_guid) {
             entries.insert(offset, entry);
         }
     }
-    entries
+    Ok(entries)
 }
 
-fn validate_entry(log: &[u8], offset: usize, expected_guid: Guid) -> Option<EntryInfo> {
+/// The length of the entry at `offset`, when the sector there has an entry
+/// signature and a plausible length.
+fn stated_entry_length(log: &[u8], offset: usize) -> Option<usize> {
     if circular_range(log, offset, 4)? != b"loge" {
         return None;
     }
-    let header = circular_bytes(log, offset, ENTRY_HEADER_SIZE)?;
-    let entry_length = usize::try_from(le_u32(&header, 8)).ok()?;
-    if entry_length < LOG_SECTOR_SIZE
-        || entry_length > log.len()
-        || !entry_length.is_multiple_of(LOG_SECTOR_SIZE)
-    {
-        return None;
-    }
+    let header = circular_range(log, offset, ENTRY_HEADER_SIZE)?;
+    let entry_length = usize::try_from(le_u32(header, 8)).ok()?;
+    (entry_length >= LOG_SECTOR_SIZE
+        && entry_length <= log.len()
+        && entry_length.is_multiple_of(LOG_SECTOR_SIZE))
+    .then_some(entry_length)
+}
+
+fn validate_entry(
+    log: &[u8],
+    offset: usize,
+    entry_length: usize,
+    expected_guid: Guid,
+) -> Option<EntryInfo> {
     let mut entry = circular_bytes(log, offset, entry_length)?;
     let stored_checksum = le_u32(&entry, 4);
     entry[4..8].fill(0);
@@ -233,42 +258,63 @@ fn validate_descriptors(entry: &[u8], sequence: u64) -> Option<()> {
     Some(())
 }
 
+/// Finds the newest entry that a complete chain of entries connects to its
+/// tail, and returns that chain in replay order.
 fn find_active_sequence(
     entries: &HashMap<usize, EntryInfo>,
     log_length: usize,
 ) -> Option<Vec<EntryInfo>> {
-    let mut best = None;
-    let mut best_sequence = 0_u64;
-    for start in entries.keys().copied() {
-        let mut chain = Vec::new();
-        let mut current = start;
-        let mut previous_sequence: Option<u64> = None;
-        for _ in 0..entries.len() {
-            let Some(entry) = entries.get(&current) else {
-                break;
-            };
-            if previous_sequence
-                .is_some_and(|previous| previous.checked_add(1) != Some(entry.sequence))
-                || chain.iter().any(|item: &EntryInfo| item.offset == current)
-            {
-                break;
-            }
-            chain.push(entry.clone());
-            previous_sequence = Some(entry.sequence);
+    let mut heads: Vec<&EntryInfo> = entries.values().collect();
+    heads.sort_unstable_by_key(|head| (Reverse(head.sequence), head.offset));
 
-            if let Some(tail_index) = chain.iter().position(|item| item.offset == entry.tail)
-                && entry.sequence > best_sequence
-            {
-                best_sequence = entry.sequence;
-                best = Some(chain[tail_index..].to_vec());
-            }
-            let Some(next) = current.checked_add(entry.length) else {
-                break;
-            };
-            current = next % log_length;
+    // The newest head of an intact log is complete, so the first walk finds
+    // the sequence.
+    let mut steps = entries.len().saturating_mul(LOG_SEARCH_FACTOR);
+    for head in heads {
+        let Some(tail) = entries.get(&head.tail) else {
+            continue;
+        };
+        // Each entry adds one to the sequence number of the one before it.
+        let Some(count) = head
+            .sequence
+            .checked_sub(tail.sequence)
+            .and_then(|distance| usize::try_from(distance).ok())
+            .and_then(|distance| distance.checked_add(1))
+            .filter(|count| *count <= entries.len())
+        else {
+            continue;
+        };
+        steps = steps.checked_sub(count)?;
+        if let Some(chain) = entry_chain(entries, tail, count, log_length)
+            && chain.last().is_some_and(|last| last.offset == head.offset)
+        {
+            return Some(chain);
         }
     }
-    best
+    None
+}
+
+/// Follows `count` adjacent entries with ascending sequence numbers.
+fn entry_chain(
+    entries: &HashMap<usize, EntryInfo>,
+    tail: &EntryInfo,
+    count: usize,
+    log_length: usize,
+) -> Option<Vec<EntryInfo>> {
+    let mut chain = Vec::new();
+    let mut entry = tail;
+    loop {
+        chain.push(entry.clone());
+        if chain.len() == count {
+            return Some(chain);
+        }
+        let next = entry.offset.checked_add(entry.length)? % log_length;
+        let following = entries.get(&next)?;
+        if entry.sequence.checked_add(1) != Some(following.sequence) {
+            return None;
+        }
+        entry = following;
+    }
 }
 
 fn append_entry_runs(
@@ -454,6 +500,61 @@ mod tests {
         assert_eq!(descriptor_offset(126), Some(4096));
     }
 
+    /// An entry of one sector at sector `index` of a log.
+    fn one_sector_entry(index: usize, sequence: u64, tail_index: usize) -> (usize, EntryInfo) {
+        let offset = index * LOG_SECTOR_SIZE;
+        let info = EntryInfo {
+            offset,
+            length: LOG_SECTOR_SIZE,
+            tail: tail_index * LOG_SECTOR_SIZE,
+            sequence,
+            flushed_file_offset: 0,
+            last_file_offset: 0,
+        };
+        (offset, info)
+    }
+
+    #[test]
+    fn the_active_sequence_is_the_newest_complete_chain() {
+        // Sectors 2, 3 and 0 hold entries 5 to 7, and the log wraps. Entry 9
+        // is newer, but nothing connects it to its tail.
+        let entries = HashMap::from([
+            one_sector_entry(2, 5, 2),
+            one_sector_entry(3, 6, 2),
+            one_sector_entry(0, 7, 3),
+            one_sector_entry(1, 9, 3),
+        ]);
+        let chain = find_active_sequence(&entries, 4 * LOG_SECTOR_SIZE).expect("active sequence");
+        let sequences: Vec<u64> = chain.iter().map(|entry| entry.sequence).collect();
+        assert_eq!(sequences, [6, 7]);
+    }
+
+    #[test]
+    fn a_long_chain_without_a_valid_tail_is_searched_in_bounded_time() {
+        // Entry n + 1 follows entry n, and each tail names a newer entry. A
+        // search that starts at each entry takes cubic time.
+        const COUNT: usize = 60_000;
+        let entries: HashMap<_, _> = (0..COUNT)
+            .map(|index| one_sector_entry(index, index as u64 + 1, index + 1))
+            .collect();
+        assert!(find_active_sequence(&entries, 2 * COUNT * LOG_SECTOR_SIZE).is_none());
+    }
+
+    #[test]
+    fn overlapping_log_entries_are_rejected() {
+        // Each sector claims to start an entry that covers the whole log.
+        let mut log = vec![0_u8; 64 * LOG_SECTOR_SIZE];
+        let length = u32::try_from(log.len()).expect("log length fits u32");
+        for sector in log.as_chunks_mut::<LOG_SECTOR_SIZE>().0 {
+            sector[..4].copy_from_slice(b"loge");
+            sector[8..12].copy_from_slice(&length.to_le_bytes());
+        }
+        assert!(matches!(
+            scan_valid_entries(&log, [0x42; 16]),
+            Err(VhdxError::Invalid(_))
+        ));
+    }
+
     #[test]
     fn applies_runs_in_replay_order() {
         let overlay = LogOverlay {
@@ -479,8 +580,8 @@ mod tests {
         const FILE_OFFSET: u64 = 4 * MIB;
         let log_guid = [0x42; 16];
         let entry = data_log_entry(log_guid, FILE_OFFSET);
-        let info = validate_entry(&entry, 0, log_guid).expect("valid log entry");
-        let entries = scan_valid_entries(&entry, log_guid);
+        let info = validate_entry(&entry, 0, entry.len(), log_guid).expect("valid log entry");
+        let entries = scan_valid_entries(&entry, log_guid).expect("scan the log");
         let sequence = find_active_sequence(&entries, entry.len()).expect("active log sequence");
         assert_eq!(sequence.len(), 1);
 

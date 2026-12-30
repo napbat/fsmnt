@@ -4,7 +4,7 @@ use crate::attribute::NtfsAttributeType;
 use crate::data_run_map::DataRunMap;
 use crate::error::{NtfsError, Result};
 use crate::file::NtfsFile;
-use crate::io::{Read, Seek};
+use crate::io::{self, Read, Seek};
 use crate::ntfs::Ntfs;
 
 /// Sequential iterator over all MFT file records.
@@ -103,6 +103,8 @@ impl NtfsMftEntries {
     ///
     /// Records with invalid FILE signatures or USA fixup failures are
     /// yielded as `Err` — the caller decides whether to skip or report them.
+    /// The records in a hole, and the records after the end of the disk,
+    /// yield one `Err` for each data run.
     pub fn next<'n, T: Read + Seek>(
         &mut self,
         ntfs: &'n Ntfs,
@@ -134,19 +136,39 @@ impl NtfsMftEntries {
 
         // Check for sparse segment (MFT shouldn't be sparse, but be safe).
         let Some(disk_position) = position.value() else {
+            self.skip_rest_of_segment(seg_size);
             return Some(Err(NtfsError::InvalidFileRecordNumber {
                 file_record_number: record_number,
             }));
         };
 
-        Some(
-            NtfsFile::new(ntfs, fs, disk_position, record_number).map_err(|e| {
-                NtfsError::MftRecordParseFailed {
-                    record_number,
-                    source: Box::new(e),
-                }
-            }),
-        )
+        let file = NtfsFile::new(ntfs, fs, disk_position, record_number);
+        if let Err(NtfsError::Io(e)) = &file
+            && e.kind() == io::ErrorKind::UnexpectedEof
+        {
+            self.skip_rest_of_segment(seg_size);
+        }
+
+        Some(file.map_err(|e| NtfsError::MftRecordParseFailed {
+            record_number,
+            source: Box::new(e),
+        }))
+    }
+
+    /// Moves past the records that remain in the current segment.
+    ///
+    /// A hole and a segment beyond the end of the disk hold no records, but
+    /// their stated size can cover billions of them. The caller gets one error
+    /// for the segment. `offset_in_segment` is zero if [`Self::next`] already
+    /// moved to the next segment.
+    fn skip_rest_of_segment(&mut self, seg_size: u64) {
+        if self.offset_in_segment == 0 {
+            return;
+        }
+        let remaining = seg_size - self.offset_in_segment;
+        self.current_record += remaining.div_ceil(u64::from(self.file_record_size));
+        self.segment_index += 1;
+        self.offset_in_segment = 0;
     }
 
     /// Resets the iterator to a specific record number.
@@ -339,15 +361,20 @@ mod tests {
     fn synthetic_next_sparse_position_yields_error() {
         // A sparse segment makes the physical position unknown, so `next`
         // returns InvalidFileRecordNumber with the captured record number
-        // (lines 100/108) without touching the filesystem.
+        // without touching the filesystem. The hole yields one error, or a
+        // hostile size gives billions of them.
         let mut fs = Cursor::new({
             let mut d = vec![0u8; 512];
             d[0..512].copy_from_slice(&make_boot_sector());
             d
         });
         let ntfs = make_ntfs(&mut fs);
-        let map = DataRunMap::from_segments_for_test(&[(None, 2 * u64::from(FRS))]);
-        let mut iter = NtfsMftEntries::from_parts_for_test(map, 2, FRS);
+        let hole_records = 1u64 << 40;
+        let map = DataRunMap::from_segments_for_test(&[
+            (None, hole_records * u64::from(FRS)),
+            (None, u64::from(FRS)),
+        ]);
+        let mut iter = NtfsMftEntries::from_parts_for_test(map, hole_records + 1, FRS);
 
         match iter.next(&ntfs, &mut fs) {
             Some(Err(NtfsError::InvalidFileRecordNumber { file_record_number })) => {
@@ -357,10 +384,30 @@ mod tests {
         }
         match iter.next(&ntfs, &mut fs) {
             Some(Err(NtfsError::InvalidFileRecordNumber { file_record_number })) => {
-                assert_eq!(file_record_number, 1);
+                assert_eq!(file_record_number, hole_records);
             }
-            other => panic!("expected record 1 error, got {other:?}"),
+            other => panic!("expected an error for the second hole, got {other:?}"),
         }
+        assert!(iter.next(&ntfs, &mut fs).is_none());
+    }
+
+    #[test]
+    fn a_segment_beyond_the_end_of_the_disk_yields_one_error() {
+        let (mut fs, _) = make_image(1);
+        let ntfs = make_ntfs(&mut fs);
+        let records = 1u64 << 40;
+        let map =
+            DataRunMap::from_segments_for_test(&[(Some(REGION_START), records * u64::from(FRS))]);
+        let mut iter = NtfsMftEntries::from_parts_for_test(map, records, FRS);
+
+        assert!(iter.next(&ntfs, &mut fs).unwrap().is_ok());
+        assert!(matches!(
+            iter.next(&ntfs, &mut fs),
+            Some(Err(NtfsError::MftRecordParseFailed {
+                record_number: 1,
+                ..
+            }))
+        ));
         assert!(iter.next(&ntfs, &mut fs).is_none());
     }
 

@@ -68,8 +68,6 @@ mod file;
 mod file_reference;
 mod guid;
 mod index;
-mod index_entry;
-mod index_record;
 pub mod indexes;
 #[cfg(feature = "std")]
 mod logfile;
@@ -102,13 +100,13 @@ pub use crate::error::{NtfsError, Result};
 pub use crate::file::{KnownNtfsFileRecordNumber, NtfsFile, NtfsFileFlags, NtfsFileNamePair};
 pub use crate::file_reference::NtfsFileReference;
 pub use crate::guid::NtfsGuid;
+pub use crate::index::entry::{
+    NtfsDirEntry, NtfsIndexEntry, NtfsIndexEntryFlags, NtfsIndexNodeEntries,
+};
+pub use crate::index::record::NtfsIndexRecord;
 pub use crate::index::{
     NtfsDirEntries, NtfsIndex, NtfsIndexEntries, NtfsIndexFinder, NtfsOwnedIndexEntries,
 };
-pub use crate::index_entry::{
-    NtfsDirEntry, NtfsIndexEntry, NtfsIndexEntryFlags, NtfsIndexNodeEntries,
-};
-pub use crate::index_record::NtfsIndexRecord;
 pub use crate::metafiles::NtfsBadClusters;
 pub use crate::metafiles::{NtfsAttrDef, NtfsAttrDefEntries, NtfsAttrDefEntry, NtfsAttrDefFlags};
 pub use crate::mft::NtfsMftEntries;

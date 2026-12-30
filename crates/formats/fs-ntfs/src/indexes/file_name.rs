@@ -2,7 +2,7 @@ use core::cmp::Ordering;
 
 use crate::error::Result;
 use crate::index::NtfsIndexFinder;
-use crate::index_entry::NtfsIndexEntry;
+use crate::index::entry::NtfsIndexEntry;
 use crate::indexes::{NtfsIndexEntryHasFileReference, NtfsIndexEntryType};
 use crate::io::{Read, Seek};
 use crate::ntfs::Ntfs;

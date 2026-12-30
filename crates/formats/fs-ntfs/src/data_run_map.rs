@@ -27,6 +27,13 @@ pub(crate) struct DataRunMap {
     segments: Vec<DataRunSegment>,
 }
 
+/// Returns the virtual offset after a run of `size` bytes at `offset`.
+fn end_offset(offset: u64, size: u64) -> Result<u64> {
+    offset
+        .checked_add(size)
+        .ok_or_else(|| IoError::invalid_data().into())
+}
+
 impl DataRunMap {
     /// Builds a map from an attribute's data runs.
     pub(crate) fn from_data_runs(data_runs: NtfsDataRuns<'_, '_>) -> Result<Self> {
@@ -41,7 +48,7 @@ impl DataRunMap {
                 position: run.data_position(),
                 size,
             });
-            virtual_offset += size;
+            virtual_offset = end_offset(virtual_offset, size)?;
         }
 
         Ok(Self { segments })
@@ -54,12 +61,14 @@ impl DataRunMap {
         for run in data_runs {
             let run = run?;
             let size = run.allocated_size();
+            // Check the end first, so that `total_size` cannot overflow.
+            let end = end_offset(virtual_offset, size)?;
             self.segments.push(DataRunSegment {
                 virtual_offset,
                 position: run.data_position(),
                 size,
             });
-            virtual_offset += size;
+            virtual_offset = end;
         }
         Ok(())
     }
@@ -582,6 +591,18 @@ mod tests {
         let (_pos2, size2) = map.segment(2).unwrap();
         assert_eq!(size2, 512);
         assert_eq!(map.resolve_index(2560).unwrap(), (2, 0));
+    }
+
+    #[test]
+    fn data_runs_beyond_64_bits_are_rejected() {
+        // Two holes of 2^54 clusters state 2^64 bytes.
+        const HOLES: &[u8] = &[7, 0, 0, 0, 0, 0, 0, 0x40, 7, 0, 0, 0, 0, 0, 0, 0x40, 0];
+        let (ntfs, _disk) = make_ntfs();
+        let runs = || NtfsDataRuns::new(&ntfs, HOLES, NtfsPosition::new(0x4000));
+        assert!(DataRunMap::from_data_runs(runs()).is_err());
+
+        let mut map = DataRunMap::from_segments_for_test(&[]);
+        assert!(map.extend_data_runs(runs()).is_err());
     }
 
     #[test]

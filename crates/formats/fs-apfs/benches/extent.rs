@@ -17,14 +17,14 @@ fn read_last_fragment(bencher: Bencher<'_, '_>, extent_count: usize) {
         .map(|index| FileExtent {
             logical_addr: u64::try_from(index).expect("benchmark index fits u64") * 2,
             length: 1,
-            phys_block_num: 0,
+            phys_block_num: 1,
             crypto_id: 0,
         })
         .collect();
     let size = u64::try_from(extent_count).expect("benchmark extent count fits u64") * 2;
     let file = File::from_extents(size, extents);
     let offset = size - 2;
-    let mut reader = Cursor::new([0x5a_u8]);
+    let mut reader = Cursor::new([0x5a_u8; 2]);
     let mut output = [0_u8; 1];
 
     bencher.bench_local(|| {

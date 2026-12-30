@@ -837,5 +837,4 @@ impl StreamState {
 }
 
 #[cfg(test)]
-#[path = "non_resident_tests.rs"]
 mod tests;

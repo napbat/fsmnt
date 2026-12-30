@@ -1,6 +1,6 @@
 # MS-FSCC Reference (v60.0, November 2025)
 
-Split from `[MS-FSCC].pdf` — Microsoft File System Control Codes specification.
+Split from `ms-fscc.pdf` — Microsoft File System Control Codes specification.
 Use this index to find the right file for a given topic.
 
 ## Top-Level Files

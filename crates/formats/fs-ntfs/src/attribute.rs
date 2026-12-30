@@ -25,6 +25,13 @@ use crate::types::{NtfsPosition, Vcn};
 /// Size of all [`NtfsAttributeHeader`] fields.
 const ATTRIBUTE_HEADER_SIZE: usize = 16;
 
+/// Largest compression unit that the reader accepts, in bytes.
+///
+/// NTFS compresses units of 16 clusters, with clusters of at most 4 KiB. The
+/// limit leaves room for unusual volumes, but not for a hostile exponent.
+#[cfg(feature = "compression")]
+const MAX_COMPRESSION_UNIT_SIZE: u64 = 1024 * 1024;
+
 /// Minimum size of an [`NtfsResidentAttributeHeader`] (generic header + resident-specific fields).
 const RESIDENT_ATTRIBUTE_MIN_SIZE: usize = mem::size_of::<NtfsResidentAttributeHeader>();
 
@@ -273,7 +280,11 @@ impl<'n, 'f> NtfsAttribute<'n, 'f> {
     }
 
     pub(crate) fn non_resident_value_data_and_position(&self) -> Result<(&'f [u8], NtfsPosition)> {
-        debug_assert!(!self.is_resident());
+        if self.is_resident() {
+            return Err(NtfsError::UnexpectedResidentAttribute {
+                position: self.position(),
+            });
+        }
         let start = self.offset + usize::from(self.non_resident_value_data_runs_offset());
         let end = self.offset + validated_usize(self.attribute_length());
         let position = self.file.position() + start;
@@ -542,14 +553,7 @@ impl<'n, 'f> NtfsAttribute<'n, 'f> {
             if self.is_compressed() {
                 #[cfg(feature = "compression")]
                 {
-                    let compression_unit_size = self
-                        .compression_unit_size(self.file.ntfs())
-                        .ok_or_else(|| NtfsError::DecompressionError {
-                            message: alloc::format!(
-                                "compressed attribute at {} has a zero compression-unit exponent",
-                                self.position()
-                            ),
-                        })?;
+                    let compression_unit_size = self.checked_compression_unit_size()?;
                     return Ok(NtfsAttributeValue::CompressedNonResident(
                         NtfsCompressedNonResidentAttributeValue::from_attribute_list(
                             &value,
@@ -572,14 +576,7 @@ impl<'n, 'f> NtfsAttribute<'n, 'f> {
             if self.is_compressed() {
                 #[cfg(feature = "compression")]
                 {
-                    let compression_unit_size = self
-                        .compression_unit_size(self.file.ntfs())
-                        .ok_or_else(|| NtfsError::DecompressionError {
-                            message: alloc::format!(
-                                "compressed attribute at {} has a zero compression-unit exponent",
-                                self.position()
-                            ),
-                        })?;
+                    let compression_unit_size = self.checked_compression_unit_size()?;
                     let data_size = self.non_resident_value_data_size();
                     let initialized_size =
                         self.non_resident_value_initialized_size().min(data_size);
@@ -629,6 +626,21 @@ impl<'n, 'f> NtfsAttribute<'n, 'f> {
             self.offset + offset_of!(NtfsNonResidentAttributeHeader, compression_unit_exponent);
         let exponent = self.file.record_data()[start];
         if exponent > 0 { Some(exponent) } else { None }
+    }
+
+    /// Returns the compression unit size of a compressed attribute.
+    ///
+    /// Each reader allocates two buffers of this size.
+    #[cfg(feature = "compression")]
+    fn checked_compression_unit_size(&self) -> Result<u64> {
+        self.compression_unit_size(self.file.ntfs())
+            .filter(|&size| size <= MAX_COMPRESSION_UNIT_SIZE)
+            .ok_or_else(|| NtfsError::DecompressionError {
+                message: alloc::format!(
+                    "compressed attribute at {} has an invalid compression-unit exponent",
+                    self.position()
+                ),
+            })
     }
 
     /// Returns the compression unit size in bytes, if compression is enabled.
@@ -907,7 +919,15 @@ impl<'n, 'f> Iterator for NtfsAttributesRaw<'n, 'f> {
         }
 
         // It's a real attribute.
-        let attribute = iter_try!(NtfsAttribute::new(self.file, self.items_range.start, None));
+        let attribute = match NtfsAttribute::new(self.file, self.items_range.start, None) {
+            Ok(attribute) => attribute,
+            Err(e) => {
+                // The length of a malformed attribute does not lead to the next one.
+                // End the iteration, so that a caller that skips errors also ends.
+                self.items_range.start = self.file.record_data().len();
+                return Some(Err(e));
+            }
+        };
         self.items_range.start += validated_usize(attribute.attribute_length());
 
         Some(Ok(attribute))
@@ -917,5 +937,4 @@ impl<'n, 'f> Iterator for NtfsAttributesRaw<'n, 'f> {
 impl FusedIterator for NtfsAttributesRaw<'_, '_> {}
 
 #[cfg(test)]
-#[path = "attribute_tests.rs"]
 mod tests;

@@ -14,6 +14,11 @@ use fsmnt_parser_core::io::FsReadSeek;
 /// Size of a single `$AttrDef` entry on disk, in bytes.
 const ATTR_DEF_ENTRY_SIZE: usize = 160;
 
+/// Largest `$AttrDef` table that the reader accepts, in bytes.
+///
+/// Windows writes 16 entries (2560 bytes).
+const MAX_ATTR_DEF_SIZE: u64 = 1024 * 1024;
+
 /// Byte offset of the `attr_type` field within an entry.
 const OFF_ATTR_TYPE: usize = 128;
 
@@ -158,6 +163,14 @@ impl NtfsAttrDef {
         let mut data_value = data_attribute.value(fs)?;
 
         let value_length = data_value.len();
+        if value_length > MAX_ATTR_DEF_SIZE {
+            return Err(NtfsError::InvalidStructuredValueSize {
+                position: data_value.data_position(),
+                ty: NtfsAttributeType::Data,
+                expected: MAX_ATTR_DEF_SIZE,
+                actual: value_length,
+            });
+        }
         let len =
             usize::try_from(value_length).map_err(|_| NtfsError::InvalidStructuredValueSize {
                 position: data_value.data_position(),
@@ -401,6 +414,22 @@ mod tests {
         // Ok(Default::default()) mutant would produce an empty string.
         assert_eq!(rendered, "INDEXABLE | ALWAYS_RESIDENT");
         assert_ne!(rendered, "");
+    }
+
+    #[test]
+    fn load_rejects_a_hostile_size() {
+        use crate::file::synthetic;
+
+        // Record 4 is `$AttrDef`.
+        let empty = synthetic::file_record(0x0001, 1, 1, &[]);
+        let table = synthetic::non_resident_record(NtfsAttributeType::Data, 8, 1 << 31, 1 << 40);
+        let image = synthetic::mft_image(&[empty, empty, empty, table]);
+        let mut fs = fsmnt_testkit::Cursor::new(image);
+        let ntfs = Ntfs::new(&mut fs).unwrap();
+        assert!(matches!(
+            NtfsAttrDef::load(&ntfs, &mut fs),
+            Err(NtfsError::InvalidStructuredValueSize { .. })
+        ));
     }
 
     #[test]

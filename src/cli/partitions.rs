@@ -24,7 +24,7 @@ use super::output::{
 };
 use super::source::{Source, resolve};
 use super::{format_media_size, format_size};
-use crate::PartitionsArgs;
+use crate::cli::args::PartitionsArgs;
 
 /// List physical drives.
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]

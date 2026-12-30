@@ -103,10 +103,17 @@ impl<R> UnlockedVolume<R> {
         (self.reader, self.metadata, self.decryptor)
     }
 
-    /// Effective volume size in bytes.
+    /// Effective volume size in bytes, in whole sectors.
+    ///
+    /// The cipher works on whole sectors, so the end of a stated size that is
+    /// not a multiple of the sector size cannot be read.
     fn volume_size(&self) -> u64 {
         let ss = u64::from(self.sector_size);
-        (self.metadata.total_sectors() * ss).max(self.metadata.encrypted_volume_size())
+        let sectors = self
+            .metadata
+            .total_sectors()
+            .max(self.metadata.encrypted_volume_size() / ss);
+        sectors * ss
     }
 }
 
@@ -763,5 +770,4 @@ fn required_key_size(method: EncryptionMethod) -> usize {
 }
 
 #[cfg(test)]
-#[path = "unlock_tests.rs"]
 mod tests;

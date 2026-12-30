@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Verify that the parser foundation and every format stay no_std by default."""
+"""Verify that the parser foundation and every format stay no_std by default.
+
+The script also runs Clippy over the no_std feature sets of each package.
+"""
 
 from __future__ import annotations
 
@@ -16,7 +19,8 @@ STD_ONLY_FORMATS = {"nt-bitlocker"}
 
 def run_cargo(*arguments: str) -> str:
     """Run Cargo from the workspace root and return its standard output."""
-    command = ("cargo", *arguments, "--locked")
+    subcommand, *rest = arguments
+    command = ("cargo", subcommand, "--locked", *rest)
     completed = subprocess.run(
         command,
         cwd=ROOT,
@@ -53,6 +57,17 @@ def reaches_std(
     return False
 
 
+def lint_crate(package: str, *features: str) -> None:
+    """Run Clippy over each target of one package with one feature set.
+
+    A Clippy run over the workspace turns on `std` in each parser, because
+    Cargo unifies the features. Only a run for one package lints this code.
+    """
+    run_cargo(
+        "clippy", "-p", package, "--all-targets", *features, "--", "-D", "warnings"
+    )
+
+
 def check_crate(
     package: str,
     manifest_path: str,
@@ -67,6 +82,7 @@ def check_crate(
             )
 
     run_cargo("check", "-p", package)
+    lint_crate(package)
     default_tree = run_cargo("tree", "-p", package, "-e", "normal,features")
     if 'feature "std"' in default_tree:
         raise SystemExit(f"{package}: its default dependency graph enables std")
@@ -89,6 +105,7 @@ def check_crate(
         tree_arguments.extend(("--features", feature_list))
 
     run_cargo(*check_arguments)
+    lint_crate(package, *check_arguments[3:])
     feature_tree = run_cargo(*tree_arguments)
     if 'feature "std"' in feature_tree:
         raise SystemExit(

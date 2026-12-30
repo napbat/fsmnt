@@ -612,3 +612,6 @@ impl NtfsLogRecord {
         ))
     }
 }
+
+#[cfg(test)]
+mod tests;

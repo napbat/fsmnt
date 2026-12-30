@@ -846,5 +846,4 @@ impl super::overlay::OverlaySource for BlockOverlay {
 }
 
 #[cfg(test)]
-#[path = "replay_tests.rs"]
 mod tests;

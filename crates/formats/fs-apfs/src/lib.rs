@@ -19,7 +19,7 @@
 //!
 //! Most APIs are parser primitives verified against synthetic on-disk
 //! structures; real-image integration tests are fixture-gated (see
-//! `tests/fixture.rs` and `testdata/README.md`) and skip when no fixture is
+//! `tests/real-image.rs` and `testdata/README.md`) and skip when no fixture is
 //! present. A capability that depends on data this crate cannot synthesize
 //! end to end is marked *partial* below.
 //!

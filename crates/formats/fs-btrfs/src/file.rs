@@ -125,13 +125,25 @@ impl BtrfsFile {
     pub fn read_all<R: Read + Seek>(&mut self, volume: &mut Btrfs<R>) -> Result<Vec<u8>> {
         let file_size =
             usize::try_from(self.size).map_err(|_| BtrfsError::FileTooLarge { size: self.size })?;
-        let mut output = zeroed_buffer(file_size, self.size)?;
-        if !output.is_empty() {
-            self.read_at(volume, 0, &mut output)?;
+        // The size is a stated value. The buffer grows only after the bytes
+        // before it are read, so a false size fails at the first bad extent.
+        let mut output = Vec::new();
+        while output.len() < file_size {
+            let start = output.len();
+            let step = (file_size - start).min(start.max(READ_ALL_STEP));
+            output
+                .try_reserve_exact(step)
+                .map_err(|_| BtrfsError::FileTooLarge { size: self.size })?;
+            output.resize(start + step, 0);
+            let offset = u64::try_from(start).map_err(|_| BtrfsError::IntegerOverflow)?;
+            self.read_at(volume, offset, &mut output[start..])?;
         }
         Ok(output)
     }
 }
+
+/// Size of the first buffer of [`BtrfsFile::read_all`], in bytes.
+const READ_ALL_STEP: usize = 1024 * 1024;
 
 impl<R: Read + Seek> Btrfs<R> {
     /// Open a reusable file handle with its complete extent mapping.
@@ -759,6 +771,39 @@ mod tests {
             zeroed_buffer(usize::MAX, u64::MAX),
             Err(BtrfsError::FileTooLarge { size: u64::MAX })
         ));
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn read_all_fails_at_the_first_missing_extent_of_a_huge_file() {
+        use std::fs::File;
+        use std::path::Path;
+
+        let image = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/btrfs-basic.img");
+        if !image.is_file() {
+            return;
+        }
+        let mut volume = Btrfs::new(File::open(image).expect("open the image")).expect("volume");
+        let size = 1_u64 << 40;
+        let mut file = BtrfsFile {
+            size,
+            verify_checksums: false,
+            committed: alloc::vec![FileExtent {
+                file_offset: 0,
+                ram_bytes: size,
+                compression: Compression::None,
+                kind: ExtentKind::Regular,
+                inline_data: Vec::new(),
+                disk_logical: 1 << 50,
+                disk_bytes: size,
+                extent_offset: 0,
+                logical_bytes: size,
+            }],
+            logged: Vec::new(),
+            read_cache: ExtentReadCache::default(),
+        };
+        let error = file.read_all(&mut volume).expect_err("the size is false");
+        assert!(!matches!(error, BtrfsError::FileTooLarge { .. }), "{error}");
     }
 
     #[test]

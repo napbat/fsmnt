@@ -5,11 +5,11 @@
 use clap::Parser;
 use fsmnt::device::FilesystemRoot;
 
+use crate::cli::args::{Cli, Commands, FilesystemMountOptions, MountArgs};
 use crate::cli::mount::check_options;
 use crate::cli::output::Output;
 use crate::cli::size::{SignedSizeExpr, SizeExpr};
 use crate::cli::source::{Source, SourceKind, resolve};
-use crate::{Cli, Commands, FilesystemMountOptions, MountArgs};
 
 /// Parse a command line that is expected to be a `mount`.
 fn mount(command_line: &[&str]) -> MountArgs {

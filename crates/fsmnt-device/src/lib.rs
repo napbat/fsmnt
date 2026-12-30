@@ -39,11 +39,8 @@ mod drive;
 mod driver;
 mod fscrypt;
 mod image;
-mod leading_gap_reader;
-mod partition_reader;
-mod sector_reader;
+mod reader;
 mod source;
-mod tolerant_reader;
 
 pub use detection::{
     detect_backup_boot_sector_at, detect_boot_sector_at, detect_boot_sector_within,
@@ -73,9 +70,9 @@ pub use fsmnt_parser_core::partition::{
     GptHeader, GptPartitionEntry, Mbr, MbrPartitionEntry, read_gpt_header,
 };
 pub use image::{ImageContainer, ImageFormat, ImageOpenError, ImageReader};
-pub use leading_gap_reader::{AbsentHead, LeadingGapReader};
-pub use partition_reader::PartitionReader;
-pub use sector_reader::SectorReader;
+pub use reader::{
+    AbsentHead, LeadingGapReader, PartitionReader, ReadSubstitutions, SectorReader, TolerantReader,
+};
 pub use source::{
     AssembledVolume, BlockZone, BlockZoneCondition, BlockZoneReporter, BlockZoneType, DeviceMember,
     DeviceSet, DeviceSetError, HostVolumeResolver, LogicalVolume, LogicalVolumeId,
@@ -83,4 +80,3 @@ pub use source::{
     SourceOrigin, SourceSelection, VolumeSelectionError, assemble_raw_volume,
     select_logical_volume,
 };
-pub use tolerant_reader::{ReadSubstitutions, TolerantReader};

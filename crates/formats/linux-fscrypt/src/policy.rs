@@ -315,5 +315,4 @@ pub fn validate_supported(
 }
 
 #[cfg(test)]
-#[path = "policy_tests.rs"]
 mod tests;

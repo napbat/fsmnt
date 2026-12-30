@@ -130,10 +130,8 @@ mod backend;
 mod ext_backup;
 mod fstab_mount;
 mod layout;
-mod open_device;
-mod open_image;
+mod open;
 mod scan;
-mod truncation;
 
 pub use backend::{is_mounted, mount, unmount};
 pub use fstab_mount::{open_device_partition_with_fstab, open_image_with_fstab};
@@ -142,18 +140,16 @@ pub use layout::{
     LayoutOrigin, LayoutPartition, drive_layout, image_layout, image_layout_with_options,
     image_layout_with_sector_size,
 };
-pub use open_device::{
-    OpenedPartition, PartitionOpenOptions, open_device_at_offset, open_device_partition,
-    open_device_partition_with_options, open_device_partition_with_selection,
-};
-pub use open_image::{
-    ImageOpenOptions, OpenImageError, OpenedImage, open_image, open_image_with_options,
+pub use open::{
+    ImageOpenOptions, OpenImageError, OpenedImage, OpenedPartition, PartitionOpenOptions,
+    missing_filesystem_bytes, open_device_at_offset, open_device_partition,
+    open_device_partition_with_options, open_device_partition_with_selection, open_image,
+    open_image_with_options,
 };
 pub use scan::{
     DEFAULT_STRIDE, ExtBackupSuperblock, MediaScanError, ScanError, ScanHit, ScanHitKind,
     ScanOptions, mountable_hits, scan_drive, scan_image, scan_image_with_options, scan_media,
 };
-pub use truncation::missing_filesystem_bytes;
 
 #[cfg(target_os = "linux")]
 pub use fsmnt_device_linux::LinuxHostDrives as HostDrives;

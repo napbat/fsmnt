@@ -47,8 +47,6 @@ WORKSPACE_FILES = frozenset({
 # files at the root (scripts, guides, configuration) are no source of a
 # package.
 ROOT_PACKAGE_DIRECTORIES = ("src/", "tests/", "benches/", "examples/", "build.rs")
-# The fuzz regressions stand outside the packages that read them.
-FIXTURE_PACKAGES = {"crashes/": ("fs-fat", "fs-ntfs")}
 # The commands of `mise run lint`.
 LINT = (
     [sys.executable, "scripts/check_layer_policy.py"],
@@ -111,9 +109,6 @@ def changed_packages(files: list[str], directories: list[tuple[str, str]]) -> se
     for file in files:
         if file in WORKSPACE_FILES:
             return None
-        for directory, names in FIXTURE_PACKAGES.items():
-            if file.startswith(directory):
-                packages.update(names)
         for name, directory in directories:
             if directory:
                 if file.startswith(directory):

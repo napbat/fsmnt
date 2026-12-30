@@ -673,5 +673,4 @@ pub fn verify_xattr_block_hashes(block: &[u8], inode: u32) -> Result<XattrBlockH
 }
 
 #[cfg(test)]
-#[path = "xattr_tests.rs"]
 mod tests;

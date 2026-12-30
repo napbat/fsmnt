@@ -142,72 +142,61 @@ impl NtfsClusterBitmap {
         start: u64,
         count: u64,
     ) -> Result<ClusterRangeStatus> {
-        let mut allocated = 0u64;
-        let mut free = 0u64;
-
         let end = start.saturating_add(count).min(self.total_clusters);
-        for cluster in start..end {
-            if self.is_allocated(fs, cluster)? {
-                allocated += 1;
-            } else {
-                free += 1;
-            }
-        }
+        let allocated = self.count_allocated(fs, start, end)?;
+        let free = end.saturating_sub(start) - allocated;
 
         Ok(ClusterRangeStatus { allocated, free })
+    }
+
+    /// Counts the allocated clusters in `start..end`.
+    ///
+    /// A hole in the bitmap data, and the space after its last run, state
+    /// free clusters. The count skips them, so its cost depends on the bitmap
+    /// data on the disk and not on a stated volume size.
+    fn count_allocated<T: Read + Seek>(&mut self, fs: &mut T, start: u64, end: u64) -> Result<u64> {
+        let bytes_per_cache = u64::from(self.cluster_size);
+        let bits_per_cache = bytes_per_cache * 8;
+        let mut allocated = 0u64;
+        let mut cluster = start;
+
+        while cluster < end {
+            let bitmap_cluster = cluster / bits_per_cache;
+            let Some(offset) = self
+                .map
+                .next_non_sparse_offset(bitmap_cluster * bytes_per_cache)
+            else {
+                break;
+            };
+            let next_bitmap_cluster = offset / bytes_per_cache;
+            if next_bitmap_cluster > bitmap_cluster {
+                cluster = next_bitmap_cluster.saturating_mul(bits_per_cache);
+                continue;
+            }
+
+            self.ensure_cached(fs, bitmap_cluster)?;
+            let first_cluster = bitmap_cluster * bits_per_cache;
+            let first_bit = cluster - first_cluster;
+            let end_bit = (end - first_cluster).min(bits_per_cache);
+            allocated += count_set_bits(&self.cache, first_bit, end_bit)?;
+            cluster = first_cluster.saturating_add(end_bit);
+        }
+
+        Ok(allocated)
     }
 
     /// Returns the total number of free (unallocated) clusters on the volume.
     ///
     /// Uses bulk popcount for efficiency — `O(bitmap_size` / `cluster_size`) I/O
-    /// operations instead of `O(total_clusters)`.
+    /// operations instead of `O(total_clusters)`. Holes in the bitmap cost no
+    /// I/O.
     ///
     /// # Errors
     ///
     /// Returns an error if bitmap data cannot be read or a bitmap offset cannot
     /// be represented on this target.
     pub fn free_clusters<T: Read + Seek>(&mut self, fs: &mut T) -> Result<u64> {
-        let bits_per_cache = u64::from(self.cluster_size) * 8;
-        let bitmap_clusters = self.total_clusters.div_ceil(bits_per_cache);
-        let mut allocated: u64 = 0;
-
-        for bc in 0..bitmap_clusters {
-            self.ensure_cached(fs, bc)?;
-
-            // For the last bitmap cluster, only count bits up to total_clusters.
-            let bits_in_this_chunk = if bc + 1 == bitmap_clusters {
-                let remainder = self.total_clusters % bits_per_cache;
-                if remainder == 0 {
-                    bits_per_cache
-                } else {
-                    remainder
-                }
-            } else {
-                bits_per_cache
-            };
-
-            let full_bytes =
-                usize::try_from(bits_in_this_chunk / 8).map_err(|_| IoError::invalid_input())?;
-            let remaining_bits =
-                u32::try_from(bits_in_this_chunk % 8).map_err(|_| IoError::invalid_input())?;
-
-            // Popcount full bytes
-            allocated += self
-                .cache
-                .iter()
-                .take(full_bytes)
-                .map(|b| u64::from(b.count_ones()))
-                .sum::<u64>();
-
-            // Handle partial last byte
-            if remaining_bits > 0
-                && let Some(&last_byte) = self.cache.get(full_bytes)
-            {
-                let mask = u8::MAX >> (u8::BITS - remaining_bits);
-                allocated += u64::from((last_byte & mask).count_ones());
-            }
-        }
-
+        let allocated = self.count_allocated(fs, 0, self.total_clusters)?;
         Ok(self.total_clusters - allocated)
     }
 
@@ -239,10 +228,55 @@ impl NtfsClusterBitmap {
     }
 }
 
+/// Counts the set bits `start..end` in `bytes`. Bit 0 is the lowest bit of
+/// the first byte.
+fn count_set_bits(bytes: &[u8], start: u64, end: u64) -> Result<u64> {
+    let below = |bit: u64| -> Result<u64> {
+        let full_bytes = usize::try_from(bit / 8).map_err(|_| IoError::invalid_input())?;
+        let full: u64 = bytes
+            .iter()
+            .take(full_bytes)
+            .map(|byte| u64::from(byte.count_ones()))
+            .sum();
+        let partial_mask = (1_u8 << (bit % 8)) - 1;
+        let partial = bytes
+            .get(full_bytes)
+            .map_or(0, |byte| u64::from((byte & partial_mask).count_ones()));
+        Ok(full + partial)
+    };
+    Ok(below(end)? - below(start)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::data_run_map::DataRunMap;
+
+    #[test]
+    fn load_rejects_a_resident_bitmap() {
+        use crate::file::synthetic;
+
+        // Record 6 is `$Bitmap`.
+        let empty = synthetic::file_record(0x0001, 1, 1, &[]);
+        let bitmap = synthetic::file_record(
+            0x0001,
+            1,
+            1,
+            &[synthetic::ResidentAttr {
+                ty: NtfsAttributeType::Data,
+                instance: 0,
+                name: "",
+                value: vec![0xFF; 4],
+            }],
+        );
+        let image = synthetic::mft_image(&[empty, empty, empty, empty, empty, bitmap]);
+        let mut fs = fsmnt_testkit::Cursor::new(image);
+        let ntfs = Ntfs::new(&mut fs).unwrap();
+        assert!(matches!(
+            NtfsClusterBitmap::load(&ntfs, &mut fs),
+            Err(NtfsError::UnexpectedResidentAttribute { .. })
+        ));
+    }
 
     /// Cluster size for synthetic fixtures: 8 bytes -> 64 bits per cached
     /// bitmap cluster, so cluster->bitmap-cluster division is observable.
@@ -366,6 +400,28 @@ mod tests {
         let status = bm.range_status(&mut fs, 0, SYNTH_TOTAL + 50).unwrap();
         assert_eq!(status.allocated, 1);
         assert_eq!(status.allocated + status.free, SYNTH_TOTAL);
+    }
+
+    /// A boot sector that states 2^60 clusters, and a bitmap with a huge
+    /// hole. A walk over each cluster does not end.
+    #[test]
+    fn counts_skip_bitmap_holes_and_missing_bitmap_data() {
+        let base = usize::try_from(SYNTH_BASE).unwrap();
+        let mut disk = vec![0u8; base + 8];
+        disk[base] = 0b0000_0111;
+        let map = DataRunMap::from_segments_for_test(&[
+            (Some(SYNTH_BASE), 8),
+            (None, 1 << 50),
+            (Some(SYNTH_BASE), 8),
+        ]);
+        let total = 1 << 60;
+        let mut bitmap = NtfsClusterBitmap::from_parts_for_test(map, total, SYNTH_CLUSTER_SIZE);
+        let mut disk = fsmnt_testkit::Cursor::new(disk);
+
+        assert_eq!(bitmap.free_clusters(&mut disk).unwrap(), total - 6);
+        let status = bitmap.range_status(&mut disk, 1, u64::MAX).unwrap();
+        assert_eq!(status.allocated, 5);
+        assert_eq!(status.free, total - 1 - 5);
     }
 
     #[test]

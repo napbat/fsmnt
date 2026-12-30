@@ -18,14 +18,23 @@
 //! infinite loops or panics.
 
 use alloc::collections::BTreeSet;
-use alloc::vec;
 use alloc::vec::Vec;
 use zerocopy::byteorder::{U16, U32, U64};
 use zerocopy::{FromBytes, Immutable, KnownLayout, LittleEndian as LE, Unaligned};
 
 use crate::error::{ExtError, Result};
 use crate::ext::Ext;
+use crate::file::ExtFile;
 use crate::io::{FsReadSeek, Read, Seek};
+
+/// Largest quota file that the reader accepts.
+///
+/// The reader keeps the file in memory. The size has room for more than
+/// three million records.
+const MAX_QUOTA_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Size of the first read buffer of a quota file.
+const QUOTA_READ_STEP: usize = 1024 * 1024;
 
 /// Size of one "quota block" inside a quota file (1024 bytes).
 ///
@@ -256,8 +265,62 @@ impl Iterator for QuotaIter {
     }
 }
 
-/// Read the full quota file at `inum` into memory, validate the header,
-/// walk the tree, and return a [`QuotaIter`].
+/// Checks the stated size of a quota file before the reader loads the file.
+fn quota_file_len(size: u64, inum: u32) -> Result<usize> {
+    let len = usize::try_from(size).map_err(|_| ExtError::InvalidQuotaFile {
+        inode: inum,
+        reason: "quota file size exceeds platform addressable memory",
+    })?;
+    if len < 2 * QUOTA_BLOCK_SIZE {
+        return Err(ExtError::InvalidQuotaFile {
+            inode: inum,
+            reason: "quota file shorter than header + root tree block",
+        });
+    }
+    if !len.is_multiple_of(QUOTA_BLOCK_SIZE) {
+        return Err(ExtError::InvalidQuotaFile {
+            inode: inum,
+            reason: "quota file size not a multiple of 1024 bytes",
+        });
+    }
+    if size > MAX_QUOTA_FILE_BYTES {
+        return Err(ExtError::InvalidQuotaFile {
+            inode: inum,
+            reason: "quota file is larger than 256 MiB",
+        });
+    }
+    Ok(len)
+}
+
+/// Appends the bytes up to `end` to `buf`, which holds the start of `file`.
+///
+/// The end is a stated value. The buffer grows only after the bytes before it
+/// are read, so a false value fails at the first missing block.
+fn extend_from_file<T: Read + Seek>(
+    file: &mut ExtFile<'_>,
+    fs: &mut T,
+    buf: &mut Vec<u8>,
+    end: usize,
+) -> Result<()> {
+    let mut read = buf.len();
+    while read < end {
+        if read == buf.len() {
+            buf.resize((2 * read).max(QUOTA_READ_STEP).min(end), 0);
+        }
+        let n = file.read(fs, &mut buf[read..])?;
+        if n == 0 {
+            return Err(ExtError::UnexpectedEof {
+                context: "reading quota file",
+                offset: u64::try_from(read).unwrap_or(u64::MAX),
+            });
+        }
+        read += n;
+    }
+    Ok(())
+}
+
+/// Read the tree of the quota file at `inum` into memory, validate the
+/// header, walk the tree, and return a [`QuotaIter`].
 pub(crate) fn open_quota<T: Read + Seek>(
     ext: &Ext,
     fs: &mut T,
@@ -269,38 +332,13 @@ pub(crate) fn open_quota<T: Read + Seek>(
     }
 
     let inode = ext.inode(fs, inum)?;
-    let size = inode.size();
     let mut file = inode.open_file()?;
-    let size_usize = usize::try_from(size).map_err(|_| ExtError::InvalidQuotaFile {
-        inode: inum,
-        reason: "quota file size exceeds platform addressable memory",
-    })?;
-    if size_usize < 2 * QUOTA_BLOCK_SIZE {
-        return Err(ExtError::InvalidQuotaFile {
-            inode: inum,
-            reason: "quota file shorter than header + root tree block",
-        });
-    }
-    if !size_usize.is_multiple_of(QUOTA_BLOCK_SIZE) {
-        return Err(ExtError::InvalidQuotaFile {
-            inode: inum,
-            reason: "quota file size not a multiple of 1024 bytes",
-        });
-    }
+    let size_usize = quota_file_len(inode.size(), inum)?;
 
-    let mut buf = vec![0u8; size_usize];
-    let mut read = 0usize;
-    while read < size_usize {
-        let n = file.read(fs, &mut buf[read..])?;
-        if n == 0 {
-            return Err(ExtError::UnexpectedEof {
-                context: "reading quota file",
-                offset: u64::try_from(read).unwrap_or(u64::MAX),
-            });
-        }
-        read += n;
-    }
-
+    // The header proves that this is a quota file. Without it, the size can
+    // belong to any sparse file.
+    let mut buf = Vec::new();
+    extend_from_file(&mut file, fs, &mut buf, 2 * QUOTA_BLOCK_SIZE)?;
     validate_header(&buf, kind, inum)?;
     let file_blocks =
         u32::try_from(size_usize / QUOTA_BLOCK_SIZE).map_err(|_| ExtError::InvalidQuotaFile {
@@ -317,6 +355,11 @@ pub(crate) fn open_quota<T: Read + Seek>(
     // `dqi_blocks` is the authoritative tree-block count; the file may
     // have trailing fs-block padding (e.g. mkfs allocates round numbers
     // of 4 KiB blocks for a 6-KiB tree).
+    let tree_len = usize::try_from(info_blocks)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(QUOTA_BLOCK_SIZE)
+        .min(size_usize);
+    extend_from_file(&mut file, fs, &mut buf, tree_len)?;
     let leaves = collect_leaves(&buf, info_blocks, inum)?;
 
     Ok(QuotaIter {
@@ -584,6 +627,16 @@ impl Ext {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn quota_file_len_rejects_a_hostile_size() {
+        assert_eq!(quota_file_len(6 * 1024, 3).unwrap(), 6 * 1024);
+        assert!(matches!(
+            quota_file_len(1 << 43, 3),
+            Err(ExtError::InvalidQuotaFile { inode: 3, .. })
+        ));
+    }
 
     /// Build a synthetic 6-block quota file with a given magic, mirroring
     /// the cascading-tree layout produced by `mkfs.ext4 -O quota` for an

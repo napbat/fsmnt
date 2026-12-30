@@ -826,5 +826,4 @@ pub(crate) fn complete_truncate<T: Read + Seek>(
 }
 
 #[cfg(test)]
-#[path = "truncate_tests.rs"]
 mod tests;

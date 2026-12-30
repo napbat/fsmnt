@@ -295,6 +295,25 @@ pub(crate) fn load(record: &[u8; RECORD_SIZE], record_number: u64) -> (Ntfs, Cur
     (ntfs, cursor)
 }
 
+/// Restores the sector ends of `record`, applies `change`, and stamps the
+/// sectors again, so that the changed record still passes its fixup.
+pub(crate) fn change_record(
+    record: &mut [u8; RECORD_SIZE],
+    change: impl FnOnce(&mut [u8; RECORD_SIZE]),
+) {
+    let usa_offset = 0x30u16;
+    let array = usize::from(usa_offset) + 2;
+    for (i, sector_end) in [SECTOR_SIZE - 2, 2 * SECTOR_SIZE - 2]
+        .into_iter()
+        .enumerate()
+    {
+        let entry = array + i * 2;
+        record.copy_within(entry..entry + 2, sector_end);
+    }
+    change(record);
+    apply_fixup(record, usa_offset);
+}
+
 /// Encodes one non-resident attribute carrying a single data run that
 /// maps `cluster_count` clusters starting at absolute `start_lcn`.
 fn encode_non_resident(
@@ -362,6 +381,25 @@ fn start_lcn_bytes(value: u64) -> Vec<u8> {
         bytes.pop();
     }
     bytes
+}
+
+/// Builds a FILE record with one non-resident attribute and one data run.
+pub(crate) fn non_resident_record(
+    ty: NtfsAttributeType,
+    start_lcn: u64,
+    cluster_count: u64,
+    data_size: u64,
+) -> [u8; RECORD_SIZE] {
+    let attribute = encode_non_resident(ty, start_lcn, cluster_count, data_size);
+    let mut record = file_record(0x0001, 1, 1, &[]);
+    change_record(&mut record, |record| {
+        let end = 0x38 + attribute.len();
+        record[0x38..end].copy_from_slice(&attribute);
+        record[end..end + 4].fill(0xFF);
+        let used = u32::try_from(end + 8).expect("test value fits u32");
+        record[24..28].copy_from_slice(&used.to_le_bytes());
+    });
+    record
 }
 
 /// Builds a $MFT record (record 0) whose non-resident $DATA attribute

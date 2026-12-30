@@ -476,7 +476,9 @@ impl BitLockerMetadata {
 /// # Errors
 ///
 /// Returns [`BitLockerError::UnsupportedEncryptionMethod`] when the FVE
-/// dataset selects an encryption algorithm this crate cannot decrypt.
+/// dataset selects an encryption algorithm this crate cannot decrypt, and
+/// [`BitLockerError::SectorLayoutError`] when the volume size or the
+/// boot-sector backup area does not fit in 64 bits.
 pub fn build_metadata(
     volume_header: &VolumeHeader,
     block: &FveBlock,
@@ -487,6 +489,26 @@ pub fn build_metadata(
     let method_u16 = u16::from_le_bytes([method_bytes[0], method_bytes[1]]);
     let encryption_method = EncryptionMethod::from_raw(method_raw)
         .ok_or(BitLockerError::UnsupportedEncryptionMethod { method: method_u16 })?;
+
+    let sector_size = u64::from(volume_header.bytes_per_sector());
+    if volume_header
+        .total_sectors()
+        .checked_mul(sector_size)
+        .is_none()
+    {
+        return Err(BitLockerError::SectorLayoutError {
+            detail: "volume size exceeds 64 bits",
+        });
+    }
+    if u64::from(block.nb_backup_sectors())
+        .checked_mul(sector_size)
+        .and_then(|length| length.checked_add(block.boot_sectors_backup_offset()))
+        .is_none()
+    {
+        return Err(BitLockerError::SectorLayoutError {
+            detail: "boot-sector backup area exceeds 64 bits",
+        });
+    }
 
     // Extract key protectors from VMK datum entries
     let mut key_protectors = Vec::new();
@@ -807,6 +829,32 @@ mod tests {
         vol[3..11].copy_from_slice(b"NTFS    ");
         let err = BitLockerVolume::open(Cursor::new(vol)).unwrap_err();
         assert!(matches!(err, BitLockerError::InvalidMetadata { .. }));
+    }
+
+    #[test]
+    fn open_rejects_a_volume_size_that_overflows() {
+        let block = make_fve_block_bytes(1, 0x8004);
+        let mut vol = build_volume([0x1000, 0x2000, 0x3000], &block, &block, &block);
+        vol[0x28..0x30].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(matches!(
+            BitLockerVolume::open(Cursor::new(vol)),
+            Err(BitLockerError::SectorLayoutError { .. })
+        ));
+    }
+
+    #[test]
+    fn open_rejects_a_boot_sector_backup_area_that_overflows() {
+        let mut block = make_fve_block_bytes(1, 0x8004);
+        block[0x1C..0x20].copy_from_slice(&16_u32.to_le_bytes());
+        block[0x38..0x40].copy_from_slice(&(u64::MAX - 512).to_le_bytes());
+        let end = block.len() - 8;
+        let crc = crc32fast::hash(&block[..end]);
+        block[end + 4..].copy_from_slice(&crc.to_le_bytes());
+        let vol = build_volume([0x1000, 0x2000, 0x3000], &block, &block, &block);
+        assert!(matches!(
+            BitLockerVolume::open(Cursor::new(vol)),
+            Err(BitLockerError::SectorLayoutError { .. })
+        ));
     }
 
     #[test]

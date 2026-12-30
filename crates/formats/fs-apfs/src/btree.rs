@@ -630,6 +630,16 @@ where
     ]))
 }
 
+/// Maximum number of levels in a B-tree before it is treated as corrupt.
+pub(crate) const MAX_BTREE_DEPTH: u32 = 32;
+
+const fn too_deep() -> ApfsError {
+    ApfsError::Malformed {
+        structure: "btree_node_phys_t",
+        reason: "B-tree is deeper than the supported limit",
+    }
+}
+
 /// Walks a B-tree from `root` to the leaf and returns the value bytes of the
 /// entry whose key compares equal to `search`.
 ///
@@ -640,8 +650,8 @@ where
 ///
 /// # Errors
 ///
-/// Returns [`ApfsError::Malformed`] for a structurally invalid node, or any
-/// error surfaced by `resolve`.
+/// Returns [`ApfsError::Malformed`] for a structurally invalid node or a tree
+/// that is too deep, or any error surfaced by `resolve`.
 pub fn descend<R, F, C>(
     root: BtreeNode,
     reader: &mut R,
@@ -662,7 +672,7 @@ where
     let leaf_val_len = info.val_size as usize;
 
     let mut node = root;
-    loop {
+    for _ in 0..MAX_BTREE_DEPTH {
         if node.is_leaf() {
             let found = node.find_equal(search, key_len, leaf_val_len, &compare)?;
             return Ok(found.and_then(|entry| entry.value).map(<[u8]>::to_vec));
@@ -670,6 +680,7 @@ where
         let child_oid = child_link(&node, search, key_len, &compare)?;
         node = resolve(reader, child_oid)?;
     }
+    Err(too_deep())
 }
 
 /// Walks a B-tree from `root` to the leaf and returns the key and value bytes
@@ -682,8 +693,8 @@ where
 ///
 /// # Errors
 ///
-/// Returns [`ApfsError::Malformed`] for a structurally invalid node, or any
-/// error surfaced by `resolve`.
+/// Returns [`ApfsError::Malformed`] for a structurally invalid node or a tree
+/// that is too deep, or any error surfaced by `resolve`.
 pub fn descend_le<R, F, C>(
     root: BtreeNode,
     reader: &mut R,
@@ -704,7 +715,7 @@ where
     let leaf_val_len = info.val_size as usize;
 
     let mut node = root;
-    loop {
+    for _ in 0..MAX_BTREE_DEPTH {
         if node.is_leaf() {
             let found = node.find_le(search, key_len, leaf_val_len, &compare)?;
             return Ok(found.and_then(|entry| {
@@ -716,8 +727,8 @@ where
         let child_oid = child_link(&node, search, key_len, &compare)?;
         node = resolve(reader, child_oid)?;
     }
+    Err(too_deep())
 }
 
 #[cfg(test)]
-#[path = "btree_tests.rs"]
 mod tests;

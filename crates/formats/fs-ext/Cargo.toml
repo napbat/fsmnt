@@ -35,7 +35,7 @@ unicode-normalization = { workspace = true, optional = true }
 # Placeholder crate that makes `#[cfg_attr(test, mutants::skip)]`
 # compile when annotating a function/expression as equivalent or
 # diagnostic-only for `cargo-mutants`. See
-# crates/fs-ext/docs/mutation-testing.md.
+# crates/formats/fs-ext/docs/mutation-testing.md.
 fsmnt-testkit = { workspace = true }
 mutants = { workspace = true }
 # The fscrypt fixture keys are SHA-512 digests of fixed labels, so the

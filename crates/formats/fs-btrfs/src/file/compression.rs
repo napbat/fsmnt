@@ -233,11 +233,10 @@ fn add_zstd_frame_context(error: BtrfsError, data: &[u8]) -> BtrfsError {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
 
-    #[cfg(feature = "std")]
     #[test]
     fn zstd_decoder_stops_before_sector_padding_and_reuses_output() {
         let source = alloc::vec![0x5a_u8; 128 * 1024];

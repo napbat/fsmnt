@@ -278,7 +278,7 @@ fn enumerate_ea_inode_data_blocks<T: Read + Seek>(
             // `ee_start_hi << 32` and `ee_start_lo` occupy disjoint bit
             // ranges (bits 32..48 vs 0..32), so `|`/`^` are equivalent
             // here — cargo-mutants flags `| -> ^` as an equivalent mutant
-            // on this line; see crates/fs-ext/docs/mutation-testing.md.
+            // on this line; see crates/formats/fs-ext/docs/mutation-testing.md.
             let physical_start = combine_48bit_physical(ee_start_hi, ee_start_lo);
             let logical_cluster_start = u64::from(ee_block) / blocks_per_cluster;
             runs.push(AllocationRun {
@@ -342,7 +342,7 @@ fn enumerate_ea_inode_data_blocks<T: Read + Seek>(
 /// comparison: both `>` and `>=` branches of `plan_ea_inode_cascade`
 /// halt the cascade fail-closed (`EaInodeSharedXattrBlock` vs
 /// `EaInodeNestedReference`), so the `> -> >=` mutant is
-/// diagnostic-only. See `crates/fs-ext/docs/mutation-testing.md`.
+/// diagnostic-only. See `crates/formats/fs-ext/docs/mutation-testing.md`.
 #[cfg_attr(test, mutants::skip)]
 fn xattr_block_is_shared(refcount: u32) -> bool {
     refcount > 1
@@ -356,7 +356,7 @@ fn xattr_block_is_shared(refcount: u32) -> bool {
 /// bit-combination expression: the two operands occupy disjoint bit
 /// ranges, so `|` and `^` produce identical results — cargo-mutants
 /// flags `| -> ^` here as an equivalent mutant. See
-/// `crates/fs-ext/docs/mutation-testing.md`.
+/// `crates/formats/fs-ext/docs/mutation-testing.md`.
 #[cfg_attr(test, mutants::skip)]
 fn combine_48bit_physical(ee_start_hi: u16, ee_start_lo: u32) -> u64 {
     (u64::from(ee_start_hi) << 32) | u64::from(ee_start_lo)
@@ -380,5 +380,4 @@ fn verify_ea_inode_value_hash<T: Read + Seek>(
 }
 
 #[cfg(test)]
-#[path = "ea_inode_tests.rs"]
 mod tests;

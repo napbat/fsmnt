@@ -248,6 +248,18 @@ fn ranged_reads_cross_blocks_and_stop_at_eof() {
 }
 
 #[test]
+fn a_huge_file_size_fails_at_the_first_missing_pointer() {
+    let mut bytes = qnx6::image(FixtureByteOrder::Little, 1, 2);
+    // The size is the first field of inode 2.
+    let size = qnx6::DATA_AREA_OFFSET + 128;
+    bytes[size..size + 8].copy_from_slice(&(1_u64 << 60).to_le_bytes());
+    let mut volume = Qnx6::new(Cursor::new(bytes)).expect("root is still valid");
+    let hello = volume.resolve_path(b"hello.txt").expect("hello inode");
+    let error = volume.read_file(&hello).expect_err("the size is false");
+    assert!(!matches!(error, Qnx6Error::AllocationFailed), "{error}");
+}
+
+#[test]
 fn big_endian_volume_uses_the_same_traversal() {
     let mut volume = open(FixtureByteOrder::Big);
     assert_eq!(volume.superblock().byte_order(), ByteOrder::Big);
@@ -316,6 +328,25 @@ fn rejects_checksummed_copies_with_conflicting_geometry() {
     assert!(matches!(
         Qnx6::new(Cursor::new(bytes)),
         Err(Qnx6Error::ConflictingSuperblocks)
+    ));
+}
+
+#[test]
+fn a_directory_larger_than_the_filesystem_is_rejected() {
+    // A maximum-depth tree of unused pointers reads as zeros at each offset.
+    // Before the check, the stated size reserved terabytes of memory.
+    let mut bytes = qnx6::image(FixtureByteOrder::Little, 1, 2);
+    let root_inode = qnx6::DATA_AREA_OFFSET;
+    bytes[root_inode..root_inode + 8].copy_from_slice(&(1_u64 << 40).to_le_bytes());
+    let mut volume = Qnx6::new(Cursor::new(bytes)).expect("the superblocks are valid");
+    let root = volume.root_inode().expect("root inode");
+    assert!(matches!(
+        volume.read_directory(&root),
+        Err(Qnx6Error::InvalidDirectorySize { inode: 1, .. })
+    ));
+    assert!(matches!(
+        volume.lookup(&root, b"missing"),
+        Err(Qnx6Error::InvalidDirectorySize { inode: 1, .. })
     ));
 }
 

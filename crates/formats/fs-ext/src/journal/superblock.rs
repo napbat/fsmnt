@@ -1,7 +1,7 @@
 //! jbd2 superblock on-disk structures and parsing.
 //!
 //! All multi-byte fields are big-endian. See
-//! `crates/fs-ext/docs/jbd2/01-superblock.md` for the authoritative layout.
+//! `crates/formats/fs-ext/docs/jbd2/01-superblock.md` for the authoritative layout.
 
 use zerocopy::byteorder::U32;
 use zerocopy::{BigEndian as BE, FromBytes, Immutable, KnownLayout, Unaligned};

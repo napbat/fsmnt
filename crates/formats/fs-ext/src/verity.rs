@@ -37,6 +37,9 @@ const VERITY_METADATA_ALIGN: u64 = 65536;
 /// trailing signature bytes (kernel `struct fsverity_descriptor`).
 const DESCRIPTOR_SIZE: usize = 256;
 
+/// Largest descriptor with its signature (kernel `FS_VERITY_MAX_DESCRIPTOR_SIZE`).
+const MAX_DESCRIPTOR_SIZE: u32 = 16384;
+
 /// `fsverity_descriptor.version` must be 1 (kernel `FS_VERITY_VERSION`).
 const FSVERITY_VERSION: u8 = 1;
 
@@ -179,6 +182,12 @@ impl VerityDescriptor {
                 reason: "verity location xattr is not 12 bytes",
             }
         })?;
+        if raw.desc_size.get() > MAX_DESCRIPTOR_SIZE {
+            return Err(ExtError::InvalidVerityDescriptor {
+                inode,
+                reason: "verity descriptor is larger than 16 KiB",
+            });
+        }
         Ok((raw.desc_pos.get(), raw.desc_size.get()))
     }
 
@@ -561,5 +570,4 @@ impl VerityVerifier {
 }
 
 #[cfg(test)]
-#[path = "verity_tests.rs"]
 mod tests;

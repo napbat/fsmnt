@@ -1,7 +1,7 @@
 # fs-apfs test fixtures
 
 APFS fixture images for the `fs-apfs` integration tests
-(`crates/fs-apfs/tests/fixture.rs`).
+(`crates/formats/fs-apfs/tests/real-image.rs`).
 
 The images are **not committed**. They are reproducible from
 `gen-fixtures.sh`, and the integration tests skip any fixture that is
@@ -14,7 +14,7 @@ APFS images cannot be created without OS tooling. Two routes:
 ### Linux
 
 ```sh
-sudo crates/fs-apfs/testdata/gen-fixtures.sh
+sudo crates/formats/fs-apfs/testdata/gen-fixtures.sh
 ```
 
 Requires `mkapfs` (from [`linux-apfs/apfsprogs`]) to create the images and

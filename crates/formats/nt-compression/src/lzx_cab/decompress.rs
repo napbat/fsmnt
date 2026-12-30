@@ -8,14 +8,13 @@
 use crate::bitstream::BitReader;
 use crate::e8::undo_e8_preprocessing;
 use crate::huffman::{HuffmanTable, SmallHuffmanTable};
+use crate::pretree::{PRE_TREE_SIZE, decode_pretree_delta};
 use crate::{Error, LenientResult, Result};
 
 use super::{
     ALIGNED_CODE_BITS, ALIGNED_TREE_SIZE, BLOCK_ALIGNED, BLOCK_UNCOMPRESSED, BLOCK_VERBATIM,
-    E8_FRAME_SIZE, LEN_HEADER_COUNT, LENGTH_TREE_SIZE, LONG_RUN_BASE, LONG_RUN_BITS,
-    MAX_POSITION_SLOTS, MIN_MATCH_LEN, NUM_CODE_LENGTHS, OFFSET_ADJUSTMENT, PRE_TREE_CODE_BITS,
-    PRE_TREE_SIZE, PRETREE_REPEAT, PRETREE_ZERO_LONG, PRETREE_ZERO_SHORT, REPEAT_BITS,
-    SHORT_RUN_BASE, SHORT_RUN_BITS, SlotTables, WindowSize,
+    E8_FRAME_SIZE, LEN_HEADER_COUNT, LENGTH_TREE_SIZE, MAX_POSITION_SLOTS, MIN_MATCH_LEN,
+    OFFSET_ADJUSTMENT, SlotTables, WindowSize,
 };
 
 /// Decompress CAB LZX data in strict mode.
@@ -279,86 +278,27 @@ impl DecompressCtx<'_> {
         let main_size = self.main_tree_size;
 
         let mut main_lens = self.main_lens;
-        self.decode_pretree_delta(&mut main_lens[..256], &mut tables.pre)?;
-        self.decode_pretree_delta(&mut main_lens[256..main_size], &mut tables.pre)?;
+        decode_pretree_delta(&mut self.reader, &mut main_lens[..256], &mut tables.pre)?;
+        decode_pretree_delta(
+            &mut self.reader,
+            &mut main_lens[256..main_size],
+            &mut tables.pre,
+        )?;
         self.main_lens = main_lens;
 
         let mut length_lens = self.length_lens;
-        self.decode_pretree_delta(&mut length_lens[..LENGTH_TREE_SIZE], &mut tables.pre)?;
+        decode_pretree_delta(
+            &mut self.reader,
+            &mut length_lens[..LENGTH_TREE_SIZE],
+            &mut tables.pre,
+        )?;
         self.length_lens = length_lens;
 
         tables.main.rebuild(&self.main_lens[..main_size], 11)?;
-        tables.length.rebuild(&self.length_lens, 9)
-    }
-
-    /// Read a 20-symbol pre-tree and decode delta-encoded code lengths.
-    fn decode_pretree_delta(
-        &mut self,
-        lens: &mut [u8],
-        pre_table: &mut SmallHuffmanTable<PRE_TREE_SIZE>,
-    ) -> Result<()> {
-        let mut pre_lens = [0u8; PRE_TREE_SIZE];
-        for pl in &mut pre_lens {
-            *pl = u8::try_from(self.reader.read_bits(PRE_TREE_CODE_BITS)?)
-                .expect("pre-tree code lengths are encoded in four bits");
-        }
-        pre_table.rebuild(&pre_lens)?;
-        decode_code_lengths(&mut self.reader, pre_table, lens)
+        // An encoder writes no length code when no match needs one.
+        tables.length.rebuild_or_empty(&self.length_lens, 9)
     }
 }
-
-/// Decode code lengths using a pre-tree, applying delta encoding
-/// against the previous values already in `lens`.
-fn decode_code_lengths(
-    reader: &mut BitReader<'_>,
-    pre_table: &SmallHuffmanTable<PRE_TREE_SIZE>,
-    lens: &mut [u8],
-) -> Result<()> {
-    let total = lens.len();
-    let mut i = 0;
-
-    while i < total {
-        let sym = u32::from(pre_table.decode_symbol(reader)?);
-
-        if sym < u32::from(PRETREE_ZERO_SHORT) {
-            let old = u32::from(lens[i]);
-            lens[i] = ((old + NUM_CODE_LENGTHS - sym) % NUM_CODE_LENGTHS) as u8;
-            i += 1;
-        } else if sym == u32::from(PRETREE_ZERO_SHORT) {
-            let run = reader.read_bits(SHORT_RUN_BITS)? as usize + SHORT_RUN_BASE;
-            let end = (i + run).min(total);
-            for slot in &mut lens[i..end] {
-                *slot = 0;
-            }
-            i = end;
-        } else if sym == u32::from(PRETREE_ZERO_LONG) {
-            let run = reader.read_bits(LONG_RUN_BITS)? as usize + LONG_RUN_BASE;
-            let end = (i + run).min(total);
-            for slot in &mut lens[i..end] {
-                *slot = 0;
-            }
-            i = end;
-        } else if sym == u32::from(PRETREE_REPEAT) {
-            let run = reader.read_bits(REPEAT_BITS)? as usize + SHORT_RUN_BASE;
-            let delta_sym = u32::from(pre_table.decode_symbol(reader)?);
-            let old = u32::from(lens[i]);
-            let new_len = ((old + NUM_CODE_LENGTHS - delta_sym) % NUM_CODE_LENGTHS) as u8;
-            let end = (i + run).min(total);
-            for slot in &mut lens[i..end] {
-                *slot = new_len;
-            }
-            i = end;
-        } else {
-            return Err(err_invalid(
-                reader.position(),
-                "CAB LZX invalid pre-tree symbol",
-            ));
-        }
-    }
-
-    Ok(())
-}
-
 // -- Compressed block decoding ---------------------------------------------
 
 impl DecompressCtx<'_> {
@@ -562,5 +502,4 @@ fn copy_within_output(output: &mut [u8], out_pos: usize, offset: usize, length: 
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-#[path = "decompress_tests.rs"]
 mod tests;

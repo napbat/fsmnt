@@ -26,7 +26,7 @@ const EXT4_XATTR_REFCOUNT_MAX: u32 = 0x4000_0000;
 /// and `<=` all evaluate to `false`, making `< -> ==` and `< -> <=`
 /// equivalent mutants here. The guard is kept fail-closed so a future
 /// caller passing a short buffer still errors cleanly. See
-/// `crates/fs-ext/docs/mutation-testing.md`.
+/// `crates/formats/fs-ext/docs/mutation-testing.md`.
 #[cfg_attr(test, mutants::skip)]
 fn header_buf_too_short(buf: &[u8]) -> bool {
     buf.len() < 32

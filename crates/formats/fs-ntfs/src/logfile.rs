@@ -29,8 +29,6 @@ mod recovery;
 mod views;
 
 pub use parser::operation_is_unit;
-#[cfg(test)]
-use parser::parse_single_restart_page;
 use parser::{
     apply_usa_fixup, le_u16, le_u32, le_u64, parse_operation_data, parse_restart_page,
     walk_resident_data_attrs,
@@ -46,8 +44,6 @@ use recovery::{
     parse_open_nonresident_attribute, parse_record_pages, parse_transaction_table_dump,
     select_transaction_table_dump,
 };
-#[cfg(test)]
-use recovery::{parse_single_log_record, parse_utf16le_name};
 pub use views::{LogFileRecordView, LogIndexEntryView, NtfsLogRecord};
 
 const RESTART_PAGE_SIGNATURE: &[u8; 4] = b"RSTR";
@@ -459,5 +455,4 @@ impl NtfsLogFile {
 }
 
 #[cfg(test)]
-#[path = "logfile_tests.rs"]
 mod tests;

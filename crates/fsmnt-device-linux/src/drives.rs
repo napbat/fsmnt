@@ -18,7 +18,7 @@ use fsmnt_device::{
     HostDriveBusType, HostDriveEnumerator, HostDriveError, HostDriveId, HostDriveInfo,
     HostDriveResult,
 };
-use fsmnt_proxy::{OpenMode, open_with_proxy_fallback};
+use fsmnt_proxy::open_with_proxy_fallback;
 use tracing::debug;
 
 /// Linux host drive enumerator.
@@ -152,8 +152,7 @@ impl HostDriveEnumerator for LinuxHostDrives {
 /// Tries direct access first and then the default `fsmnt-proxy-server` when
 /// access is denied.
 pub(crate) fn open_device(path: &str) -> HostDriveResult<File> {
-    open_with_proxy_fallback(path, OpenMode::ReadOnly, libc::O_NONBLOCK)
-        .map_err(|error| map_io_error(error, path))
+    open_with_proxy_fallback(path).map_err(|error| map_io_error(error, path))
 }
 
 /// Map an I/O error to a [`HostDriveError`].

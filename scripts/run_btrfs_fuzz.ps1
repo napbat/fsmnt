@@ -35,7 +35,7 @@ $workspaceRoot = Split-Path -Parent $PSScriptRoot
 
 Push-Location $workspaceRoot
 try {
-    & cargo +nightly fuzz run btrfs_parser `
+    & cargo +nightly fuzz run btrfs-parser `
         --fuzz-dir crates/fsmnt-fuzz `
         -- "-runs=$Runs" "-max_len=$MaxLength"
     if ($LASTEXITCODE -ne 0) {

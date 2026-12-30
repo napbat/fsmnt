@@ -87,13 +87,21 @@ pub struct FileExtent {
     pub logical_addr: u64,
     /// Length of the extent, in bytes (a multiple of the block size).
     pub length: u64,
-    /// Physical block address the extent's data starts at.
+    /// Physical block address the extent's data starts at. Zero marks a hole.
     pub phys_block_num: u64,
     /// Encryption key or tweak identifier for this extent.
     pub crypto_id: u64,
 }
 
 impl FileExtent {
+    /// Whether this extent is a hole of a sparse file, which reads as zeros.
+    ///
+    /// Block 0 of a container holds its superblock, so no file data is there.
+    #[must_use]
+    pub fn is_sparse(&self) -> bool {
+        self.phys_block_num == 0
+    }
+
     /// Whether `offset` (a file-logical byte offset) falls inside this extent.
     #[must_use]
     pub fn contains(&self, offset: u64) -> bool {
@@ -162,8 +170,8 @@ impl File {
     /// Reads file content starting at logical byte `offset` into `buf`.
     ///
     /// Returns the number of bytes read, which is short at end-of-file.
-    /// Logical regions with no backing extent — holes in a sparse file — read
-    /// as zeros.
+    /// The holes of a sparse file read as zeros. A hole is a sparse extent, or a
+    /// logical region that no extent covers.
     ///
     /// # Errors
     ///
@@ -201,16 +209,21 @@ impl File {
                 let extent_remaining = extent.length - within;
                 let chunk =
                     (to_read - done).min(usize::try_from(extent_remaining).unwrap_or(usize::MAX));
-                let byte_addr = extent
-                    .phys_block_num
-                    .checked_mul(u64::from(block_size))
-                    .and_then(|base| base.checked_add(within))
-                    .ok_or(ApfsError::Malformed {
-                        structure: "j_file_extent_val_t",
-                        reason: "extent address overflows the device",
-                    })?;
-                reader.seek(SeekFrom::Start(byte_addr))?;
-                reader.read_exact(&mut buf[done..done + chunk])?;
+                let target = &mut buf[done..done + chunk];
+                if extent.is_sparse() {
+                    target.fill(0);
+                } else {
+                    let byte_addr = extent
+                        .phys_block_num
+                        .checked_mul(u64::from(block_size))
+                        .and_then(|base| base.checked_add(within))
+                        .ok_or(ApfsError::Malformed {
+                            structure: "j_file_extent_val_t",
+                            reason: "extent address overflows the device",
+                        })?;
+                    reader.seek(SeekFrom::Start(byte_addr))?;
+                    reader.read_exact(target)?;
+                }
                 chunk
             } else {
                 // A hole: zero-fill up to the next extent or the read end.
@@ -242,12 +255,39 @@ impl File {
             structure: "j_dstream_t",
             reason: "logical file size exceeds the addressable range",
         })?;
-        let mut buf = alloc::vec![0u8; len];
-        let read = self.read_at(reader, block_size, 0, &mut buf)?;
-        buf.truncate(read);
+        // The size is a stated value. The buffer grows only after the bytes
+        // before it are read, so a false size fails at the first missing block.
+        let mut buf = Vec::new();
+        while buf.len() < len {
+            let start = buf.len();
+            let step = (len - start).min(start.max(READ_ALL_STEP));
+            buf.try_reserve_exact(step)
+                .map_err(|_| ApfsError::Malformed {
+                    structure: "j_dstream_t",
+                    reason: "logical file size does not fit in memory",
+                })?;
+            buf.resize(start + step, 0);
+            let read = self.read_at(reader, block_size, start as u64, &mut buf[start..])?;
+            if read < step {
+                buf.truncate(start + read);
+                break;
+            }
+        }
         Ok(buf)
     }
+
+    /// Whether the extents are long enough to back every byte of the content.
+    pub(crate) fn is_fully_mapped(&self) -> bool {
+        let mapped = self
+            .extents
+            .iter()
+            .fold(0_u64, |sum, extent| sum.saturating_add(extent.length));
+        mapped >= self.size
+    }
 }
+
+/// Size of the first buffer of [`File::read_all`], in bytes.
+const READ_ALL_STEP: usize = 1024 * 1024;
 
 /// Loop predicate for [`File::read_at`].
 ///
@@ -329,6 +369,26 @@ mod tests {
         let ds = DataStream::parse(&bytes).unwrap();
         assert_eq!(ds.size, 8192);
         assert_eq!(ds.alloced_size, 8192);
+    }
+
+    #[test]
+    fn read_all_fails_at_the_first_missing_block_of_a_huge_file() {
+        // The size and the extent state 2^60 bytes, but the image has one block.
+        let file = File {
+            size: 1 << 60,
+            extents: vec![FileExtent {
+                logical_addr: 0,
+                length: 1 << 60,
+                phys_block_num: 1,
+                crypto_id: 0,
+            }],
+        };
+        let mut reader = Cursor::new(vec![0u8; BLK]);
+        let block_size = u32::try_from(BLK).expect("the test fixture value fits in u32");
+        assert!(matches!(
+            file.read_all(&mut reader, block_size),
+            Err(ApfsError::Io(_))
+        ));
     }
 
     #[test]
@@ -574,6 +634,29 @@ mod tests {
         assert_eq!(content.len(), 8192);
         assert!(content[..4096].iter().all(|&b| b == 0xC3));
         assert!(content[4096..].iter().all(|&b| b == 0)); // the hole
+    }
+
+    #[test]
+    fn a_sparse_extent_reads_as_zeros() {
+        let extent = |logical_addr, phys_block_num| FileExtent {
+            logical_addr,
+            length: 4096,
+            phys_block_num,
+            crypto_id: 0,
+        };
+        let file = File::from_extents(
+            3 * 4096,
+            vec![extent(0, 1), extent(4096, 0), extent(8192, 1)],
+        );
+        // Block 0 is the container superblock. It must not show in a file.
+        let mut image = vec![0xEE; BLK];
+        image.extend([0xC3; BLK]);
+        let block_size = u32::try_from(BLK).expect("the test fixture value fits in u32");
+
+        let content = file.read_all(&mut Cursor::new(image), block_size).unwrap();
+        assert!(content[..4096].iter().all(|&b| b == 0xC3));
+        assert!(content[4096..8192].iter().all(|&b| b == 0));
+        assert!(content[8192..].iter().all(|&b| b == 0xC3));
     }
 
     #[test]

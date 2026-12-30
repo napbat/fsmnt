@@ -28,11 +28,11 @@ compress-lzx = ["lzx"]
 
 [dev-dependencies]
 divan = { workspace = true }
-libloading = { workspace = true }
+fsmnt-testkit = { workspace = true, features = ["compression"] }
 proptest = { workspace = true }
 
 [[test]]
-name = "fast_path_differential"
+name = "fast-path-differential"
 required-features = [
     "compress-xpress",
     "compress-xpress-huffman",
@@ -61,7 +61,7 @@ required-features = [
 ]
 
 [[bench]]
-name = "rtl_compare"
+name = "rtl-compare"
 harness = false
 required-features = [
     "compress-lznt1",
@@ -73,7 +73,7 @@ required-features = [
 ]
 
 [[bench]]
-name = "wimlib_compare"
+name = "wimlib-compare"
 harness = false
 required-features = [
     "compress-lzx",
@@ -86,7 +86,7 @@ required-features = [
 workspace = true
 
 [[test]]
-name = "wimlib_cross"
+name = "wimlib-cross"
 required-features = [
     "compress-lzx",
     "compress-xpress-huffman",

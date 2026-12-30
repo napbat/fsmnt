@@ -120,6 +120,17 @@ pub enum Qnx6Error {
         reason: &'static str,
     },
 
+    /// A directory states more bytes than the filesystem holds.
+    #[error("QNX6 directory inode {inode} states {size} bytes; the filesystem holds {maximum}")]
+    InvalidDirectorySize {
+        /// Directory inode number.
+        inode: u32,
+        /// Size recorded in the inode.
+        size: u64,
+        /// Size of the filesystem data area in bytes.
+        maximum: u64,
+    },
+
     /// A long-filename block declares more bytes than the format permits.
     #[error("invalid QNX6 long filename length {length} at block index {index}")]
     InvalidLongName {

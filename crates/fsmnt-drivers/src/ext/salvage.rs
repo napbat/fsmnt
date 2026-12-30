@@ -17,9 +17,10 @@
 
 use std::path::PathBuf;
 
-use fs_ext::io::{Read, Seek};
+use fs_ext::io::{Read, Seek, SeekFrom};
 use fs_ext::{Ext, ExtInode};
 use fsmnt_core::{FsEntry, FsEntryFlags, FsMetadata};
+use tracing::warn;
 
 use super::{Reader, ts_to_utc};
 
@@ -102,6 +103,17 @@ fn next_group_start(inum: u32, inodes_per_group: u32) -> Option<u32> {
         .checked_add(1)
 }
 
+/// The number of inodes that a sweep may read from the source.
+///
+/// Inode tables do not overlap, so an intact volume holds no more inodes than
+/// fit in its bytes. Damaged group descriptors can name the same blocks for
+/// millions of groups.
+fn readable_inodes<R: Read + Seek>(ext: &Ext, reader: &mut Reader<'_, R>) -> u64 {
+    reader
+        .seek(SeekFrom::End(0))
+        .map_or(0, |length| length / u64::from(ext.inode_size()))
+}
+
 /// Sweep every readable inode table and collect the in-use inodes.
 ///
 /// A block group whose inode table cannot be read — the usual end state of
@@ -111,7 +123,11 @@ fn next_group_start(inum: u32, inodes_per_group: u32) -> Option<u32> {
 /// not an anomaly, and the caller sees the shortfall as missing entries.
 pub(super) fn sweep<R: Read + Seek>(ext: &Ext, reader: &mut Reader<'_, R>) -> Vec<SalvagedInode> {
     let inodes_per_group = ext.inodes_per_group().max(1);
-    let total = ext.inode_count();
+    // A damaged count can exceed the inodes that the block groups hold.
+    let total = ext
+        .inode_count()
+        .min(ext.group_count().saturating_mul(inodes_per_group));
+    let mut unread = readable_inodes(ext, reader);
     let mut inum = ext.first_inode().max(DEFAULT_FIRST_INODE);
     let mut found = Vec::new();
 
@@ -126,6 +142,14 @@ pub(super) fn sweep<R: Read + Seek>(ext: &Ext, reader: &mut Reader<'_, R>) -> Ve
             inum = next;
             continue;
         };
+        let Some(rest) = unread.checked_sub(1) else {
+            warn!(
+                inode = inum,
+                "stopped the salvage sweep: the inode tables state more inodes than the source holds"
+            );
+            break;
+        };
+        unread = rest;
         if is_in_use(&inode) {
             let is_dir = inode.is_directory();
             found.push(SalvagedInode {
@@ -193,6 +217,22 @@ mod tests {
         assert_eq!(next_group_start(1, 8192), Some(8193));
         assert_eq!(next_group_start(8192, 8192), Some(8193));
         assert_eq!(next_group_start(8193, 8192), Some(16385));
+    }
+
+    #[test]
+    fn a_sweep_reads_no_more_inodes_than_the_source_holds() {
+        // Damaged descriptors name one inode table for each group.
+        let groups = 1024;
+        let image = fsmnt_testkit::ext::shared_inode_table_image(groups);
+        let capacity = image.len() / 128;
+        let stated = groups * fsmnt_testkit::ext::INODES_PER_GROUP;
+        assert!(capacity < stated as usize);
+
+        let mut source = std::io::Cursor::new(image);
+        let ext = Ext::new(&mut source).expect("open the volume");
+        let found = sweep(&ext, &mut Reader::Direct(&mut source));
+        assert!(!found.is_empty());
+        assert!(found.len() <= capacity, "found {}", found.len());
     }
 
     #[test]

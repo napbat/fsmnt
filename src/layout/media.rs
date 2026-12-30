@@ -14,6 +14,7 @@
 use std::io::{Read, Seek};
 
 use fsmnt_device::{DetectedBootSector, Disk, DiskLayout};
+use tracing::warn;
 
 use super::{LayoutKind, LayoutOrigin, LayoutPartition};
 use crate::{ScanHit, ScanHitKind};
@@ -56,9 +57,8 @@ pub(crate) fn media_layout<R: Read + Seek>(
 
     let partitions = entries
         .into_iter()
-        .enumerate()
-        .map(|(ordinal, entry)| LayoutPartition {
-            ordinal: Some(ordinal),
+        .map(|entry| LayoutPartition {
+            ordinal: Some(entry.ordinal),
             offset: entry.offset,
             size_bytes: entry.size_bytes,
             missing_bytes: missing_bytes(entry.offset, entry.size_bytes, size_bytes),
@@ -212,6 +212,8 @@ fn detect_at<R: Read + Seek>(
 
 /// A partition extent before filesystem detection has been attempted.
 struct RawEntry {
+    /// Number that selects the partition.
+    ordinal: usize,
     /// Byte offset of the extent within the medium.
     offset: u64,
     /// Length of the extent in bytes.
@@ -228,6 +230,7 @@ struct RawEntry {
 /// "to the end of the medium".
 fn whole_media_entry(size_bytes: Option<u64>) -> RawEntry {
     RawEntry {
+        ordinal: 0,
         offset: 0,
         size_bytes: size_bytes.unwrap_or(0),
         type_name: None,
@@ -236,10 +239,14 @@ fn whole_media_entry(size_bytes: Option<u64>) -> RawEntry {
 }
 
 /// Collect the non-empty GPT entries, skipping ones that cannot be read.
+///
+/// An entry with an invalid LBA range is skipped too, but it keeps its
+/// number, so the numbers of the partitions after it do not change.
 fn gpt_entries<R: Read + Seek>(disk: &mut Disk<R>) -> Vec<RawEntry> {
     let sector_size = disk.sector_size();
     let count = disk.partition_count();
     let mut entries = Vec::new();
+    let mut ordinals = 0_usize;
     for index in 0..count {
         let Ok(entry) = disk.gpt_partition(index) else {
             continue;
@@ -247,10 +254,27 @@ fn gpt_entries<R: Read + Seek>(disk: &mut Disk<R>) -> Vec<RawEntry> {
         if entry.is_empty() {
             continue;
         }
+        let ordinal = ordinals;
+        ordinals += 1;
         let name = entry.name_string();
+        let (Some(offset), Some(size_bytes)) = (
+            entry.start_offset(sector_size),
+            entry.size_bytes(sector_size),
+        ) else {
+            warn!(
+                partition = ordinal,
+                slot = index,
+                name,
+                first_lba = entry.start_lba.get(),
+                last_lba = entry.end_lba.get(),
+                "skipped a GPT partition entry with an invalid LBA range"
+            );
+            continue;
+        };
         entries.push(RawEntry {
-            offset: entry.start_offset(sector_size),
-            size_bytes: entry.size_bytes(sector_size),
+            ordinal,
+            offset,
+            size_bytes,
             type_name: entry.type_name().map(str::to_string),
             name: (!name.is_empty()).then_some(name),
         });
@@ -262,7 +286,9 @@ fn gpt_entries<R: Read + Seek>(disk: &mut Disk<R>) -> Vec<RawEntry> {
 fn mbr_entries<R: Read + Seek>(disk: &Disk<R>) -> Vec<RawEntry> {
     let sector_size = disk.sector_size();
     disk.resolved_mbr_partitions()
-        .map(|partition| RawEntry {
+        .enumerate()
+        .map(|(ordinal, partition)| RawEntry {
+            ordinal,
             offset: partition.start_offset(sector_size),
             size_bytes: partition.size_bytes(sector_size),
             type_name: Some(partition.entry().type_name().map_or_else(

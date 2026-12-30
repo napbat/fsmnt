@@ -558,3 +558,6 @@ pub(super) fn parse_record_pages(
 
     (records, skipped_pages)
 }
+
+#[cfg(test)]
+mod tests;

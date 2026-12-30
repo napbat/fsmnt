@@ -12,10 +12,10 @@ called out in issue #120:
 
 | module | path |
 |---|---|
-| `journal::replay` | `crates/fs-ext/src/journal/replay.rs` |
-| `journal::overlay` | `crates/fs-ext/src/journal/overlay.rs` |
-| `journal::fast_commit` | `crates/fs-ext/src/journal/fast_commit/**` |
-| `orphan::*` | `crates/fs-ext/src/orphan/**` |
+| `journal::replay` | `crates/formats/fs-ext/src/journal/replay.rs` |
+| `journal::overlay` | `crates/formats/fs-ext/src/journal/overlay.rs` |
+| `journal::fast_commit` | `crates/formats/fs-ext/src/journal/fast_commit/**` |
+| `orphan::*` | `crates/formats/fs-ext/src/orphan/**` |
 
 The config also pins `--all-features` (so the fscrypt-gated paths are
 mutated) and a generous `timeout_multiplier` so a slow mutant is not
@@ -28,7 +28,7 @@ misreported as a spurious timeout.
 make mutants
 
 # One module at a time (recommended for iterative triage).
-make mutants-quick MODULE=crates/fs-ext/src/journal/overlay.rs
+make mutants-quick MODULE=crates/formats/fs-ext/src/journal/overlay.rs
 ```
 
 `cargo mutants` writes its report under `mutants.out/` (gitignored):
@@ -184,7 +184,7 @@ the three above — no unexplained survivors.
   follow-up audit. The two specific surviving mutants are still
   observationally unkilled in this PR:
 
-  - `crates/fs-ext/src/journal/fast_commit/mod.rs:69:64 (+ -> -)`
+  - `crates/formats/fs-ext/src/journal/fast_commit.rs:69:64 (+ -> -)`
     on the per-block read `read_block(fs, u64::from(fc_first + i),
     ...)`. The existing 3-tx fixture fits all 3 transactions in the
     first FC block, so the loop reads garbage from later blocks but
@@ -192,7 +192,7 @@ the three above — no unexplained survivors.
     mutant survives despite reading the wrong blocks. Closing this
     needs a fixture with > 1 used FC block (≥ 14–15 small txs to
     spill).
-  - `crates/fs-ext/src/journal/fast_commit/mod.rs:95:12 (delete !)`
+  - `crates/formats/fs-ext/src/journal/fast_commit.rs:95:12 (delete !)`
     on `if !modified_inodes.is_empty() { finalize }`. Skipping the
     final pass leaves sb tallies inconsistent but `Ext::new`'s
     strict reopen accepts the un-finalized state — the
@@ -210,7 +210,7 @@ the three above — no unexplained survivors.
 
 - **2026-05-20 (issue #303 deferred)** — `orphan::mutator`
   follow-up audit. Scoped matrix on
-  `crates/fs-ext/src/orphan/mutator.rs`: 829 mutants → **392
+  `crates/formats/fs-ext/src/orphan/mutator.rs`: 829 mutants → **392
   caught / 146 missed / 2 timeouts / 289 unviable (72.6%)**. Closed
   #303 with the 146 surviving mutants deferred to **#328**
   (per-function boundary tests for `Mutator`'s 52 survivors plus
@@ -219,7 +219,7 @@ the three above — no unexplained survivors.
 
 - **2026-05-20 (issue #304 deferred)** —
   `journal::fast_commit::extents` follow-up audit. Scoped matrix
-  on `crates/fs-ext/src/journal/fast_commit/extents.rs`: 572
+  on `crates/formats/fs-ext/src/journal/fast_commit/extents.rs`: 572
   mutants → **362 caught / 132 missed / 0 timeouts / 78 unviable
   (73.3%)**. Closed #304 with the 132 surviving mutants deferred
   to **#326** (multi-depth extent-tree byte builders +
@@ -231,7 +231,7 @@ the three above — no unexplained survivors.
 
 - **2026-05-20 (issue #305 deferred)** — `orphan::htree_mutate`
   follow-up audit. Scoped matrix on
-  `crates/fs-ext/src/orphan/htree_mutate.rs`: 410 mutants → **221
+  `crates/formats/fs-ext/src/orphan/htree_mutate.rs`: 410 mutants → **221
   caught / 74 missed / 1 timeout / 114 unviable (74.7%)**. Closed
   #305 with the 74 surviving mutants deferred to **#324**
   (multi-level htree fixture + direct byte-level unit tests for the
@@ -242,7 +242,7 @@ the three above — no unexplained survivors.
 
 - **2026-05-20 (issue #306 partial)** — `orphan::truncate` follow-up
   audit (deferred). Scoped matrix on
-  `crates/fs-ext/src/orphan/truncate.rs`: 399 mutants → **201 caught
+  `crates/formats/fs-ext/src/orphan/truncate.rs`: 399 mutants → **201 caught
   / 159 missed / 39 unviable (55.8%)**. Closed #306 with the
   surviving 159 mutants deferred to **#322** (per-walker boundary
   tests + a bigalloc orphan fixture). Survivors cluster in
@@ -255,7 +255,7 @@ the three above — no unexplained survivors.
 
 - **2026-05-20 (issue #307 partial)** —
   `journal::fast_commit::apply` follow-up audit (partial). Scoped
-  matrix on `crates/fs-ext/src/journal/fast_commit/apply.rs`: 217
+  matrix on `crates/formats/fs-ext/src/journal/fast_commit/apply.rs`: 217
   mutants → **140 caught / 68 missed / 0 timeouts / 9 unviable**
   before this pass. Closed #307; remaining 67 mutants tracked in
   **#320** as per-tag boundary tests for the FC-tag dispatch and
@@ -270,7 +270,7 @@ the three above — no unexplained survivors.
 
 - **2026-05-20 (issue #308 partial)** — `journal::replay` follow-up
   audit (partial). Scoped matrix on
-  `crates/fs-ext/src/journal/replay.rs`: 157 mutants → **114 caught /
+  `crates/formats/fs-ext/src/journal/replay.rs`: 157 mutants → **114 caught /
   33 missed / 2 timeouts / 8 unviable**, up from 108 caught / 39
   missed (73.5% → 77.6%). Closed #308; remaining 33 mutants tracked
   in **#318** as per-record-type boundary tests (revocation block,
@@ -291,7 +291,7 @@ the three above — no unexplained survivors.
 
 - **2026-05-20 (issue #309)** — `journal::fast_commit::parse` follow-up
   audit. Scoped matrix on
-  `crates/fs-ext/src/journal/fast_commit/parse.rs`: 95 mutants → **86
+  `crates/formats/fs-ext/src/journal/fast_commit/parse.rs`: 95 mutants → **86
   caught / 0 missed / 8 timeouts / 1 unviable**, up from 79 / 7 / 8 / 1
   before this pass. Closed #309.
 
@@ -329,7 +329,7 @@ the three above — no unexplained survivors.
 
 - **2026-05-20 (issue #310)** — `journal::fast_commit::tlv` follow-up
   audit. Scoped matrix on
-  `crates/fs-ext/src/journal/fast_commit/tlv.rs`: 71 mutants → **60
+  `crates/formats/fs-ext/src/journal/fast_commit/tlv.rs`: 71 mutants → **60
   caught / 0 missed / 11 unviable (100% mutation score)** on viable
   mutants, up from 50 caught / 10 missed (83.3%) before this pass.
   Closed #310.
@@ -350,7 +350,7 @@ the three above — no unexplained survivors.
     8, 9, and 16).
 
 - **2026-05-20 (issue #311)** — `orphan::replay` follow-up audit.
-  Scoped matrix on `crates/fs-ext/src/orphan/replay.rs`: 49 viable
+  Scoped matrix on `crates/formats/fs-ext/src/orphan/replay.rs`: 49 viable
   mutants → **38 caught / 9 missed (80.9% mutation score)**, up from
   32 caught / 17 missed (65.3%) before this pass. Closed #311.
 

@@ -358,6 +358,16 @@ pub(crate) fn group_has_super_for_layout(layout: &GdtLayout, group: u32) -> bool
         || is_power_of(group, 7)
 }
 
+/// Extra block before the primary superblock: 1 for 1 KiB blocks with
+/// `first_data_block == 0`, otherwise 0.
+///
+/// The primary superblock starts at byte 1024. That is block 1 of a volume
+/// with 1 KiB blocks. Such a volume usually starts group 0 at block 1, but a
+/// `BIGALLOC` volume starts it at block 0.
+fn primary_superblock_shift(layout: &GdtLayout) -> u64 {
+    u64::from(layout.block_size() == 1024 && layout.first_data_block() == 0)
+}
+
 /// Absolute block number of the GDT block holding descriptor block `desc_block_nr`.
 ///
 /// Mirrors Linux `fs/ext4/super.c::descriptor_loc()` including the
@@ -366,7 +376,7 @@ pub(crate) fn descriptor_block_loc(layout: &GdtLayout, desc_block_nr: u32) -> u6
     let first_data_block = u64::from(layout.first_data_block());
 
     if !layout.meta_bg() || desc_block_nr < layout.first_meta_bg() {
-        return first_data_block + 1 + u64::from(desc_block_nr);
+        return first_data_block + primary_superblock_shift(layout) + 1 + u64::from(desc_block_nr);
     }
 
     let first_bg = u64::from(desc_block_nr) * u64::from(layout.desc_per_block());
@@ -378,12 +388,8 @@ pub(crate) fn descriptor_block_loc(layout: &GdtLayout, desc_block_nr: u32) -> u6
     );
     let mut nr = metagroup_first_block + u64::from(has_super);
 
-    if layout.block_size() == 1024
-        && layout.first_data_block() == 0
-        && desc_block_nr == 0
-        && layout.first_meta_bg() == 0
-    {
-        nr += 1;
+    if desc_block_nr == 0 {
+        nr += primary_superblock_shift(layout);
     }
 
     nr
@@ -424,8 +430,13 @@ pub(crate) fn reserve_gdt_blocks_resident_in_group(
             u64::from(layout.total_desc_blocks())
         };
         let len = classical_blocks + u64::from(layout.reserved_gdt_blocks());
+        let superblock = if group == 0 {
+            group_first + primary_superblock_shift(layout)
+        } else {
+            group_first
+        };
         for offset in 0..len {
-            reserved.insert(group_first + 1 + offset);
+            reserved.insert(superblock + 1 + offset);
         }
     }
 
@@ -494,7 +505,9 @@ pub(crate) fn read_group_descriptors<T: Read + Seek>(
     let desc_per_block = layout.desc_per_block();
     let group_count = layout.group_count();
 
-    let mut descs = Vec::with_capacity(group_count as usize);
+    // The list grows with the descriptors that the source holds. A damaged
+    // block count can state billions of groups.
+    let mut descs = Vec::new();
     let mut block_buf = alloc::vec![0u8; block_size as usize];
 
     for desc_block_nr in 0..layout.total_desc_blocks() {
@@ -561,5 +574,4 @@ pub(crate) fn read_group_descriptors<T: Read + Seek>(
 }
 
 #[cfg(test)]
-#[path = "block_group_tests.rs"]
 mod tests;

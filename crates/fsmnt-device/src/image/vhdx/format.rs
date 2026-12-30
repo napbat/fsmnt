@@ -274,6 +274,12 @@ fn parse_region_table(bytes: &[u8], effective_file_length: u64) -> Result<Region
     if regions_overlap(regions.bat, regions.metadata)? {
         return Err(VhdxError::Invalid("VHDX regions overlap"));
     }
+    // The reader loads the metadata region into memory.
+    let metadata_length =
+        usize::try_from(regions.metadata.length).map_err(|_| VhdxError::OutOfBounds)?;
+    if metadata_length > MAX_METADATA_REGION_SIZE {
+        return Err(VhdxError::Invalid("VHDX metadata region is too large"));
+    }
     Ok(regions)
 }
 
@@ -314,9 +320,6 @@ fn regions_overlap(first: Region, second: Region) -> Result<bool, VhdxError> {
 }
 
 pub(super) fn parse_metadata(bytes: &[u8]) -> Result<Metadata, VhdxError> {
-    if bytes.len() > MAX_METADATA_REGION_SIZE {
-        return Err(VhdxError::Invalid("VHDX metadata region is too large"));
-    }
     if bytes.len() < 32 || bytes[..8] != *b"metadata" {
         return Err(VhdxError::Invalid("invalid VHDX metadata-table signature"));
     }
@@ -698,6 +701,33 @@ mod tests {
     fn parses_parent_linkage_guid_into_vhdx_byte_order() {
         let guid = parse_guid("{b04aefb7-d19e-4a81-b789-25b8e9445913}").unwrap();
         assert_eq!(guid, VHDX_LOCATOR_TYPE_GUID);
+    }
+
+    #[test]
+    fn a_huge_metadata_region_is_rejected_before_it_is_read() {
+        let mut table = vec![0_u8; REGION_TABLE_SIZE];
+        table[..4].copy_from_slice(b"regi");
+        table[8..12].copy_from_slice(&2_u32.to_le_bytes());
+        for (index, (guid, offset, length)) in [
+            (BAT_REGION_GUID, MIB, 1_u32 << 20),
+            (METADATA_REGION_GUID, 2 * MIB, 4095 << 20),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let entry = 16 + index * 32;
+            table[entry..entry + 16].copy_from_slice(&guid);
+            table[entry + 16..entry + 24].copy_from_slice(&offset.to_le_bytes());
+            table[entry + 24..entry + 28].copy_from_slice(&length.to_le_bytes());
+            table[entry + 28..entry + 32].copy_from_slice(&1_u32.to_le_bytes());
+        }
+        let checksum = crc32c::crc32c(&table);
+        table[4..8].copy_from_slice(&checksum.to_le_bytes());
+        // The log can state a file length far beyond the container.
+        assert!(matches!(
+            parse_region_table(&table, 1 << 40),
+            Err(VhdxError::Invalid("VHDX metadata region is too large"))
+        ));
     }
 
     #[test]

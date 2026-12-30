@@ -546,19 +546,21 @@ fn build_inline_dirent_buf(inode: &crate::inode::ExtInode<'_>) -> Result<Vec<u8>
     let head_len = head_end.saturating_sub(4);
     let overflow_len = size.saturating_sub(60);
 
-    let i_block = inode.i_block();
-    let mut buf = Vec::with_capacity(head_len + overflow_len);
-    buf.extend_from_slice(&i_block[4..4 + head_len]);
-
-    if overflow_len > 0 {
-        let overflow = inode.inline_overflow()?;
-        if overflow.len() < overflow_len {
-            return Err(ExtError::InvalidInlineData {
+    // The stored bytes bound the buffer, not the size that the inode states.
+    let overflow = if overflow_len > 0 {
+        inode
+            .inline_overflow()?
+            .get(..overflow_len)
+            .ok_or(ExtError::InvalidInlineData {
                 inode: inode.inode_number(),
-            });
-        }
-        buf.extend_from_slice(&overflow[..overflow_len]);
-    }
+            })?
+    } else {
+        &[]
+    };
+    let i_block = inode.i_block();
+    let mut buf = Vec::with_capacity(head_len + overflow.len());
+    buf.extend_from_slice(&i_block[4..4 + head_len]);
+    buf.extend_from_slice(overflow);
 
     Ok(buf)
 }
@@ -978,5 +980,4 @@ pub(crate) fn resolve_kind<R: Read + Seek>(
 }
 
 #[cfg(test)]
-#[path = "traverse_tests.rs"]
 mod tests;

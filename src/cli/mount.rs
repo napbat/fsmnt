@@ -19,7 +19,7 @@ use super::{
     block_on_mount, build_registry, ensure_unix_mountpoint, fs_label, warn_if_truncated,
     warn_layout_origin,
 };
-use crate::MountArgs;
+use crate::cli::args::MountArgs;
 
 /// Options that describe a filesystem inside a medium: an image or a drive,
 /// never a host directory that already is one.

@@ -119,11 +119,16 @@ impl<'n, 'f> NtfsStructuredValue<'n, 'f> for NtfsAttributeList<'n, 'f> {
 #[derive(Clone, Debug)]
 pub struct NtfsAttributeListEntries<'n, 'f> {
     attribute_list: NtfsAttributeList<'n, 'f>,
+    /// Set after an error, because a malformed entry does not lead to the next one.
+    failed: bool,
 }
 
 impl<'n, 'f> NtfsAttributeListEntries<'n, 'f> {
     fn new(attribute_list: NtfsAttributeList<'n, 'f>) -> Self {
-        Self { attribute_list }
+        Self {
+            attribute_list,
+            failed: false,
+        }
     }
 
     /// See [`Iterator::next`].
@@ -131,10 +136,16 @@ impl<'n, 'f> NtfsAttributeListEntries<'n, 'f> {
     where
         T: Read + Seek,
     {
-        match &mut self.attribute_list {
+        if self.failed {
+            return None;
+        }
+
+        let entry = match &mut self.attribute_list {
             NtfsAttributeList::Resident(slice, position) => Self::next_resident(slice, position),
             NtfsAttributeList::NonResident(value) => Self::next_non_resident(fs, value),
-        }
+        };
+        self.failed = matches!(entry, Some(Err(_)));
+        entry
     }
 
     fn next_non_resident<T>(
@@ -434,6 +445,23 @@ mod tests {
         assert_eq!(e2.ty().unwrap(), NtfsAttributeType::FileName);
         assert_eq!(e2.instance(), 1);
 
+        assert!(entries.try_next(&mut cursor).unwrap().is_none());
+    }
+
+    #[test]
+    fn entries_end_after_a_malformed_entry() {
+        let mut data = make_attribute_list_entry();
+        data[4..6].fill(0); // list_entry_length
+        data.extend(make_attribute_list_entry());
+
+        let attr_list = NtfsAttributeList::Resident(&data, NtfsPosition::new(200));
+        let mut entries = attr_list.entries();
+        let mut cursor = Cursor::new(Vec::<u8>::new());
+
+        assert!(matches!(
+            entries.try_next(&mut cursor),
+            Err(NtfsError::InvalidStructuredValueSize { .. })
+        ));
         assert!(entries.try_next(&mut cursor).unwrap().is_none());
     }
 

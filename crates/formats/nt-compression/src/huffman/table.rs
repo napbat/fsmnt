@@ -19,7 +19,7 @@ struct TableEntry {
     symbol: u16,
     /// Actual code length in bits (so the caller knows how many bits
     /// to consume). Zero means this slot points to the overflow table
-    /// via `symbol` as an index.
+    /// via `symbol` as an index, or is empty when `symbol` is `NO_SYMBOL`.
     code_len: u8,
 }
 
@@ -62,11 +62,23 @@ impl HuffmanTable {
     }
 
     /// Rebuild this table while retaining direct and overflow allocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if every length is zero, or if the lengths ask for
+    /// more codes than the code space holds.
     pub fn rebuild(&mut self, lengths: &[u8], max_bits: u32) -> Result<()> {
+        validate_lengths(lengths)?;
+        self.rebuild_or_empty(lengths, max_bits)
+    }
+
+    /// Rebuild this table like [`rebuild`](Self::rebuild), but accept a tree
+    /// without codes. [`decode_symbol`](Self::decode_symbol) then returns an
+    /// error for each input.
+    pub fn rebuild_or_empty(&mut self, lengths: &[u8], max_bits: u32) -> Result<()> {
         let table_bits = max_bits
             .min(u32::try_from(MAX_CODE_LEN).expect("the maximum Huffman code length is 16"));
 
-        validate_lengths(lengths)?;
         let counts = count_per_length(lengths);
         validate_code_space(&counts)?;
 
@@ -93,6 +105,14 @@ impl HuffmanTable {
         if entry.code_len > 0 {
             reader.consume_bits(u32::from(entry.code_len));
             return Ok(entry.symbol);
+        }
+
+        // `build_tables` leaves a slot empty when no code reaches it and no
+        // code fits in the direct table.
+        if entry.symbol == NO_SYMBOL {
+            return Err(Error::InvalidHuffmanTable {
+                reason: "no code starts with these bits",
+            });
         }
 
         self.decode_overflow(reader, u32::from(entry.symbol))

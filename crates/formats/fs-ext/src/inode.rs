@@ -492,6 +492,24 @@ pub(crate) fn set_ea_inode_refcount_bytes(inode_bytes: &mut [u8], refcount: u64)
     inode_bytes[0x24..0x28].copy_from_slice(&encoded[..4]);
 }
 
+/// Largest extended-attribute value (`EXT4_XATTR_SIZE_MAX`), in bytes.
+const MAX_XATTR_VALUE_SIZE: u64 = 1 << 24;
+
+/// Checks the value size of an EA inode before the caller allocates a buffer.
+fn ea_inode_value_len(ea_inum: u32, size: u64) -> Result<usize> {
+    if size > MAX_XATTR_VALUE_SIZE {
+        return Err(ExtError::InvalidInode {
+            inode: ea_inum,
+            reason: "EA inode value is larger than 16 MiB",
+        });
+    }
+
+    usize::try_from(size).map_err(|_| ExtError::InvalidInode {
+        inode: ea_inum,
+        reason: "EA inode value size exceeds addressable memory",
+    })
+}
+
 fn validate_ea_inode_size(ea_inum: u32, actual_size: u64, expected_size: u32) -> Result<usize> {
     if actual_size != u64::from(expected_size) {
         return Err(ExtError::InvalidInode {
@@ -500,13 +518,31 @@ fn validate_ea_inode_size(ea_inum: u32, actual_size: u64, expected_size: u32) ->
         });
     }
 
-    usize::try_from(expected_size).map_err(|_| ExtError::InvalidInode {
-        inode: ea_inum,
-        reason: "EA inode value size exceeds addressable memory",
-    })
+    ea_inode_value_len(ea_inum, actual_size)
 }
 
 impl Ext {
+    /// Byte offset of the inode record `index` in the inode table of `group`.
+    fn inode_offset(&self, group: u32, index: u32) -> Result<u64> {
+        let group_index = usize::try_from(group).map_err(|_| ExtError::InvalidGroupDescriptor {
+            group,
+            reason: "group index exceeds addressable memory",
+        })?;
+        self.group_descs
+            .get(group_index)
+            .ok_or(ExtError::InvalidGroupDescriptor {
+                group,
+                reason: "group descriptor is absent",
+            })?
+            .inode_table
+            .checked_mul(u64::from(self.block_size))
+            .and_then(|table| table.checked_add(u64::from(index) * u64::from(self.inode_size)))
+            .ok_or(ExtError::InvalidGroupDescriptor {
+                group,
+                reason: "inode table offset exceeds the addressable range",
+            })
+    }
+
     /// Read and parse an inode by number.
     ///
     /// Inode numbers are 1-based. Inode 0 is never valid. Returns
@@ -525,20 +561,7 @@ impl Ext {
 
         let group = (ino - 1) / self.inodes_per_group;
         let index = (ino - 1) % self.inodes_per_group;
-        let group_index = usize::try_from(group).map_err(|_| ExtError::InvalidGroupDescriptor {
-            group,
-            reason: "group index exceeds addressable memory",
-        })?;
-        let table_block = self
-            .group_descs
-            .get(group_index)
-            .ok_or(ExtError::InvalidGroupDescriptor {
-                group,
-                reason: "group descriptor is absent",
-            })?
-            .inode_table;
-        let offset = table_block * u64::from(self.block_size)
-            + u64::from(index) * u64::from(self.inode_size);
+        let offset = self.inode_offset(group, index)?;
 
         fs.seek(SeekFrom::Start(offset))?;
         let mut inode_buf = vec![0u8; usize::from(self.inode_size)];
@@ -718,5 +741,4 @@ fn inode_extra_isize(inode_buf: &[u8], inode_size: u16) -> u16 {
 }
 
 #[cfg(test)]
-#[path = "inode_tests.rs"]
 mod tests;

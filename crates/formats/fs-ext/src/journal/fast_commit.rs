@@ -136,7 +136,7 @@ fn reserve_fc_block_storage(n: u32, block_size: u32) -> Result<(Vec<Vec<u8>>, us
 /// has already failed any prior `try_reserve_exact`, so `>` vs `>=`
 /// only differ by one byte at a boundary that no real input can reach
 /// — the `> -> >=` mutant is therefore diagnostic-only. See
-/// `crates/fs-ext/docs/mutation-testing.md`.
+/// `crates/formats/fs-ext/docs/mutation-testing.md`.
 #[cfg_attr(test, mutants::skip)]
 fn total_bytes_exceeds_isize_max(total_bytes: usize) -> bool {
     total_bytes > isize::MAX as usize

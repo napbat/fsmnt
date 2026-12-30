@@ -23,6 +23,9 @@ const DIRECTORY_ENTRY_BYTES: usize = 0x20;
 /// Maximum inline filename length.
 const SHORT_NAME_MAX: u8 = 27;
 
+/// Size of the first buffer of [`Qnx6::read_file`], in bytes.
+const READ_FILE_STEP: usize = 1024 * 1024;
+
 /// Marker stored in a directory record whose name lives in the long-name tree.
 const LONG_NAME_MARKER: u8 = 0xff;
 
@@ -420,12 +423,19 @@ impl<R: Read + Seek> Qnx6<R> {
         }
         let length =
             usize::try_from(inode.size()).map_err(|_| Qnx6Error::ObjectTooLarge(inode.size()))?;
+        // The size is a stated value. The buffer grows only after the bytes
+        // before it are read, so a false size fails at the first bad pointer.
         let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(length)
-            .map_err(|_| Qnx6Error::AllocationFailed)?;
-        bytes.resize(length, 0);
-        self.read_file_range(inode, 0, &mut bytes)?;
+        while bytes.len() < length {
+            let start = bytes.len();
+            let step = (length - start).min(start.max(READ_FILE_STEP));
+            bytes
+                .try_reserve_exact(step)
+                .map_err(|_| Qnx6Error::AllocationFailed)?;
+            bytes.resize(start + step, 0);
+            let offset = u64::try_from(start).map_err(|_| Qnx6Error::ObjectTooLarge(u64::MAX))?;
+            self.read_file_range(inode, offset, &mut bytes[start..])?;
+        }
         Ok(bytes)
     }
 

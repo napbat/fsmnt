@@ -3,27 +3,22 @@
 //! Opens devices with elevated privileges and passes the raw handle to
 //! the client via `DuplicateHandle` over a named pipe.
 
-use std::fs::OpenOptions;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::thread;
 
 use tracing::{info, warn};
-use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, HANDLE};
-use windows::Win32::Storage::FileSystem::{
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    PIPE_ACCESS_DUPLEX,
-};
+use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_OWNER, ERROR_PIPE_CONNECTED, HANDLE};
+use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
     PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows::core::{HRESULT, HSTRING};
 
-use crate::{MAX_PATH_LEN, OP_OPEN, OpenMode, STATUS_ERR, STATUS_OK};
-
 use super::security::PipeSecurity;
+use super::{open_direct, pipe, policy};
+use crate::clients::Clients;
+use crate::protocol::{self, STATUS_OK};
 
 /// Owning wrapper providing `Read` + `Write` over a Windows named pipe.
 ///
@@ -123,24 +118,29 @@ impl Write for PipeStream {
 /// Listen for connections on a named pipe and handle them in threads.
 ///
 /// Creates pipe instances at `endpoint`, then loops accepting clients.
-/// Each client is handled in a new thread via [`handle_client`].  This
-/// function never returns under normal operation.
+/// Each client is handled in a new thread via [`handle_client`].  The server
+/// disconnects a client that arrives while too many others are connected.
+/// This function never returns under normal operation.
 ///
 /// # Errors
 ///
-/// Returns an I/O error if a named-pipe instance cannot be created.
+/// Returns an I/O error if a named-pipe instance cannot be created. The error
+/// is [`io::ErrorKind::PermissionDenied`] if the process is not elevated,
+/// because a client refuses the pipe of such a server.
 #[expect(
     unsafe_code,
     reason = "the loop owns a raw pipe handle until `PipeStream` takes it"
 )]
 pub fn listen(endpoint: &str) -> io::Result<()> {
     let mut first = true;
+    let security = PipeSecurity::elevated_server()?;
+    let clients = Clients::new();
 
     info!(endpoint, "listening for proxy clients");
     info!("waiting for connections (Ctrl+C to stop)");
 
     loop {
-        let pipe_handle = create_pipe_instance(endpoint, first)?;
+        let pipe_handle = create_pipe_instance(endpoint, first, &security)?;
         first = false;
 
         // Block until a client connects.
@@ -161,22 +161,19 @@ pub fn listen(endpoint: &str) -> io::Result<()> {
         // iteration owns the handle and does not use it again.
         let stream = unsafe { PipeStream::from_raw(pipe_handle) };
 
-        thread::spawn(move || {
-            info!("client connected");
-            if let Err(e) = handle_client(&stream) {
-                warn!(error = %e, "client connection failed");
-            }
-            info!("client disconnected");
-            // `stream` is dropped here → CloseHandle
-        });
+        // The closure owns the stream, so its end closes the handle.
+        clients.spawn(move || handle_client(&stream));
     }
 }
 
 /// Create one named-pipe instance and return its owning raw handle.
 #[expect(unsafe_code, reason = "`CreateNamedPipeW` is a raw Win32 call")]
-pub(crate) fn create_pipe_instance(endpoint: &str, first: bool) -> io::Result<HANDLE> {
+pub(crate) fn create_pipe_instance(
+    endpoint: &str,
+    first: bool,
+    security: &PipeSecurity,
+) -> io::Result<HANDLE> {
     let pipe_name = HSTRING::from(endpoint);
-    let security = PipeSecurity::local_interactive()?;
     let open_mode = if first {
         PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
     } else {
@@ -184,8 +181,8 @@ pub(crate) fn create_pipe_instance(endpoint: &str, first: bool) -> io::Result<HA
     };
 
     // SAFETY: `pipe_name` is a NUL-terminated UTF-16 string. `security` owns
-    // the attributes and the descriptor that they point to. Both locals live
-    // until this function returns.
+    // the attributes and the descriptor that they point to. Both live until
+    // this function returns.
     let pipe_handle = unsafe {
         CreateNamedPipeW(
             &pipe_name,
@@ -200,7 +197,14 @@ pub(crate) fn create_pipe_instance(endpoint: &str, first: bool) -> io::Result<HA
     };
 
     if pipe_handle.is_invalid() {
-        Err(io::Error::last_os_error())
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_INVALID_OWNER.0.cast_signed()) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the proxy server must run as Administrator",
+            ));
+        }
+        Err(error)
     } else {
         Ok(pipe_handle)
     }
@@ -225,106 +229,55 @@ pub(crate) fn connect_pipe(pipe_handle: HANDLE) -> io::Result<()> {
 ///
 /// The pipe must already be connected (i.e. after `ConnectNamedPipe`
 /// succeeds).  Each request follows the same wire protocol as the Unix
-/// server.
+/// server.  The server opens each path read-only.  A path that does not name
+/// a storage device gets an error message.
 ///
 /// # Errors
 ///
-/// Returns an I/O error if a request or response cannot be transferred, a
-/// request is malformed, or a handle cannot be duplicated into the client.
+/// Returns an I/O error if a request or response cannot be transferred or a
+/// request is malformed.
 pub fn handle_client(pipe: &PipeStream) -> io::Result<()> {
-    let pipe_handle = pipe.handle();
-    let mut stream = pipe;
-
-    loop {
-        let mut opcode = [0u8; 1];
-        if stream.read_exact(&mut opcode).is_err() {
-            return Ok(()); // Client disconnected
-        }
-
-        match opcode[0] {
-            OP_OPEN => {
-                let mut header = [0u8; 7];
-                stream.read_exact(&mut header)?;
-
-                let Some(mode) = OpenMode::from_wire(header[0]) else {
-                    write_error(&mut stream, "invalid open mode")?;
-                    continue;
-                };
-                let flags_bytes: [u8; 4] = header[1..5]
-                    .try_into()
-                    .map_err(|_| io::Error::other("invalid flags field"))?;
-                let path_len_bytes: [u8; 2] = header[5..7]
-                    .try_into()
-                    .map_err(|_| io::Error::other("invalid path-length field"))?;
-                let flags = i32::from_le_bytes(flags_bytes);
-                let path_len = u16::from_le_bytes(path_len_bytes);
-                if path_len > MAX_PATH_LEN {
-                    write_error(&mut stream, "path too long")?;
-                    return Ok(());
-                }
-                let path_len = usize::from(path_len);
-
-                if flags != 0 {
-                    warn!(
-                        flags = %format!("0x{flags:08X}"),
-                        "ignoring open flags requested by the client, flags are not supported on Windows"
-                    );
-                }
-
-                let mut path_buf = vec![0u8; path_len];
-                stream.read_exact(&mut path_buf)?;
-                let path = String::from_utf8_lossy(&path_buf).into_owned();
-
-                let mut opts = OpenOptions::new();
-                mode.apply(&mut opts);
-                opts.share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0);
-                // FILE_FLAG_BACKUP_SEMANTICS lets us open devices/dirs.
-                opts.custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0);
-
-                match opts.open(&path) {
-                    Ok(mut file) => {
-                        let size = file.seek(SeekFrom::End(0)).unwrap_or(0);
-                        file.seek(SeekFrom::Start(0)).unwrap_or(0);
-
-                        let source = HANDLE(file.as_raw_handle());
-
-                        match super::pipe::duplicate_to_pipe_client(pipe_handle, source) {
-                            Ok(client_handle_val) => {
-                                // STATUS_OK + size(8) + handle(8) = 17 bytes
-                                let mut payload = [0u8; 17];
-                                payload[0] = STATUS_OK;
-                                payload[1..9].copy_from_slice(&size.to_le_bytes());
-                                payload[9..17].copy_from_slice(&client_handle_val.to_le_bytes());
-                                stream.write_all(&payload)?;
-                                stream.flush()?;
-                            }
-                            Err(e) => {
-                                write_error(
-                                    &mut stream,
-                                    &format!("DuplicateHandle \"{path}\": {e}"),
-                                )?;
-                            }
-                        }
-                        // `file` is dropped here — the server's handle is
-                        // closed but the client now owns its own copy.
-                    }
-                    Err(e) => {
-                        write_error(&mut stream, &format!("open \"{path}\": {e}"))?;
-                    }
-                }
-            }
-            _ => return Ok(()),
-        }
-    }
+    serve(pipe, policy::is_storage_device)
 }
 
-/// Write an error response: `STATUS_ERR + len(4) + message`.
-fn write_error(w: &mut impl Write, msg: &str) -> io::Result<()> {
-    let msg_bytes = msg.as_bytes();
-    let msg_len = u32::try_from(msg_bytes.len())
-        .map_err(|_| io::Error::other("error response is too large"))?;
-    w.write_all(&[STATUS_ERR])?;
-    w.write_all(&msg_len.to_le_bytes())?;
-    w.write_all(msg_bytes)?;
-    w.flush()
+/// Handle a client, and open each path that `is_allowed` accepts.
+pub(crate) fn serve(pipe: &PipeStream, is_allowed: impl Fn(&str) -> bool) -> io::Result<()> {
+    let mut stream = pipe;
+
+    while let Some(path) = protocol::read_request(&mut stream)? {
+        let opened = if is_allowed(&path) {
+            open_for_client(pipe, &path)
+        } else {
+            Err(protocol::refused(&path))
+        };
+        match opened {
+            Ok((size, client_handle)) => {
+                // STATUS_OK + size(8) + handle(8) = 17 bytes
+                let mut payload = [0u8; 17];
+                payload[0] = STATUS_OK;
+                payload[1..9].copy_from_slice(&size.to_le_bytes());
+                payload[9..17].copy_from_slice(&client_handle.to_le_bytes());
+                stream.write_all(&payload)?;
+                stream.flush()?;
+            }
+            Err(e) => protocol::write_error(&mut stream, &e.to_string())?,
+        }
+    }
+    Ok(())
+}
+
+/// Open `path` and duplicate the handle into the client.
+///
+/// Returns the size and the value of the client's handle. The handle of the
+/// server closes when this returns.
+fn open_for_client(pipe: &PipeStream, path: &str) -> io::Result<(u64, u64)> {
+    let mut file =
+        open_direct(path).map_err(|e| io::Error::new(e.kind(), format!("open \"{path}\": {e}")))?;
+    let size = file.seek(SeekFrom::End(0)).unwrap_or(0);
+    file.seek(SeekFrom::Start(0)).unwrap_or(0);
+
+    let source = HANDLE(file.as_raw_handle());
+    let client_handle = pipe::duplicate_to_pipe_client(pipe.handle(), source)
+        .map_err(|e| io::Error::other(format!("DuplicateHandle \"{path}\": {e}")))?;
+    Ok((size, client_handle))
 }
