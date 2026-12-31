@@ -114,7 +114,7 @@ run = "fsmnt mount evidence.E01 /mnt/evidence --partition 2"
 
 The archive contains both `fsmnt` and `fsmnt-proxy-server`, and both land on
 PATH. Archives are built for Linux (x86_64, aarch64; glibc ≥ 2.35), macOS
-(Intel and Apple Silicon), and Windows (x86_64), and each carries a signed
+(Intel and Apple Silicon), and Windows (x86_64, aarch64), and each carries a signed
 build-provenance attestation that mise verifies by default. The
 [prerequisites](#prerequisites) above still apply at run time — the mount
 backend (FUSE / macFUSE / Dokan) is not bundled.

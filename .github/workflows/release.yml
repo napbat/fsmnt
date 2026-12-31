@@ -78,8 +78,8 @@ jobs:
         run: |
           ls -l dist
           archives=$(find dist -maxdepth 1 \( -name '*.tar.gz' -o -name '*.zip' \) | wc -l)
-          if [ "$archives" -ne 5 ]; then
-            echo "::error::expected 5 archives from CI run ${{ github.event.workflow_run.id }}, found $archives"
+          if [ "$archives" -ne 6 ]; then
+            echo "::error::expected 6 archives from CI run ${{ github.event.workflow_run.id }}, found $archives"
             exit 1
           fi
 
