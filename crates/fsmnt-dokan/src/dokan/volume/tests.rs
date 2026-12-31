@@ -117,7 +117,7 @@ fn open_handles_reuse_their_resolved_metadata() {
     assert_eq!(calls.metadata.load(Ordering::Relaxed), 1);
 
     let root = filesystem.open_path("".into()).expect("root opens");
-    assert!(root.is_dir);
+    assert!(root.kind.is_dir());
     assert_eq!(calls.metadata.load(Ordering::Relaxed), 2);
 }
 

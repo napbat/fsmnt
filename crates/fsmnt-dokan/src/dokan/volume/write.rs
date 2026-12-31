@@ -2,13 +2,8 @@
 
 use std::io;
 
-use dokan::status::{
-    STATUS_ACCESS_DENIED, STATUS_CANNOT_DELETE, STATUS_DIRECTORY_NOT_EMPTY,
-    STATUS_FILE_IS_A_DIRECTORY, STATUS_INVALID_PARAMETER, STATUS_NOT_A_DIRECTORY,
-    STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
-};
 use dokan::{
-    AccessRights, CreateDisposition, CreateFileInfo, CreateOptions, FileAttributes, NtStatus,
+    AccessRights, CreateDisposition, CreateOptions, CreatedFile, FileAttributes, NtStatus,
     OperationResult,
 };
 use fsmnt_core::{
@@ -17,7 +12,7 @@ use fsmnt_core::{
 };
 use tracing::warn;
 
-use super::{DokanFs, FileHandle, Filesystem, Node, NodeState, refresh, status};
+use super::{DokanFs, FileHandle, Filesystem, Node, NodeState, entry_kind, refresh, status};
 use crate::dokan::convert::attribute_change;
 
 /// The rights that let a handle change the content of a file.
@@ -57,14 +52,14 @@ impl DokanFs {
         &self,
         path: Box<str>,
         request: &CreateRequest,
-    ) -> OperationResult<CreateFileInfo<FileHandle>> {
+    ) -> OperationResult<CreatedFile<FileHandle>> {
         if !self.writable {
             // Reject any open that implies writing or deletion.
             if request.overwrites()
                 || request.disposition == CreateDisposition::Create
                 || request.options.contains(CreateOptions::DELETE_ON_CLOSE)
             {
-                return Err(STATUS_ACCESS_DENIED);
+                return Err(NtStatus::ACCESS_DENIED);
             }
             return self.open_path(path);
         }
@@ -74,8 +69,8 @@ impl DokanFs {
             // library opens the parent and uses that handle for the file. A
             // rename or delete would then hit the parent. Programs see the same
             // Win32 error for both values.
-            if error == STATUS_ACCESS_DENIED && request.access.contains(AccessRights::DELETE) {
-                STATUS_CANNOT_DELETE
+            if error == NtStatus::ACCESS_DENIED && request.access.contains(AccessRights::DELETE) {
+                NtStatus::CANNOT_DELETE
             } else {
                 error
             }
@@ -86,7 +81,7 @@ impl DokanFs {
         &self,
         path: Box<str>,
         request: &CreateRequest,
-    ) -> OperationResult<CreateFileInfo<FileHandle>> {
+    ) -> OperationResult<CreatedFile<FileHandle>> {
         let mut fs = self.fs();
         let existing = match fs.metadata(&path) {
             Ok(metadata) => Some(metadata),
@@ -119,10 +114,10 @@ impl DokanFs {
             state.writable = true;
         }
         drop(state);
-        Ok(CreateFileInfo {
+        Ok(CreatedFile {
             context: FileHandle::new(node),
-            is_dir,
-            new_file_created: created,
+            kind: entry_kind(is_dir),
+            is_new: created,
         })
     }
 
@@ -163,7 +158,7 @@ impl DokanFs {
         let end = u64::try_from(written)
             .ok()
             .and_then(|written| offset.checked_add(written))
-            .ok_or(STATUS_INVALID_PARAMETER)?;
+            .ok_or(NtStatus::INVALID_PARAMETER)?;
         node.metadata.size = size.max(end);
         Ok(written)
     }
@@ -296,13 +291,13 @@ impl DokanFs {
             (node.path.clone(), node.removed)
         };
         if removed {
-            return Err(STATUS_OBJECT_NAME_NOT_FOUND);
+            return Err(NtStatus::OBJECT_NAME_NOT_FOUND);
         }
         if *from == *to {
             return Ok(());
         }
         if from.is_empty() || to.is_empty() {
-            return Err(STATUS_ACCESS_DENIED);
+            return Err(NtStatus::ACCESS_DENIED);
         }
         // A new spelling of the same name does not replace anything.
         let replaced = if from.eq_ignore_ascii_case(to) {
@@ -314,7 +309,7 @@ impl DokanFs {
         if let Some(node) = &replaced {
             let mut node = node.lock();
             if node.users > 0 {
-                return Err(STATUS_ACCESS_DENIED);
+                return Err(NtStatus::ACCESS_DENIED);
             }
             node.target = None;
             node.writable = false;
@@ -332,7 +327,7 @@ impl DokanFs {
         writer(&mut fs)?
             .rename(&from, to, replace)
             .map_err(|error| match error {
-                FsError::NotFound(_) => STATUS_OBJECT_PATH_NOT_FOUND,
+                FsError::NotFound(_) => NtStatus::OBJECT_PATH_NOT_FOUND,
                 error => status(&error),
             })?;
 
@@ -367,7 +362,7 @@ impl DokanFs {
         if self.writable {
             Ok(())
         } else {
-            Err(STATUS_ACCESS_DENIED)
+            Err(NtStatus::ACCESS_DENIED)
         }
     }
 }
@@ -386,21 +381,21 @@ fn check_existing(
     request: &CreateRequest,
 ) -> OperationResult<()> {
     if request.disposition == CreateDisposition::Create {
-        return Err(STATUS_OBJECT_NAME_COLLISION);
+        return Err(NtStatus::OBJECT_NAME_COLLISION);
     }
     if metadata.is_dir {
         if request.options.contains(CreateOptions::NON_DIRECTORY_FILE) {
-            return Err(STATUS_FILE_IS_A_DIRECTORY);
+            return Err(NtStatus::FILE_IS_A_DIRECTORY);
         }
         if request.overwrites() {
-            return Err(STATUS_INVALID_PARAMETER);
+            return Err(NtStatus::INVALID_PARAMETER);
         }
     } else {
         if request.options.contains(CreateOptions::DIRECTORY_FILE) {
-            return Err(STATUS_NOT_A_DIRECTORY);
+            return Err(NtStatus::NOT_A_DIRECTORY);
         }
         if metadata.readonly && (request.writes() || request.overwrites()) {
-            return Err(STATUS_ACCESS_DENIED);
+            return Err(NtStatus::ACCESS_DENIED);
         }
         // A program must know that it replaces a hidden or system file.
         let has = |flag| request.attributes.contains(flag);
@@ -408,7 +403,7 @@ fn check_existing(
             && (metadata.hidden && !has(FileAttributes::HIDDEN)
                 || metadata.system && !has(FileAttributes::SYSTEM))
         {
-            return Err(STATUS_ACCESS_DENIED);
+            return Err(NtStatus::ACCESS_DENIED);
         }
     }
     if request.options.contains(CreateOptions::DELETE_ON_CLOSE) {
@@ -450,15 +445,15 @@ fn create_new(
         request.disposition,
         CreateDisposition::Open | CreateDisposition::Overwrite
     ) {
-        return Err(STATUS_OBJECT_NAME_NOT_FOUND);
+        return Err(NtStatus::OBJECT_NAME_NOT_FOUND);
     }
     let failed = |error| match error {
-        FsError::NotFound(_) => STATUS_OBJECT_PATH_NOT_FOUND,
+        FsError::NotFound(_) => NtStatus::OBJECT_PATH_NOT_FOUND,
         error => status(&error),
     };
     let directory = request.options.contains(CreateOptions::DIRECTORY_FILE);
     if directory && request.overwrites() {
-        return Err(STATUS_INVALID_PARAMETER);
+        return Err(NtStatus::INVALID_PARAMETER);
     }
     let writer = writer(fs)?;
     let file = if directory {
@@ -491,15 +486,15 @@ fn set_new_attributes(
 
 fn check_remove(fs: &mut Filesystem, path: &str, metadata: &FsMetadata) -> OperationResult<()> {
     if path.is_empty() {
-        return Err(STATUS_ACCESS_DENIED);
+        return Err(NtStatus::ACCESS_DENIED);
     }
     if metadata.readonly {
-        return Err(STATUS_CANNOT_DELETE);
+        return Err(NtStatus::CANNOT_DELETE);
     }
     if metadata.is_dir {
         let entries = fs.read_dir(path).map_err(|error| status(&error))?;
         if filter_entries(&entries).next().is_some() {
-            return Err(STATUS_DIRECTORY_NOT_EMPTY);
+            return Err(NtStatus::DIRECTORY_NOT_EMPTY);
         }
     }
     Ok(())
@@ -510,8 +505,8 @@ fn check_remove(fs: &mut Filesystem, path: &str, metadata: &FsMetadata) -> Opera
 /// Windows replaces neither a directory nor a read-only file.
 fn check_replace(fs: &mut Filesystem, to: &str, replace: bool) -> OperationResult<()> {
     match fs.metadata(to) {
-        Ok(_) if !replace => Err(STATUS_OBJECT_NAME_COLLISION),
-        Ok(metadata) if metadata.is_dir || metadata.readonly => Err(STATUS_ACCESS_DENIED),
+        Ok(_) if !replace => Err(NtStatus::OBJECT_NAME_COLLISION),
+        Ok(metadata) if metadata.is_dir || metadata.readonly => Err(NtStatus::ACCESS_DENIED),
         Ok(_) | Err(FsError::NotFound(_)) => Ok(()),
         Err(error) => Err(status(&error)),
     }
@@ -539,7 +534,7 @@ fn writable_file<'node>(
 ) -> Result<&'node mut OpenedFile, NtStatus> {
     if !node.writable {
         if node.removed {
-            return Err(STATUS_OBJECT_NAME_NOT_FOUND);
+            return Err(NtStatus::OBJECT_NAME_NOT_FOUND);
         }
         let file = writer(fs)?
             .open_writable(&node.path)
@@ -549,7 +544,7 @@ fn writable_file<'node>(
     }
     match &mut node.target {
         Some(OpenedTarget::File(file)) => Ok(file),
-        _ => Err(STATUS_FILE_IS_A_DIRECTORY),
+        _ => Err(NtStatus::FILE_IS_A_DIRECTORY),
     }
 }
 

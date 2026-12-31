@@ -482,8 +482,8 @@ dependencies = [
 
 [[package]]
 name = "dokan"
-version = "0.4.0+dokan230"
-source = "git+https://github.com/coconutbird/dokan-rust.git?rev=dd0f899be1f4a72b5c031b842d2ac23051244ec1#dd0f899be1f4a72b5c031b842d2ac23051244ec1"
+version = "0.5.0+dokan231"
+source = "git+https://github.com/coconutbird/dokan-rust.git?rev=321d52aa2a454cff6dce07498f57a80a4e348951#321d52aa2a454cff6dce07498f57a80a4e348951"
 dependencies = [
  "bitflags",
  "dokan-sys",
@@ -492,8 +492,8 @@ dependencies = [
 
 [[package]]
 name = "dokan-sys"
-version = "0.4.0+dokan230"
-source = "git+https://github.com/coconutbird/dokan-rust.git?rev=dd0f899be1f4a72b5c031b842d2ac23051244ec1#dd0f899be1f4a72b5c031b842d2ac23051244ec1"
+version = "0.5.0+dokan231"
+source = "git+https://github.com/coconutbird/dokan-rust.git?rev=321d52aa2a454cff6dce07498f57a80a4e348951#321d52aa2a454cff6dce07498f57a80a4e348951"
 dependencies = [
  "cc",
 ]
@@ -1751,7 +1751,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

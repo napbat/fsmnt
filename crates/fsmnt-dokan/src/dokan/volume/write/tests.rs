@@ -4,12 +4,9 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use dokan::status::{
-    STATUS_ACCESS_DENIED, STATUS_CANNOT_DELETE, STATUS_DIRECTORY_NOT_EMPTY,
-    STATUS_FILE_IS_A_DIRECTORY, STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_COLLISION,
-    STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
+use dokan::{
+    AccessRights, CreateDisposition, CreateOptions, FileAttributes, NtStatus, OperationResult,
 };
-use dokan::{AccessRights, CreateDisposition, CreateOptions, FileAttributes, OperationResult};
 use fsmnt_core::{DirFilesystem, MetadataChange, MountAccess, MountConfig, from_system_time};
 use tempfile::TempDir;
 
@@ -79,7 +76,7 @@ fn host(directory: &TempDir, path: impl AsRef<Path>) -> Vec<u8> {
 fn a_file_is_created_written_and_truncated() {
     let (directory, volume) = writable();
     let created = volume.create("file".into(), &CREATE).expect("create");
-    assert!(created.new_file_created && !created.is_dir);
+    assert!(created.is_new && !created.kind.is_dir());
     let handle = created.context;
 
     assert_eq!(volume.write(&handle, Some(0), b"hello", false), Ok(5));
@@ -115,10 +112,14 @@ fn each_disposition_treats_existing_and_missing_files_correctly() {
     use CreateDisposition::{Create, Open, OpenIf, Overwrite, OverwriteIf, Supersede};
 
     for (disposition, existing, missing) in [
-        (Open, Ok((false, 3)), Err(STATUS_OBJECT_NAME_NOT_FOUND)),
+        (Open, Ok((false, 3)), Err(NtStatus::OBJECT_NAME_NOT_FOUND)),
         (OpenIf, Ok((false, 3)), Ok((true, 0))),
-        (Create, Err(STATUS_OBJECT_NAME_COLLISION), Ok((true, 0))),
-        (Overwrite, Ok((false, 0)), Err(STATUS_OBJECT_NAME_NOT_FOUND)),
+        (Create, Err(NtStatus::OBJECT_NAME_COLLISION), Ok((true, 0))),
+        (
+            Overwrite,
+            Ok((false, 0)),
+            Err(NtStatus::OBJECT_NAME_NOT_FOUND),
+        ),
         (OverwriteIf, Ok((false, 0)), Ok((true, 0))),
         (Supersede, Ok((false, 0)), Ok((true, 0))),
     ] {
@@ -131,7 +132,7 @@ fn each_disposition_treats_existing_and_missing_files_correctly() {
         for (path, expected) in [("existing", existing), ("missing", missing)] {
             let result = volume.create(path.into(), &request).map(|info| {
                 let size = volume.file_info(&info.context).file_size;
-                (info.new_file_created, size)
+                (info.is_new, size)
             });
             assert_eq!(result, expected, "{disposition:?} {path}");
         }
@@ -145,7 +146,7 @@ fn the_type_of_an_object_must_match_the_request() {
     let folder = volume
         .create("folder".into(), &CREATE_DIRECTORY)
         .expect("create a directory");
-    assert!(folder.is_dir && folder.new_file_created);
+    assert!(folder.kind.is_dir() && folder.is_new);
     assert!(directory.path().join("folder").is_dir());
 
     let no_directory = CreateRequest {
@@ -157,9 +158,9 @@ fn the_type_of_an_object_must_match_the_request() {
         ..READ
     };
     for (path, request, expected) in [
-        ("folder", &no_directory, STATUS_FILE_IS_A_DIRECTORY),
-        ("file", &directory_only, STATUS_NOT_A_DIRECTORY),
-        ("none/file", &CREATE, STATUS_OBJECT_PATH_NOT_FOUND),
+        ("folder", &no_directory, NtStatus::FILE_IS_A_DIRECTORY),
+        ("file", &directory_only, NtStatus::NOT_A_DIRECTORY),
+        ("none/file", &CREATE, NtStatus::OBJECT_PATH_NOT_FOUND),
     ] {
         assert_eq!(open(&volume, path, request).err(), Some(expected), "{path}");
     }
@@ -178,7 +179,7 @@ fn a_read_only_file_is_protected() {
         Ok(7),
         "the creator can write"
     );
-    assert_eq!(volume.check_remove(&handle), Err(STATUS_CANNOT_DELETE));
+    assert_eq!(volume.check_remove(&handle), Err(NtStatus::CANNOT_DELETE));
     close(&volume, handle);
 
     // The Dokan library must not take the parent for this file.
@@ -187,8 +188,8 @@ fn a_read_only_file_is_protected() {
         ..READ
     };
     for (request, expected) in [
-        (&WRITE, STATUS_ACCESS_DENIED),
-        (&with_delete, STATUS_CANNOT_DELETE),
+        (&WRITE, NtStatus::ACCESS_DENIED),
+        (&with_delete, NtStatus::CANNOT_DELETE),
     ] {
         assert_eq!(open(&volume, "file", request).err(), Some(expected));
     }
@@ -232,12 +233,12 @@ fn a_rename_replaces_only_a_closed_file() {
 
     assert_eq!(
         volume.rename(&handle, "file", false),
-        Err(STATUS_OBJECT_NAME_COLLISION)
+        Err(NtStatus::OBJECT_NAME_COLLISION)
     );
     let other = open(&volume, "file", &READ).expect("open the target");
     assert_eq!(
         volume.rename(&handle, "file", true),
-        Err(STATUS_ACCESS_DENIED)
+        Err(NtStatus::ACCESS_DENIED)
     );
     close(&volume, other);
 
@@ -247,7 +248,7 @@ fn a_rename_replaces_only_a_closed_file() {
     assert_eq!(host(&directory, "file"), b"newer");
     assert_eq!(
         open(&volume, "new", &READ).err(),
-        Some(STATUS_OBJECT_NAME_NOT_FOUND)
+        Some(NtStatus::OBJECT_NAME_NOT_FOUND)
     );
 }
 
@@ -309,7 +310,7 @@ fn only_an_empty_directory_is_removed() {
     create(&volume, "folder/file", b"");
     assert_eq!(
         volume.check_remove(&folder),
-        Err(STATUS_DIRECTORY_NOT_EMPTY)
+        Err(NtStatus::DIRECTORY_NOT_EMPTY)
     );
 
     let file = open(&volume, "folder/file", &READ).expect("open");
@@ -319,7 +320,7 @@ fn only_an_empty_directory_is_removed() {
     assert!(!directory.path().join("folder").exists());
 
     let root = open(&volume, "", &READ).expect("open the root");
-    assert_eq!(volume.check_remove(&root), Err(STATUS_ACCESS_DENIED));
+    assert_eq!(volume.check_remove(&root), Err(NtStatus::ACCESS_DENIED));
 }
 
 /// `CopyFile` sets the time of the source and then closes the handle.
@@ -400,7 +401,7 @@ fn a_read_only_volume_refuses_each_change() {
         ("remove", volume.remove(&handle)),
         ("rename", volume.rename(&handle, "new", true)),
     ] {
-        assert_eq!(result, Err(STATUS_ACCESS_DENIED), "{name}");
+        assert_eq!(result, Err(NtStatus::ACCESS_DENIED), "{name}");
     }
     assert_eq!(host(&directory, "file"), b"data");
     assert!(directory.path().join("folder").exists());
