@@ -201,7 +201,7 @@ impl DokanFs {
         size: u64,
     ) -> OperationResult<()> {
         self.check_writable()?;
-        if size < self.file_info(handle).file_size {
+        if size < self.file_info(handle).size {
             self.set_size(handle, size)?;
         }
         Ok(())

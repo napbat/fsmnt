@@ -94,8 +94,8 @@ impl FileSystemHandler for DokanFs {
                 creation_time: to_system_time(metadata.created),
                 last_access_time: to_system_time(metadata.accessed),
                 last_write_time: to_system_time(metadata.modified),
-                file_size: metadata.size,
-                file_name: entry.name.as_str().into(),
+                size: metadata.size,
+                name: entry.name.as_str().into(),
             };
             match filler.push(&data) {
                 Ok(status) => !status.is_full(),

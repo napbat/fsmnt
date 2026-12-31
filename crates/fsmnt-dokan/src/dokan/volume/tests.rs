@@ -106,8 +106,8 @@ fn open_handles_reuse_their_resolved_metadata() {
     let (filesystem, calls) = filesystem();
     let opened = filesystem.open_path("file.txt".into()).expect("file opens");
 
-    assert_eq!(filesystem.file_info(&opened.context).file_size, 12);
-    assert_eq!(filesystem.file_info(&opened.context).file_size, 12);
+    assert_eq!(filesystem.file_info(&opened.context).size, 12);
+    assert_eq!(filesystem.file_info(&opened.context).size, 12);
     assert_eq!(calls.metadata.load(Ordering::Relaxed), 1);
 
     let reopened = filesystem
@@ -173,7 +173,7 @@ fn directory_handles_load_their_listing_once() {
     let child = filesystem
         .open_path("folder/visible.txt".into())
         .expect("listed child opens from cached metadata");
-    assert_eq!(filesystem.file_info(&child.context).file_size, 7);
+    assert_eq!(filesystem.file_info(&child.context).size, 7);
     assert!(child.context.node.lock().target.is_none());
     assert_eq!(calls.metadata.load(Ordering::Relaxed), 1);
 

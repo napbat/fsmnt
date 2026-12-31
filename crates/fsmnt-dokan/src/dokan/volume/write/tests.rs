@@ -81,16 +81,16 @@ fn a_file_is_created_written_and_truncated() {
 
     assert_eq!(volume.write(&handle, Some(0), b"hello", false), Ok(5));
     assert_eq!(volume.write(&handle, None, b"!", false), Ok(1));
-    assert_eq!(volume.file_info(&handle).file_size, 6);
+    assert_eq!(volume.file_info(&handle).size, 6);
     assert_eq!(volume.flush(&handle), Ok(()));
     assert_eq!(host(&directory, "file"), b"hello!");
 
     assert_eq!(volume.set_size(&handle, 8), Ok(()));
     assert_eq!(read(&volume, &handle), b"hello!\0\0");
     assert_eq!(volume.set_allocation_size(&handle, 4096), Ok(()));
-    assert_eq!(volume.file_info(&handle).file_size, 8);
+    assert_eq!(volume.file_info(&handle).size, 8);
     assert_eq!(volume.set_allocation_size(&handle, 2), Ok(()));
-    assert_eq!(volume.file_info(&handle).file_size, 2);
+    assert_eq!(volume.file_info(&handle).size, 2);
     close(&volume, handle);
     assert_eq!(host(&directory, "file"), b"he");
     assert!(volume.nodes().get("file").is_none());
@@ -131,7 +131,7 @@ fn each_disposition_treats_existing_and_missing_files_correctly() {
         };
         for (path, expected) in [("existing", existing), ("missing", missing)] {
             let result = volume.create(path.into(), &request).map(|info| {
-                let size = volume.file_info(&info.context).file_size;
+                let size = volume.file_info(&info.context).size;
                 (info.is_new, size)
             });
             assert_eq!(result, expected, "{disposition:?} {path}");
@@ -221,7 +221,7 @@ fn handles_of_one_file_share_its_state() {
     assert_eq!(volume.write(&writer, Some(0), b"newer", false), Ok(5));
     close(&volume, writer);
     assert_eq!(read(&volume, &reader), b"newer");
-    assert_eq!(volume.file_info(&reader).file_size, 5);
+    assert_eq!(volume.file_info(&reader).size, 5);
 }
 
 #[test]
@@ -280,7 +280,7 @@ fn a_renamed_directory_moves_the_open_files_in_it() {
     assert_eq!(volume.rename(&folder, "moved", false), Ok(()));
     assert_eq!(volume.write(&file, None, b" two", false), Ok(4));
     assert_eq!(volume.write(&other, None, b" three", false), Ok(6));
-    assert_eq!(volume.file_info(&file).file_size, 13);
+    assert_eq!(volume.file_info(&file).size, 13);
     assert_eq!(host(&directory, "moved/file"), b"ONE two three");
     assert!(volume.nodes().get("folder/file").is_none());
     assert!(volume.nodes().get("moved/file").is_some());
@@ -298,7 +298,7 @@ fn a_file_is_removed_with_its_last_handle() {
     assert_eq!(volume.remove(&handle), Ok(()));
     assert!(!directory.path().join("file").exists());
     create(&volume, "file", b"another");
-    assert_eq!(volume.file_info(&handle).file_size, 4, "still the old file");
+    assert_eq!(volume.file_info(&handle).size, 4, "still the old file");
     close(&volume, handle);
     assert_eq!(host(&directory, "file"), b"another");
 }
