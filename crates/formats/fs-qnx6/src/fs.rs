@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use fsmnt_parser_core::io::BlockCache;
 
 use crate::inode::QNX6_INODE_SIZE;
-use crate::io::{Read, Seek, SeekFrom};
+use crate::io::{Read, Seek, SeekFrom, read_growing};
 use crate::superblock::{
     QNX6_BOOT_AREA_SIZE, QNX6_DATA_AREA_OFFSET, QNX6_MAX_LEVELS, QNX6_SUPERBLOCK_AREA_SIZE,
     QNX6_SUPERBLOCK_SIZE, QNX6_UNUSED_BLOCK,
@@ -22,9 +22,6 @@ const DIRECTORY_ENTRY_BYTES: usize = 0x20;
 
 /// Maximum inline filename length.
 const SHORT_NAME_MAX: u8 = 27;
-
-/// Size of the first buffer of [`Qnx6::read_file`], in bytes.
-const READ_FILE_STEP: usize = 1024 * 1024;
 
 /// Marker stored in a directory record whose name lives in the long-name tree.
 const LONG_NAME_MARKER: u8 = 0xff;
@@ -423,19 +420,13 @@ impl<R: Read + Seek> Qnx6<R> {
         }
         let length =
             usize::try_from(inode.size()).map_err(|_| Qnx6Error::ObjectTooLarge(inode.size()))?;
-        // The size is a stated value. The buffer grows only after the bytes
-        // before it are read, so a false size fails at the first bad pointer.
         let mut bytes = Vec::new();
-        while bytes.len() < length {
-            let start = bytes.len();
-            let step = (length - start).min(start.max(READ_FILE_STEP));
-            bytes
-                .try_reserve_exact(step)
-                .map_err(|_| Qnx6Error::AllocationFailed)?;
-            bytes.resize(start + step, 0);
-            let offset = u64::try_from(start).map_err(|_| Qnx6Error::ObjectTooLarge(u64::MAX))?;
-            self.read_file_range(inode, offset, &mut bytes[start..])?;
-        }
+        read_growing(
+            &mut bytes,
+            length,
+            || Qnx6Error::AllocationFailed,
+            |offset, chunk| self.read_file_range(inode, offset, chunk),
+        )?;
         Ok(bytes)
     }
 

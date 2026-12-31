@@ -1,7 +1,7 @@
 //! Restart pages (`RSTR`).
 
 use crate::error::NtfsError;
-use crate::logfile::parser::{le_u16, parse_restart_page, parse_single_restart_page};
+use crate::logfile::parser::{parse_restart_page, parse_single_restart_page};
 use crate::logfile::tests::support::build_synthetic_rstr_page;
 use crate::logfile::{
     RA_MIN_SIZE, RA_OFF_CURRENT_LSN, RA_OFF_FILE_SIZE, RESTART_PAGE_SIGNATURE,
@@ -10,6 +10,7 @@ use crate::logfile::{
     RSTR_OFF_USA_OFFSET, USA_STRIDE,
 };
 use crate::types::NtfsPosition;
+use fsmnt_parser_core::bytes::le_u16;
 
 /// Re-apply USA fixup to a synthetic page after modifying it.
 fn reapply_usa(page: &mut [u8]) {

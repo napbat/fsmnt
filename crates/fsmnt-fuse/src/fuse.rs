@@ -1,40 +1,28 @@
 //! FUSE backend for macOS and Linux.
 //!
-//! Presents a [`TargetFilesystem`] as a read-only FUSE volume via the
-//! [`fuser`] crate.  The volume is mounted at a regular directory path.
+//! Presents a [`TargetFilesystem`] as a FUSE volume via the [`fuser`] crate.
+//! The volume is mounted at a regular directory path.  [`MountConfig`] decides
+//! whether programs can change it.
 
-use std::collections::HashMap;
-use std::ffi::OsStr;
-use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+mod errno;
+mod handler;
+mod inodes;
+mod volume;
 
-use chrono::{DateTime, Utc};
+use std::time::Duration;
 
-use fsmnt_core::{FsMetadata, TargetFilesystem, filter_entries};
+use fsmnt_core::{MountConfig, TargetFilesystem};
+use fuser::MountOption;
+use tracing::debug;
 
-use fuser::{
-    FileAttr, FileType, Filesystem, MountOption, ReplyAttr, ReplyData, ReplyDirectory, ReplyEntry,
-    ReplyOpen, Request,
-};
-use tracing::{debug, trace, warn};
-
-/// Convert `Option<DateTime<Utc>>` to [`SystemTime`], falling back to the
-/// Unix epoch when `None`.
-fn to_system_time(dt: Option<DateTime<Utc>>) -> SystemTime {
-    dt.map_or(UNIX_EPOCH, SystemTime::from)
-}
-
-/// Attribute cache TTL.  Nothing changes on a read-only volume so we cache
-/// for a long time.
-const ATTR_TTL: Duration = Duration::from_hours(1);
-
-/// Inode number of the root directory.
-const ROOT_INO: u64 = 1;
+use self::handler::FuseFs;
 
 /// How often the mount loop re-checks whether the volume is still mounted.
 const LIVENESS_POLL: Duration = Duration::from_millis(200);
 
-/// Mounts `fs` as a read-only FUSE volume at `mountpoint`.
+/// Mounts `fs` as a FUSE volume at `mountpoint`.
+///
+/// The volume is read-only unless `config` asks for read-write access.
 ///
 /// Calls `on_mount` once the volume is mounted, then blocks the calling
 /// thread until either
@@ -49,28 +37,29 @@ const LIVENESS_POLL: Duration = Duration::from_millis(200);
 ///
 /// # Errors
 ///
-/// Returns an error if the FUSE session cannot be created (e.g. the
+/// Returns an error if `fs` cannot give the access that `config` asks for, the
+/// FUSE session cannot be created (e.g. the
 /// mountpoint does not exist or FUSE is unavailable) or the signal
 /// handler cannot be installed.
 pub fn mount(
-    fs: Box<dyn TargetFilesystem>,
+    mut fs: Box<dyn TargetFilesystem>,
     mountpoint: &str,
-    fsname: &str,
-    volname: &str,
-    _total_bytes: u64,
+    config: &MountConfig,
     on_mount: impl FnOnce(),
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let fuse_fs = FuseFs::new(fs);
-    let mut config = fuser::Config::default();
-    config.mount_options = vec![
-        MountOption::RO,
-        MountOption::FSName(fsname.to_string()),
-        MountOption::CUSTOM("local".to_string()),
-        MountOption::CUSTOM(format!("volname={volname}")),
-    ];
+    config.check_access(&mut *fs)?;
 
-    let session = fuser::spawn_mount2(fuse_fs, mountpoint, &config)?;
-    debug!(mountpoint, fsname, volname, "volume mounted");
+    let mut options = fuser::Config::default();
+    options.mount_options = mount_options(config);
+
+    let session = fuser::spawn_mount2(FuseFs::new(fs, config), mountpoint, &options)?;
+    debug!(
+        mountpoint,
+        fsname = config.fsname,
+        volname = config.volname,
+        access = ?config.access,
+        "volume mounted"
+    );
 
     on_mount();
 
@@ -111,6 +100,27 @@ pub fn mount(
     drop(session);
     debug!(mountpoint, "volume unmounted");
     Ok(())
+}
+
+/// The options that the kernel and the mount helper get.
+fn mount_options(config: &MountConfig) -> Vec<MountOption> {
+    let mut options = vec![MountOption::FSName(config.fsname.clone())];
+    // Only macFUSE knows these. The Linux kernel refuses a mount with an
+    // option that it does not know.
+    if cfg!(target_os = "macos") {
+        options.extend([
+            MountOption::CUSTOM("local".to_string()),
+            MountOption::CUSTOM(format!("volname={}", config.volname)),
+        ]);
+    }
+    if config.is_writable() {
+        // The kernel then checks the mode bits, so a program cannot open a
+        // read-only file for writes.
+        options.extend([MountOption::RW, MountOption::DefaultPermissions]);
+    } else {
+        options.push(MountOption::RO);
+    }
+    options
 }
 
 /// Unmount helper commands to try in order, each run as
@@ -219,341 +229,5 @@ pub fn is_mounted(mountpoint: &str) -> bool {
     }
 }
 
-/// Bidirectional inode ↔ path mapping.
-///
-/// FUSE identifies every file by a numeric inode.  Since
-/// [`TargetFilesystem`] uses string paths we maintain a translation table
-/// that allocates a fresh inode for each `(parent, name)` pair on first
-/// lookup.
-struct InodeTable {
-    by_ino: HashMap<u64, String>,
-    by_name: HashMap<(u64, String), u64>,
-    next_ino: u64,
-}
-
-impl InodeTable {
-    fn new() -> Self {
-        let mut t = Self {
-            by_ino: HashMap::new(),
-            by_name: HashMap::new(),
-            next_ino: ROOT_INO + 1,
-        };
-        t.by_ino.insert(ROOT_INO, String::new());
-        t
-    }
-
-    /// Returns the inode for `name` under `parent`, allocating one if this
-    /// is the first time the pair is seen.
-    fn lookup_or_insert(&mut self, parent: u64, name: &str) -> u64 {
-        let key = (parent, name.to_string());
-        if let Some(&i) = self.by_name.get(&key) {
-            return i;
-        }
-        let i = self.next_ino;
-        self.next_ino += 1;
-        let parent_path = self.by_ino.get(&parent).cloned().unwrap_or_default();
-        let path = if parent_path.is_empty() {
-            name.to_string()
-        } else {
-            format!("{parent_path}/{name}")
-        };
-        self.by_ino.insert(i, path);
-        self.by_name.insert(key, i);
-        i
-    }
-
-    /// Returns the path for `inode`, if known.
-    fn path(&self, inode: u64) -> Option<&str> {
-        self.by_ino.get(&inode).map(String::as_str)
-    }
-}
-
-/// All mutable state needed by the FUSE callbacks.
-///
-/// Grouped into a single struct so it can be protected by one [`Mutex`]
-/// inside [`FuseFs`].
-struct FuseState {
-    fs: Box<dyn TargetFilesystem>,
-    inodes: InodeTable,
-}
-
-/// FUSE filesystem backed by a [`TargetFilesystem`].
-struct FuseFs {
-    state: Mutex<FuseState>,
-}
-
-impl FuseFs {
-    fn new(fs: Box<dyn TargetFilesystem>) -> Self {
-        Self {
-            state: Mutex::new(FuseState {
-                fs,
-                inodes: InodeTable::new(),
-            }),
-        }
-    }
-}
-
-fn ino(v: u64) -> fuser::INodeNo {
-    fuser::INodeNo(v)
-}
-
-#[expect(unsafe_code, reason = "std has no API for the user ID of the process")]
-fn current_uid() -> u32 {
-    // SAFETY: `getuid` takes no arguments, always succeeds, and does not
-    // touch the memory of the process.
-    unsafe { libc::getuid() }
-}
-
-#[expect(unsafe_code, reason = "std has no API for the group ID of the process")]
-fn current_gid() -> u32 {
-    // SAFETY: `getgid` takes no arguments, always succeeds, and does not
-    // touch the memory of the process.
-    unsafe { libc::getgid() }
-}
-
-/// Builds a FUSE [`FileAttr`] from [`FsMetadata`].
-fn meta_to_attr(inode: u64, m: &FsMetadata) -> FileAttr {
-    let kind = if m.is_dir {
-        FileType::Directory
-    } else {
-        FileType::RegularFile
-    };
-    FileAttr {
-        ino: ino(inode),
-        size: m.size,
-        blocks: m.size.div_ceil(512),
-        atime: to_system_time(m.accessed),
-        mtime: to_system_time(m.modified),
-        ctime: to_system_time(m.modified),
-        crtime: to_system_time(m.created),
-        kind,
-        perm: if m.is_dir { 0o555 } else { 0o444 },
-        nlink: if m.is_dir { 2 } else { 1 },
-        uid: current_uid(),
-        gid: current_gid(),
-        rdev: 0,
-        blksize: 512,
-        flags: 0,
-    }
-}
-
-/// Returns a [`FileAttr`] for the synthetic root directory.
-fn root_attr() -> FileAttr {
-    FileAttr {
-        ino: ino(ROOT_INO),
-        size: 0,
-        blocks: 0,
-        atime: UNIX_EPOCH,
-        mtime: UNIX_EPOCH,
-        ctime: UNIX_EPOCH,
-        crtime: UNIX_EPOCH,
-        kind: FileType::Directory,
-        perm: 0o555,
-        nlink: 2,
-        uid: current_uid(),
-        gid: current_gid(),
-        rdev: 0,
-        blksize: 512,
-        flags: 0,
-    }
-}
-
-impl Filesystem for FuseFs {
-    fn lookup(&self, _req: &Request, parent: fuser::INodeNo, name: &OsStr, reply: ReplyEntry) {
-        trace!(parent = parent.0, name = %name.to_string_lossy(), "look up entry");
-        let Some(name_str) = name.to_str() else {
-            reply.error(fuser::Errno::ENOENT);
-            return;
-        };
-        let mut g = self.state.lock().unwrap();
-        let i = g.inodes.lookup_or_insert(parent.0, name_str);
-        let path = g.inodes.path(i).unwrap().to_string();
-        match g.fs.metadata(&path) {
-            Ok(meta) => reply.entry(&ATTR_TTL, &meta_to_attr(i, &meta), fuser::Generation(0)),
-            Err(_) => reply.error(fuser::Errno::ENOENT),
-        }
-    }
-
-    fn getattr(
-        &self,
-        _req: &Request,
-        i: fuser::INodeNo,
-        _fh: Option<fuser::FileHandle>,
-        reply: ReplyAttr,
-    ) {
-        trace!(ino = i.0, "file attributes");
-        if i.0 == ROOT_INO {
-            reply.attr(&ATTR_TTL, &root_attr());
-            return;
-        }
-        let mut g = self.state.lock().unwrap();
-        let Some(path) = g.inodes.path(i.0).map(String::from) else {
-            reply.error(fuser::Errno::ENOENT);
-            return;
-        };
-        match g.fs.metadata(&path) {
-            Ok(meta) => reply.attr(&ATTR_TTL, &meta_to_attr(i.0, &meta)),
-            Err(_) => reply.error(fuser::Errno::ENOENT),
-        }
-    }
-
-    fn open(&self, _req: &Request, _i: fuser::INodeNo, _flags: fuser::OpenFlags, reply: ReplyOpen) {
-        reply.opened(fuser::FileHandle(0), fuser::FopenFlags::empty());
-    }
-
-    fn opendir(
-        &self,
-        _req: &Request,
-        _i: fuser::INodeNo,
-        _flags: fuser::OpenFlags,
-        reply: ReplyOpen,
-    ) {
-        reply.opened(fuser::FileHandle(0), fuser::FopenFlags::empty());
-    }
-
-    fn read(
-        &self,
-        _req: &Request,
-        i: fuser::INodeNo,
-        _fh: fuser::FileHandle,
-        offset: u64,
-        size: u32,
-        _flags: fuser::OpenFlags,
-        _lock: Option<fuser::LockOwner>,
-        reply: ReplyData,
-    ) {
-        trace!(ino = i.0, offset, len = size, "read");
-        let mut g = self.state.lock().unwrap();
-        let Some(path) = g.inodes.path(i.0).map(String::from) else {
-            reply.error(fuser::Errno::ENOENT);
-            return;
-        };
-        let Ok(requested) = usize::try_from(size) else {
-            reply.error(fuser::Errno::EOVERFLOW);
-            return;
-        };
-        let mut data = Vec::new();
-        if data.try_reserve_exact(requested).is_err() {
-            reply.error(fuser::Errno::ENOMEM);
-            return;
-        }
-        data.resize(requested, 0);
-        let read = g.fs.read_at(&path, offset, &mut data).inspect_err(|error| {
-            warn!(
-                path = %path,
-                offset,
-                error = %error,
-                "failed to read from the mounted volume"
-            );
-        });
-        let Ok(count) = read else {
-            reply.error(fuser::Errno::EIO);
-            return;
-        };
-        let Some(data) = data.get(..count) else {
-            warn!(path = %path, offset, "a read reported more bytes than the buffer holds");
-            reply.error(fuser::Errno::EIO);
-            return;
-        };
-        reply.data(data);
-    }
-
-    fn readdir(
-        &self,
-        _req: &Request,
-        i: fuser::INodeNo,
-        _fh: fuser::FileHandle,
-        offset: u64,
-        mut reply: ReplyDirectory,
-    ) {
-        trace!(ino = i.0, offset, "list directory");
-        let mut g = self.state.lock().unwrap();
-        let Some(path) = g.inodes.path(i.0).map(String::from) else {
-            reply.error(fuser::Errno::ENOENT);
-            return;
-        };
-        let listed = g.fs.read_dir(&path).inspect_err(|error| {
-            warn!(
-                path = %path,
-                error = %error,
-                "failed to list the contents of a directory"
-            );
-        });
-        let Ok(entries) = listed else {
-            reply.error(fuser::Errno::EIO);
-            return;
-        };
-
-        let mut all: Vec<(String, u64, FileType)> = Vec::with_capacity(entries.len() + 2);
-        all.push((".".into(), i.0, FileType::Directory));
-        all.push((
-            "..".into(),
-            if i.0 == ROOT_INO { ROOT_INO } else { i.0 },
-            FileType::Directory,
-        ));
-        for e in filter_entries(&entries) {
-            let ci = g.inodes.lookup_or_insert(i.0, &e.name);
-            let kind = if e.metadata.is_dir {
-                FileType::Directory
-            } else {
-                FileType::RegularFile
-            };
-            all.push((e.name.clone(), ci, kind));
-        }
-
-        let skip = usize::try_from(offset).unwrap_or(usize::MAX);
-        for (idx, (name, child_ino, kind)) in all.iter().enumerate().skip(skip) {
-            let next_offset = u64::try_from(idx).unwrap_or(u64::MAX).saturating_add(1);
-            if reply.add(ino(*child_ino), next_offset, *kind, name) {
-                break;
-            }
-        }
-        reply.ok();
-    }
-
-    fn statfs(&self, _req: &Request, _i: fuser::INodeNo, reply: fuser::ReplyStatfs) {
-        reply.statfs(0, 0, 0, 0, 0, 512, 255, 0);
-    }
-
-    fn access(
-        &self,
-        _req: &Request,
-        _i: fuser::INodeNo,
-        _mask: fuser::AccessFlags,
-        reply: fuser::ReplyEmpty,
-    ) {
-        reply.ok();
-    }
-}
-
 #[cfg(test)]
-mod tests {
-    use std::os::unix::process::ExitStatusExt;
-    use std::process::{ExitStatus, Output};
-
-    use super::helper_failure;
-
-    /// A failed helper run: `0x100` is the wait status of exit code 1.
-    fn failed_run(stderr: &str) -> Output {
-        Output {
-            status: ExitStatus::from_raw(0x100),
-            stdout: Vec::new(),
-            stderr: stderr.as_bytes().to_vec(),
-        }
-    }
-
-    #[test]
-    fn a_failure_is_described_by_the_helpers_own_message() {
-        let failure = failed_run("fusermount3: entry for /mnt/evidence not found in /etc/mtab\n");
-        assert_eq!(
-            helper_failure(&failure),
-            "fusermount3: entry for /mnt/evidence not found in /etc/mtab"
-        );
-    }
-
-    #[test]
-    fn a_silent_failure_falls_back_to_the_exit_status() {
-        let failure = helper_failure(&failed_run("   \n"));
-        assert!(failure.contains('1'), "unexpected description: {failure}");
-    }
-}
+mod tests;

@@ -17,6 +17,8 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::collections::BTreeSet;
 
+use fsmnt_parser_core::bytes::{le_u16, le_u32};
+
 use crate::error::ExtError;
 use crate::ext::Ext;
 use crate::io::{Read, Seek};
@@ -32,9 +34,8 @@ use directory::{
 };
 use metadata::{
     allocation_units_per_group, apply_group_tally, apply_sb_tallies, mark_bitmap_bits,
-    project_block_range_to_alloc_units, read_desc_u16, read_le_u16, read_le_u32,
-    recompute_block_checksums, recompute_group_descriptor_checksums, write_desc_u16,
-    write_desc_u32_split,
+    project_block_range_to_alloc_units, recompute_block_checksums,
+    recompute_group_descriptor_checksums, write_desc_u16, write_desc_u32_split,
 };
 
 /// One contiguous physical run owned by an inode.
@@ -219,13 +220,13 @@ impl CurrentDirInode {
             }));
         }
 
-        let mode = read_le_u16(inode_bytes, 0x00);
-        let size = u64::from(read_le_u32(inode_bytes, 0x04))
-            | (u64::from(read_le_u32(inode_bytes, 0x6C)) << 32);
-        let flags = crate::inode::InodeFlags::from_bits_retain(read_le_u32(inode_bytes, 0x20));
+        let mode = le_u16(inode_bytes, 0x00);
+        let size =
+            u64::from(le_u32(inode_bytes, 0x04)) | (u64::from(le_u32(inode_bytes, 0x6C)) << 32);
+        let flags = crate::inode::InodeFlags::from_bits_retain(le_u32(inode_bytes, 0x20));
         let mut i_block = [0u8; 60];
         i_block.copy_from_slice(&inode_bytes[0x28..0x64]);
-        let generation = read_le_u32(inode_bytes, 0x64);
+        let generation = le_u32(inode_bytes, 0x64);
 
         Ok(Self {
             number: inum,
@@ -320,27 +321,34 @@ impl<'a> Mutator<'a> {
         class: BlockClass,
     ) -> MutatorResult<&mut ScratchBlock> {
         if !self.blocks.contains_key(&block_num) {
-            let bs = self.ext.block_size() as usize;
-            let mut buf = alloc::vec![0u8; bs];
-            let byte_offset = block_num
-                .checked_mul(u64::from(self.ext.block_size()))
-                .ok_or(MutatorError::Ext(ExtError::BlockOutOfRange {
-                    block: block_num,
-                }))?;
-            overlay
-                .seek(crate::io::SeekFrom::Start(byte_offset))
-                .map_err(ExtError::Io)?;
-            overlay.read_exact(&mut buf).map_err(ExtError::Io)?;
-            self.blocks.insert(
-                block_num,
-                ScratchBlock {
-                    class,
-                    content: buf.into_boxed_slice(),
-                    mutated_inodes: BTreeSet::new(),
-                },
-            );
+            let scratch = self.read_scratch(overlay, block_num, class)?;
+            self.blocks.insert(block_num, scratch);
         }
         Ok(self.blocks.get_mut(&block_num).expect("just inserted"))
+    }
+
+    /// Reads `block_num` from the overlay into a new scratch block.
+    fn read_scratch<T: Read + Seek>(
+        &self,
+        overlay: &mut T,
+        block_num: u64,
+        class: BlockClass,
+    ) -> MutatorResult<ScratchBlock> {
+        let byte_offset = block_num
+            .checked_mul(u64::from(self.ext.block_size()))
+            .ok_or(MutatorError::Ext(ExtError::BlockOutOfRange {
+                block: block_num,
+            }))?;
+        let mut content = alloc::vec![0u8; self.ext.block_size() as usize].into_boxed_slice();
+        overlay
+            .seek(crate::io::SeekFrom::Start(byte_offset))
+            .map_err(ExtError::Io)?;
+        overlay.read_exact(&mut content).map_err(ExtError::Io)?;
+        Ok(ScratchBlock {
+            class,
+            content,
+            mutated_inodes: BTreeSet::new(),
+        })
     }
 
     /// Patch the scratch bytes of inode `inum`. Seeds the containing inode
@@ -406,17 +414,16 @@ impl<'a> Mutator<'a> {
         f(&mut scratch.content)
     }
 
-    /// Append one entry to a linear directory block by splitting the trailing
-    /// entry's `rec_len` slack. Htree directories are intentionally skipped until
-    /// fast-commit replay grows indexed-directory surgery.
-    pub(crate) fn dir_append_entry<T: Read + Seek>(
+    /// Loads the parent directory of a replayed entry.
+    ///
+    /// Returns `None` for an htree directory.
+    fn linear_directory<T: Read + Seek>(
         &mut self,
         fs: &mut T,
         parent_inum: u32,
         child_inum: u32,
         name: &[u8],
-        file_type: u8,
-    ) -> MutatorResult<DirReplayOutcome> {
+    ) -> MutatorResult<Option<CurrentDirInode>> {
         validate_directory_replay_request(self.ext, parent_inum, child_inum, name)?;
 
         let parent = self.current_dir_inode(fs, parent_inum)?;
@@ -428,7 +435,7 @@ impl<'a> Mutator<'a> {
 
         let parent_flags = parent.flags;
         if parent_flags.contains(crate::inode::InodeFlags::INDEX_FL) {
-            return Ok(DirReplayOutcome::SkippedHtree);
+            return Ok(None);
         }
         if parent_flags.contains(crate::inode::InodeFlags::ENCRYPT_FL) {
             return Err(MutatorError::Ext(ExtError::EncryptedInode {
@@ -440,6 +447,72 @@ impl<'a> Mutator<'a> {
                 inode: parent_inum,
             }));
         }
+        Ok(Some(parent))
+    }
+
+    /// Applies `apply` to the first block of a linear directory where `find`
+    /// returns a slot, and refreshes the checksum of the block.
+    ///
+    /// Returns `false` if no block has a slot.
+    fn patch_directory_slot<T: Read + Seek, S>(
+        &mut self,
+        fs: &mut T,
+        parent: &CurrentDirInode,
+        find: impl Fn(&[u8]) -> MutatorResult<Option<S>>,
+        apply: impl FnOnce(&mut [u8], S) -> MutatorResult<()>,
+    ) -> MutatorResult<bool> {
+        let parent_inum = parent.number;
+        let checksum_seed = self.ext.checksum_seed();
+        for logical in 0..parent.size.div_ceil(u64::from(self.ext.block_size())) {
+            let logical = u32::try_from(logical)
+                .map_err(|_| MutatorError::Ext(ExtError::BlockOutOfRange { block: logical }))?;
+            let physical = resolve_dir_logical_block(self.ext, fs, parent, logical)?;
+            let class = BlockClass::DirectoryBlock {
+                block: physical,
+                parent_inum,
+            };
+            let loaded = if self.blocks.contains_key(&physical) {
+                None
+            } else {
+                Some(self.read_scratch(fs, physical, class)?)
+            };
+            let content = &loaded
+                .as_ref()
+                .unwrap_or_else(|| &self.blocks[&physical])
+                .content;
+            validate_dir_tail_checksum(checksum_seed, parent_inum, parent.generation, content)?;
+            let Some(slot) = find(content)? else {
+                continue;
+            };
+
+            // Only a block that changes becomes part of the scratch state.
+            if let Some(scratch) = loaded {
+                self.blocks.insert(physical, scratch);
+            }
+            self.patch_directory_block(fs, physical, parent_inum, |block| {
+                apply(block, slot)?;
+                refresh_dir_tail_checksum(checksum_seed, parent_inum, parent.generation, block);
+                Ok(())
+            })?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Append one entry to a linear directory block by splitting the trailing
+    /// entry's `rec_len` slack. Htree directories are intentionally skipped until
+    /// fast-commit replay grows indexed-directory surgery.
+    pub(crate) fn dir_append_entry<T: Read + Seek>(
+        &mut self,
+        fs: &mut T,
+        parent_inum: u32,
+        child_inum: u32,
+        name: &[u8],
+        file_type: u8,
+    ) -> MutatorResult<DirReplayOutcome> {
+        let Some(parent) = self.linear_directory(fs, parent_inum, child_inum, name)? else {
+            return Ok(DirReplayOutcome::SkippedHtree);
+        };
 
         let required_len = aligned_dir_entry_len(name.len()).ok_or(MutatorError::Ext(
             ExtError::InvalidDirectoryEntry {
@@ -447,68 +520,24 @@ impl<'a> Mutator<'a> {
                 offset: 0,
             },
         ))?;
-        let block_size = self.ext.block_size() as usize;
-        let dir_blocks = parent.size.div_ceil(u64::from(self.ext.block_size()));
         let has_filetype = self.ext.has_filetype();
-        let checksum_seed = self.ext.checksum_seed();
-        let parent_generation = parent.generation;
-        for logical in 0..dir_blocks {
-            let logical = u32::try_from(logical)
-                .map_err(|_| MutatorError::Ext(ExtError::BlockOutOfRange { block: logical }))?;
-            let physical = resolve_dir_logical_block(self.ext, fs, &parent, logical)?;
-            let slot = if let Some(scratch) = self.blocks.get(&physical) {
-                validate_dir_tail_checksum(
-                    checksum_seed,
-                    parent_inum,
-                    parent_generation,
-                    &scratch.content,
-                )?;
-                find_dir_append_slot(&scratch.content, has_filetype, parent_inum, required_len)?
-            } else {
-                let mut block = alloc::vec![0u8; block_size];
-                let byte_offset = physical
-                    .checked_mul(u64::from(self.ext.block_size()))
-                    .ok_or(MutatorError::Ext(ExtError::BlockOutOfRange {
-                        block: physical,
-                    }))?;
-                fs.seek(crate::io::SeekFrom::Start(byte_offset))
-                    .map_err(ExtError::Io)?;
-                fs.read_exact(&mut block).map_err(ExtError::Io)?;
-                validate_dir_tail_checksum(checksum_seed, parent_inum, parent_generation, &block)?;
-                let slot = find_dir_append_slot(&block, has_filetype, parent_inum, required_len)?;
-                if slot.is_some() {
-                    self.blocks.insert(
-                        physical,
-                        ScratchBlock {
-                            class: BlockClass::DirectoryBlock {
-                                block: physical,
-                                parent_inum,
-                            },
-                            content: block.into_boxed_slice(),
-                            mutated_inodes: BTreeSet::new(),
-                        },
-                    );
-                }
-                slot
-            };
-
-            let Some(slot) = slot else {
-                continue;
-            };
-
-            self.patch_directory_block(fs, physical, parent_inum, |dir_block| {
+        let applied = self.patch_directory_slot(
+            fs,
+            &parent,
+            |block| find_dir_append_slot(block, has_filetype, parent_inum, required_len),
+            |block, slot| {
                 apply_dir_append_slot(
-                    dir_block,
+                    block,
                     slot,
                     child_inum,
                     name,
                     file_type,
                     has_filetype,
                     parent_inum,
-                )?;
-                refresh_dir_tail_checksum(checksum_seed, parent_inum, parent_generation, dir_block);
-                Ok(())
-            })?;
+                )
+            },
+        )?;
+        if applied {
             return Ok(DirReplayOutcome::Applied);
         }
 
@@ -528,80 +557,22 @@ impl<'a> Mutator<'a> {
         child_inum: u32,
         name: &[u8],
     ) -> MutatorResult<DirReplayOutcome> {
-        validate_directory_replay_request(self.ext, parent_inum, child_inum, name)?;
-
-        let parent = self.current_dir_inode(fs, parent_inum)?;
-        if !parent.is_directory() {
-            return Err(MutatorError::Ext(ExtError::NotADirectory {
-                inode: parent_inum,
-            }));
-        }
-
-        let parent_flags = parent.flags;
-        if parent_flags.contains(crate::inode::InodeFlags::INDEX_FL) {
+        let Some(parent) = self.linear_directory(fs, parent_inum, child_inum, name)? else {
             return Ok(DirReplayOutcome::SkippedHtree);
-        }
-        if parent_flags.contains(crate::inode::InodeFlags::ENCRYPT_FL) {
-            return Err(MutatorError::Ext(ExtError::EncryptedInode {
-                inode: parent_inum,
-            }));
-        }
-        if parent_flags.contains(crate::inode::InodeFlags::INLINE_DATA_FL) {
-            return Err(MutatorError::Ext(ExtError::InvalidInlineData {
-                inode: parent_inum,
-            }));
-        }
+        };
 
-        let block_size = self.ext.block_size() as usize;
-        let dir_blocks = parent.size.div_ceil(u64::from(self.ext.block_size()));
         let has_filetype = self.ext.has_filetype();
-        let checksum_seed = self.ext.checksum_seed();
-        let parent_generation = parent.generation;
-        for logical in 0..dir_blocks {
-            let logical = u32::try_from(logical)
-                .map_err(|_| MutatorError::Ext(ExtError::BlockOutOfRange { block: logical }))?;
-            let physical = resolve_dir_logical_block(self.ext, fs, &parent, logical)?;
-            let slot = if let Some(scratch) = self.blocks.get(&physical) {
-                validate_dir_tail_checksum(
-                    checksum_seed,
-                    parent_inum,
-                    parent_generation,
-                    &scratch.content,
-                )?;
-                find_dir_remove_slot(
-                    &scratch.content,
-                    has_filetype,
-                    parent_inum,
-                    child_inum,
-                    name,
-                )?
-            } else {
-                let mut block = alloc::vec![0u8; block_size];
-                let byte_offset = physical
-                    .checked_mul(u64::from(self.ext.block_size()))
-                    .ok_or(MutatorError::Ext(ExtError::BlockOutOfRange {
-                        block: physical,
-                    }))?;
-                fs.seek(crate::io::SeekFrom::Start(byte_offset))
-                    .map_err(ExtError::Io)?;
-                fs.read_exact(&mut block).map_err(ExtError::Io)?;
-                validate_dir_tail_checksum(checksum_seed, parent_inum, parent_generation, &block)?;
-                find_dir_remove_slot(&block, has_filetype, parent_inum, child_inum, name)?
-            };
-
-            let Some(slot) = slot else {
-                continue;
-            };
-
-            self.patch_directory_block(fs, physical, parent_inum, |dir_block| {
-                apply_dir_remove_slot(dir_block, slot, parent_inum)?;
-                refresh_dir_tail_checksum(checksum_seed, parent_inum, parent_generation, dir_block);
-                Ok(())
-            })?;
-            return Ok(DirReplayOutcome::Applied);
-        }
-
-        Ok(DirReplayOutcome::SkippedTargetMissing)
+        let applied = self.patch_directory_slot(
+            fs,
+            &parent,
+            |block| find_dir_remove_slot(block, has_filetype, parent_inum, child_inum, name),
+            |block, slot| apply_dir_remove_slot(block, slot, parent_inum),
+        )?;
+        Ok(if applied {
+            DirReplayOutcome::Applied
+        } else {
+            DirReplayOutcome::SkippedTargetMissing
+        })
     }
 
     /// Adjust only `i_links_count` for `inum`, preserving inode checksum
@@ -613,7 +584,7 @@ impl<'a> Mutator<'a> {
         delta: i32,
     ) -> MutatorResult<LinkCountChange> {
         let current_inode = self.current_inode_bytes(fs, inum)?;
-        let current = read_le_u16(&current_inode, 0x1A);
+        let current = le_u16(&current_inode, 0x1A);
         let next = i64::from(current) + i64::from(delta);
         if next < 0 {
             return Ok(LinkCountChange::Underflow {

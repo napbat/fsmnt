@@ -69,7 +69,7 @@ pub(crate) enum ExtentSurgeryOutcome {
     Applied,
     /// `ADD_RANGE` or `DEL_RANGE` would require a new extent index/leaf block.
     RequiresMetadataAllocation,
-    /// `DEL_RANGE` applied and Task 22 must shrink inode size if needed.
+    /// `DEL_RANGE` applied. The caller must shrink the inode size if needed.
     AppliedNeedsShrink {
         /// Furthest post-delete logical extent end, exclusive. Empty files use
         /// zero, matching `shrink_inode`'s byte-size contract.
@@ -125,18 +125,8 @@ impl<'ext, 'op, T: Read + Seek> ExtentSurgeon<'ext, 'op, T> {
         Ok(block)
     }
 
-    pub(crate) fn add_range(&mut self, inum: u32, ext: RawExtent) -> Result<ExtentSurgeryOutcome> {
-        let blocks_per_cluster = self.ext.blocks_per_cluster();
-        if blocks_per_cluster > 1 && !ext.ee_pblk.is_multiple_of(u64::from(blocks_per_cluster)) {
-            return Ok(ExtentSurgeryOutcome::Failed(
-                ExtentReplayReason::BigallocPblkNotClusterAligned,
-            ));
-        }
-        if let Err(err) = validate_new_extent(inum, ext) {
-            return structural_error_to_outcome(err);
-        }
-        validate_physical_range(self.ext, ext)?;
-
+    /// The current `i_block` (the root of the extent tree) and `i_generation`.
+    fn inode_root(&mut self, inum: u32) -> Result<([u8; 60], u32)> {
         let inode_bytes = self
             .mutator
             .current_inode_bytes(self.fs, inum)
@@ -151,6 +141,22 @@ impl<'ext, 'op, T: Read + Seek> ExtentSurgeon<'ext, 'op, T> {
         let mut i_block = [0u8; 60];
         i_block.copy_from_slice(&inode_bytes[0x28..0x28 + 60]);
         let generation = u32::from_le_bytes(inode_bytes[0x64..0x68].try_into().expect("len 4"));
+        Ok((i_block, generation))
+    }
+
+    pub(crate) fn add_range(&mut self, inum: u32, ext: RawExtent) -> Result<ExtentSurgeryOutcome> {
+        let blocks_per_cluster = self.ext.blocks_per_cluster();
+        if blocks_per_cluster > 1 && !ext.ee_pblk.is_multiple_of(u64::from(blocks_per_cluster)) {
+            return Ok(ExtentSurgeryOutcome::Failed(
+                ExtentReplayReason::BigallocPblkNotClusterAligned,
+            ));
+        }
+        if let Err(err) = validate_new_extent(inum, ext) {
+            return structural_error_to_outcome(err);
+        }
+        validate_physical_range(self.ext, ext)?;
+
+        let (i_block, generation) = self.inode_root(inum)?;
 
         // First attempt applies in place. If the target leaf is full, grow the
         // tree (mirrors `ext4_ext_create_new_leaf`) and retry the in-place edit
@@ -163,12 +169,7 @@ impl<'ext, 'op, T: Read + Seek> ExtentSurgeon<'ext, 'op, T> {
             GrowResult::Grown => {}
             GrowResult::Halt(outcome) => return Ok(outcome),
         }
-        let inode_bytes = self
-            .mutator
-            .current_inode_bytes(self.fs, inum)
-            .map_err(mutator_error_to_ext)?;
-        let mut i_block = [0u8; 60];
-        i_block.copy_from_slice(&inode_bytes[0x28..0x28 + 60]);
+        let (i_block, _) = self.inode_root(inum)?;
         match self.try_add_range_in_place(inum, generation, &i_block, ext, blocks_per_cluster)? {
             InPlaceAdd::Done(outcome) => Ok(outcome),
             // A single grow always creates enough room: a depth-grow turns the
@@ -256,20 +257,7 @@ impl<'ext, 'op, T: Read + Seek> ExtentSurgeon<'ext, 'op, T> {
             end_exclusive: lblk_end_inclusive + 1,
         };
 
-        let inode_bytes = self
-            .mutator
-            .current_inode_bytes(self.fs, inum)
-            .map_err(mutator_error_to_ext)?;
-        if inode_bytes.len() < 0x28 + 60 || inode_bytes.len() < 0x68 {
-            return Err(ExtError::InvalidInode {
-                inode: inum,
-                reason: "too short",
-            });
-        }
-
-        let mut i_block = [0u8; 60];
-        i_block.copy_from_slice(&inode_bytes[0x28..0x28 + 60]);
-        let generation = u32::from_le_bytes(inode_bytes[0x64..0x68].try_into().expect("len 4"));
+        let (i_block, generation) = self.inode_root(inum)?;
 
         let edit = match self.delete_node(
             inum,
@@ -304,18 +292,7 @@ impl<'ext, 'op, T: Read + Seek> ExtentSurgeon<'ext, 'op, T> {
         generation: u32,
         range: LogicalDeleteRange,
     ) -> Result<ExtentSurgeryOutcome> {
-        let inode_bytes = self
-            .mutator
-            .current_inode_bytes(self.fs, inum)
-            .map_err(mutator_error_to_ext)?;
-        if inode_bytes.len() < 0x28 + 60 {
-            return Err(ExtError::InvalidInode {
-                inode: inum,
-                reason: "too short",
-            });
-        }
-        let mut i_block = [0u8; 60];
-        i_block.copy_from_slice(&inode_bytes[0x28..0x28 + 60]);
+        let (i_block, _) = self.inode_root(inum)?;
         let edit = match self.delete_node(
             inum,
             generation,

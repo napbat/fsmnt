@@ -136,7 +136,7 @@ fn walk_extent_leaf(
     node_bytes: &[u8],
     this_block: Option<u64>,
 ) -> ExtentNodeResult {
-    let mut surviving: alloc::vec::Vec<(u32, u16, u64)> = alloc::vec::Vec::new();
+    let mut surviving: alloc::vec::Vec<[u8; 12]> = alloc::vec::Vec::new();
     let mut freed_runs: alloc::vec::Vec<AllocationRun> = alloc::vec::Vec::new();
     let mut surviving_data_blocks: u64 = 0;
 
@@ -163,7 +163,7 @@ fn walk_extent_leaf(
 
         if lc_last < p.retain_cutoff_blocks / p.blocks_per_cluster {
             // Entire extent before cutoff — keep.
-            surviving.push((ee_block, ee_len_raw, ee_start));
+            surviving.push(leaf_record(ee_block, ee_len_raw, ee_start));
             surviving_data_blocks = surviving_data_blocks.saturating_add(u64::from(ee_len));
         } else if lc_first >= p.retain_cutoff_blocks / p.blocks_per_cluster {
             // Entire extent at or past cutoff — free.
@@ -184,7 +184,7 @@ fn walk_extent_leaf(
             } else {
                 survive_len
             };
-            surviving.push((ee_block, survive_len_enc, ee_start));
+            surviving.push(leaf_record(ee_block, survive_len_enc, ee_start));
             surviving_data_blocks = surviving_data_blocks.saturating_add(u64::from(survive_len));
 
             let suffix_start = ee_start + u64::from(survive_len);
@@ -199,20 +199,46 @@ fn walk_extent_leaf(
         }
     }
 
-    finish_extent_leaf(
+    finish_extent_node(
         node_bytes,
         this_block,
         &surviving,
         freed_runs,
+        alloc::vec::Vec::new(),
+        0,
         surviving_data_blocks,
     )
 }
 
-fn finish_extent_leaf(
+/// Builds the 12-byte record of a leaf extent.
+fn leaf_record(ee_block: u32, ee_len: u16, ee_start: u64) -> [u8; 12] {
+    let mut record = [0; 12];
+    let physical = ee_start.to_le_bytes();
+    record[..4].copy_from_slice(&ee_block.to_le_bytes());
+    record[4..6].copy_from_slice(&ee_len.to_le_bytes());
+    record[6..8].copy_from_slice(&physical[4..6]);
+    record[8..].copy_from_slice(&physical[..4]);
+    record
+}
+
+/// Builds the 12-byte record of an index entry. Its last two bytes are padding.
+fn index_record(ei_block: u32, child_phys: u64) -> [u8; 12] {
+    let mut record = [0; 12];
+    let child = child_phys.to_le_bytes();
+    record[..4].copy_from_slice(&ei_block.to_le_bytes());
+    record[4..10].copy_from_slice(&child[..6]);
+    record
+}
+
+/// Rewrites a node with its surviving records, or frees the node when no
+/// record survives.
+fn finish_extent_node(
     node_bytes: &[u8],
     this_block: Option<u64>,
-    surviving: &[(u32, u16, u64)],
+    surviving: &[[u8; 12]],
     mut freed_runs: alloc::vec::Vec<AllocationRun>,
+    patches: alloc::vec::Vec<(u64, alloc::boxed::Box<[u8]>)>,
+    surviving_child_metadata_blocks: u64,
     surviving_data_blocks: u64,
 ) -> ExtentNodeResult {
     if surviving.is_empty() {
@@ -228,7 +254,7 @@ fn finish_extent_leaf(
             surviving_metadata_blocks: 0,
             surviving_data_blocks: 0,
             survivor: None,
-            surviving_extent_patches: alloc::vec::Vec::new(),
+            surviving_extent_patches: patches,
         };
     }
 
@@ -239,29 +265,22 @@ fn finish_extent_leaf(
             .to_le_bytes(),
     );
     let max_entries = usize::from(u16::from_le_bytes([node_bytes[4], node_bytes[5]]));
-    for slot in 0..max_entries {
-        let off = 12 + slot * 12;
-        if off + 12 <= new_content.len() {
-            new_content[off..off + 12].fill(0);
-        }
+    let slots = new_content[12..].as_chunks_mut().0;
+    for (slot, content) in slots
+        .iter_mut()
+        .take(max_entries.max(surviving.len()))
+        .enumerate()
+    {
+        *content = surviving.get(slot).copied().unwrap_or_default();
     }
-    for (idx, (ee_block, ee_len_enc, ee_start)) in surviving.iter().enumerate() {
-        let off = 12 + idx * 12;
-        new_content[off..off + 4].copy_from_slice(&ee_block.to_le_bytes());
-        new_content[off + 4..off + 6].copy_from_slice(&ee_len_enc.to_le_bytes());
-        let physical_bytes = ee_start.to_le_bytes();
-        new_content[off + 6..off + 8].copy_from_slice(&physical_bytes[4..6]);
-        new_content[off + 8..off + 12].copy_from_slice(&physical_bytes[..4]);
-    }
-
-    let surviving_metadata_blocks = this_block.map_or(0, |_| 1);
 
     ExtentNodeResult {
         freed_runs,
-        surviving_metadata_blocks,
+        surviving_metadata_blocks: surviving_child_metadata_blocks
+            + u64::from(this_block.is_some()),
         surviving_data_blocks,
         survivor: Some(new_content.into_boxed_slice()),
-        surviving_extent_patches: alloc::vec::Vec::new(),
+        surviving_extent_patches: patches,
     }
 }
 
@@ -279,8 +298,8 @@ fn walk_extent_index<T: Read + Seek>(
     let mut patches: alloc::vec::Vec<(u64, alloc::boxed::Box<[u8]>)> = alloc::vec::Vec::new();
     let mut surviving_meta: u64 = 0;
     let mut surviving_data: u64 = 0;
-    // Surviving index entries (ei_block, child_phys) to write into updated node.
-    let mut surviving_idx: alloc::vec::Vec<(u32, u64)> = alloc::vec::Vec::new();
+    // Surviving index entries to write into updated node.
+    let mut surviving_idx: alloc::vec::Vec<[u8; 12]> = alloc::vec::Vec::new();
 
     for i in 0..entries {
         let off = i * 12;
@@ -331,7 +350,7 @@ fn walk_extent_index<T: Read + Seek>(
                     inode: p.inode_num,
                 }));
             }
-            surviving_idx.push((ei_block, child_phys));
+            surviving_idx.push(index_record(ei_block, child_phys));
             surviving_meta = surviving_meta.saturating_add(child_result.surviving_metadata_blocks);
             surviving_data = surviving_data.saturating_add(child_result.surviving_data_blocks);
         } else if entirely_past {
@@ -356,7 +375,7 @@ fn walk_extent_index<T: Read + Seek>(
             patches.extend(child_result.surviving_extent_patches);
             if let Some(new_child_content) = child_result.survivor {
                 // Child survived — keep entry, count metadata, publish patch.
-                surviving_idx.push((ei_block, child_phys));
+                surviving_idx.push(index_record(ei_block, child_phys));
                 surviving_meta =
                     surviving_meta.saturating_add(child_result.surviving_metadata_blocks);
                 surviving_data = surviving_data.saturating_add(child_result.surviving_data_blocks);
@@ -367,7 +386,7 @@ fn walk_extent_index<T: Read + Seek>(
         }
     }
 
-    Ok(finish_extent_index(
+    Ok(finish_extent_node(
         node_bytes,
         this_block,
         &surviving_idx,
@@ -376,66 +395,6 @@ fn walk_extent_index<T: Read + Seek>(
         surviving_meta,
         surviving_data,
     ))
-}
-
-fn finish_extent_index(
-    node_bytes: &[u8],
-    this_block: Option<u64>,
-    surviving: &[(u32, u64)],
-    mut freed_runs: alloc::vec::Vec<AllocationRun>,
-    patches: alloc::vec::Vec<(u64, alloc::boxed::Box<[u8]>)>,
-    surviving_metadata_blocks: u64,
-    surviving_data_blocks: u64,
-) -> ExtentNodeResult {
-    if surviving.is_empty() {
-        if let Some(physical) = this_block {
-            freed_runs.push(AllocationRun {
-                physical_start: physical,
-                block_len: 1,
-                kind: AllocationKind::Metadata,
-            });
-        }
-        return ExtentNodeResult {
-            freed_runs,
-            surviving_metadata_blocks: 0,
-            surviving_data_blocks: 0,
-            survivor: None,
-            surviving_extent_patches: patches,
-        };
-    }
-
-    let mut new_content = node_bytes.to_vec();
-    new_content[2..4].copy_from_slice(
-        &u16::try_from(surviving.len())
-            .expect("an extent index cannot contain more than u16::MAX records")
-            .to_le_bytes(),
-    );
-    let max_entries = usize::from(u16::from_le_bytes([node_bytes[4], node_bytes[5]]));
-    for slot in 0..max_entries {
-        let off = 12 + slot * 12;
-        if off + 12 <= new_content.len() {
-            new_content[off..off + 12].fill(0);
-        }
-    }
-    for (idx_pos, (ei_block, child_phys)) in surviving.iter().enumerate() {
-        let off = 12 + idx_pos * 12;
-        new_content[off..off + 4].copy_from_slice(&ei_block.to_le_bytes());
-        let child_bytes = child_phys.to_le_bytes();
-        new_content[off + 4..off + 8].copy_from_slice(&child_bytes[..4]);
-        // ei_leaf_hi is bytes 4..6 of the 48-bit physical block number.
-        new_content[off + 8..off + 10].copy_from_slice(&child_bytes[4..6]);
-        // padding at off+10..off+12 stays 0
-    }
-
-    let this_meta = this_block.map_or(0, |_| 1);
-
-    ExtentNodeResult {
-        freed_runs,
-        surviving_metadata_blocks: surviving_metadata_blocks + this_meta,
-        surviving_data_blocks,
-        survivor: Some(new_content.into_boxed_slice()),
-        surviving_extent_patches: patches,
-    }
 }
 
 /// Read and validate an external extent-tree block from the overlay.

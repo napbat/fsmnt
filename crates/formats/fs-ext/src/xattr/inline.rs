@@ -1,5 +1,5 @@
 use crate::error::{ExtError, Result};
-use crate::inode::{read_u16_le, read_u32_le};
+use fsmnt_parser_core::bytes::{le_u16, le_u32};
 
 /// Ibody xattr magic: `0xEA020000` stored as little-endian bytes.
 const XATTR_MAGIC: u32 = 0xEA02_0000;
@@ -55,7 +55,7 @@ pub(crate) fn find_system_data_range(ibody: &[u8], inode: u32) -> Result<Option<
         return Ok(None);
     }
 
-    let magic = read_u32_le(ibody, 0);
+    let magic = le_u32(ibody, 0);
     if magic != XATTR_MAGIC {
         return Ok(None);
     }
@@ -76,9 +76,9 @@ pub(crate) fn find_system_data_range(ibody: &[u8], inode: u32) -> Result<Option<
 
         let e_name_len = ibody[pos] as usize;
         let e_name_index = ibody[pos + 1];
-        let e_value_offs = read_u16_le(ibody, pos + 2) as usize;
-        let e_value_inum = read_u32_le(ibody, pos + 4);
-        let e_value_size = read_u32_le(ibody, pos + 8) as usize;
+        let e_value_offs = le_u16(ibody, pos + 2) as usize;
+        let e_value_inum = le_u32(ibody, pos + 4);
+        let e_value_size = le_u32(ibody, pos + 8) as usize;
 
         let name_start = pos + ENTRY_HEADER_SIZE;
         if name_start + e_name_len > ibody_len {

@@ -7,7 +7,6 @@
 
 use crate::bitstream::BitReader;
 use crate::block::decoder::{BlockDecoder, Variant, copy_within_output};
-use crate::e8::undo_e8_preprocessing;
 use crate::error::{err_input_truncated, err_invalid_data};
 use crate::{LenientResult, Result};
 
@@ -156,6 +155,12 @@ impl<'a> DecompressCtx<'a> {
 
     /// Run decompression across all chunks.
     fn run(&mut self, output: &mut [u8]) -> Result<()> {
+        let result = self.decode_chunks(output);
+        self.decoder.undo_e8(output);
+        result
+    }
+
+    fn decode_chunks(&mut self, output: &mut [u8]) -> Result<()> {
         while self.decoder.out_pos < output.len() {
             self.decompress_chunk(output)?;
         }
@@ -182,19 +187,9 @@ impl<'a> DecompressCtx<'a> {
             self.decoder.read_header(&mut reader)?;
         }
 
-        let out_start = self.decoder.out_pos;
-        let out_limit = (out_start + CHUNK_SIZE).min(output.len());
+        let out_limit = (self.decoder.out_pos + CHUNK_SIZE).min(output.len());
         while self.decoder.out_pos < out_limit {
             self.decoder.decode_block(&mut reader, output, out_limit)?;
-        }
-
-        // Apply E8 post-processing to this chunk's output.
-        if let Some(file_size) = self.decoder.e8_file_size {
-            undo_e8_preprocessing(
-                &mut output[out_start..out_limit],
-                file_size,
-                i64::try_from(out_start).expect("a slice offset fits in i64"),
-            );
         }
 
         self.input_pos = chunk_start + chunk_size;

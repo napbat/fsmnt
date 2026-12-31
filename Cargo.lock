@@ -785,9 +785,9 @@ dependencies = [
 name = "fsmnt-dokan"
 version = "0.4.1"
 dependencies = [
- "chrono",
  "dokan",
  "fsmnt-core",
+ "tempfile",
  "tracing",
  "widestring",
  "windows-sys 0.61.2",
@@ -822,6 +822,7 @@ dependencies = [
  "fsmnt-core",
  "fuser",
  "libc",
+ "tempfile",
  "tracing",
 ]
 

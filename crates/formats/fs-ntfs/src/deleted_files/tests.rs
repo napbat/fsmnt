@@ -1,6 +1,7 @@
 use super::*;
 use crate::attribute::NtfsAttributeType;
 use crate::data_run_map::DataRunMap;
+use crate::file::synthetic::Geometry;
 use crate::time::NTFS_TIMESTAMP_1997;
 use fsmnt_testkit::Cursor;
 
@@ -11,24 +12,6 @@ const BITMAP_START: u64 = 4096; // physical byte offset of bitmap data
 
 /// A plausible NTFS timestamp inside the default 1997..2030 bounds.
 const GOOD_TIME: u64 = NTFS_TIMESTAMP_1997 + 1_000_000;
-
-fn make_boot_sector() -> [u8; 512] {
-    let mut bs = [0u8; 512];
-    bs[3..11].copy_from_slice(b"NTFS    ");
-    bs[0x0B..0x0D].copy_from_slice(
-        &u16::try_from(CLUSTER)
-            .expect("test value fits u16")
-            .to_le_bytes(),
-    );
-    bs[0x0D] = 1; // sectors_per_cluster
-    bs[0x28..0x30].copy_from_slice(&65536u64.to_le_bytes()); // total_sectors
-    bs[0x30..0x38].copy_from_slice(&1u64.to_le_bytes()); // mft_lcn
-    bs[0x38..0x40].copy_from_slice(&2u64.to_le_bytes()); // mft_mirror_lcn
-    bs[0x40] = 0xF6; // -10 => 1024-byte records
-    bs[510] = 0x55;
-    bs[511] = 0xAA;
-    bs
-}
 
 /// Resident `$STANDARD_INFORMATION` (48-byte value) with all four
 /// timestamps set to `time`.
@@ -176,7 +159,7 @@ fn build_scanner(
     let bitmap_end =
         usize::try_from(BITMAP_START).expect("test bitmap offset fits usize") + cluster_size;
     let mut data = vec![0u8; total_len.max(bitmap_end)];
-    data[0..512].copy_from_slice(&make_boot_sector());
+    data[0..512].copy_from_slice(&Geometry::default().boot_sector());
     for (i, rec) in records.iter().enumerate() {
         let off =
             usize::try_from(MFT_START).expect("test MFT offset fits usize") + i * file_record_size;

@@ -7,14 +7,10 @@
 
 use crate::bitstream::BitReader;
 use crate::block::decoder::{BlockDecoder, Variant, copy_within_output};
-use crate::e8::undo_e8_preprocessing;
 use crate::error::{err_input_truncated, err_invalid_data};
 use crate::{LenientResult, Result};
 
 use super::WindowSize;
-
-/// E8 post-processing frame size (32 KB).
-const E8_FRAME_SIZE: usize = 32768;
 
 /// Decompress CAB LZX data in strict mode.
 ///
@@ -93,8 +89,6 @@ struct DecompressCtx<'a> {
     /// `BitReader` over the input stream.
     reader: BitReader<'a>,
     decoder: BlockDecoder<Cab<'a>>,
-    /// Start of the current E8 frame in the output buffer.
-    e8_frame_start: usize,
 }
 
 impl<'a> DecompressCtx<'a> {
@@ -104,40 +98,23 @@ impl<'a> DecompressCtx<'a> {
         Self {
             reader,
             decoder: BlockDecoder::new(Cab { input }, window_size.position_slots()),
-            e8_frame_start: 0,
         }
     }
 
     /// Run decompression across all blocks in the stream.
     fn run(&mut self, output: &mut [u8]) -> Result<()> {
+        let result = self.decode_blocks(output);
+        self.decoder.undo_e8(output);
+        result
+    }
+
+    fn decode_blocks(&mut self, output: &mut [u8]) -> Result<()> {
         self.decoder.read_header(&mut self.reader)?;
         let limit = output.len();
         while self.decoder.out_pos < limit {
             self.decoder.decode_block(&mut self.reader, output, limit)?;
-            self.undo_e8_frames(output);
         }
         Ok(())
-    }
-
-    /// Apply E8 post-processing to each 32 KB frame that is complete, and to
-    /// the partial frame at the end of the output.
-    fn undo_e8_frames(&mut self, output: &mut [u8]) {
-        let Some(file_size) = self.decoder.e8_file_size else {
-            return;
-        };
-        let out_pos = self.decoder.out_pos;
-        while self.e8_frame_start < out_pos {
-            let frame_end = (self.e8_frame_start + E8_FRAME_SIZE).min(output.len());
-            if frame_end > out_pos {
-                return;
-            }
-            undo_e8_preprocessing(
-                &mut output[self.e8_frame_start..frame_end],
-                file_size,
-                i64::try_from(self.e8_frame_start).expect("a slice offset fits in i64"),
-            );
-            self.e8_frame_start = frame_end;
-        }
     }
 }
 

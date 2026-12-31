@@ -3,48 +3,18 @@ use crate::io::{Read, Seek, SeekFrom};
 use fsmnt_parser_core::io::FsReadSeek;
 
 use super::{NtfsDataRun, NtfsDataRuns, NtfsNonResidentAttributeValue, StreamState};
+use crate::file::synthetic::Geometry;
 use crate::indexes::NtfsFileNameIndex;
 use crate::ntfs::Ntfs;
 use crate::types::NtfsPosition;
 use fsmnt_testkit::Cursor;
-
-/// Builds a synthetic, valid NTFS boot sector with sector size 512 and a
-/// single sector per cluster (cluster size = 512 bytes).
-///
-/// Only the fields read by `Ntfs::new` are populated:
-/// - 0x03  OEM ID "NTFS    "
-/// - 0x0B  `bytes_per_sector` = 512
-/// - 0x0D  `sectors_per_cluster` = 1
-/// - 0x28  `total_sectors` = 0x100000
-/// - 0x30  `mft_lcn` = 1
-/// - 0x38  `mft_mirror_lcn` = 2
-/// - 0x40  `clusters_per_mft_record` = -10 (1024-byte records)
-/// - 0x1FE boot signature 0x55 0xAA
-fn synthetic_boot_sector() -> [u8; 512] {
-    let mut buf = [0u8; 512];
-    buf[0] = 0xEB;
-    buf[1] = 0x52;
-    buf[2] = 0x90;
-    buf[3..11].copy_from_slice(b"NTFS    ");
-    buf[0x0B..0x0D].copy_from_slice(&512u16.to_le_bytes());
-    buf[0x0D] = 1; // sectors_per_cluster -> cluster_size = 512
-    buf[0x28..0x30].copy_from_slice(&0x0010_0000u64.to_le_bytes());
-    buf[0x30..0x38].copy_from_slice(&1u64.to_le_bytes()); // mft_lcn
-    buf[0x38..0x40].copy_from_slice(&2u64.to_le_bytes()); // mft_mirror_lcn
-    buf[0x40] = (-10i8).cast_unsigned(); // clusters_per_mft_record = -10 => 1024 bytes
-    buf[0x44] = (-12i8).cast_unsigned(); // clusters_per_index_buffer = -12
-    buf[510] = 0x55;
-    buf[511] = 0xAA;
-    buf
-}
 
 /// Builds a 4 KiB synthetic disk whose first sector is a valid NTFS boot
 /// sector, returns the parsed `Ntfs` (cluster size 512) and the backing
 /// cursor. Byte `i` of the disk equals the low byte of `i` so reads are verifiable.
 fn make_ntfs() -> (Ntfs, Cursor<Vec<u8>>) {
     let mut disk = vec![0u8; 4096];
-    let boot = synthetic_boot_sector();
-    disk[..512].copy_from_slice(&boot);
+    disk[..512].copy_from_slice(&Geometry::default().boot_sector());
     for (i, byte) in disk.iter_mut().enumerate() {
         if i >= 512 {
             *byte = i.to_le_bytes()[0];

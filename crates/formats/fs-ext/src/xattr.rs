@@ -221,46 +221,72 @@ fn find_entry_raw(
     name_index: u8,
     target: &[u8],
 ) -> Result<XattrLookup> {
-    let entry_size = core::mem::size_of::<RawXattrEntry>();
-    let buf_len = buf.len();
+    find_entry_by(buf, entries_start, value_base, inode, |index, suffix| {
+        index == name_index && suffix == target
+    })
+}
+
+/// Shared single-entry scan. Short-circuits on the first entry whose name
+/// index and name suffix match, and only allocates the matched value.
+fn find_entry_by(
+    buf: &[u8],
+    entries_start: usize,
+    value_base: usize,
+    inode: u32,
+    matches: impl Fn(u8, &[u8]) -> bool,
+) -> Result<XattrLookup> {
     let mut pos = entries_start;
-
     while let Some(entry) = next_entry(buf, pos, inode)? {
-        let name_len = entry.e_name_len as usize;
-        let name_start = pos + entry_size;
-        if name_start + name_len > buf_len {
-            return Err(ExtError::InvalidXattrBlock {
-                inode,
-                reason: "entry name extends past buffer",
-            });
-        }
-
-        let suffix = &buf[name_start..name_start + name_len];
-        if entry.e_name_index == name_index && suffix == target {
+        let name = entry_name_range(entry, pos, buf, inode)?;
+        if matches(entry.e_name_index, &buf[name.clone()]) {
             if entry.e_value_inum.get() != 0 {
                 return Ok(XattrLookup::EaInode {
                     inum: entry.e_value_inum.get(),
                     value_size: entry.e_value_size.get(),
                 });
             }
-            let e_value_offs = entry.e_value_offs.get() as usize;
-            let e_value_size = entry.e_value_size.get() as usize;
-            let value_start = value_base + e_value_offs;
-            if value_start + e_value_size > buf_len {
-                return Err(ExtError::InvalidXattrBlock {
-                    inode,
-                    reason: "value extends past buffer",
-                });
-            }
-            return Ok(XattrLookup::Found(
-                buf[value_start..value_start + e_value_size].to_vec(),
-            ));
+            let value = entry_value(entry, buf, value_base, inode)?;
+            return Ok(XattrLookup::Found(value.to_vec()));
         }
-
-        pos = align4(name_start + name_len);
+        pos = align4(name.end);
     }
-
     Ok(XattrLookup::NotFound)
+}
+
+/// Locate the name suffix of the entry at `pos` in `buf`.
+fn entry_name_range(
+    entry: &RawXattrEntry,
+    pos: usize,
+    buf: &[u8],
+    inode: u32,
+) -> Result<core::ops::Range<usize>> {
+    let start = pos + core::mem::size_of::<RawXattrEntry>();
+    let end = start + usize::from(entry.e_name_len);
+    if end > buf.len() {
+        return Err(ExtError::InvalidXattrBlock {
+            inode,
+            reason: "entry name extends past buffer",
+        });
+    }
+    Ok(start..end)
+}
+
+/// Borrow the value of an entry that is stored in `buf` itself.
+fn entry_value<'a>(
+    entry: &RawXattrEntry,
+    buf: &'a [u8],
+    value_base: usize,
+    inode: u32,
+) -> Result<&'a [u8]> {
+    let start = value_base + entry.e_value_offs.get() as usize;
+    let size = entry.e_value_size.get() as usize;
+    if start + size > buf.len() {
+        return Err(ExtError::InvalidXattrBlock {
+            inode,
+            reason: "value extends past buffer",
+        });
+    }
+    Ok(&buf[start..start + size])
 }
 
 /// Check the 4-byte ibody xattr magic. Returns `false` when the
@@ -330,8 +356,7 @@ fn next_entry(buf: &[u8], pos: usize, inode: u32) -> Result<Option<&RawXattrEntr
     })
 }
 
-/// Shared single-entry scan. Short-circuits on the first name match
-/// and only allocates the matched value.
+/// Single-entry scan for a full attribute name.
 fn find_entry(
     buf: &[u8],
     entries_start: usize,
@@ -339,48 +364,9 @@ fn find_entry(
     inode: u32,
     target: &str,
 ) -> Result<XattrLookup> {
-    let entry_size = core::mem::size_of::<RawXattrEntry>();
-    let buf_len = buf.len();
-    let mut pos = entries_start;
-
-    while let Some(entry) = next_entry(buf, pos, inode)? {
-        let name_len = entry.e_name_len as usize;
-        let name_start = pos + entry_size;
-        if name_start + name_len > buf_len {
-            return Err(ExtError::InvalidXattrBlock {
-                inode,
-                reason: "entry name extends past buffer",
-            });
-        }
-
-        if let Some(prefix) = namespace_prefix(entry.e_name_index) {
-            let suffix = &buf[name_start..name_start + name_len];
-            if entry_name_matches(prefix, suffix, target) {
-                if entry.e_value_inum.get() != 0 {
-                    return Ok(XattrLookup::EaInode {
-                        inum: entry.e_value_inum.get(),
-                        value_size: entry.e_value_size.get(),
-                    });
-                }
-                let e_value_offs = entry.e_value_offs.get() as usize;
-                let e_value_size = entry.e_value_size.get() as usize;
-                let value_start = value_base + e_value_offs;
-                if value_start + e_value_size > buf_len {
-                    return Err(ExtError::InvalidXattrBlock {
-                        inode,
-                        reason: "value extends past buffer",
-                    });
-                }
-                return Ok(XattrLookup::Found(
-                    buf[value_start..value_start + e_value_size].to_vec(),
-                ));
-            }
-        }
-
-        pos = align4(name_start + name_len);
-    }
-
-    Ok(XattrLookup::NotFound)
+    find_entry_by(buf, entries_start, value_base, inode, |index, suffix| {
+        namespace_prefix(index).is_some_and(|prefix| entry_name_matches(prefix, suffix, target))
+    })
 }
 
 /// Parse xattr entries from an ibody region (in-inode xattrs).
@@ -415,57 +401,36 @@ fn parse_entries(
     inode: u32,
     out: &mut Vec<Xattr>,
 ) -> Result<()> {
-    let entry_size = core::mem::size_of::<RawXattrEntry>();
-    let buf_len = buf.len();
     let mut pos = entries_start;
 
     while let Some(entry) = next_entry(buf, pos, inode)? {
-        let name_len = entry.e_name_len as usize;
-        let name_start = pos + entry_size;
-        if name_start + name_len > buf_len {
-            return Err(ExtError::InvalidXattrBlock {
-                inode,
-                reason: "entry name extends past buffer",
-            });
-        }
+        let name_range = entry_name_range(entry, pos, buf, inode)?;
+        pos = align4(name_range.end);
 
         let Some(prefix) = namespace_prefix(entry.e_name_index) else {
-            pos = align4(name_start + name_len);
             continue;
         };
 
-        let suffix = &buf[name_start..name_start + name_len];
+        let suffix = &buf[name_range];
         let mut name = String::with_capacity(prefix.len() + suffix.len());
         name.push_str(prefix);
         for &b in suffix {
             name.push(b as char);
         }
 
-        let e_value_inum = entry.e_value_inum.get();
-        let e_value_size_raw = entry.e_value_size.get();
-        let (value, ea_inode_num) = if e_value_inum != 0 {
-            (Vec::new(), e_value_inum)
+        let ea_inode = entry.e_value_inum.get();
+        let value = if ea_inode != 0 {
+            Vec::new()
         } else {
-            let e_value_offs = entry.e_value_offs.get() as usize;
-            let e_value_size = e_value_size_raw as usize;
-            let value_start = value_base + e_value_offs;
-            if value_start + e_value_size > buf_len {
-                return Err(ExtError::InvalidXattrBlock {
-                    inode,
-                    reason: "value extends past buffer",
-                });
-            }
-            (buf[value_start..value_start + e_value_size].to_vec(), 0)
+            entry_value(entry, buf, value_base, inode)?.to_vec()
         };
 
         out.push(Xattr {
             name,
             value,
-            ea_inode: ea_inode_num,
-            ea_value_size: e_value_size_raw,
+            ea_inode,
+            ea_value_size: entry.e_value_size.get(),
         });
-
-        pos = align4(name_start + name_len);
     }
 
     Ok(())

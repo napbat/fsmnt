@@ -2,6 +2,7 @@
 
 use crate::Result;
 use crate::bitstream::BitReader;
+use crate::e8::undo_e8_preprocessing;
 use crate::error::{err_invalid_data, err_output_too_small};
 use crate::huffman::{HuffmanTable, SmallHuffmanTable};
 use crate::pretree::{PRE_TREE_SIZE, decode_pretree_delta};
@@ -11,6 +12,9 @@ use super::{
     LEN_HEADER_COUNT, LENGTH_TREE_SIZE, MIN_MATCH_LEN, OFFSET_ADJUSTMENT, base_positions,
     footer_bits,
 };
+
+/// Uncompressed bytes that the E8 translation handles at a time.
+const E8_FRAME_SIZE: usize = 32768;
 
 /// Position slots of the largest window (32 MB, LZXD).
 const MAX_POSITION_SLOTS: usize = 290;
@@ -52,7 +56,7 @@ pub(crate) struct BlockDecoder<V> {
     /// Current output position.
     pub out_pos: usize,
     /// File size of the E8 translation, if the stream header enables it.
-    pub e8_file_size: Option<i32>,
+    e8_file_size: Option<i32>,
     /// Repeat offset queue (R0, R1, R2).
     repeat_offsets: [u32; 3],
     /// Main tree code lengths (carried across blocks).
@@ -93,6 +97,25 @@ impl<V: Variant> BlockDecoder<V> {
             self.e8_file_size = Some(((high << 16) | low).cast_signed());
         }
         Ok(())
+    }
+
+    /// Undo the E8 translation of the decoded output.
+    ///
+    /// Call this one time, after the last block. A match reads the window as it
+    /// was before the translation, so an earlier call would corrupt the output.
+    /// After an error, an incomplete frame keeps the translated addresses.
+    pub fn undo_e8(&self, output: &mut [u8]) {
+        let Some(file_size) = self.e8_file_size else {
+            return;
+        };
+        for (index, frame) in output.chunks_mut(E8_FRAME_SIZE).enumerate() {
+            let start = index * E8_FRAME_SIZE;
+            if start + frame.len() > self.out_pos {
+                break;
+            }
+            let start = i64::try_from(start).expect("a slice offset fits in i64");
+            undo_e8_preprocessing(frame, file_size, start);
+        }
     }
 
     /// Decode a single block (verbatim, aligned, or uncompressed).
@@ -196,11 +219,10 @@ impl<V: Variant> BlockDecoder<V> {
         position_slot: usize,
         aligned: bool,
     ) -> Result<u32> {
-        let [r0, r1, r2] = self.repeat_offsets;
-        self.repeat_offsets = match position_slot {
-            0 => return Ok(r0),
-            1 => [r1, r0, r2],
-            2 => [r2, r1, r0],
+        match position_slot {
+            0 => {}
+            1 => self.repeat_offsets.swap(0, 1),
+            2 => self.repeat_offsets.swap(0, 2),
             _ => {
                 let extra = u32::from(FOOTER_BITS[position_slot]);
                 let footer = if aligned && extra >= ALIGNED_CODE_BITS {
@@ -212,9 +234,10 @@ impl<V: Variant> BlockDecoder<V> {
                 };
                 // The base of slot 3 is 3, so the subtraction cannot wrap.
                 let offset = BASE_POSITION[position_slot] + footer - OFFSET_ADJUSTMENT;
-                [offset, r0, r1]
+                let [r0, r1, _] = self.repeat_offsets;
+                self.repeat_offsets = [offset, r0, r1];
             }
-        };
+        }
         Ok(self.repeat_offsets[0])
     }
 

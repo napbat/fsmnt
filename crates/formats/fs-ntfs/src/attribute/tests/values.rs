@@ -1,10 +1,11 @@
 //! The values of non-resident and compressed attributes.
 
 use super::support::{
-    FIRST_ATTRIBUTE_OFFSET, RECORD_POSITION, RECORD_SIZE, file, make_boot_sector, make_file_record,
+    FIRST_ATTRIBUTE_OFFSET, RECORD_POSITION, RECORD_SIZE, file, make_file_record,
     non_resident_attribute, open,
 };
 use super::*;
+use crate::file::synthetic::Geometry;
 use crate::ntfs::Ntfs;
 use alloc::vec::Vec;
 use fsmnt_parser_core::io::FsReadSeek;
@@ -21,7 +22,7 @@ fn open_with_cluster_data(
 ) -> (Ntfs, Cursor<Vec<u8>>) {
     let mut data =
         vec![0u8; usize::try_from(RECORD_POSITION).expect("test value fits usize") + RECORD_SIZE];
-    data[0..512].copy_from_slice(&make_boot_sector());
+    data[0..512].copy_from_slice(&Geometry::default().boot_sector());
     let record = make_file_record(attr);
     data[usize::try_from(RECORD_POSITION).expect("test value fits usize")
         ..usize::try_from(RECORD_POSITION).expect("test value fits usize") + RECORD_SIZE]

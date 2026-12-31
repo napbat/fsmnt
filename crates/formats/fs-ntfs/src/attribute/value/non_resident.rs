@@ -8,7 +8,7 @@ use core::iter::FusedIterator;
 use core::mem;
 
 use fsmnt_parser_core::error::IoError;
-use fsmnt_parser_core::io::FsReadSeek;
+use fsmnt_parser_core::io::{FsReadSeek, seek_target};
 
 use super::seek_contiguous;
 use crate::error::{NtfsError, Result};
@@ -586,43 +586,14 @@ impl StreamState {
     /// This is necessary, because an NTFS Data Run has necessary information for the next Data Run, but not the other way round.
     /// Hence, we can't efficiently move backwards.
     fn simplify_seek(&self, pos: SeekFrom, data_size: u64) -> Result<SeekFrom> {
-        match pos {
-            SeekFrom::Start(n) => {
-                // Seek n bytes from the very beginning.
-                return Ok(SeekFrom::Start(n));
-            }
-            SeekFrom::End(n) => {
-                if n >= 0 {
-                    let forward = u64::try_from(n).expect("the guarded end offset is nonnegative");
-                    if let Some(bytes_to_seek) = data_size.checked_add(forward) {
-                        // Seek data_size + n bytes from the very beginning.
-                        return Ok(SeekFrom::Start(bytes_to_seek));
-                    }
-                } else if let Some(bytes_to_seek) = data_size.checked_sub(n.unsigned_abs()) {
-                    // Seek data_size + n bytes (with n being negative) from the very beginning.
-                    return Ok(SeekFrom::Start(bytes_to_seek));
-                }
-            }
-            SeekFrom::Current(n) => {
-                if n >= 0 {
-                    let forward =
-                        u64::try_from(n).expect("the guarded current offset is nonnegative");
-                    if self.stream_position().checked_add(forward).is_some() {
-                        // Seek n bytes from the current position.
-                        // This is an optimization for the common case, as we don't need to traverse all
-                        // data runs from the very beginning.
-                        return Ok(SeekFrom::Current(n));
-                    }
-                } else if let Some(bytes_to_seek) =
-                    self.stream_position().checked_sub(n.unsigned_abs())
-                {
-                    // Seek stream_position + n bytes (with n being negative) from the very beginning.
-                    return Ok(SeekFrom::Start(bytes_to_seek));
-                }
-            }
-        }
-
-        Err(IoError::invalid_input().into())
+        let target = seek_target(pos, self.stream_position(), data_size)
+            .ok_or_else(IoError::invalid_input)?;
+        Ok(match pos {
+            // This is an optimization for the common case, as we don't need to traverse all
+            // data runs from the very beginning.
+            SeekFrom::Current(n) if n >= 0 => pos,
+            _ => SeekFrom::Start(target),
+        })
     }
 
     /// Returns whether we read some bytes.

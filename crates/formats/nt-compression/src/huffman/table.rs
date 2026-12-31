@@ -97,6 +97,11 @@ impl HuffmanTable {
     ///
     /// Reads bits from `reader`, performs a table lookup, and
     /// consumes the appropriate number of bits.
+    #[expect(
+        clippy::inline_always,
+        reason = "a call for each symbol makes the CAB LZX and LZXD decoders about 10% slower"
+    )]
+    #[inline(always)]
     pub fn decode_symbol(&self, reader: &mut BitReader<'_>) -> Result<u16> {
         reader.ensure_bits(self.table_bits)?;
         let index = reader.peek_bits(self.table_bits) as usize;

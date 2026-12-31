@@ -86,6 +86,8 @@ pub mod sealed;
 pub mod sibling;
 pub mod snapshot;
 pub mod space_manager;
+#[cfg(test)]
+mod test_image;
 pub mod time;
 pub mod traverse;
 pub mod types;

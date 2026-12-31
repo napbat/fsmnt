@@ -578,7 +578,7 @@ const DEPTH_ONE_EA_INUM: u32 = 12;
 
 fn depth_one_bigalloc_ext() -> &'static Ext {
     use crate::checksum::ChecksumState;
-    use crate::feature_flags::{CompatFeatures, IncompatFeatures, RoCompatFeatures};
+    use crate::feature_flags::RoCompatFeatures;
 
     Box::leak(Box::new(crate::ext::Ext {
         inodes_count: 1000,
@@ -586,41 +586,13 @@ fn depth_one_bigalloc_ext() -> &'static Ext {
         block_size: u32::try_from(DEPTH_ONE_BLOCK_SIZE).expect("the test block size fits in u32"),
         group_count: 1,
         inodes_per_group: 1000,
-        inode_size: 256,
-        first_data_block: 0,
-        gdt_layout: crate::block_group::GdtLayout::from_parts(
-            0,
-            u32::try_from(DEPTH_ONE_BLOCK_SIZE).expect("the test block size fits in u32"),
-            32768,
-            32,
-            0,
-            false,
-            false,
-            false,
-            [0, 0],
-            1,
-            0,
-        )
-        .expect("test layout"),
         blocks_per_group: 32768,
         cluster_size: u32::try_from(DEPTH_ONE_BLOCK_SIZE).expect("the test block size fits in u32")
             * DEPTH_ONE_BLOCKS_PER_CLUSTER,
         blocks_per_cluster: DEPTH_ONE_BLOCKS_PER_CLUSTER,
         clusters_per_group: 32768 / DEPTH_ONE_BLOCKS_PER_CLUSTER,
-        backup_bgs: [0, 0],
         desc_size: 32,
-        incompat: IncompatFeatures::empty(),
         ro_compat: RoCompatFeatures::BIGALLOC,
-        compat: CompatFeatures::empty(),
-        journal_inum: 0,
-        journal_uuid: [0u8; 16],
-        orphan_file_inum: 0,
-        usr_quota_inum: 0,
-        grp_quota_inum: 0,
-        prj_quota_inum: 0,
-        is_64bit: false,
-        uuid: [0u8; 16],
-        hash_seed: [0u32; 4],
         group_descs: alloc::vec![crate::block_group::GroupDescriptor {
             block_bitmap: 1,
             inode_bitmap: 2,
@@ -630,28 +602,22 @@ fn depth_one_bigalloc_ext() -> &'static Ext {
             flags: 0,
             checksum: ChecksumState::Unknown,
         }],
-        checksum_seed: None,
-        superblock_checksum: ChecksumState::Unknown,
-        encoding: 0,
-        encoding_flags: 0,
-        first_inode: 0,
-        s_encrypt_pw_salt: [0u8; 16],
-        s_encrypt_algos: [0u8; 4],
-        mmp_block: 0,
-        mmp_update_interval: 0,
-        forensics: crate::superblock::ExtSuperblockForensics {
-            mkfs_time_seconds: 0,
-            mtime_seconds: 0,
-            wtime_seconds: 0,
-            lastcheck_seconds: 0,
-            kbytes_written: 0,
-            error_count: 0,
-            mount_opts: [0u8; 64],
-            first_error: None,
-            last_error: None,
-        },
-        #[cfg(feature = "fscrypt")]
-        fscrypt_keys: crate::fscrypt::FscryptKeystore::default(),
+        ..Ext::empty_for_test(
+            crate::block_group::GdtLayout::from_parts(
+                0,
+                u32::try_from(DEPTH_ONE_BLOCK_SIZE).expect("the test block size fits in u32"),
+                32768,
+                32,
+                0,
+                false,
+                false,
+                false,
+                [0, 0],
+                1,
+                0,
+            )
+            .expect("test layout"),
+        )
     }))
 }
 

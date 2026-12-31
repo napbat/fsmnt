@@ -640,6 +640,38 @@ const fn too_deep() -> ApfsError {
     }
 }
 
+/// Walks a B-tree from `root` to the leaf that can hold `search`.
+///
+/// Returns the leaf with the fixed key and value sizes of the tree.
+fn descend_to_leaf<R, F, C>(
+    root: BtreeNode,
+    reader: &mut R,
+    mut resolve: F,
+    search: &[u8],
+    compare: &C,
+) -> Result<(BtreeNode, usize, usize)>
+where
+    R: Read + Seek,
+    F: FnMut(&mut R, u64) -> Result<BtreeNode>,
+    C: Fn(&[u8], &[u8]) -> Ordering,
+{
+    let info = root.btree_info()?.ok_or(ApfsError::Malformed {
+        structure: "btree_node_phys_t",
+        reason: "descent must start at a root node",
+    })?;
+    let key_len = info.key_size as usize;
+
+    let mut node = root;
+    for _ in 0..MAX_BTREE_DEPTH {
+        if node.is_leaf() {
+            return Ok((node, key_len, info.val_size as usize));
+        }
+        let child_oid = child_link(&node, search, key_len, compare)?;
+        node = resolve(reader, child_oid)?;
+    }
+    Err(too_deep())
+}
+
 /// Walks a B-tree from `root` to the leaf and returns the value bytes of the
 /// entry whose key compares equal to `search`.
 ///
@@ -655,7 +687,7 @@ const fn too_deep() -> ApfsError {
 pub fn descend<R, F, C>(
     root: BtreeNode,
     reader: &mut R,
-    mut resolve: F,
+    resolve: F,
     search: &[u8],
     compare: C,
 ) -> Result<Option<Vec<u8>>>
@@ -664,23 +696,9 @@ where
     F: FnMut(&mut R, u64) -> Result<BtreeNode>,
     C: Fn(&[u8], &[u8]) -> Ordering,
 {
-    let info = root.btree_info()?.ok_or(ApfsError::Malformed {
-        structure: "btree_node_phys_t",
-        reason: "descent must start at a root node",
-    })?;
-    let key_len = info.key_size as usize;
-    let leaf_val_len = info.val_size as usize;
-
-    let mut node = root;
-    for _ in 0..MAX_BTREE_DEPTH {
-        if node.is_leaf() {
-            let found = node.find_equal(search, key_len, leaf_val_len, &compare)?;
-            return Ok(found.and_then(|entry| entry.value).map(<[u8]>::to_vec));
-        }
-        let child_oid = child_link(&node, search, key_len, &compare)?;
-        node = resolve(reader, child_oid)?;
-    }
-    Err(too_deep())
+    let (leaf, key_len, val_len) = descend_to_leaf(root, reader, resolve, search, &compare)?;
+    let found = leaf.find_equal(search, key_len, val_len, &compare)?;
+    Ok(found.and_then(|entry| entry.value).map(<[u8]>::to_vec))
 }
 
 /// Walks a B-tree from `root` to the leaf and returns the key and value bytes
@@ -698,7 +716,7 @@ where
 pub fn descend_le<R, F, C>(
     root: BtreeNode,
     reader: &mut R,
-    mut resolve: F,
+    resolve: F,
     search: &[u8],
     compare: C,
 ) -> Result<Option<(Vec<u8>, Vec<u8>)>>
@@ -707,27 +725,13 @@ where
     F: FnMut(&mut R, u64) -> Result<BtreeNode>,
     C: Fn(&[u8], &[u8]) -> Ordering,
 {
-    let info = root.btree_info()?.ok_or(ApfsError::Malformed {
-        structure: "btree_node_phys_t",
-        reason: "descent must start at a root node",
-    })?;
-    let key_len = info.key_size as usize;
-    let leaf_val_len = info.val_size as usize;
-
-    let mut node = root;
-    for _ in 0..MAX_BTREE_DEPTH {
-        if node.is_leaf() {
-            let found = node.find_le(search, key_len, leaf_val_len, &compare)?;
-            return Ok(found.and_then(|entry| {
-                entry
-                    .value
-                    .map(|value| (entry.key.to_vec(), value.to_vec()))
-            }));
-        }
-        let child_oid = child_link(&node, search, key_len, &compare)?;
-        node = resolve(reader, child_oid)?;
-    }
-    Err(too_deep())
+    let (leaf, key_len, val_len) = descend_to_leaf(root, reader, resolve, search, &compare)?;
+    let found = leaf.find_le(search, key_len, val_len, &compare)?;
+    Ok(found.and_then(|entry| {
+        entry
+            .value
+            .map(|value| (entry.key.to_vec(), value.to_vec()))
+    }))
 }
 
 #[cfg(test)]

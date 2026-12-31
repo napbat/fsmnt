@@ -4,7 +4,7 @@
 
 #![cfg_attr(
     not(test),
-    expect(dead_code, reason = "consumed by later fast-commit replay tasks")
+    expect(dead_code, reason = "the replay does not use every item")
 )]
 
 use crate::error::{ExtError, Result};

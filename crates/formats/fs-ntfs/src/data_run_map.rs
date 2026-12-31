@@ -307,26 +307,9 @@ impl DataRunMap {
 mod tests {
     use super::*;
     use crate::attribute::value::NtfsDataRuns;
+    use crate::file::synthetic::Geometry;
     use core::num::NonZeroU64;
     use fsmnt_testkit::Cursor;
-
-    /// Helper: build a `DataRunMap` from raw (position, size) pairs.
-    fn map_from_raw(runs: &[(Option<u64>, u64)]) -> DataRunMap {
-        let mut segments = Vec::new();
-        let mut virtual_offset = 0u64;
-        for &(pos, size) in runs {
-            segments.push(DataRunSegment {
-                virtual_offset,
-                position: match pos {
-                    Some(p) => NtfsPosition::new(p),
-                    None => NtfsPosition::none(),
-                },
-                size,
-            });
-            virtual_offset += size;
-        }
-        DataRunMap { segments }
-    }
 
     #[test]
     fn test_total_size_empty() {
@@ -339,14 +322,14 @@ mod tests {
 
     #[test]
     fn test_total_size_and_count() {
-        let map = map_from_raw(&[(Some(1000), 512), (Some(2000), 1024)]);
+        let map = DataRunMap::from_segments_for_test(&[(Some(1000), 512), (Some(2000), 1024)]);
         assert_eq!(map.total_size(), 1536);
         assert_eq!(map.segment_count(), 2);
     }
 
     #[test]
     fn test_segment_access() {
-        let map = map_from_raw(&[(Some(1000), 512), (Some(2000), 1024)]);
+        let map = DataRunMap::from_segments_for_test(&[(Some(1000), 512), (Some(2000), 1024)]);
 
         let (pos, size) = map.segment(0).unwrap();
         assert_eq!(pos.value().unwrap(), NonZeroU64::new(1000).unwrap());
@@ -361,7 +344,7 @@ mod tests {
 
     #[test]
     fn test_resolve_position_first_segment() {
-        let map = map_from_raw(&[(Some(1000), 512), (Some(2000), 1024)]);
+        let map = DataRunMap::from_segments_for_test(&[(Some(1000), 512), (Some(2000), 1024)]);
 
         let (pos, remaining) = map.resolve_position(100).unwrap();
         assert_eq!(pos.value().unwrap(), NonZeroU64::new(1100).unwrap());
@@ -370,7 +353,7 @@ mod tests {
 
     #[test]
     fn test_resolve_position_second_segment() {
-        let map = map_from_raw(&[(Some(1000), 512), (Some(2000), 1024)]);
+        let map = DataRunMap::from_segments_for_test(&[(Some(1000), 512), (Some(2000), 1024)]);
 
         let (pos, remaining) = map.resolve_position(600).unwrap();
         // offset 600 is 88 bytes into second segment (virtual_offset=512)
@@ -380,7 +363,7 @@ mod tests {
 
     #[test]
     fn test_resolve_position_sparse() {
-        let map = map_from_raw(&[(None, 512), (Some(2000), 1024)]);
+        let map = DataRunMap::from_segments_for_test(&[(None, 512), (Some(2000), 1024)]);
 
         let (pos, remaining) = map.resolve_position(100).unwrap();
         // Sparse: NtfsPosition::none() + 100 stays None
@@ -390,14 +373,14 @@ mod tests {
 
     #[test]
     fn test_resolve_position_past_end() {
-        let map = map_from_raw(&[(Some(1000), 512)]);
+        let map = DataRunMap::from_segments_for_test(&[(Some(1000), 512)]);
         assert!(map.resolve_position(512).is_none());
         assert!(map.resolve_position(9999).is_none());
     }
 
     #[test]
     fn test_resolve_index() {
-        let map = map_from_raw(&[(Some(1000), 512), (Some(2000), 1024)]);
+        let map = DataRunMap::from_segments_for_test(&[(Some(1000), 512), (Some(2000), 1024)]);
 
         let (idx, off) = map.resolve_index(0).unwrap();
         assert_eq!(idx, 0);
@@ -421,7 +404,7 @@ mod tests {
     #[test]
     fn test_next_non_sparse_offset_skip_holes() {
         // sparse hole (0..512), then real data (512..1536)
-        let map = map_from_raw(&[(None, 512), (Some(2000), 1024)]);
+        let map = DataRunMap::from_segments_for_test(&[(None, 512), (Some(2000), 1024)]);
 
         // From offset 0 (inside sparse) → jumps to 512
         assert_eq!(map.next_non_sparse_offset(0), Some(512));
@@ -437,13 +420,13 @@ mod tests {
 
     #[test]
     fn test_next_non_sparse_offset_all_sparse() {
-        let map = map_from_raw(&[(None, 512), (None, 1024)]);
+        let map = DataRunMap::from_segments_for_test(&[(None, 512), (None, 1024)]);
         assert_eq!(map.next_non_sparse_offset(0), None);
     }
 
     #[test]
     fn test_segment_end() {
-        let map = map_from_raw(&[(Some(1000), 512), (Some(2000), 1024)]);
+        let map = DataRunMap::from_segments_for_test(&[(Some(1000), 512), (Some(2000), 1024)]);
 
         assert_eq!(map.segment_end(0), 512);
         assert_eq!(map.segment_end(511), 512);
@@ -458,7 +441,7 @@ mod tests {
         // Segment 0 ends at 512. From offset 512 (== seg_end of segment 0), the
         // `seg_end <= offset` continue must skip segment 0 and land in segment 1.
         // A `<` mutation would incorrectly stop inside segment 0.
-        let map = map_from_raw(&[(Some(1000), 512), (Some(2000), 1024)]);
+        let map = DataRunMap::from_segments_for_test(&[(Some(1000), 512), (Some(2000), 1024)]);
         assert_eq!(map.next_non_sparse_offset(512), Some(512));
         // From offset 511 (still inside segment 0) it returns 511 (already inside).
         assert_eq!(map.next_non_sparse_offset(511), Some(511));
@@ -475,7 +458,7 @@ mod tests {
 
     #[test]
     fn test_read_at_zero_length() {
-        let map = map_from_raw(&[(Some(100), 512)]);
+        let map = DataRunMap::from_segments_for_test(&[(Some(100), 512)]);
         let mut disk = indexed_disk(4096);
         // A zero-length read returns NtfsPosition::none() without touching disk.
         let pos = map.read_at(&mut disk, 0, &mut []).unwrap();
@@ -485,7 +468,7 @@ mod tests {
     #[test]
     fn test_read_at_within_single_segment() {
         // One real segment of 256 bytes at disk position 1000.
-        let map = map_from_raw(&[(Some(1000), 256)]);
+        let map = DataRunMap::from_segments_for_test(&[(Some(1000), 256)]);
         let mut disk = indexed_disk(4096);
 
         let mut buf = [0u8; 4];
@@ -507,7 +490,7 @@ mod tests {
     #[test]
     fn test_read_at_crosses_segment_boundary() {
         // Two real segments: 0..16 at disk 1000, 16..32 at disk 2000.
-        let map = map_from_raw(&[(Some(1000), 16), (Some(2000), 16)]);
+        let map = DataRunMap::from_segments_for_test(&[(Some(1000), 16), (Some(2000), 16)]);
         let mut disk = indexed_disk(4096);
 
         // Read 8 bytes starting at offset 12: 4 from segment 0, 4 from segment 1.
@@ -533,7 +516,7 @@ mod tests {
     #[test]
     fn test_read_at_sparse_zero_fills() {
         // Sparse segment 0 (0..8), real segment 1 (8..16) at disk 2000.
-        let map = map_from_raw(&[(None, 8), (Some(2000), 8)]);
+        let map = DataRunMap::from_segments_for_test(&[(None, 8), (Some(2000), 8)]);
         let mut disk = indexed_disk(4096);
 
         let mut buf = [0xAAu8; 12];
@@ -554,7 +537,7 @@ mod tests {
 
     #[test]
     fn test_read_at_past_end_is_error() {
-        let map = map_from_raw(&[(Some(1000), 16)]);
+        let map = DataRunMap::from_segments_for_test(&[(Some(1000), 16)]);
         let mut disk = indexed_disk(4096);
 
         // total_size is 16. Reading 4 bytes at offset 14 ends at 18 > 16 => error.
@@ -625,29 +608,9 @@ mod tests {
         assert_eq!(map.resolve_index(4096).unwrap(), (4, 0));
     }
 
-    /// Synthetic NTFS boot sector with cluster size 512, as in
-    /// `attribute::value::non_resident::tests`.
-    fn synthetic_boot_sector() -> [u8; 512] {
-        let mut buf = [0u8; 512];
-        buf[0] = 0xEB;
-        buf[1] = 0x52;
-        buf[2] = 0x90;
-        buf[3..11].copy_from_slice(b"NTFS    ");
-        buf[0x0B..0x0D].copy_from_slice(&512u16.to_le_bytes());
-        buf[0x0D] = 1;
-        buf[0x28..0x30].copy_from_slice(&0x0010_0000u64.to_le_bytes());
-        buf[0x30..0x38].copy_from_slice(&1u64.to_le_bytes());
-        buf[0x38..0x40].copy_from_slice(&2u64.to_le_bytes());
-        buf[0x40] = (-10i8).cast_unsigned();
-        buf[0x44] = (-12i8).cast_unsigned();
-        buf[510] = 0x55;
-        buf[511] = 0xAA;
-        buf
-    }
-
     fn make_ntfs() -> (crate::ntfs::Ntfs, Cursor<Vec<u8>>) {
         let mut disk = vec![0u8; 4096];
-        disk[..512].copy_from_slice(&synthetic_boot_sector());
+        disk[..512].copy_from_slice(&Geometry::default().boot_sector());
         let mut cursor = Cursor::new(disk);
         let ntfs = crate::ntfs::Ntfs::new(&mut cursor).unwrap();
         (ntfs, cursor)

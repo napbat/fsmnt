@@ -499,128 +499,11 @@ mod tests {
 
     // --- Whole-volume verification ----------------------------------------
 
-    use crate::btree::{BTN_DATA_OFFSET, BTREE_INFO_SIZE};
     use crate::catalog::OBJ_TYPE_SHIFT;
-    use crate::object::OBJ_PHYSICAL;
-    use crate::omap::Omap;
-    use crate::types::{Oid, Xid};
+
+    use crate::test_image::{BLK, catalog_at, catalog_leaf, fext_leaf, volume_image};
+
     use fsmnt_testkit::Cursor;
-
-    const BLK: usize = 4096;
-
-    fn omap_phys(tree_oid: u64) -> Vec<u8> {
-        let mut b = vec![0u8; BLK];
-        b[0x18..0x1C].copy_from_slice(&(OBJ_PHYSICAL | 0x0B).to_le_bytes());
-        b[0x30..0x38].copy_from_slice(&tree_oid.to_le_bytes());
-        b
-    }
-
-    fn omap_tree(node_oid: u64, node_paddr: u64) -> Vec<u8> {
-        let mut b = vec![0u8; BLK];
-        b[0x20..0x22].copy_from_slice(&0x0007u16.to_le_bytes());
-        b[0x24..0x28].copy_from_slice(&1u32.to_le_bytes());
-        b[0x2A..0x2C].copy_from_slice(&4u16.to_le_bytes());
-        let key_area = BTN_DATA_OFFSET + 4;
-        b[BTN_DATA_OFFSET + 2..BTN_DATA_OFFSET + 4].copy_from_slice(&16u16.to_le_bytes());
-        b[key_area..key_area + 8].copy_from_slice(&node_oid.to_le_bytes());
-        b[key_area + 8..key_area + 16].copy_from_slice(&1u64.to_le_bytes());
-        let value_end = BLK - BTREE_INFO_SIZE;
-        b[value_end - 16 + 8..value_end - 16 + 16].copy_from_slice(&node_paddr.to_le_bytes());
-        let info = BLK - BTREE_INFO_SIZE;
-        b[info + 8..info + 12].copy_from_slice(&16u32.to_le_bytes());
-        b[info + 12..info + 16].copy_from_slice(&16u32.to_le_bytes());
-        b
-    }
-
-    fn catalog_leaf(records: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
-        let mut b = vec![0u8; BLK];
-        b[0x20..0x22].copy_from_slice(&0x0003u16.to_le_bytes());
-        b[0x24..0x28].copy_from_slice(
-            &u32::try_from(records.len())
-                .expect("the test fixture value fits in u32")
-                .to_le_bytes(),
-        );
-        b[0x2A..0x2C].copy_from_slice(
-            &u16::try_from(records.len() * 8)
-                .expect("the test fixture value fits in u16")
-                .to_le_bytes(),
-        );
-        let key_area = BTN_DATA_OFFSET + records.len() * 8;
-        let value_end = BLK - BTREE_INFO_SIZE;
-        let (mut kc, mut vc) = (0usize, 0usize);
-        for (i, (key, value)) in records.iter().enumerate() {
-            let toc = BTN_DATA_OFFSET + i * 8;
-            b[toc..toc + 2].copy_from_slice(
-                &u16::try_from(kc)
-                    .expect("the test fixture value fits in u16")
-                    .to_le_bytes(),
-            );
-            b[toc + 2..toc + 4].copy_from_slice(
-                &u16::try_from(key.len())
-                    .expect("the test fixture value fits in u16")
-                    .to_le_bytes(),
-            );
-            vc += value.len();
-            b[toc + 4..toc + 6].copy_from_slice(
-                &u16::try_from(vc)
-                    .expect("the test fixture value fits in u16")
-                    .to_le_bytes(),
-            );
-            b[toc + 6..toc + 8].copy_from_slice(
-                &u16::try_from(value.len())
-                    .expect("the test fixture value fits in u16")
-                    .to_le_bytes(),
-            );
-            b[key_area + kc..key_area + kc + key.len()].copy_from_slice(key);
-            b[value_end - vc..value_end - vc + value.len()].copy_from_slice(value);
-            kc += key.len();
-        }
-        b
-    }
-
-    /// A ROOT|LEAF|FIXED fext-tree node from
-    /// `(private_id, logical_addr, length, phys_block_num)` records.
-    fn fext_leaf(records: &[(u64, u64, u64, u64)]) -> Vec<u8> {
-        let mut b = vec![0u8; BLK];
-        b[0x20..0x22].copy_from_slice(&0x0007u16.to_le_bytes()); // ROOT|LEAF|FIXED
-        b[0x24..0x28].copy_from_slice(
-            &u32::try_from(records.len())
-                .expect("the test fixture value fits in u32")
-                .to_le_bytes(),
-        );
-        b[0x2A..0x2C].copy_from_slice(
-            &u16::try_from(records.len() * 4)
-                .expect("the test fixture value fits in u16")
-                .to_le_bytes(),
-        );
-        let key_area = BTN_DATA_OFFSET + records.len() * 4;
-        let value_end = BLK - BTREE_INFO_SIZE;
-        for (i, &(private_id, logical, length, phys)) in records.iter().enumerate() {
-            let toc = BTN_DATA_OFFSET + i * 4;
-            b[toc..toc + 2].copy_from_slice(
-                &u16::try_from(i * 16)
-                    .expect("the test fixture value fits in u16")
-                    .to_le_bytes(),
-            );
-            b[toc + 2..toc + 4].copy_from_slice(
-                &u16::try_from((i + 1) * 16)
-                    .expect("the test fixture value fits in u16")
-                    .to_le_bytes(),
-            );
-            let ks = key_area + i * 16;
-            b[ks..ks + 8].copy_from_slice(&private_id.to_le_bytes());
-            b[ks + 8..ks + 16].copy_from_slice(&logical.to_le_bytes());
-            let vs = value_end - (i + 1) * 16;
-            b[vs..vs + 8].copy_from_slice(&length.to_le_bytes());
-            b[vs + 8..vs + 16].copy_from_slice(&phys.to_le_bytes());
-        }
-        let info = BLK - BTREE_INFO_SIZE;
-        b[info + 8..info + 12].copy_from_slice(&16u32.to_le_bytes());
-        b[info + 12..info + 16].copy_from_slice(&16u32.to_le_bytes());
-        let csum = crate::checksum::fletcher64(&b[8..]);
-        b[..8].copy_from_slice(&csum.to_le_bytes());
-        b
-    }
 
     /// A `FILE_INFO` data-hash record covering the file's first block.
     fn file_info_record(obj_id: u64, content: &[u8]) -> (Vec<u8>, Vec<u8>) {
@@ -659,21 +542,13 @@ mod tests {
     /// volume.
     fn sealed_volume(content: &[u8]) -> (Catalog, FextTree, Cursor<Vec<u8>>) {
         let leaf = catalog_leaf(&[file_info_record(5, content)]);
-        let mut image = omap_phys(1);
-        image.extend(omap_tree(100, 2));
-        image.extend(leaf); // block 2
+        let mut image = volume_image(100, leaf);
         let mut block = vec![0u8; BLK];
         block[..content.len()].copy_from_slice(content);
         image.extend(block); // block 3
         image.extend(fext_leaf(&[(5, 0, BLK as u64, 3)])); // block 4
-        let omap = Omap::parse(&image[..BLK]).unwrap();
         (
-            Catalog::new(
-                Oid(100),
-                omap,
-                u32::try_from(BLK).expect("the test fixture value fits in u32"),
-                Xid(1),
-            ),
+            catalog_at(&image, 100),
             FextTree::new(4),
             Cursor::new(image),
         )

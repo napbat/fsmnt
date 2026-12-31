@@ -1,10 +1,11 @@
 //! The checks of the attribute header fields.
 
 use super::support::{
-    FIRST_ATTRIBUTE_OFFSET, RECORD_POSITION, RECORD_SIZE, file, make_boot_sector, make_file_record,
+    FIRST_ATTRIBUTE_OFFSET, RECORD_POSITION, RECORD_SIZE, file, make_file_record,
     non_resident_attribute, open, resident_attribute,
 };
 use super::*;
+use crate::file::synthetic::Geometry;
 use crate::ntfs::Ntfs;
 use crate::structured_values::NtfsStandardInformation;
 use alloc::vec::Vec;
@@ -28,7 +29,7 @@ fn open_at(offset: usize, attr: &[u8]) -> (Ntfs, Cursor<Vec<u8>>) {
     record[1022..1024].copy_from_slice(&usn.to_le_bytes());
     let mut data =
         vec![0u8; usize::try_from(RECORD_POSITION).expect("test value fits usize") + RECORD_SIZE];
-    data[0..512].copy_from_slice(&make_boot_sector());
+    data[0..512].copy_from_slice(&Geometry::default().boot_sector());
     data[usize::try_from(RECORD_POSITION).expect("test value fits usize")
         ..usize::try_from(RECORD_POSITION).expect("test value fits usize") + RECORD_SIZE]
         .copy_from_slice(&record);

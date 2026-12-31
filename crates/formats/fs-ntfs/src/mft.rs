@@ -202,26 +202,12 @@ impl NtfsMftEntries {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::file::synthetic::Geometry;
     use fsmnt_testkit::Cursor;
 
     const FRS: u32 = 1024; // file record size
     const FRS_USIZE: usize = 1024;
     const REGION_START: u64 = 4096; // physical byte offset of record 0
-
-    /// Builds a minimal valid 512-byte NTFS boot sector for `Ntfs::new`.
-    fn make_boot_sector() -> [u8; 512] {
-        let mut bs = [0u8; 512];
-        bs[3..11].copy_from_slice(b"NTFS    ");
-        bs[0x0B..0x0D].copy_from_slice(&512u16.to_le_bytes()); // bytes_per_sector
-        bs[0x0D] = 1; // sectors_per_cluster
-        bs[0x28..0x30].copy_from_slice(&65536u64.to_le_bytes()); // total_sectors
-        bs[0x30..0x38].copy_from_slice(&1u64.to_le_bytes()); // mft_lcn
-        bs[0x38..0x40].copy_from_slice(&2u64.to_le_bytes()); // mft_mirror_lcn
-        bs[0x40] = 0xF6; // clusters_per_mft_record = -10 => 1024-byte records
-        bs[510] = 0x55;
-        bs[511] = 0xAA;
-        bs
-    }
 
     /// Builds a valid 1 KiB FILE record (signature + USA fixup) with the
     /// given `flags` and on-disk `sequence_number` (used to tell records at
@@ -257,7 +243,7 @@ mod tests {
         let region_len = count * u64::from(FRS);
         let mut data =
             vec![0u8; usize::try_from(REGION_START + region_len).expect("test value fits usize")];
-        data[0..512].copy_from_slice(&make_boot_sector());
+        data[0..512].copy_from_slice(&Geometry::default().boot_sector());
         for i in 0..count {
             let off =
                 usize::try_from(REGION_START + i * u64::from(FRS)).expect("test value fits usize");
@@ -324,7 +310,7 @@ mod tests {
             usize::try_from(REGION_START + 4 * u64::from(FRS))
                 .expect("test value fits usize")
         ];
-        data[0..512].copy_from_slice(&make_boot_sector());
+        data[0..512].copy_from_slice(&Geometry::default().boot_sector());
         // Record 0 (seq 10) at REGION_START, record 1 (seq 20) at
         // REGION_START + 2*FRS — a different physical position.
         let pos0 = REGION_START;
@@ -365,7 +351,7 @@ mod tests {
         // hostile size gives billions of them.
         let mut fs = Cursor::new({
             let mut d = vec![0u8; 512];
-            d[0..512].copy_from_slice(&make_boot_sector());
+            d[0..512].copy_from_slice(&Geometry::default().boot_sector());
             d
         });
         let ntfs = make_ntfs(&mut fs);

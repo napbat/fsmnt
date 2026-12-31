@@ -2,6 +2,7 @@
 
 use crate::attribute::NtfsAttributeType;
 use crate::file::NtfsFile;
+use crate::file::synthetic::Geometry;
 use crate::ntfs::Ntfs;
 use alloc::vec::Vec;
 use core::num::NonZeroU64;
@@ -18,24 +19,6 @@ pub(super) const RECORD_SIZE: usize = 1024;
 /// Offset of the first attribute within the synthetic FILE record,
 /// placed just after the 16-byte header + 6-byte update sequence array.
 pub(super) const FIRST_ATTRIBUTE_OFFSET: usize = 56;
-
-/// Builds a minimal valid 512-byte NTFS boot sector that `Ntfs::new`
-/// accepts: NTFS OEM ID, 512-byte sectors, 1 sector/cluster
-/// (`cluster_size` = 512), 1 KiB MFT records, and the 0x55AA signature.
-pub(super) fn make_boot_sector() -> [u8; 512] {
-    let mut bs = [0u8; 512];
-    bs[3..11].copy_from_slice(b"NTFS    "); // OEM ID (offset 0x03)
-    bs[0x0B..0x0D].copy_from_slice(&512u16.to_le_bytes()); // bytes_per_sector
-    bs[0x0D] = 1; // sectors_per_cluster => cluster_size 512
-    bs[0x28..0x30].copy_from_slice(&8192u64.to_le_bytes()); // total_sectors
-    bs[0x30..0x38].copy_from_slice(&1u64.to_le_bytes()); // mft_lcn (>0)
-    bs[0x38..0x40].copy_from_slice(&2u64.to_le_bytes()); // mft_mirror_lcn (>0)
-    bs[0x40] = 0xF6; // clusters_per_mft_record = -10 => 1024-byte records
-    bs[0x48..0x50].copy_from_slice(&0x0123_4567_89ab_cdefu64.to_le_bytes()); // serial
-    bs[510] = 0x55;
-    bs[511] = 0xAA;
-    bs
-}
 
 /// Builds a 1 KiB FILE record whose first attribute starts at
 /// `FIRST_ATTRIBUTE_OFFSET` and is initialised from `attr`. The update
@@ -89,7 +72,7 @@ pub(super) fn make_file_record(attr: &[u8]) -> Vec<u8> {
 pub(super) fn make_image(attr: &[u8]) -> Cursor<Vec<u8>> {
     let mut data =
         vec![0u8; usize::try_from(RECORD_POSITION).expect("test value fits usize") + RECORD_SIZE];
-    data[0..512].copy_from_slice(&make_boot_sector());
+    data[0..512].copy_from_slice(&Geometry::default().boot_sector());
     let record = make_file_record(attr);
     data[usize::try_from(RECORD_POSITION).expect("test value fits usize")
         ..usize::try_from(RECORD_POSITION).expect("test value fits usize") + RECORD_SIZE]

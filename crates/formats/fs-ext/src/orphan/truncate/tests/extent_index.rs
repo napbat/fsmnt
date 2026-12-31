@@ -67,51 +67,19 @@ fn build_depth1_tree(
 
 /// Build a minimal `Ext` for extent-tree tests.  `blocks_count` is set large
 /// enough for the physical blocks used; `block_size=4096`, no checksums.
-fn ext_for_extent_tests(blocks_count: u64) -> &'static crate::ext::Ext {
+fn ext_for_extent_tests(blocks_count: u64, checksum_seed: Option<u32>) -> &'static crate::ext::Ext {
     use crate::checksum::ChecksumState;
-    use crate::feature_flags::{CompatFeatures, IncompatFeatures, RoCompatFeatures};
+
     use alloc::boxed::Box;
 
     let ext = Box::new(crate::ext::Ext {
         inodes_count: 1000,
         blocks_count,
-        block_size: 4096,
         group_count: 1,
         inodes_per_group: 1000,
-        inode_size: 256,
-        first_data_block: 0,
-        gdt_layout: crate::block_group::GdtLayout::from_parts(
-            0,
-            4096,
-            32768,
-            32,
-            0,
-            false,
-            false,
-            false,
-            [0, 0],
-            1,
-            0,
-        )
-        .expect("test layout"),
         blocks_per_group: 32768,
-        cluster_size: 4096,
-        blocks_per_cluster: 1,
         clusters_per_group: 32768,
-        backup_bgs: [0, 0],
         desc_size: 32,
-        incompat: IncompatFeatures::empty(),
-        ro_compat: RoCompatFeatures::empty(),
-        compat: CompatFeatures::empty(),
-        journal_inum: 0,
-        journal_uuid: [0u8; 16],
-        orphan_file_inum: 0,
-        usr_quota_inum: 0,
-        grp_quota_inum: 0,
-        prj_quota_inum: 0,
-        is_64bit: false,
-        uuid: [0u8; 16],
-        hash_seed: [0u32; 4],
         group_descs: alloc::vec![crate::block_group::GroupDescriptor {
             block_bitmap: 1,
             inode_bitmap: 2,
@@ -121,111 +89,23 @@ fn ext_for_extent_tests(blocks_count: u64) -> &'static crate::ext::Ext {
             flags: 0,
             checksum: ChecksumState::Unknown,
         }],
-        checksum_seed: None,
-        superblock_checksum: ChecksumState::Unknown,
-        encoding: 0,
-        encoding_flags: 0,
-        first_inode: 0,
-        s_encrypt_pw_salt: [0u8; 16],
-        s_encrypt_algos: [0u8; 4],
-        mmp_block: 0,
-        mmp_update_interval: 0,
-        forensics: crate::superblock::ExtSuperblockForensics {
-            mkfs_time_seconds: 0,
-            mtime_seconds: 0,
-            wtime_seconds: 0,
-            lastcheck_seconds: 0,
-            kbytes_written: 0,
-            error_count: 0,
-            mount_opts: [0u8; 64],
-            first_error: None,
-            last_error: None,
-        },
-        #[cfg(feature = "fscrypt")]
-        fscrypt_keys: crate::fscrypt::FscryptKeystore::default(),
-    });
-    Box::leak(ext)
-}
-
-fn ext_for_extent_tests_with_checksum(
-    blocks_count: u64,
-    checksum_seed: u32,
-) -> &'static crate::ext::Ext {
-    use crate::checksum::ChecksumState;
-    use crate::feature_flags::{CompatFeatures, IncompatFeatures, RoCompatFeatures};
-    use alloc::boxed::Box;
-
-    let ext = Box::new(crate::ext::Ext {
-        inodes_count: 1000,
-        blocks_count,
-        block_size: 4096,
-        group_count: 1,
-        inodes_per_group: 1000,
-        inode_size: 256,
-        first_data_block: 0,
-        gdt_layout: crate::block_group::GdtLayout::from_parts(
-            0,
-            4096,
-            32768,
-            32,
-            0,
-            false,
-            false,
-            false,
-            [0, 0],
-            1,
-            0,
+        checksum_seed,
+        ..crate::ext::Ext::empty_for_test(
+            crate::block_group::GdtLayout::from_parts(
+                0,
+                4096,
+                32768,
+                32,
+                0,
+                false,
+                false,
+                false,
+                [0, 0],
+                1,
+                0,
+            )
+            .expect("test layout"),
         )
-        .expect("test layout"),
-        blocks_per_group: 32768,
-        cluster_size: 4096,
-        blocks_per_cluster: 1,
-        clusters_per_group: 32768,
-        backup_bgs: [0, 0],
-        desc_size: 32,
-        incompat: IncompatFeatures::empty(),
-        ro_compat: RoCompatFeatures::empty(),
-        compat: CompatFeatures::empty(),
-        journal_inum: 0,
-        journal_uuid: [0u8; 16],
-        orphan_file_inum: 0,
-        usr_quota_inum: 0,
-        grp_quota_inum: 0,
-        prj_quota_inum: 0,
-        is_64bit: false,
-        uuid: [0u8; 16],
-        hash_seed: [0u32; 4],
-        group_descs: alloc::vec![crate::block_group::GroupDescriptor {
-            block_bitmap: 1,
-            inode_bitmap: 2,
-            inode_table: 3,
-            free_blocks_count: 0,
-            free_inodes_count: 0,
-            flags: 0,
-            checksum: ChecksumState::Unknown,
-        }],
-        checksum_seed: Some(checksum_seed),
-        superblock_checksum: ChecksumState::Unknown,
-        encoding: 0,
-        encoding_flags: 0,
-        first_inode: 0,
-        s_encrypt_pw_salt: [0u8; 16],
-        s_encrypt_algos: [0u8; 4],
-        mmp_block: 0,
-        mmp_update_interval: 0,
-        forensics: crate::superblock::ExtSuperblockForensics {
-            mkfs_time_seconds: 0,
-            mtime_seconds: 0,
-            wtime_seconds: 0,
-            lastcheck_seconds: 0,
-            kbytes_written: 0,
-            error_count: 0,
-            mount_opts: [0u8; 64],
-            first_error: None,
-            last_error: None,
-        },
-        #[cfg(feature = "fscrypt")]
-        fscrypt_keys: crate::fscrypt::FscryptKeystore::default(),
     });
     Box::leak(ext)
 }
@@ -247,7 +127,7 @@ fn complete_truncate_depth_one_prunes_leaf_blocks_past_cutoff() {
     //  - L0 data block run NOT freed (before cutoff).
     //  - L1 data block run freed: phys 200..209 (10 blocks), as Data.
     //  - L1 leaf block (phys 201) freed as Metadata.
-    let ext = ext_for_extent_tests(10_000);
+    let ext = ext_for_extent_tests(10_000, None);
     let block_size = u64::from(ext.block_size);
 
     let (i_block, mut overlay) = build_depth1_tree(
@@ -324,7 +204,7 @@ fn complete_truncate_depth_one_preserves_index_block_when_any_leaf_survives() {
     //  - block bitmap dirtied (5 data blocks freed).
     //  - L1 leaf block (phys 301) NOT freed (still allocated; patched via extent_block).
     //  - The inode extent root's entries include L0 and (rewritten) L1 entry.
-    let ext = ext_for_extent_tests(10_000);
+    let ext = ext_for_extent_tests(10_000, None);
     let block_size = u64::from(ext.block_size);
 
     let (i_block, mut overlay) = build_depth1_tree(
@@ -368,7 +248,7 @@ fn complete_truncate_depth_one_preserves_index_block_when_any_leaf_survives() {
 
 #[test]
 fn complete_truncate_depth_one_partial_recomputes_i_blocks_exactly() {
-    let ext = ext_for_extent_tests(10_000);
+    let ext = ext_for_extent_tests(10_000, None);
     let block_size = u64::from(ext.block_size);
 
     let (i_block, mut overlay) = build_depth1_tree(
@@ -413,7 +293,7 @@ fn complete_truncate_depth_one_partial_recomputes_i_blocks_exactly() {
 
 #[test]
 fn complete_truncate_depth_one_rejects_bad_checksum_in_kept_child() {
-    let ext = ext_for_extent_tests_with_checksum(10_000, 0x1234_5678);
+    let ext = ext_for_extent_tests(10_000, Some(0x1234_5678));
     let block_size = u64::from(ext.block_size);
 
     let (i_block, mut overlay) = build_depth1_tree(
@@ -468,7 +348,7 @@ fn complete_truncate_depth_one_collapses_index_block_when_all_children_freed() {
     //  - Both leaf blocks freed as Metadata.
     //  - Inode extent root rewritten to empty header (eh_entries=0, eh_depth=0).
     //  - i_blocks set to 0.
-    let ext = ext_for_extent_tests(10_000);
+    let ext = ext_for_extent_tests(10_000, None);
     let block_size = u64::from(ext.block_size);
 
     let (i_block, mut overlay) = build_depth1_tree(

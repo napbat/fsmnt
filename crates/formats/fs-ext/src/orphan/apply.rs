@@ -249,7 +249,7 @@ pub(crate) fn free_owned_blocks<T: Read + Seek>(
     let file = inode.open_file()?;
     file.owned_blocks_into(overlay, &mut owned)?;
 
-    // Append xattr block (non-shared: Task 21 preflight stopped apply on shared case).
+    // Append xattr block (non-shared: the preflight stops apply on a shared block).
     let xattr_block = inode.xattr_block_number();
     if xattr_block != 0 {
         owned.push(xattr_block);
@@ -703,7 +703,7 @@ mod tests {
         assert_eq!(inode_bytes[0..0x14], [0u8; 0x14]);
     }
 
-    // ---- Classification-phase tests (Task 26) ----
+    // ---- Classification-phase tests ----
 
     fn load_dirty_fixture(
         name: &str,
@@ -857,7 +857,7 @@ mod tests {
         assert!(classified.xattr_refs.is_empty());
     }
 
-    // ---- Mutation-phase tests (Task 27) ----
+    // ---- Mutation-phase tests ----
 
     /// Run the full `OrphanReplay::build` pipeline against a fixture.
     fn run_orphan_replay(name: &str) -> Option<crate::orphan::replay::OrphanReplay> {

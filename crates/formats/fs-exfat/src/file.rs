@@ -8,8 +8,8 @@ use alloc::vec::Vec;
 
 use crate::error::{ExFatError, Result};
 use crate::exfat::ExFat;
-use crate::io::{Read, Seek, SeekFrom};
-use fsmnt_parser_core::FsReadSeek;
+use crate::io::{Read, Seek, SeekFrom, seek_target};
+use fsmnt_parser_core::{FsReadSeek, IoError};
 
 #[derive(Debug, Clone, Copy)]
 struct ClusterRun {
@@ -308,40 +308,8 @@ impl<R: Read + Seek> FsReadSeek<R> for ExFatFile {
     }
 
     fn seek(&mut self, _fs: &mut R, pos: SeekFrom) -> core::result::Result<u64, ExFatError> {
-        let invalid = || {
-            // `io::Error::new(kind, msg)` is std-only; the `no_std` shim's
-            // `io::Error` is a message-less `IoError`. `From<ErrorKind>` is
-            // implemented for both, so this builds either way.
-            ExFatError::Io(crate::io::ErrorKind::InvalidInput.into())
-        };
-
-        let new_pos = match pos {
-            SeekFrom::Start(offset) => offset,
-            SeekFrom::End(offset) => {
-                if offset >= 0 {
-                    self.data_length
-                        .checked_add(offset.unsigned_abs())
-                        .ok_or_else(invalid)?
-                } else {
-                    self.data_length
-                        .checked_sub(offset.unsigned_abs())
-                        .ok_or_else(invalid)?
-                }
-            }
-            SeekFrom::Current(offset) => {
-                if offset >= 0 {
-                    self.position
-                        .checked_add(offset.unsigned_abs())
-                        .ok_or_else(invalid)?
-                } else {
-                    self.position
-                        .checked_sub(offset.unsigned_abs())
-                        .ok_or_else(invalid)?
-                }
-            }
-        };
-
-        self.position = new_pos;
+        self.position =
+            seek_target(pos, self.position, self.data_length).ok_or_else(IoError::invalid_input)?;
         Ok(self.position)
     }
 

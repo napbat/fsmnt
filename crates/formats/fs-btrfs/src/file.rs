@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 
 use crate::item::{Compression, EXTENT_DATA_KEY, ExtentKind, FileExtent};
 use crate::{Btrfs, BtrfsEntry, BtrfsError, DiskKey, Result};
-use fsmnt_parser_core::io::{Read, Seek};
+use fsmnt_parser_core::io::{Read, Seek, read_growing};
 
 mod compression;
 
@@ -123,27 +123,18 @@ impl BtrfsFile {
     /// Returns a checked allocation, mapping, decompression, checksum, range,
     /// or I/O error.
     pub fn read_all<R: Read + Seek>(&mut self, volume: &mut Btrfs<R>) -> Result<Vec<u8>> {
-        let file_size =
-            usize::try_from(self.size).map_err(|_| BtrfsError::FileTooLarge { size: self.size })?;
-        // The size is a stated value. The buffer grows only after the bytes
-        // before it are read, so a false size fails at the first bad extent.
+        let size = self.size;
+        let too_large = || BtrfsError::FileTooLarge { size };
         let mut output = Vec::new();
-        while output.len() < file_size {
-            let start = output.len();
-            let step = (file_size - start).min(start.max(READ_ALL_STEP));
-            output
-                .try_reserve_exact(step)
-                .map_err(|_| BtrfsError::FileTooLarge { size: self.size })?;
-            output.resize(start + step, 0);
-            let offset = u64::try_from(start).map_err(|_| BtrfsError::IntegerOverflow)?;
-            self.read_at(volume, offset, &mut output[start..])?;
-        }
+        read_growing(
+            &mut output,
+            usize::try_from(size).map_err(|_| too_large())?,
+            too_large,
+            |offset, chunk| self.read_at(volume, offset, chunk),
+        )?;
         Ok(output)
     }
 }
-
-/// Size of the first buffer of [`BtrfsFile::read_all`], in bytes.
-const READ_ALL_STEP: usize = 1024 * 1024;
 
 impl<R: Read + Seek> Btrfs<R> {
     /// Open a reusable file handle with its complete extent mapping.
@@ -676,21 +667,25 @@ fn copy_window(
     Ok(())
 }
 
-fn zeroed_buffer(length: usize, reported_size: u64) -> Result<Vec<u8>> {
+pub(crate) fn zeroed_buffer(length: usize, reported_size: u64) -> Result<Vec<u8>> {
     let mut output = Vec::new();
     resize_zeroed_buffer(&mut output, length, reported_size)?;
     Ok(output)
 }
 
 fn resize_zeroed_buffer(output: &mut Vec<u8>, length: usize, reported_size: u64) -> Result<()> {
+    clear_and_reserve(output, length, reported_size)?;
+    output.resize(length, 0);
+    Ok(())
+}
+
+fn clear_and_reserve(output: &mut Vec<u8>, length: usize, reported_size: u64) -> Result<()> {
     output.clear();
     output
         .try_reserve_exact(length)
         .map_err(|_| BtrfsError::FileTooLarge {
             size: reported_size,
-        })?;
-    output.resize(length, 0);
-    Ok(())
+        })
 }
 
 fn add_extent_context(error: BtrfsError, extent: &FileExtent) -> BtrfsError {

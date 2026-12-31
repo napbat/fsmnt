@@ -577,6 +577,45 @@ fn e8_integration() {
     assert_eq!(operand, 8);
 }
 
+/// A match reads the window before the E8 translation, also when it reaches
+/// back into a frame that is complete.
+#[test]
+fn a_match_into_an_earlier_frame_copies_untranslated_bytes() {
+    // Repeat offset R0 (position slot 0) with a length header of 6: 8 bytes.
+    const MATCH: usize = 256 + 6;
+    const CALL: [u8; 8] = [0x90, 0x90, 0xE8, 0x0A, 0x00, 0x00, 0x00, 0x90];
+
+    let mut w = BitWriter::new();
+    write_header_with_e8(&mut w, 12_000_000);
+    w.write_bits(BLOCK_UNCOMPRESSED, 3);
+    w.write_bits(32768, 24);
+    let mut data = w.into_data();
+    for repeat_offset in [32768_u32, 1, 1] {
+        data.extend_from_slice(&repeat_offset.to_le_bytes());
+    }
+    let mut frame = alloc::vec![0x90_u8; 32768];
+    frame[..8].copy_from_slice(&CALL);
+    data.extend_from_slice(&frame);
+
+    let mut w = BitWriter::new();
+    w.write_bits(BLOCK_VERBATIM, 3);
+    w.write_bits(8, 24);
+    let mut main_lens = [0_u8; 496];
+    main_lens[0] = 1;
+    main_lens[MATCH] = 1;
+    write_simple_pretree_and_deltas(&mut w, &main_lens[..256], &[0; 256]);
+    write_simple_pretree_and_deltas(&mut w, &main_lens[256..], &[0; 240]);
+    write_pretree_3sym(&mut w);
+    encode_zero_run_3sym(&mut w, 249);
+    encode_sym(&mut w, &assign_test_codes(&main_lens), MATCH);
+    data.extend_from_slice(&w.into_data());
+
+    let mut output = alloc::vec![0_u8; 32768 + 8];
+    decompress(&data, &mut output, WindowSize::KB32).expect("two blocks");
+    assert_eq!(output[..8], [0x90, 0x90, 0xE8, 0x08, 0, 0, 0, 0x90]);
+    assert_eq!(output[32768..], CALL);
+}
+
 // -- Error handling tests ----------------------------------------------
 
 #[test]

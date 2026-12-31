@@ -17,7 +17,7 @@ pub struct ExtTimestamp {
 /// Decode a base 32-bit ext timestamp.
 ///
 /// Treats `raw` as a signed 32-bit seconds value since the Unix epoch.
-/// Nanoseconds are set to 0 (no extended timestamp fields in Phase 1).
+/// Nanoseconds are set to 0, because the base field holds seconds only.
 pub(crate) fn base_timestamp(raw: u32) -> ExtTimestamp {
     ExtTimestamp {
         seconds: i64::from(raw.cast_signed()),

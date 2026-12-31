@@ -13,6 +13,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod bytes;
 /// Error types shared by filesystem parsers.
 pub mod error;
 pub mod io;
@@ -35,7 +36,7 @@ pub use boot_sector::{
 #[cfg(feature = "std")]
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub use error::IntoStdIoError;
-pub use error::{ErrorKind, IoError, ParserError};
+pub use error::{ErrorKind, IoError, ParserError, io_error_kind};
 pub use io::{Attached, FsReadSeek};
 pub use iter::{FsTryIterator, FsTryIteratorExt, FsTryIteratorType};
 pub use simd::SimdLevel;

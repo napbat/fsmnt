@@ -1,3 +1,5 @@
+use fsmnt_parser_core::bytes::le_u16;
+
 use super::{
     BTreeMap, BTreeSet, BlockClass, Ext, ExtError, GroupTally, MutatorError, MutatorResult,
     ScratchBlock,
@@ -112,25 +114,13 @@ pub(super) fn mark_bitmap_bits(
     Ok(changed)
 }
 
-pub(super) fn read_le_u16(bytes: &[u8], offset: usize) -> u16 {
-    u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap())
-}
-
-pub(super) fn read_le_u32(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
-}
-
-pub(super) fn read_desc_u16(bytes: &[u8], offset: usize) -> u16 {
-    u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
-}
-
 pub(super) fn write_desc_u16(bytes: &mut [u8], offset: usize, value: u16) {
     bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
 }
 
 pub(super) fn read_desc_u32_split(bytes: &[u8], off_lo: usize, off_hi: Option<usize>) -> u32 {
-    let lo = u32::from(read_desc_u16(bytes, off_lo));
-    let hi = off_hi.map_or(0, |o| u32::from(read_desc_u16(bytes, o)));
+    let lo = u32::from(le_u16(bytes, off_lo));
+    let hi = off_hi.map_or(0, |o| u32::from(le_u16(bytes, o)));
     (hi << 16) | lo
 }
 

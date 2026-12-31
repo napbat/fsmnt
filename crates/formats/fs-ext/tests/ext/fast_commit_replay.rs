@@ -1,5 +1,7 @@
 //! Integration tests for ext4 fast-commit and classic-journal replay composition.
 
+use fsmnt_parser_core::bytes::{le_u16, le_u32};
+use fsmnt_parser_core::ext4_crc32c;
 use fsmnt_testkit::Cursor;
 
 use fs_ext::io::{Read, Seek, SeekFrom};
@@ -713,16 +715,4 @@ fn fc_region(transactions: Vec<Vec<u8>>, num_blocks: u32, block_size: u32) -> Ve
         block_off += tx.len();
     }
     blocks
-}
-
-fn ext4_crc32c(seed: u32, data: &[u8]) -> u32 {
-    !crc32c::crc32c_append(!seed, data)
-}
-
-fn le_u16(bytes: &[u8], offset: usize) -> u16 {
-    u16::from_le_bytes(bytes[offset..offset + 2].try_into().expect("fixed slice"))
-}
-
-fn le_u32(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("fixed slice"))
 }

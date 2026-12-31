@@ -146,12 +146,10 @@ impl Apfs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::btree::{BTN_DATA_OFFSET, BTREE_INFO_SIZE};
     use crate::checksum::fletcher64;
-    use crate::object::{OBJ_EPHEMERAL, OBJ_PHYSICAL, OBJ_VIRTUAL};
+    use crate::object::{OBJ_EPHEMERAL, OBJ_VIRTUAL};
+    use crate::test_image::{BLK, omap_phys, omap_tree_of};
     use fsmnt_testkit::Cursor;
-
-    const BLK: usize = 4096;
 
     fn seal(block: &mut [u8]) {
         let csum = fletcher64(&block[8..]);
@@ -190,38 +188,6 @@ mod tests {
         b
     }
 
-    /// A container object-map block whose mapping tree is at `tree_oid`.
-    fn omap_block(tree_oid: u64) -> Vec<u8> {
-        let mut b = vec![0u8; BLK];
-        b[0x18..0x1C].copy_from_slice(&(OBJ_PHYSICAL | 0x0B).to_le_bytes()); // OMAP
-        b[0x30..0x38].copy_from_slice(&tree_oid.to_le_bytes()); // om_tree_oid
-        b
-    }
-
-    /// A single-entry object-map B-tree: `(vol_oid, xid) -> vol_paddr`.
-    fn omap_tree(vol_oid: u64, xid: u64, vol_paddr: u64) -> Vec<u8> {
-        let mut b = vec![0u8; BLK];
-        b[0x20..0x22].copy_from_slice(&0x0007u16.to_le_bytes()); // ROOT|LEAF|FIXED
-        b[0x24..0x28].copy_from_slice(&1u32.to_le_bytes()); // btn_nkeys
-        b[0x2A..0x2C].copy_from_slice(&4u16.to_le_bytes()); // table_space.len
-        let key_area = BTN_DATA_OFFSET + 4;
-        b[BTN_DATA_OFFSET..BTN_DATA_OFFSET + 2].copy_from_slice(&0u16.to_le_bytes()); // k off
-        b[BTN_DATA_OFFSET + 2..BTN_DATA_OFFSET + 4].copy_from_slice(&16u16.to_le_bytes()); // v off
-        b[key_area..key_area + 8].copy_from_slice(&vol_oid.to_le_bytes());
-        b[key_area + 8..key_area + 16].copy_from_slice(&xid.to_le_bytes());
-        let value_end = BLK - BTREE_INFO_SIZE;
-        b[value_end - 16 + 4..value_end - 16 + 8].copy_from_slice(
-            &u32::try_from(BLK)
-                .expect("the test fixture value fits in u32")
-                .to_le_bytes(),
-        );
-        b[value_end - 16 + 8..value_end - 16 + 16].copy_from_slice(&vol_paddr.to_le_bytes());
-        let info = BLK - BTREE_INFO_SIZE;
-        b[info + 8..info + 12].copy_from_slice(&16u32.to_le_bytes()); // bt_key_size
-        b[info + 12..info + 16].copy_from_slice(&16u32.to_le_bytes()); // bt_val_size
-        b
-    }
-
     /// A volume superblock block named `name`.
     fn volume_sb(name: &[u8]) -> Vec<u8> {
         let mut b = vec![0u8; BLK];
@@ -236,8 +202,8 @@ mod tests {
         let mut data = Vec::new();
         data.extend(nx_superblock(10, 2, 100)); // block 0: block-zero copy
         data.extend(nx_superblock(10, 2, 100)); // block 1: checkpoint superblock
-        data.extend(omap_block(3)); // block 2: container omap
-        data.extend(omap_tree(100, 7, 4)); // block 3: omap B-tree
+        data.extend(omap_phys(3)); // block 2: container omap
+        data.extend(omap_tree_of(&[(100, 7, 4)])); // block 3: omap B-tree
         data.extend(volume_sb(b"TestVolume")); // block 4: volume superblock
         Cursor::new(data)
     }
@@ -286,8 +252,8 @@ mod tests {
         let mut data = Vec::new();
         data.extend(nx_superblock_with(10, 2, fs_oids, uuid));
         data.extend(nx_superblock_with(10, 2, fs_oids, uuid));
-        data.extend(omap_block(3));
-        data.extend(omap_tree(fs_oids[0], 7, 4));
+        data.extend(omap_phys(3));
+        data.extend(omap_tree_of(&[(fs_oids[0], 7, 4)]));
         data.extend(volume_sb(b"TestVolume"));
         Cursor::new(data)
     }

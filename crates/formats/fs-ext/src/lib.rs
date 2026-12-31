@@ -24,6 +24,23 @@ mod extent;
 mod feature_flags;
 #[cfg(feature = "fscrypt")]
 mod fscrypt;
+/// The part of the module that a build without fscrypt needs.
+#[cfg(not(feature = "fscrypt"))]
+mod fscrypt {
+    /// A cipher for encrypted names. No value of this type exists.
+    #[derive(Debug)]
+    pub(crate) enum FilenameCipher {}
+
+    impl FilenameCipher {
+        pub(crate) fn decrypt_name_into(
+            &self,
+            _on_disk: &[u8],
+            _plaintext: &mut alloc::vec::Vec<u8>,
+        ) -> crate::Result<()> {
+            match *self {}
+        }
+    }
+}
 mod hash;
 mod htree;
 mod mmp;

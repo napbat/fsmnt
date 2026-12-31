@@ -54,6 +54,57 @@ pub(super) fn resolve_dir_logical_block<T: Read + Seek>(
     Ok(physical)
 }
 
+struct RawDirEntry {
+    inode: u32,
+    rec_len: u16,
+    name_len: usize,
+    next_offset: usize,
+}
+
+/// Parses and validates the header of the directory entry at `offset`.
+fn parse_dir_entry(
+    block: &[u8],
+    offset: usize,
+    usable_end: usize,
+    has_filetype: bool,
+    parent_inum: u32,
+) -> MutatorResult<RawDirEntry> {
+    if offset + 8 > usable_end {
+        return Err(invalid_dir_entry(parent_inum, offset));
+    }
+
+    let inode = u32::from_le_bytes(block[offset..offset + 4].try_into().unwrap());
+    let rec_len = u16::from_le_bytes(block[offset + 4..offset + 6].try_into().unwrap());
+    if rec_len < 8 || rec_len % 4 != 0 {
+        return Err(invalid_dir_entry(parent_inum, offset));
+    }
+    let rec_len_usize = usize::from(rec_len);
+    let next_offset = offset
+        .checked_add(rec_len_usize)
+        .ok_or(invalid_dir_entry(parent_inum, offset))?;
+    if next_offset > usable_end {
+        return Err(invalid_dir_entry(parent_inum, offset));
+    }
+
+    let name_len = if has_filetype {
+        usize::from(block[offset + 6])
+    } else {
+        usize::from(u16::from_le_bytes(
+            block[offset + 6..offset + 8].try_into().unwrap(),
+        ))
+    };
+    if name_len > rec_len_usize - 8 {
+        return Err(invalid_dir_entry(parent_inum, offset));
+    }
+
+    Ok(RawDirEntry {
+        inode,
+        rec_len,
+        name_len,
+        next_offset,
+    })
+}
+
 pub(super) fn find_dir_append_slot(
     block: &[u8],
     has_filetype: bool,
@@ -65,38 +116,17 @@ pub(super) fn find_dir_append_slot(
     let mut last_real: Option<(usize, usize, usize, u16)> = None;
 
     while offset < usable_end {
-        if offset + 8 > usable_end {
-            return Err(invalid_dir_entry(parent_inum, offset));
-        }
-
-        let inode = u32::from_le_bytes(block[offset..offset + 4].try_into().unwrap());
-        let rec_len = u16::from_le_bytes(block[offset + 4..offset + 6].try_into().unwrap());
-        if rec_len < 8 || rec_len % 4 != 0 {
-            return Err(invalid_dir_entry(parent_inum, offset));
-        }
-        let rec_len_usize = usize::from(rec_len);
-        let next_offset = offset
-            .checked_add(rec_len_usize)
-            .ok_or(invalid_dir_entry(parent_inum, offset))?;
-        if next_offset > usable_end {
-            return Err(invalid_dir_entry(parent_inum, offset));
-        }
-
-        let name_len = if has_filetype {
-            usize::from(block[offset + 6])
-        } else {
-            usize::from(u16::from_le_bytes(
-                block[offset + 6..offset + 8].try_into().unwrap(),
-            ))
-        };
-        if name_len > rec_len_usize - 8 {
-            return Err(invalid_dir_entry(parent_inum, offset));
-        }
+        let RawDirEntry {
+            inode,
+            rec_len,
+            name_len,
+            next_offset,
+        } = parse_dir_entry(block, offset, usable_end, has_filetype, parent_inum)?;
 
         if inode != 0 {
             let min_len =
                 aligned_dir_entry_len(name_len).ok_or(invalid_dir_entry(parent_inum, offset))?;
-            if min_len > rec_len_usize {
+            if min_len > usize::from(rec_len) {
                 return Err(invalid_dir_entry(parent_inum, offset));
             }
             last_real = Some((offset, next_offset, min_len, rec_len));
@@ -182,33 +212,12 @@ pub(super) fn find_dir_remove_slot(
     let mut prev: Option<(usize, u16)> = None;
 
     while offset < usable_end {
-        if offset + 8 > usable_end {
-            return Err(invalid_dir_entry(parent_inum, offset));
-        }
-
-        let inode = u32::from_le_bytes(block[offset..offset + 4].try_into().unwrap());
-        let rec_len = u16::from_le_bytes(block[offset + 4..offset + 6].try_into().unwrap());
-        if rec_len < 8 || rec_len % 4 != 0 {
-            return Err(invalid_dir_entry(parent_inum, offset));
-        }
-        let rec_len_usize = usize::from(rec_len);
-        let next_offset = offset
-            .checked_add(rec_len_usize)
-            .ok_or(invalid_dir_entry(parent_inum, offset))?;
-        if next_offset > usable_end {
-            return Err(invalid_dir_entry(parent_inum, offset));
-        }
-
-        let name_len = if has_filetype {
-            usize::from(block[offset + 6])
-        } else {
-            usize::from(u16::from_le_bytes(
-                block[offset + 6..offset + 8].try_into().unwrap(),
-            ))
-        };
-        if name_len > rec_len_usize - 8 {
-            return Err(invalid_dir_entry(parent_inum, offset));
-        }
+        let RawDirEntry {
+            inode,
+            rec_len,
+            name_len,
+            next_offset,
+        } = parse_dir_entry(block, offset, usable_end, has_filetype, parent_inum)?;
         let name_end = offset + 8 + name_len;
         if inode == child_inum && &block[offset + 8..name_end] == name {
             let Some((prev_offset, _)) = prev else {

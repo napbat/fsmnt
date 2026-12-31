@@ -88,6 +88,33 @@ const OFF_V3_FILE_NAME_OFFSET: usize = 0x4A;
 /// that are NOT stored on disk.
 const USN_MAX_MIN_SIZE: usize = 32;
 
+/// Checks that the file name ends in the declared and in the available bytes of a record.
+fn check_file_name_end(
+    offset: u16,
+    length: u16,
+    record_length: u32,
+    data: &[u8],
+    position: NtfsPosition,
+) -> Result<()> {
+    let end = u32::from(offset) + u32::from(length);
+    if end > record_length {
+        return Err(NtfsError::InvalidUsnRecord {
+            position,
+            reason: "file name extends beyond record",
+        });
+    }
+
+    // Also validate against the actual data length, since record_length
+    // is read from the (untrusted) data itself and may exceed data.len().
+    if usize::try_from(end).map_or(true, |end| end > data.len()) {
+        return Err(NtfsError::InvalidUsnRecord {
+            position,
+            reason: "file name extends beyond available data",
+        });
+    }
+    Ok(())
+}
+
 /// Copies a fixed-width field from a record already validated by its constructor.
 fn validated_usn_bytes<const N: usize>(data: &[u8], offset: usize) -> [u8; N] {
     data.get(offset..)
@@ -309,43 +336,19 @@ impl<'s> UsnRecord<'s> {
 
         let record = Self { data, position };
 
-        let file_name_offset = usize::from(record.file_name_offset());
-        let file_name_length = usize::from(record.file_name_length());
-        let record_length =
-            usize::try_from(record.record_length()).map_err(|_| NtfsError::InvalidUsnRecord {
-                position,
-                reason: "record length cannot be represented on this target",
-            })?;
-        let file_name_end =
-            file_name_offset
-                .checked_add(file_name_length)
-                .ok_or(NtfsError::InvalidUsnRecord {
-                    position,
-                    reason: "file name range overflows the target address space",
-                })?;
-
-        if file_name_offset < USN_RECORD_V2_HEADER_SIZE {
+        if usize::from(record.file_name_offset()) < USN_RECORD_V2_HEADER_SIZE {
             return Err(NtfsError::InvalidUsnRecord {
                 position,
                 reason: "file name offset precedes header end",
             });
         }
-
-        if file_name_end > record_length {
-            return Err(NtfsError::InvalidUsnRecord {
-                position,
-                reason: "file name extends beyond record",
-            });
-        }
-
-        // Also validate against the actual data length, since record_length
-        // is read from the (untrusted) data itself and may exceed data.len().
-        if file_name_end > data.len() {
-            return Err(NtfsError::InvalidUsnRecord {
-                position,
-                reason: "file name extends beyond available data",
-            });
-        }
+        check_file_name_end(
+            record.file_name_offset(),
+            record.file_name_length(),
+            record.record_length(),
+            data,
+            position,
+        )?;
 
         Ok(record)
     }
@@ -492,41 +495,19 @@ impl<'s> UsnRecordV3<'s> {
 
         let record = Self { data, position };
 
-        let file_name_offset = usize::from(record.file_name_offset());
-        let file_name_length = usize::from(record.file_name_length());
-        let record_length =
-            usize::try_from(record.record_length()).map_err(|_| NtfsError::InvalidUsnRecord {
-                position,
-                reason: "record length cannot be represented on this target",
-            })?;
-        let file_name_end =
-            file_name_offset
-                .checked_add(file_name_length)
-                .ok_or(NtfsError::InvalidUsnRecord {
-                    position,
-                    reason: "file name range overflows the target address space",
-                })?;
-
-        if file_name_offset < USN_RECORD_V3_HEADER_SIZE {
+        if usize::from(record.file_name_offset()) < USN_RECORD_V3_HEADER_SIZE {
             return Err(NtfsError::InvalidUsnRecord {
                 position,
                 reason: "file name offset precedes V3 header end",
             });
         }
-
-        if file_name_end > record_length {
-            return Err(NtfsError::InvalidUsnRecord {
-                position,
-                reason: "file name extends beyond record",
-            });
-        }
-
-        if file_name_end > data.len() {
-            return Err(NtfsError::InvalidUsnRecord {
-                position,
-                reason: "file name extends beyond available data",
-            });
-        }
+        check_file_name_end(
+            record.file_name_offset(),
+            record.file_name_length(),
+            record.record_length(),
+            data,
+            position,
+        )?;
 
         Ok(record)
     }

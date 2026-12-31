@@ -69,11 +69,9 @@ struct DxRootHeader {
 /// Returns `None` for any condition where htree cannot be used,
 /// signaling the caller to fall back to sequential scan.
 ///
-/// `filenames_cipher` (fscrypt builds only) is `Some` when the directory
-/// is fscrypt-encrypted and a key is registered: leaf-block name
-/// comparisons must decrypt each on-disk name before matching against
-/// the plaintext lookup name. No-fscrypt builds drop the parameter.
-#[cfg(feature = "fscrypt")]
+/// `filenames_cipher` is `Some` when the directory is fscrypt-encrypted
+/// and a key is registered: leaf-block name comparisons must decrypt each
+/// on-disk name before matching against the plaintext lookup name.
 pub(crate) fn htree_lookup<R: Read + Seek>(
     ext: &Ext,
     r: &mut R,
@@ -128,46 +126,6 @@ pub(crate) fn htree_lookup<R: Read + Seek>(
     }
 }
 
-/// No-fscrypt overload: the encrypted-name path is unreachable, so the
-/// signature drops the cipher parameter entirely. Mirrors the body of
-/// the fscrypt-enabled `htree_lookup` minus the cipher plumbing.
-#[cfg(not(feature = "fscrypt"))]
-pub(crate) fn htree_lookup<R: Read + Seek>(
-    ext: &Ext,
-    r: &mut R,
-    inode: &ExtInode<'_>,
-    name: &[u8],
-) -> Option<Result<ExtLookupEntry>> {
-    let flags = inode.flags();
-    if !flags.contains(InodeFlags::INDEX_FL) {
-        return None;
-    }
-    if !ext.has_dir_index() {
-        return None;
-    }
-
-    let match_name =
-        crate::casefold::prepare_lookup_name(name, flags.contains(InodeFlags::CASEFOLD_FL));
-
-    let hash_name: alloc::borrow::Cow<'_, [u8]> = if flags.contains(InodeFlags::CASEFOLD_FL) {
-        if ext.encoding() == 0 {
-            return None;
-        }
-        crate::casefold::casefold_for_hash(name)?
-    } else {
-        alloc::borrow::Cow::Borrowed(name)
-    };
-
-    match htree_lookup_inner(ext, r, inode, &hash_name, &match_name) {
-        Ok(Some(entry)) => Some(Ok(entry)),
-        Ok(None) => None,
-        Err(
-            e @ ExtError::InvalidDirectoryEntry { .. } | e @ ExtError::InvalidExtentHeader { .. },
-        ) => Some(Err(e)),
-        Err(_) => None,
-    }
-}
-
 /// Inner htree lookup that returns `Result<Option<ExtLookupEntry>>`.
 ///
 /// `hash_name` is the name bytes to hash (casefolded for `CASEFOLD_FL`).
@@ -175,7 +133,6 @@ pub(crate) fn htree_lookup<R: Read + Seek>(
 /// (or casefolded name for case-insensitive matching).
 /// `filenames_cipher` is forwarded to the leaf scanner so on-disk
 /// ciphertext names can be decrypted before comparison.
-#[cfg(feature = "fscrypt")]
 fn htree_lookup_inner<R: Read + Seek>(
     ext: &Ext,
     r: &mut R,
@@ -260,80 +217,6 @@ fn htree_lookup_inner<R: Read + Seek>(
 
     // Scan the leaf block for the target name.
     scan_leaf_block(ext, r, inode, leaf_block, match_name, filenames_cipher)
-}
-
-/// No-fscrypt overload of `htree_lookup_inner`. Cipher plumbing is
-/// dropped; `scan_leaf_block` is called without it.
-#[cfg(not(feature = "fscrypt"))]
-fn htree_lookup_inner<R: Read + Seek>(
-    ext: &Ext,
-    r: &mut R,
-    inode: &ExtInode<'_>,
-    hash_name: &[u8],
-    match_name: &crate::casefold::PreparedLookupName<'_>,
-) -> Result<Option<ExtLookupEntry>> {
-    let block0 = read_dir_block(ext, r, inode, 0)?;
-    let max_depth = if ext.has_largedir() { 3 } else { 2 };
-    let root = parse_dx_root_header(&block0, inode.inode_number(), max_depth)?;
-
-    let dirkey: Option<[u8; 16]> = compute_dirhash_key_if_needed(ext, r, inode)?;
-    let hash_result = dx_hash_with_dirkey(
-        hash_name,
-        root.hash_version,
-        ext.hash_seed(),
-        dirkey.as_ref(),
-    );
-    let hash = match hash_result {
-        Some(h) => h,
-        None => {
-            return Err(ExtError::InvalidDirectoryEntry {
-                inode: inode.inode_number(),
-                offset: 0x1C,
-            });
-        }
-    };
-
-    if let Some(seed) = ext.checksum_seed {
-        let state = crate::checksum::verify_dx_root(
-            seed,
-            inode.inode_number(),
-            inode.generation(),
-            &block0,
-            root.count,
-            root.limit,
-        );
-        if state == crate::checksum::ChecksumState::Invalid {
-            return Err(ExtError::InvalidDirectoryEntry {
-                inode: inode.inode_number(),
-                offset: 0x20,
-            });
-        }
-    }
-
-    let entries_count = (root.count - 1) as usize;
-    let target_block = find_target_block(
-        &block0,
-        0x28,
-        entries_count,
-        root.leftmost_block,
-        hash.major,
-        inode.inode_number(),
-    )?;
-
-    let leaf_block = if root.indirect_levels == 0 {
-        target_block
-    } else {
-        navigate_interior(
-            ext,
-            r,
-            inode,
-            target_block,
-            root.indirect_levels - 1,
-            hash.minor,
-        )?
-    };
-
-    scan_leaf_block(ext, r, inode, leaf_block, match_name)
 }
 
 /// Parse and validate the `dx_root` header fields used by lookup.
@@ -601,7 +484,6 @@ fn navigate_interior<R: Read + Seek>(
 /// fscrypt-encrypted ciphertext: each is decrypted into a scratch
 /// buffer before comparison, and the matched entry's returned name is
 /// the plaintext.
-#[cfg(feature = "fscrypt")]
 fn scan_leaf_block<R: Read + Seek>(
     ext: &Ext,
     r: &mut R,
@@ -662,59 +544,6 @@ fn scan_leaf_block<R: Read + Seek>(
                 inode_number: info.inode,
                 kind,
                 name: compare_name.to_vec(),
-            }));
-        }
-
-        offset = info.next_offset;
-    }
-}
-
-/// No-fscrypt overload: encrypted-name comparison is unreachable, so
-/// every entry is compared as plaintext.
-#[cfg(not(feature = "fscrypt"))]
-fn scan_leaf_block<R: Read + Seek>(
-    ext: &Ext,
-    r: &mut R,
-    inode: &ExtInode<'_>,
-    leaf_block: u32,
-    name: &crate::casefold::PreparedLookupName<'_>,
-) -> Result<Option<ExtLookupEntry>> {
-    let block_data = read_dir_block(ext, r, inode, leaf_block)?;
-
-    if let Some(seed) = ext.checksum_seed {
-        let state = crate::checksum::verify_dir_block(
-            seed,
-            inode.inode_number(),
-            inode.generation(),
-            &block_data,
-        );
-        if state != crate::checksum::ChecksumState::Valid {
-            return Err(ExtError::InvalidDirectoryEntry {
-                inode: inode.inode_number(),
-                offset: u64::from(leaf_block) * u64::from(ext.block_size()),
-            });
-        }
-    }
-
-    let has_filetype = ext.has_filetype();
-    let dir_inode = inode.inode_number();
-
-    let mut offset = 0;
-    loop {
-        let entry = parse_next_entry(&block_data, offset, has_filetype, dir_inode)?;
-
-        let Some(info) = entry else {
-            return Ok(None);
-        };
-
-        let on_disk = &block_data[info.name_start..info.name_end];
-
-        if name.matches(on_disk) {
-            let kind = resolve_kind(ext, r, info.file_type, info.inode, has_filetype)?;
-            return Ok(Some(ExtLookupEntry {
-                inode_number: info.inode,
-                kind,
-                name: on_disk.to_vec(),
             }));
         }
 

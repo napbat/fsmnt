@@ -2,6 +2,8 @@ use core::ops::Range;
 
 use core::mem::offset_of;
 
+use fsmnt_parser_core::bytes::le_u32;
+
 use crate::attribute::NtfsAttributeType;
 use crate::attribute::value::{NtfsAttributeValue, NtfsResidentAttributeValue};
 use crate::error::{NtfsError, Result};
@@ -135,14 +137,14 @@ impl<'f> NtfsIndexRoot<'f> {
     #[must_use]
     pub fn index_allocated_size(&self) -> u32 {
         let start = INDEX_ROOT_HEADER_SIZE + offset_of!(IndexNodeHeader, allocated_size);
-        self.read_u32(start)
+        le_u32(self.slice, start)
     }
 
     /// Returns the size actually used by index data within this NTFS Index Root, in bytes.
     #[must_use]
     pub fn index_data_size(&self) -> u32 {
         let start = INDEX_ROOT_HEADER_SIZE + offset_of!(IndexNodeHeader, index_size);
-        self.read_u32(start)
+        le_u32(self.slice, start)
     }
 
     // mutants::skip: `entries_offset` is the first field of IndexNodeHeader,
@@ -151,14 +153,14 @@ impl<'f> NtfsIndexRoot<'f> {
     #[cfg_attr(test, mutants::skip)]
     fn index_entries_offset(&self) -> u32 {
         let start = INDEX_ROOT_HEADER_SIZE + offset_of!(IndexNodeHeader, entries_offset);
-        self.read_u32(start)
+        le_u32(self.slice, start)
     }
 
     /// Returns the size of a single Index Record, in bytes.
     #[must_use]
     pub fn index_record_size(&self) -> u32 {
         let start = offset_of!(IndexRootHeader, index_record_size);
-        self.read_u32(start)
+        le_u32(self.slice, start)
     }
 
     /// Returns whether the index belonging to this Index Root is large enough
@@ -174,13 +176,6 @@ impl<'f> NtfsIndexRoot<'f> {
     #[must_use]
     pub fn position(&self) -> NtfsPosition {
         self.position
-    }
-
-    fn read_u32(&self, start: usize) -> u32 {
-        let bytes = self.slice[start..]
-            .first_chunk()
-            .expect("validated index-root headers contain every fixed-width field");
-        u32::from_le_bytes(*bytes)
     }
 
     fn validate_sizes(&self) -> Result<()> {

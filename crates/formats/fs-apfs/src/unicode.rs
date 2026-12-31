@@ -20,36 +20,10 @@
 use alloc::vec::Vec;
 use core::char::ToLowercase;
 
+use fsmnt_parser_core::ext4_crc32c;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::directory::{J_DREC_HASH_SHIFT, J_DREC_LEN_MASK};
-
-/// Reflected CRC-32C polynomial (`0x1EDC6F41` bit-reversed) — the
-/// polynomial APFS hashes directory names with (apfs-fuse `Util.cpp:44`).
-const CRC32C_POLY: u32 = 0x82F6_3B78;
-
-/// Computes the APFS directory-name CRC-32C over `data`.
-///
-/// Reflected, initialized to `0xFFFFFFFF`, with **no** final XOR — APFS
-/// uses the raw register value (apfs-fuse `Crc32::GetCRC`).
-fn crc32c_update(mut crc: u32, data: &[u8]) -> u32 {
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ CRC32C_POLY
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    crc
-}
-
-#[cfg(test)]
-fn crc32c(data: &[u8]) -> u32 {
-    crc32c_update(0xFFFF_FFFF, data)
-}
 
 /// Streaming normalization and optional case folding.
 struct NormalizedChars<I> {
@@ -116,10 +90,11 @@ pub(crate) fn names_equal(left: &str, right: &str, case_fold: bool) -> bool {
 /// ten bits (apfs-fuse `Util.cpp:277`).
 #[must_use]
 pub fn name_hash(name: &str, case_fold: bool) -> u32 {
-    // The CRC runs over the code points as little-endian 32-bit values.
+    // The CRC-32C runs over the code points as little-endian 32-bit values.
+    // APFS uses the raw register value (apfs-fuse `Crc32::GetCRC`), as ext4 does.
     let mut crc = 0xFFFF_FFFF;
     for ch in normalized_chars(name, case_fold) {
-        crc = crc32c_update(crc, &u32::from(ch).to_le_bytes());
+        crc = ext4_crc32c(crc, &u32::from(ch).to_le_bytes());
     }
     let hash = crc & 0x003F_FFFF;
     // The stored name length includes the trailing NUL.
@@ -147,8 +122,11 @@ mod tests {
     #[test]
     fn crc32c_matches_the_standard_check_vector() {
         // The CRC-32C check value of "123456789" is 0xE3069283 once the
-        // final XOR is applied; crc32c() omits that XOR, as APFS does.
-        assert_eq!(crc32c(b"123456789") ^ 0xFFFF_FFFF, 0xE306_9283);
+        // final XOR is applied; ext4_crc32c() omits that XOR, as APFS does.
+        assert_eq!(
+            ext4_crc32c(0xFFFF_FFFF, b"123456789") ^ 0xFFFF_FFFF,
+            0xE306_9283
+        );
     }
 
     #[test]
@@ -195,7 +173,7 @@ mod tests {
 
     #[test]
     fn name_hash_matches_known_reference_vectors() {
-        // Computed against the unmutated `crc32c() & 0x003F_FFFF` mask, so
+        // Computed against the unmutated `crc & 0x003F_FFFF` mask, so
         // a mutation that flips `&` to `^` (or otherwise perturbs the low
         // 22 bits) changes these absolute values. Inputs span ASCII and
         // a typical filename so the hashes cover non-trivial bit patterns.

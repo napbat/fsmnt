@@ -9,7 +9,7 @@ fn scratch_inode_links_count(mutator: &Mutator<'_>, ext: &Ext, inum: u32) -> u16
         .blocks
         .get(&inode_block)
         .expect("inode table block present in scratch");
-    read_le_u16(
+    le_u16(
         &scratch.content[inode_offset..inode_offset + inode_size],
         0x1A,
     )
@@ -26,7 +26,7 @@ fn finalized_inode_links_count(
         .blocks
         .get(&inode_block)
         .expect("inode table block finalized");
-    read_le_u16(&block[inode_offset..inode_offset + inode_size], 0x1A)
+    le_u16(&block[inode_offset..inode_offset + inode_size], 0x1A)
 }
 
 fn set_inode_links_count_in_image(image: &mut [u8], ext: &Ext, inum: u32, links_count: u16) {

@@ -97,7 +97,7 @@ fn read_decoded_exact(
 ) -> Result<()> {
     use std::io::Read as _;
 
-    clear_and_reserve(output, output_length)?;
+    super::clear_and_reserve(output, output_length, output_length as u64)?;
     let limit = u64::try_from(output_length).map_err(|_| BtrfsError::IntegerOverflow)?;
     decoder
         .take(limit)
@@ -138,10 +138,8 @@ fn decompress_lzo(
         ));
     }
 
-    clear_and_reserve(output, output_length)?;
-    let decoded_size =
-        u64::try_from(sector_size).map_err(|_| BtrfsError::FileTooLarge { size: u64::MAX })?;
-    let mut decoded = super::zeroed_buffer(sector_size, decoded_size)?;
+    super::clear_and_reserve(output, output_length, output_length as u64)?;
+    let mut decoded = super::zeroed_buffer(sector_size, sector_size as u64)?;
     let mut position = 4_usize;
     while position < total_length && output.len() < output_length {
         let sector_remaining = sector_size - (position % sector_size);
@@ -189,19 +187,8 @@ fn decompress_lzo(
     Ok(())
 }
 
-fn clear_and_reserve(output: &mut Vec<u8>, length: usize) -> Result<()> {
-    let reported_size =
-        u64::try_from(length).map_err(|_| BtrfsError::FileTooLarge { size: u64::MAX })?;
-    output.clear();
-    output
-        .try_reserve_exact(length)
-        .map_err(|_| BtrfsError::FileTooLarge {
-            size: reported_size,
-        })
-}
-
 fn replace_from_slice(output: &mut Vec<u8>, data: &[u8]) -> Result<()> {
-    clear_and_reserve(output, data.len())?;
+    super::clear_and_reserve(output, data.len(), data.len() as u64)?;
     output.extend_from_slice(data);
     Ok(())
 }

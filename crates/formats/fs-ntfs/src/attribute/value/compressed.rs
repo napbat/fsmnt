@@ -350,6 +350,7 @@ impl<R: Read + Seek> FsReadSeek<R> for NtfsCompressedNonResidentAttributeValue<'
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::file::synthetic::Geometry;
     use crate::ntfs::Ntfs;
 
     /// A reader that serves the boot sector and any offset below the data
@@ -389,19 +390,7 @@ mod tests {
             .expect("test value fits usize")
             * usize::try_from(CLUSTER_SIZE).expect("test value fits usize");
         let mut buf = std::vec![0u8; image_len];
-        // Boot sector: NTFS OEM, 512-byte sectors, 1 sector/cluster.
-        buf[0..3].copy_from_slice(&[0xEB, 0x52, 0x90]);
-        buf[3..11].copy_from_slice(b"NTFS    ");
-        buf[0x0B..0x0D].copy_from_slice(&512u16.to_le_bytes());
-        buf[0x0D] = 1; // sectors_per_cluster -> cluster_size 512
-        let image_len = u64::try_from(image_len).expect("test image length fits in u64");
-        buf[0x28..0x30].copy_from_slice(&(image_len / 512).to_le_bytes());
-        buf[0x30..0x38].copy_from_slice(&1u64.to_le_bytes()); // mft_lcn
-        buf[0x38..0x40].copy_from_slice(&2u64.to_le_bytes()); // mft_mirror_lcn
-        buf[0x40] = (-10i8).cast_unsigned();
-        buf[0x48..0x50].copy_from_slice(&0xCAFEu64.to_le_bytes());
-        buf[510] = 0x55;
-        buf[511] = 0xAA;
+        buf[..512].copy_from_slice(&Geometry::default().boot_sector());
 
         // Place the attribute payload at LCN 4.
         let start = usize::try_from(DATA_RUN_LCN * CLUSTER_SIZE).expect("test value fits usize");

@@ -109,38 +109,14 @@ impl<'a> UpcaseOrd<U16StrLe<'a>> for &str {
     }
 }
 
-fn upcase_cmp_iter<TI, OI>(mut this_iter: TI, mut other_iter: OI, ntfs: &Ntfs) -> Ordering
-where
-    TI: Iterator<Item = u16>,
-    OI: Iterator<Item = u16>,
-{
+fn upcase_cmp_iter(
+    this_iter: impl Iterator<Item = u16>,
+    other_iter: impl Iterator<Item = u16>,
+    ntfs: &Ntfs,
+) -> Ordering {
     let upcase_table = ntfs.upcase_table();
-
-    loop {
-        match (this_iter.next(), other_iter.next()) {
-            (Some(this_code_unit), Some(other_code_unit)) => {
-                // We have two UTF-16 code units to compare.
-                let this_upper = upcase_table.u16_to_uppercase(this_code_unit);
-                let other_upper = upcase_table.u16_to_uppercase(other_code_unit);
-
-                if this_upper != other_upper {
-                    return this_upper.cmp(&other_upper);
-                }
-            }
-            (Some(_), None) => {
-                // `this_iter` is longer than `other_iter` but otherwise equal.
-                return Ordering::Greater;
-            }
-            (None, Some(_)) => {
-                // `other_iter` is longer than `this_iter` but otherwise equal.
-                return Ordering::Less;
-            }
-            (None, None) => {
-                // We made it to the end of both strings, so they must be equal.
-                return Ordering::Equal;
-            }
-        }
-    }
+    let upper = |code_unit| upcase_table.u16_to_uppercase(code_unit);
+    this_iter.map(upper).cmp(other_iter.map(upper))
 }
 
 /// Trait for case-sensitive ordering of UTF-16 strings.
@@ -154,48 +130,19 @@ pub trait CaseSensitiveOrd<Rhs> {
 
 impl<'a> CaseSensitiveOrd<U16StrLe<'a>> for U16StrLe<'_> {
     fn case_sensitive_cmp(&self, other: &U16StrLe<'a>) -> Ordering {
-        case_sensitive_cmp_iter(self.u16_iter(), other.u16_iter())
+        self.u16_iter().cmp(other.u16_iter())
     }
 }
 
 impl CaseSensitiveOrd<&str> for U16StrLe<'_> {
     fn case_sensitive_cmp(&self, other: &&str) -> Ordering {
-        case_sensitive_cmp_iter(self.u16_iter(), other.encode_utf16())
+        self.u16_iter().cmp(other.encode_utf16())
     }
 }
 
 impl<'a> CaseSensitiveOrd<U16StrLe<'a>> for &str {
     fn case_sensitive_cmp(&self, other: &U16StrLe<'a>) -> Ordering {
-        case_sensitive_cmp_iter(self.encode_utf16(), other.u16_iter())
-    }
-}
-
-fn case_sensitive_cmp_iter<TI, OI>(mut this_iter: TI, mut other_iter: OI) -> Ordering
-where
-    TI: Iterator<Item = u16>,
-    OI: Iterator<Item = u16>,
-{
-    loop {
-        match (this_iter.next(), other_iter.next()) {
-            (Some(this_code_unit), Some(other_code_unit)) => {
-                // Compare UTF-16 code units directly (case-sensitive).
-                if this_code_unit != other_code_unit {
-                    return this_code_unit.cmp(&other_code_unit);
-                }
-            }
-            (Some(_), None) => {
-                // `this_iter` is longer than `other_iter` but otherwise equal.
-                return Ordering::Greater;
-            }
-            (None, Some(_)) => {
-                // `other_iter` is longer than `this_iter` but otherwise equal.
-                return Ordering::Less;
-            }
-            (None, None) => {
-                // We made it to the end of both strings, so they must be equal.
-                return Ordering::Equal;
-            }
-        }
+        self.encode_utf16().cmp(other.u16_iter())
     }
 }
 

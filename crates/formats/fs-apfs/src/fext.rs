@@ -187,54 +187,8 @@ fn parse_fext_record(key: &[u8], value: Option<&[u8]>) -> Result<(u64, FileExten
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::btree::{BTN_DATA_OFFSET, BTREE_INFO_SIZE};
+    use crate::test_image::{BLK, fext_leaf};
     use fsmnt_testkit::Cursor;
-
-    const BLK: usize = 4096;
-
-    /// Builds a single ROOT|LEAF|FIXED fext-tree node from
-    /// `(private_id, logical_addr, length, phys_block_num)` records.
-    fn fext_leaf(records: &[(u64, u64, u64, u64)]) -> Vec<u8> {
-        let mut b = vec![0u8; BLK];
-        b[0x20..0x22].copy_from_slice(&0x0007u16.to_le_bytes()); // ROOT|LEAF|FIXED
-        b[0x24..0x28].copy_from_slice(
-            &u32::try_from(records.len())
-                .expect("the test fixture value fits in u32")
-                .to_le_bytes(),
-        );
-        b[0x2A..0x2C].copy_from_slice(
-            &u16::try_from(records.len() * 4)
-                .expect("the test fixture value fits in u16")
-                .to_le_bytes(),
-        );
-        let key_area = BTN_DATA_OFFSET + records.len() * 4;
-        let value_end = BLK - BTREE_INFO_SIZE;
-        for (i, &(private_id, logical, length, phys)) in records.iter().enumerate() {
-            let toc = BTN_DATA_OFFSET + i * 4;
-            b[toc..toc + 2].copy_from_slice(
-                &u16::try_from(i * 16)
-                    .expect("the test fixture value fits in u16")
-                    .to_le_bytes(),
-            );
-            b[toc + 2..toc + 4].copy_from_slice(
-                &u16::try_from((i + 1) * 16)
-                    .expect("the test fixture value fits in u16")
-                    .to_le_bytes(),
-            );
-            let ks = key_area + i * 16;
-            b[ks..ks + 8].copy_from_slice(&private_id.to_le_bytes());
-            b[ks + 8..ks + 16].copy_from_slice(&logical.to_le_bytes());
-            let vs = value_end - (i + 1) * 16;
-            b[vs..vs + 8].copy_from_slice(&length.to_le_bytes());
-            b[vs + 8..vs + 16].copy_from_slice(&phys.to_le_bytes());
-        }
-        let info = BLK - BTREE_INFO_SIZE;
-        b[info + 8..info + 12].copy_from_slice(&16u32.to_le_bytes()); // bt_key_size
-        b[info + 12..info + 16].copy_from_slice(&16u32.to_le_bytes()); // bt_val_size
-        let csum = checksum::fletcher64(&b[8..]);
-        b[..8].copy_from_slice(&csum.to_le_bytes());
-        b
-    }
 
     #[test]
     fn collects_extents_grouped_by_private_id() {
