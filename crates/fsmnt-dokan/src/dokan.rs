@@ -11,7 +11,6 @@ mod node;
 mod status;
 mod volume;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -19,7 +18,6 @@ use fsmnt_core::{MountConfig, TargetFilesystem};
 
 use dokan::{MountFlags, MountOptions};
 use tracing::debug;
-use widestring::{U16CStr, U16CString};
 use windows_sys::Win32::{
     Storage::FileSystem::{
         FILE_ATTRIBUTE_DIRECTORY as RAW_FILE_ATTRIBUTE_DIRECTORY,
@@ -45,6 +43,9 @@ static UNMOUNTED: AtomicBool = AtomicBool::new(false);
 /// the process as soon as the handler returns for those events, and gives
 /// it only about five seconds in total.
 const TEARDOWN_WAIT: Duration = Duration::from_secs(4);
+
+/// How often [`mount`] looks for a request to stop.
+const STOP_POLL: Duration = Duration::from_millis(100);
 
 /// How long [`unmount`] waits for the driver to release a mount point
 /// after accepting the request.
@@ -125,7 +126,8 @@ fn set_ctrl_handler(add: bool) {
 /// # Errors
 ///
 /// Returns an error if `fs` cannot give the access that `config` asks for, the
-/// mountpoint or volume names contain an embedded null, the Dokan driver is not installed, or the volume cannot be mounted.
+/// mountpoint or volume names contain an embedded null, the Dokan driver is not
+/// installed, or the volume cannot be mounted.
 pub fn mount(
     mut fs: Box<dyn TargetFilesystem>,
     mountpoint: &str,
@@ -133,7 +135,6 @@ pub fn mount(
     on_mount: impl FnOnce(),
 ) -> Result<(), Box<dyn std::error::Error>> {
     config.check_access(&mut *fs)?;
-    let wide_path = U16CString::from_str(mountpoint)?;
     if config.fsname.contains('\0') || config.volname.contains('\0') {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -150,7 +151,7 @@ pub fn mount(
     };
     let volume = MountOptions::new()
         .flags(flags)
-        .mount(handler, &wide_path)?;
+        .mount(handler, mountpoint)?;
     debug!(
         mountpoint,
         fsname = config.fsname,
@@ -165,30 +166,16 @@ pub fn mount(
     UNMOUNTED.store(false, Ordering::SeqCst);
     set_ctrl_handler(true);
 
-    // Watch for the stop signal on a second thread, because `wait`
-    // blocks until the volume is closed.  Waiting on
-    // the volume rather than on the signal alone means another process
-    // removing the mount point (see [`unmount`]) also ends the mount.
-    let closed = Arc::new(AtomicBool::new(false));
-    let watcher = {
-        let closed = Arc::clone(&closed);
-        let wide_path = wide_path.clone();
-        std::thread::spawn(move || {
-            while !STOP.load(Ordering::SeqCst) && !closed.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            if STOP.load(Ordering::SeqCst) {
-                debug!("stop requested, removing the mount point");
-                let _ = dokan::unmount(&wide_path);
-            }
-        })
-    };
-
-    // Dokan callbacks keep running on other threads until the volume is
-    // released.
-    volume.wait();
-    closed.store(true, Ordering::SeqCst);
-    let _ = watcher.join();
+    // Wait on the volume and not on the signal alone, because another process
+    // can also remove the mount point (see [`unmount`]).
+    while !volume.wait_timeout(STOP_POLL) {
+        if STOP.load(Ordering::SeqCst) {
+            debug!("stop requested");
+            break;
+        }
+    }
+    // This waits for the running callbacks.
+    volume.unmount();
 
     // Leave a directory mountpoint reusable rather than dangling.
     clear_dangling_directory_mountpoint(mountpoint);
@@ -209,13 +196,10 @@ pub fn mount(
 ///
 /// # Errors
 ///
-/// Returns an error if `mountpoint` is not valid UTF-16, or if there was
-/// nothing to do: the driver has no volume mounted there and the path is
+/// Returns an error if there was nothing to do: the driver has no volume mounted there and the path is
 /// not a mountpoint left over from one.
 pub fn unmount(mountpoint: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let wide_path = U16CString::from_str(mountpoint)?;
-
-    let removed = remove_mount_point(&wide_path, mountpoint);
+    let removed = remove_mount_point(mountpoint);
     debug!(
         mountpoint,
         removed, "asked the driver to remove the mount point"
@@ -244,10 +228,10 @@ pub fn unmount(mountpoint: &str) -> Result<(), Box<dyn std::error::Error>> {
 /// becomes reachable, so a removal issued immediately after a mount can be
 /// rejected once or twice before it is accepted.  A mountpoint with
 /// nothing mounted on it fails straight away instead of retrying.
-fn remove_mount_point(wide_path: &U16CStr, mountpoint: &str) -> bool {
+fn remove_mount_point(mountpoint: &str) -> bool {
     let deadline = Instant::now() + UNMOUNT_RETRY_WINDOW;
     loop {
-        if dokan::unmount(wide_path).is_ok() {
+        if dokan::unmount(mountpoint).is_ok() {
             return true;
         }
         if !is_mounted(mountpoint) || Instant::now() >= deadline {

@@ -1,6 +1,6 @@
 //! Conversions between the filesystem interface and Windows.
 
-use dokan::{FileAttributes, FileInfo, FileTimeOperation, OperationResult};
+use dokan::{FileAttributes, FileInfo, FileTimeOperation, FileTimes, OperationResult};
 use fsmnt_core::{FsMetadata, MetadataChange, from_system_time, to_system_time};
 use widestring::U16CStr;
 
@@ -24,7 +24,7 @@ pub(super) fn to_internal_path(name: &U16CStr) -> Box<str> {
 }
 
 /// Translates [`FsMetadata`] flags into Win32 `FILE_ATTRIBUTE_*` bits.
-pub(super) fn meta_to_attributes(m: &FsMetadata, writable: bool) -> FileAttributes {
+fn meta_to_attributes(m: &FsMetadata, writable: bool) -> FileAttributes {
     if writable {
         writable_attributes(m)
     } else {
@@ -46,11 +46,6 @@ fn read_only_attributes(m: &FsMetadata) -> FileAttributes {
     let mut attrs = FileAttributes::READ_ONLY;
     attrs.set(FileAttributes::DIRECTORY, m.is_dir);
     attrs.set(FileAttributes::HIDDEN, m.hidden);
-
-    // FILE_ATTRIBUTE_NORMAL is only valid when no other content attributes
-    // are set (MSDN: "valid only if used alone").  DIRECTORY and READONLY
-    // don't count as content attributes for this purpose.
-    attrs.set(FileAttributes::NORMAL, !m.hidden && !m.is_dir);
     attrs
 }
 
@@ -63,23 +58,20 @@ fn writable_attributes(m: &FsMetadata) -> FileAttributes {
     attrs.set(FileAttributes::HIDDEN, m.hidden);
     attrs.set(FileAttributes::SYSTEM, m.system);
     attrs.set(FileAttributes::READ_ONLY, m.readonly);
-    if attrs.is_empty() {
-        FileAttributes::NORMAL
-    } else {
-        attrs
-    }
+    attrs
 }
 
 /// Builds a Dokan [`FileInfo`] from [`FsMetadata`].
 pub(super) fn meta_to_file_info(m: &FsMetadata, writable: bool) -> FileInfo {
     FileInfo {
         attributes: meta_to_attributes(m, writable),
-        creation_time: to_system_time(m.created),
-        last_access_time: to_system_time(m.accessed),
-        last_write_time: to_system_time(m.modified),
+        times: FileTimes {
+            creation: to_system_time(m.created),
+            last_access: to_system_time(m.accessed),
+            last_write: to_system_time(m.modified),
+        },
         size: m.size,
-        number_of_links: 1,
-        file_index: 0,
+        ..FileInfo::default()
     }
 }
 
@@ -100,21 +92,18 @@ pub(super) fn attribute_change(attributes: FileAttributes, current: &FsMetadata)
 }
 
 /// Returns the change for the three times of a `SetFileTime` request.
-pub(super) fn time_change(
-    created: FileTimeOperation,
-    accessed: FileTimeOperation,
-    modified: FileTimeOperation,
-) -> OperationResult<MetadataChange> {
-    let convert = |operation| match operation {
-        FileTimeOperation::SetTime(time) => from_system_time(time).map(Some).ok_or(INVALID_TIME),
-        // The other operations control the automatic updates of the handle. The
-        // filesystem decides about those.
-        _ => Ok(None),
+pub(super) fn time_change(times: &FileTimes<FileTimeOperation>) -> OperationResult<MetadataChange> {
+    // The operations without a time control the automatic updates of the handle.
+    // The filesystem decides about those.
+    let convert = |operation: FileTimeOperation| {
+        let time = operation.new_time();
+        time.map(|time| from_system_time(time).ok_or(INVALID_TIME))
+            .transpose()
     };
     Ok(MetadataChange {
-        created: convert(created)?,
-        accessed: convert(accessed)?,
-        modified: convert(modified)?,
+        created: convert(times.creation)?,
+        accessed: convert(times.last_access)?,
+        modified: convert(times.last_write)?,
         ..MetadataChange::default()
     })
 }

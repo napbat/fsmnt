@@ -2,14 +2,13 @@
 
 use dokan::{
     CreateFileRequest, CreatedFile, DirectoryFiller, DiskSpace, FileAttributes, FileInfo,
-    FileSystemHandler, FileTimeOperation, FindData, NtStatus, OpenFile, OperationInfo,
-    OperationResult, SecurityInformation, VolumeFeatures, VolumeInfo, WritePosition,
+    FileSystemHandler, FileTimeOperation, FileTimes, FindData, NtStatus, OpenFile, OperationInfo,
+    OperationResult, ReadBuffer, SecurityInformation, VolumeFeatures, VolumeInfo, WritePosition,
 };
-use fsmnt_core::to_system_time;
 use tracing::{trace, warn};
 use widestring::U16CStr;
 
-use super::convert::{meta_to_attributes, time_change, to_internal_path};
+use super::convert::{meta_to_file_info, time_change, to_internal_path};
 use super::node::FileHandle;
 use super::volume::{CreateRequest, DokanFs};
 
@@ -52,10 +51,11 @@ impl FileSystemHandler for DokanFs {
         &self,
         file: &OpenFile<'_, FileHandle>,
         offset: u64,
-        buffer: &mut [u8],
-    ) -> OperationResult<usize> {
-        trace!(path = %file.path().display(), offset, len = buffer.len(), "read");
-        self.read(file.context(), offset, buffer)
+        buffer: &mut ReadBuffer<'_>,
+    ) -> OperationResult<()> {
+        trace!(path = %file.path().display(), offset, len = buffer.capacity(), "read");
+        buffer.fill_with(|bytes| self.read(file.context(), offset, bytes))?;
+        Ok(())
     }
 
     fn write_file(
@@ -88,22 +88,11 @@ impl FileSystemHandler for DokanFs {
     ) -> OperationResult<()> {
         trace!(path = %file.path().display(), "list directory");
         self.list(file.context(), |entry| {
-            let metadata = &entry.metadata;
-            let data = FindData {
-                attributes: meta_to_attributes(metadata, self.writable),
-                creation_time: to_system_time(metadata.created),
-                last_access_time: to_system_time(metadata.accessed),
-                last_write_time: to_system_time(metadata.modified),
-                size: metadata.size,
-                name: entry.name.as_str().into(),
-            };
-            match filler.push(&data) {
-                Ok(status) => !status.is_full(),
-                Err(error) => {
-                    warn!(name = %entry.name, %error, "could not return a directory entry");
-                    true
-                }
+            let info = meta_to_file_info(&entry.metadata, self.writable);
+            if let Err(error) = filler.push(&FindData::new(&entry.name, &info)) {
+                warn!(name = %entry.name, %error, "could not return a directory entry");
             }
+            !filler.is_full()
         })
     }
 
@@ -118,22 +107,13 @@ impl FileSystemHandler for DokanFs {
     fn set_file_time(
         &self,
         file: &OpenFile<'_, FileHandle>,
-        creation_time: FileTimeOperation,
-        last_access_time: FileTimeOperation,
-        last_write_time: FileTimeOperation,
+        times: &FileTimes<FileTimeOperation>,
     ) -> OperationResult<()> {
-        let change = time_change(creation_time, last_access_time, last_write_time)?;
+        let change = time_change(times)?;
         self.set_times(file.context(), &change)
     }
 
-    fn set_delete_pending(
-        &self,
-        file: &OpenFile<'_, FileHandle>,
-        delete: bool,
-    ) -> OperationResult<()> {
-        if self.writable && !delete {
-            return Ok(());
-        }
+    fn check_delete(&self, file: &OpenFile<'_, FileHandle>) -> OperationResult<()> {
         self.check_remove(file.context())
     }
 
