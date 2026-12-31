@@ -20,5 +20,11 @@ pub use attached::Attached;
 mod block_cache;
 pub use block_cache::BlockCache;
 
+mod grow;
+pub use grow::read_growing;
+
+#[cfg(test)]
+mod test_support;
+
 mod traits;
-pub use traits::FsReadSeek;
+pub use traits::{FsReadSeek, seek_target};

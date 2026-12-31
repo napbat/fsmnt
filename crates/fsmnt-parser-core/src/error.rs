@@ -22,6 +22,22 @@ pub trait ParserError: From<IoError> + core::fmt::Debug {
     fn byte_offset(&self) -> Option<u64>;
 }
 
+/// Returns the [`ErrorKind`] of a stream error.
+///
+/// The error is [`IoError`] in `no_std` mode and [`std::io::Error`] in `std`
+/// mode.
+#[must_use]
+pub fn io_error_kind(error: &crate::io::Error) -> ErrorKind {
+    #[cfg(feature = "std")]
+    {
+        error.kind().into()
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        error.kind()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

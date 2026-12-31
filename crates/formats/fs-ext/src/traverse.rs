@@ -10,7 +10,7 @@ use fsmnt_parser_core::iter::{FsTryIterator, FsTryIteratorType};
 use fsmnt_parser_core::traverse::{EntryKind, FsDirEntry, FsDirectory, FsId};
 
 use crate::block_map::resolve_block_map;
-use crate::directory::parse_next_entry;
+use crate::directory::{DirEntryInfo, parse_next_entry};
 use crate::error::{ExtError, Result};
 use crate::ext::Ext;
 use crate::extent::resolve_extent;
@@ -76,10 +76,6 @@ struct DirIterCrypto {
     /// `Some` when the directory is encrypted AND a registered key
     /// was available. The cipher owns its zeroizing key material, so
     /// key bytes are scrubbed automatically when the cipher drops.
-    ///
-    /// Only present under the `fscrypt` feature; the no-fscrypt build
-    /// rejects encrypted directories before constructing this struct.
-    #[cfg(feature = "fscrypt")]
     filenames_cipher: Option<crate::fscrypt::FilenameCipher>,
 }
 
@@ -88,7 +84,6 @@ impl DirIterCrypto {
         Self {
             is_encrypted: false,
             hash_in_dirent: false,
-            #[cfg(feature = "fscrypt")]
             filenames_cipher: None,
         }
     }
@@ -130,7 +125,6 @@ fn extract_dirhash_trailer(
 /// Decrypt the given on-disk name bytes into `name_buf` when the iterator
 /// has a registered cipher. No-op for plaintext directories and for
 /// encrypted directories without a key (raw iter only).
-#[cfg(feature = "fscrypt")]
 fn decrypt_name_into_buf(
     crypto: &DirIterCrypto,
     on_disk: &[u8],
@@ -142,21 +136,11 @@ fn decrypt_name_into_buf(
     Ok(())
 }
 
-#[cfg(not(feature = "fscrypt"))]
-fn decrypt_name_into_buf(
-    _crypto: &DirIterCrypto,
-    _on_disk: &[u8],
-    _name_buf: &mut Vec<u8>,
-) -> Result<()> {
-    Ok(())
-}
-
 /// Return the appropriate name slice for the given crypto state.
 ///
 /// When a filenames cipher is present, returns a borrow into `name_buf`
 /// (filled by [`decrypt_name_into_buf`]). Otherwise returns the
 /// zero-allocation borrow into the directory block buffer.
-#[cfg(feature = "fscrypt")]
 fn name_slice<'a>(
     crypto: &DirIterCrypto,
     block_buf: &'a [u8],
@@ -169,17 +153,6 @@ fn name_slice<'a>(
     } else {
         &block_buf[name_start..name_end]
     }
-}
-
-#[cfg(not(feature = "fscrypt"))]
-fn name_slice<'a>(
-    _crypto: &DirIterCrypto,
-    block_buf: &'a [u8],
-    name_start: usize,
-    name_end: usize,
-    _name_buf: &'a [u8],
-) -> &'a [u8] {
-    &block_buf[name_start..name_end]
 }
 
 impl<'e> ExtDirectory<'e> {
@@ -328,7 +301,6 @@ impl<'e> ExtDirectory<'e> {
 
         // Inline directories bypass htree entirely
         if !inode.flags().contains(InodeFlags::INLINE_DATA_FL) {
-            #[cfg(feature = "fscrypt")]
             let htree_result = crate::htree::htree_lookup(
                 self.ext,
                 r,
@@ -336,8 +308,6 @@ impl<'e> ExtDirectory<'e> {
                 name,
                 crypto.filenames_cipher.as_ref(),
             );
-            #[cfg(not(feature = "fscrypt"))]
-            let htree_result = crate::htree::htree_lookup(self.ext, r, &inode, name);
             if let Some(result) = htree_result {
                 return result;
             }
@@ -708,10 +678,8 @@ impl<'e> BlockDirectoryIter<'e> {
         Ok(true)
     }
 
-    fn try_next<'a, R: Read + Seek>(
-        &'a mut self,
-        r: &mut R,
-    ) -> Result<Option<ExtTraversalEntry<'e, 'a>>> {
+    /// Advances to the next live entry. Its offsets refer to `block_buf`.
+    fn next_info<R: Read + Seek>(&mut self, r: &mut R) -> Result<Option<DirEntryInfo>> {
         let block_size = self.block_buf.len();
 
         loop {
@@ -724,10 +692,7 @@ impl<'e> BlockDirectoryIter<'e> {
                 return Ok(None);
             }
 
-            let remaining_in_dir = self.dir_size - self.stream_pos;
-            let usable_len =
-                block_size.min(usize::try_from(remaining_in_dir).unwrap_or(usize::MAX));
-
+            let usable_len = self.usable_len();
             if let Some(info) = parse_next_entry(
                 &self.block_buf[..usable_len],
                 self.block_offset,
@@ -735,30 +700,7 @@ impl<'e> BlockDirectoryIter<'e> {
                 self.dir_inode,
             )? {
                 self.block_offset = info.next_offset;
-
-                let kind =
-                    resolve_kind(self.ext, r, info.file_type, info.inode, self.has_filetype)?;
-
-                decrypt_name_into_buf(
-                    &self.crypto,
-                    &self.block_buf[info.name_start..info.name_end],
-                    &mut self.name_buf,
-                )?;
-
-                let name = name_slice(
-                    &self.crypto,
-                    &self.block_buf,
-                    info.name_start,
-                    info.name_end,
-                    &self.name_buf,
-                );
-
-                return Ok(Some(ExtTraversalEntry {
-                    ext: self.ext,
-                    name,
-                    entry_inode: info.inode,
-                    entry_kind: kind,
-                }));
+                return Ok(Some(info));
             }
             self.stream_pos +=
                 u64::try_from(block_size).expect("a validated ext block size fits in u64");
@@ -766,64 +708,78 @@ impl<'e> BlockDirectoryIter<'e> {
         }
     }
 
+    /// Length of the part of `block_buf` that belongs to the directory.
+    fn usable_len(&self) -> usize {
+        let remaining_in_dir = self.dir_size - self.stream_pos;
+        self.block_buf
+            .len()
+            .min(usize::try_from(remaining_in_dir).unwrap_or(usize::MAX))
+    }
+
+    fn try_next<'a, R: Read + Seek>(
+        &'a mut self,
+        r: &mut R,
+    ) -> Result<Option<ExtTraversalEntry<'e, 'a>>> {
+        let Some(info) = self.next_info(r)? else {
+            return Ok(None);
+        };
+        let kind = resolve_kind(self.ext, r, info.file_type, info.inode, self.has_filetype)?;
+
+        decrypt_name_into_buf(
+            &self.crypto,
+            &self.block_buf[info.name_start..info.name_end],
+            &mut self.name_buf,
+        )?;
+
+        let name = name_slice(
+            &self.crypto,
+            &self.block_buf,
+            info.name_start,
+            info.name_end,
+            &self.name_buf,
+        );
+
+        Ok(Some(ExtTraversalEntry {
+            ext: self.ext,
+            name,
+            entry_inode: info.inode,
+            entry_kind: kind,
+        }))
+    }
+
     fn try_next_raw<'a, R: Read + Seek>(
         &'a mut self,
         r: &mut R,
     ) -> Result<Option<ExtRawDirEntry<'a>>> {
-        let block_size = self.block_buf.len();
+        let Some(info) = self.next_info(r)? else {
+            return Ok(None);
+        };
 
-        loop {
-            if self.block_offset >= block_size {
-                self.stream_pos +=
-                    u64::try_from(block_size).expect("a validated ext block size fits in u64");
-                self.block_loaded = false;
-            }
-            if !self.block_loaded && !self.load_block(r)? {
-                return Ok(None);
-            }
-
-            let remaining_in_dir = self.dir_size - self.stream_pos;
-            let usable_len =
-                block_size.min(usize::try_from(remaining_in_dir).unwrap_or(usize::MAX));
-
-            if let Some(info) = parse_next_entry(
-                &self.block_buf[..usable_len],
-                self.block_offset,
-                self.has_filetype,
+        // Encrypted+casefolded directories carry a per-entry
+        // hash trailer inside rec_len; extract it for the
+        // no-key presentation form.
+        let dirhash = if self.crypto.hash_in_dirent {
+            extract_dirhash_trailer(
+                &self.block_buf[..self.usable_len()],
+                info.name_start,
+                info.name_end,
+                info.next_offset,
                 self.dir_inode,
-            )? {
-                self.block_offset = info.next_offset;
+            )?
+        } else {
+            [0, 0]
+        };
 
-                // Encrypted+casefolded directories carry a per-entry
-                // hash trailer inside rec_len; extract it for the
-                // no-key presentation form.
-                let dirhash = if self.crypto.hash_in_dirent {
-                    extract_dirhash_trailer(
-                        &self.block_buf[..usable_len],
-                        info.name_start,
-                        info.name_end,
-                        info.next_offset,
-                        self.dir_inode,
-                    )?
-                } else {
-                    [0, 0]
-                };
-
-                // Raw iteration is byte-exact by contract — never
-                // decrypt. Callers use `is_encrypted_name()` to know
-                // whether bytes are ciphertext.
-                return Ok(Some(ExtRawDirEntry {
-                    name: &self.block_buf[info.name_start..info.name_end],
-                    inode_number: info.inode,
-                    file_type: info.file_type,
-                    encrypted: self.crypto.is_encrypted,
-                    dirhash,
-                }));
-            }
-            self.stream_pos +=
-                u64::try_from(block_size).expect("a validated ext block size fits in u64");
-            self.block_loaded = false;
-        }
+        // Raw iteration is byte-exact by contract — never
+        // decrypt. Callers use `is_encrypted_name()` to know
+        // whether bytes are ciphertext.
+        Ok(Some(ExtRawDirEntry {
+            name: &self.block_buf[info.name_start..info.name_end],
+            inode_number: info.inode,
+            file_type: info.file_type,
+            encrypted: self.crypto.is_encrypted,
+            dirhash,
+        }))
     }
 }
 

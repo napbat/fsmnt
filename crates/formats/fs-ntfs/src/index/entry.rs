@@ -255,23 +255,7 @@ where
     /// The last Index Entry never has a key.
     #[must_use]
     pub fn key(&self) -> Option<Result<E::KeyType>> {
-        // The key/stream is only set when the last entry flag is not set.
-        // https://flatcap.github.io/linux-ntfs/ntfs/concepts/index_entry.html
-        if self.key_length() == 0 || self.flags().contains(NtfsIndexEntryFlags::LAST_ENTRY) {
-            return None;
-        }
-
-        let start = INDEX_ENTRY_HEADER_SIZE;
-        let end = start + usize::from(self.key_length());
-        let position = self.position + start;
-
-        let slice = self.slice.get(start..end);
-        let slice = iter_try!(slice.ok_or(NtfsError::InvalidIndexEntryDataRange {
-            position: self.position,
-            range: start..end,
-            size: self.slice.len()
-        }));
-
+        let (slice, position) = iter_try!(self.key_slice()?);
         let key = iter_try!(E::KeyType::key_from_slice(slice, position));
         Some(Ok(key))
     }
@@ -285,6 +269,15 @@ where
     /// heap allocation for variable-length keys like `NtfsFileName`.
     #[must_use]
     pub fn key_ref(&self) -> Option<Result<<E::KeyType as NtfsIndexEntryKey>::Ref<'s>>> {
+        let (slice, position) = iter_try!(self.key_slice()?);
+        let key = iter_try!(E::KeyType::key_ref_from_slice(slice, position));
+        Some(Ok(key))
+    }
+
+    /// Returns the bytes and the position of the key, or `None` if this Index Entry has no key.
+    fn key_slice(&self) -> Option<Result<(&'s [u8], NtfsPosition)>> {
+        // The key/stream is only set when the last entry flag is not set.
+        // https://flatcap.github.io/linux-ntfs/ntfs/concepts/index_entry.html
         if self.key_length() == 0 || self.flags().contains(NtfsIndexEntryFlags::LAST_ENTRY) {
             return None;
         }
@@ -294,14 +287,15 @@ where
         let position = self.position + start;
 
         let slice = self.slice.get(start..end);
-        let slice = iter_try!(slice.ok_or(NtfsError::InvalidIndexEntryDataRange {
-            position: self.position,
-            range: start..end,
-            size: self.slice.len()
-        }));
-
-        let key = iter_try!(E::KeyType::key_ref_from_slice(slice, position));
-        Some(Ok(key))
+        Some(
+            slice
+                .map(|slice| (slice, position))
+                .ok_or(NtfsError::InvalidIndexEntryDataRange {
+                    position: self.position,
+                    range: start..end,
+                    size: self.slice.len(),
+                }),
+        )
     }
 
     /// Returns the length of the key of this Index Entry.

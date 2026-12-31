@@ -8,6 +8,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::bitstream::BitWriter;
+use crate::block::{
+    BLOCK_VERBATIM, LEN_HEADER_COUNT, LENGTH_TREE_SIZE, MIN_MATCH_LEN, OFFSET_ADJUSTMENT,
+};
 use crate::e8::apply_e8_preprocessing;
 use crate::huffman::{
     HuffmanWorkspace, assign_canonical_codes_into, build_code_lengths_into, count_per_length,
@@ -19,10 +22,7 @@ use crate::pretree::{
 };
 use crate::{Error, Result};
 
-use super::{
-    BLOCK_VERBATIM, E8_FILE_SIZE, FOOTER_BITS, LEN_HEADER_COUNT, LENGTH_TREE_SIZE, MAIN_TREE_SIZE,
-    MIN_MATCH_LEN, OFFSET_ADJUSTMENT, POSITION_BASE, WINDOW_SIZE,
-};
+use super::{E8_FILE_SIZE, FOOTER_BITS, MAIN_TREE_SIZE, POSITION_BASE, WINDOW_SIZE};
 
 /// Maximum representable match length in LZX encoding.
 /// `length_header(7)` + `max_length_symbol(248)` + `MIN_MATCH_LEN(2)` = 257.

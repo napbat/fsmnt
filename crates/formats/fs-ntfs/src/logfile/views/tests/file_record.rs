@@ -1,7 +1,6 @@
 //! `LogFileRecordView`.
 
 use crate::error::{NtfsError, Result};
-use crate::logfile::parser::le_u16;
 use crate::logfile::tests::support::{build_resident_attr, test_usize_from_u32};
 use crate::logfile::{
     ATTR_END_MARKER, ATTR_TYPE_DATA, FR_OFF_ALLOCATED_SIZE, FR_OFF_BASE_FILE_REFERENCE,
@@ -11,6 +10,7 @@ use crate::logfile::{
 };
 use crate::types::NtfsPosition;
 use alloc::vec::Vec;
+use fsmnt_parser_core::bytes::le_u16;
 
 /// Build a minimal valid FILE record header.
 fn build_file_record_header(

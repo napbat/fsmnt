@@ -1,5 +1,8 @@
 use super::*;
-use crate::lzxd::WindowSize;
+use crate::block::{BLOCK_ALIGNED, BLOCK_VERBATIM};
+use crate::test_bitwriter::{
+    encode_zero_run_3sym, encode_zero_run_4sym, write_pretree_3sym, write_pretree_4sym,
+};
 
 /// MS-PATCH spec § 3 example: "abc" encoded as an uncompressed
 /// block. Raw hex (including 2-byte chunk-size prefix):
@@ -137,23 +140,6 @@ fn uncompressed_block_with_reference_data() {
         decompress(input, &mut output, WindowSize::KB128, b"HELLO").expect("uncompressed with ref");
     assert_eq!(n, 5);
     assert_eq!(&output, b"WORLD");
-}
-
-#[test]
-fn copy_within_output_non_overlapping() {
-    let mut buf = [0u8; 20];
-    buf[0..5].copy_from_slice(b"HELLO");
-    copy_within_output(&mut buf, 10, 10, 5);
-    assert_eq!(&buf[10..15], b"HELLO");
-}
-
-#[test]
-fn copy_within_output_overlapping() {
-    // offset=1, length=5: repeats last byte 5 times.
-    let mut buf = [0u8; 10];
-    buf[0] = b'A';
-    copy_within_output(&mut buf, 1, 1, 5);
-    assert_eq!(&buf[1..6], b"AAAAA");
 }
 
 #[test]
@@ -331,79 +317,6 @@ fn synthetic_aligned_offset_block() {
     let n = decompress(&data, &mut output, WindowSize::KB128, &[]).expect("aligned offset block");
     assert_eq!(n, 6);
     assert_eq!(&output, b"AAAAAA");
-}
-
-// -- Test helpers for building synthetic LZXD bitstreams ---------------
-
-/// Write 4-symbol pretree: sym 0→00, 16→01, 17→10, 18→11.
-fn write_pretree_4sym(w: &mut crate::test_bitwriter::BitWriter) {
-    let mut lens = [0u8; 20];
-    lens[0] = 2;
-    lens[16] = 2;
-    lens[17] = 2;
-    lens[18] = 2;
-    for &pl in &lens {
-        w.write_bits(u32::from(pl), 4);
-    }
-}
-
-/// Write 3-symbol pretree: sym 0→0, 17→10, 18→11.
-fn write_pretree_3sym(w: &mut crate::test_bitwriter::BitWriter) {
-    let mut lens = [0u8; 20];
-    lens[0] = 1;
-    lens[17] = 2;
-    lens[18] = 2;
-    for &pl in &lens {
-        w.write_bits(u32::from(pl), 4);
-    }
-}
-
-/// Encode a run of `count` zeros. Pretree: 0→00, 17→10, 18→11.
-fn encode_zero_run_4sym(w: &mut crate::test_bitwriter::BitWriter, mut count: usize) {
-    while count >= 20 {
-        let run = count.min(51);
-        w.write_bits(0b11, 2);
-        w.write_bits(
-            u32::try_from(run - 20).expect("the synthetic long run uses five bits"),
-            5,
-        );
-        count -= run;
-    }
-    if count >= 4 {
-        w.write_bits(0b10, 2);
-        w.write_bits(
-            u32::try_from(count - 4).expect("the synthetic short run uses four bits"),
-            4,
-        );
-        count = 0;
-    }
-    for _ in 0..count {
-        w.write_bits(0b00, 2);
-    }
-}
-
-/// Encode zeros with 3-symbol pretree (0→0, 17→10, 18→11).
-fn encode_zero_run_3sym(w: &mut crate::test_bitwriter::BitWriter, mut count: usize) {
-    while count >= 20 {
-        let run = count.min(51);
-        w.write_bits(0b11, 2);
-        w.write_bits(
-            u32::try_from(run - 20).expect("the synthetic long run uses five bits"),
-            5,
-        );
-        count -= run;
-    }
-    if count >= 4 {
-        w.write_bits(0b10, 2);
-        w.write_bits(
-            u32::try_from(count - 4).expect("the synthetic short run uses four bits"),
-            4,
-        );
-        count = 0;
-    }
-    for _ in 0..count {
-        w.write_bits(0, 1);
-    }
 }
 
 fn patch_chunk_size(data: &mut [u8]) {

@@ -392,6 +392,7 @@ impl Ntfs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::file::synthetic::Geometry;
 
     #[test]
     fn test_basics() {
@@ -429,27 +430,15 @@ mod tests {
 
     /// Builds a minimal but valid 512-byte NTFS boot sector with explicit,
     /// distinct geometry so each accessor returns an unmistakable value.
-    ///
-    /// Byte offsets (BPB/EBPB per fsmnt-parser-core::boot_sector):
-    ///   0x00 jump, 0x03 "NTFS    " OEM ID
-    ///   0x0B `bytes_per_sector` (u16), 0x0D `sectors_per_cluster` (u8)
-    ///   0x28 `total_sectors` (u64), 0x30 `mft_lcn` (u64), 0x38 `mft_mirror_lcn` (u64)
-    ///   0x40 `clusters_per_mft_record` (i8), 0x48 `volume_serial_number` (u64)
-    ///   0x1FE boot signature (0xAA55)
-    fn build_ntfs_fs() -> fsmnt_testkit::Cursor<std::vec::Vec<u8>> {
-        let mut buf = std::vec![0u8; 512];
-        buf[0..3].copy_from_slice(&[0xEB, 0x52, 0x90]);
-        buf[3..11].copy_from_slice(b"NTFS    ");
-        buf[0x0B..0x0D].copy_from_slice(&512u16.to_le_bytes()); // sector_size 512
-        buf[0x0D] = 2; // sectors_per_cluster -> cluster_size 1024
-        buf[0x28..0x30].copy_from_slice(&2048u64.to_le_bytes()); // total_sectors
-        buf[0x30..0x38].copy_from_slice(&4u64.to_le_bytes()); // mft_lcn
-        buf[0x38..0x40].copy_from_slice(&8u64.to_le_bytes()); // mft_mirror_lcn
-        buf[0x40] = (-10i8).cast_unsigned(); // clusters_per_mft_record -> 1024-byte records
-        buf[0x48..0x50].copy_from_slice(&0x0123_4567_89AB_CDEFu64.to_le_bytes()); // serial
-        buf[510] = 0x55;
-        buf[511] = 0xAA;
-        fsmnt_testkit::Cursor::new(buf)
+    fn build_ntfs_fs() -> fsmnt_testkit::Cursor<[u8; 512]> {
+        let geometry = Geometry {
+            sectors_per_cluster: 2,
+            total_sectors: 2048,
+            mft_lcn: 4,
+            mft_mirror_lcn: 8,
+            serial_number: 0x0123_4567_89AB_CDEF,
+        };
+        fsmnt_testkit::Cursor::new(geometry.boot_sector())
     }
 
     #[test]

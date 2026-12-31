@@ -1,6 +1,6 @@
 use super::{
     ExtError, ExtFile, ExtInode, INLINE_I_BLOCK_MAX, InlineDataState, InodeFlags, Read, Result,
-    Seek, SeekFrom, Vec, ea_inode_value_len, read_u32_le, validate_ea_inode_size, vec,
+    Seek, SeekFrom, Vec, ea_inode_value_len, le_u32, validate_ea_inode_size, vec,
 };
 use crate::io::FsReadSeek;
 
@@ -705,7 +705,7 @@ impl<'e> ExtInode<'e> {
                 reason: "block too short to read h_refcount",
             });
         }
-        let refcount = read_u32_le(&block_buf, 4);
+        let refcount = le_u32(&block_buf, 4);
         Ok(Some(refcount))
     }
 

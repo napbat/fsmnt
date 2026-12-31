@@ -1,11 +1,7 @@
 //! Tests of the catalog walk and its record keys.
-
 use super::*;
-use crate::btree::{BTN_DATA_OFFSET, BTREE_INFO_SIZE};
-use crate::object::OBJ_PHYSICAL;
+use crate::test_image::{BLK, catalog_at, catalog_leaf, catalog_node, omap_phys, omap_tree_of};
 use fsmnt_testkit::{CountingReader, Cursor};
-
-const BLK: usize = 4096;
 
 #[test]
 fn j_key_splits_object_id_and_type() {
@@ -44,122 +40,6 @@ fn header_comparison_orders_by_object_id_then_type() {
     assert_eq!(j_key_header_cmp(&key(5, 9), &key(5, 9)), Ordering::Equal);
 }
 
-/// Builds a physical fixed-kv omap B-tree mapping node oids to addresses.
-fn omap_tree(entries: &[(u64, u64, u64)]) -> Vec<u8> {
-    let mut b = vec![0u8; BLK];
-    b[0x20..0x22].copy_from_slice(&0x0007u16.to_le_bytes()); // ROOT|LEAF|FIXED
-    b[0x24..0x28].copy_from_slice(
-        &u32::try_from(entries.len())
-            .expect("the test fixture value fits in u32")
-            .to_le_bytes(),
-    );
-    b[0x2A..0x2C].copy_from_slice(
-        &u16::try_from(entries.len() * 4)
-            .expect("the test fixture value fits in u16")
-            .to_le_bytes(),
-    );
-    let key_area = BTN_DATA_OFFSET + entries.len() * 4;
-    let value_end = BLK - BTREE_INFO_SIZE;
-    for (i, &(oid, xid, paddr)) in entries.iter().enumerate() {
-        let toc = BTN_DATA_OFFSET + i * 4;
-        b[toc..toc + 2].copy_from_slice(
-            &u16::try_from(i * 16)
-                .expect("the test fixture value fits in u16")
-                .to_le_bytes(),
-        );
-        b[toc + 2..toc + 4].copy_from_slice(
-            &u16::try_from((i + 1) * 16)
-                .expect("the test fixture value fits in u16")
-                .to_le_bytes(),
-        );
-        let ks = key_area + i * 16;
-        b[ks..ks + 8].copy_from_slice(&oid.to_le_bytes());
-        b[ks + 8..ks + 16].copy_from_slice(&xid.to_le_bytes());
-        let vs = value_end - (i + 1) * 16;
-        b[vs + 4..vs + 8].copy_from_slice(
-            &u32::try_from(BLK)
-                .expect("the test fixture value fits in u32")
-                .to_le_bytes(),
-        );
-        b[vs + 8..vs + 16].copy_from_slice(&paddr.to_le_bytes());
-    }
-    let info = BLK - BTREE_INFO_SIZE;
-    b[info + 8..info + 12].copy_from_slice(&16u32.to_le_bytes());
-    b[info + 12..info + 16].copy_from_slice(&16u32.to_le_bytes());
-    b
-}
-
-fn omap_phys(tree_oid: u64) -> Vec<u8> {
-    let mut b = vec![0u8; BLK];
-    b[0x18..0x1C].copy_from_slice(&(OBJ_PHYSICAL | 0x0B).to_le_bytes());
-    b[0x30..0x38].copy_from_slice(&tree_oid.to_le_bytes());
-    b
-}
-
-/// Builds a variable-kv root+leaf catalog node from `(key, value)` pairs.
-fn catalog_leaf(records: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
-    catalog_node(records, 0x0003) // ROOT | LEAF
-}
-
-/// Builds a variable-kv catalog node with the given `btn_flags`.
-fn catalog_node(records: &[(Vec<u8>, Vec<u8>)], flags: u16) -> Vec<u8> {
-    let mut b = vec![0u8; BLK];
-    b[0x20..0x22].copy_from_slice(&flags.to_le_bytes());
-    b[0x24..0x28].copy_from_slice(
-        &u32::try_from(records.len())
-            .expect("the test fixture value fits in u32")
-            .to_le_bytes(),
-    );
-    let toc_len = records.len() * 8; // kvloc entries
-    b[0x2A..0x2C].copy_from_slice(
-        &u16::try_from(toc_len)
-            .expect("the test fixture value fits in u16")
-            .to_le_bytes(),
-    );
-
-    let key_area = BTN_DATA_OFFSET + toc_len;
-    // A root node reserves a btree_info trailer; the value area ends
-    // before it. A non-root node's value area runs to the block end.
-    let value_end = if flags & 0x0001 != 0 {
-        BLK - BTREE_INFO_SIZE
-    } else {
-        BLK
-    };
-    let mut key_cursor = 0usize;
-    let mut val_cursor = 0usize;
-    for (i, (key, value)) in records.iter().enumerate() {
-        let toc = BTN_DATA_OFFSET + i * 8;
-        b[toc..toc + 2].copy_from_slice(
-            &u16::try_from(key_cursor)
-                .expect("the test fixture value fits in u16")
-                .to_le_bytes(),
-        );
-        b[toc + 2..toc + 4].copy_from_slice(
-            &u16::try_from(key.len())
-                .expect("the test fixture value fits in u16")
-                .to_le_bytes(),
-        );
-        val_cursor += value.len();
-        b[toc + 4..toc + 6].copy_from_slice(
-            &u16::try_from(val_cursor)
-                .expect("the test fixture value fits in u16")
-                .to_le_bytes(),
-        );
-        b[toc + 6..toc + 8].copy_from_slice(
-            &u16::try_from(value.len())
-                .expect("the test fixture value fits in u16")
-                .to_le_bytes(),
-        );
-
-        let ks = key_area + key_cursor;
-        b[ks..ks + key.len()].copy_from_slice(key);
-        let vs = value_end - val_cursor;
-        b[vs..vs + value.len()].copy_from_slice(value);
-        key_cursor += key.len();
-    }
-    b
-}
-
 /// Builds a `j_key_t` key (header only) for object `oid` of type `ty`.
 fn jkey(oid: u64, ty: u64) -> Vec<u8> {
     ((ty << OBJ_TYPE_SHIFT) | oid).to_le_bytes().to_vec()
@@ -176,16 +56,10 @@ fn records_for_collects_every_record_of_an_object() {
     // Catalog root is virtual oid 200, mapped by the volume omap to the
     // catalog leaf block.
     let mut image = omap_phys(1);
-    image.extend(omap_tree(&[(200, 1, 2)])); // (oid 200, xid 1) -> block 2
+    image.extend(omap_tree_of(&[(200, 1, 2)])); // (oid 200, xid 1) -> block 2
     image.extend(leaf); // block 2
 
-    let omap = Omap::parse(&image[..BLK]).unwrap();
-    let catalog = Catalog::new(
-        Oid(200),
-        omap,
-        u32::try_from(BLK).expect("the test fixture value fits in u32"),
-        Xid(1),
-    );
+    let catalog = catalog_at(&image, 200);
     let mut reader = Cursor::new(image);
 
     let object2 = catalog.records_for(&mut reader, 2).unwrap();
@@ -230,20 +104,11 @@ fn two_level_catalog() -> (Catalog, Cursor<Vec<u8>>) {
         0x0001, // ROOT
     );
     let mut image = omap_phys(1);
-    image.extend(omap_tree(&[(300, 1, 2), (301, 1, 3), (302, 1, 4)]));
+    image.extend(omap_tree_of(&[(300, 1, 2), (301, 1, 3), (302, 1, 4)]));
     image.extend(index); // block 2
     image.extend(leaf1); // block 3
     image.extend(leaf2); // block 4
-    let omap = Omap::parse(&image[..BLK]).unwrap();
-    (
-        Catalog::new(
-            Oid(300),
-            omap,
-            u32::try_from(BLK).expect("the test fixture value fits in u32"),
-            Xid(1),
-        ),
-        Cursor::new(image),
-    )
+    (catalog_at(&image, 300), Cursor::new(image))
 }
 
 #[test]
@@ -334,15 +199,9 @@ fn inode_lookup_returns_present_record_and_none_for_missing() {
         vec![0u8; J_INODE_VAL_SIZE],
     )]);
     let mut image = omap_phys(1);
-    image.extend(omap_tree(&[(200, 1, 2)]));
+    image.extend(omap_tree_of(&[(200, 1, 2)]));
     image.extend(leaf);
-    let omap = Omap::parse(&image[..BLK]).unwrap();
-    let catalog = Catalog::new(
-        Oid(200),
-        omap,
-        u32::try_from(BLK).expect("the test fixture value fits in u32"),
-        Xid(1),
-    );
+    let catalog = catalog_at(&image, 200);
     let mut reader = Cursor::new(image);
 
     let present = Inode::lookup(&catalog, &mut reader, 2).unwrap();
@@ -395,20 +254,11 @@ fn pruning_fixture() -> (Catalog, Cursor<Vec<u8>>) {
         0x0001,
     );
     let mut image = omap_phys(1);
-    image.extend(omap_tree(&[(300, 1, 2), (301, 1, 3), (302, 1, 4)]));
+    image.extend(omap_tree_of(&[(300, 1, 2), (301, 1, 3), (302, 1, 4)]));
     image.extend(index); // block 2
     image.extend(leaf1); // block 3
     image.extend(leaf2); // block 4
-    let omap = Omap::parse(&image[..BLK]).unwrap();
-    (
-        Catalog::new(
-            Oid(300),
-            omap,
-            u32::try_from(BLK).expect("the test fixture value fits in u32"),
-            Xid(1),
-        ),
-        Cursor::new(image),
-    )
+    (catalog_at(&image, 300), Cursor::new(image))
 }
 
 #[test]
@@ -433,18 +283,9 @@ fn short_child_link_catalog() -> (Catalog, Cursor<Vec<u8>>) {
         0x0001,                           // ROOT
     );
     let mut image = omap_phys(1);
-    image.extend(omap_tree(&[(300, 1, 2)]));
+    image.extend(omap_tree_of(&[(300, 1, 2)]));
     image.extend(index);
-    let omap = Omap::parse(&image[..BLK]).unwrap();
-    (
-        Catalog::new(
-            Oid(300),
-            omap,
-            u32::try_from(BLK).expect("the test fixture value fits in u32"),
-            Xid(1),
-        ),
-        Cursor::new(image),
-    )
+    (catalog_at(&image, 300), Cursor::new(image))
 }
 
 #[test]
@@ -467,18 +308,9 @@ fn cyclic_catalog() -> (Catalog, Cursor<Vec<u8>>) {
         0x0001, // ROOT
     );
     let mut image = omap_phys(1);
-    image.extend(omap_tree(&[(300, 1, 2)]));
+    image.extend(omap_tree_of(&[(300, 1, 2)]));
     image.extend(index);
-    let omap = Omap::parse(&image[..BLK]).unwrap();
-    (
-        Catalog::new(
-            Oid(300),
-            omap,
-            u32::try_from(BLK).expect("the test fixture value fits in u32"),
-            Xid(1),
-        ),
-        Cursor::new(image),
-    )
+    (catalog_at(&image, 300), Cursor::new(image))
 }
 
 #[test]
@@ -510,7 +342,7 @@ fn walk_rejects_a_node_with_two_parents() {
     // both links doubles its work for each level.
     let child = |oid: u64| (jkey(2, 3), oid.to_le_bytes().to_vec());
     let mut image = omap_phys(1);
-    image.extend(omap_tree(&[(300, 1, 2), (301, 1, 3)]));
+    image.extend(omap_tree_of(&[(300, 1, 2), (301, 1, 3)]));
     image.extend(catalog_node(&[child(301), child(301)], 0x0001)); // ROOT
     image.extend(catalog_node(&[(jkey(2, 3), vec![0; 4])], 0x0002)); // LEAF
     let omap = Omap::parse(&image[..BLK]).unwrap();

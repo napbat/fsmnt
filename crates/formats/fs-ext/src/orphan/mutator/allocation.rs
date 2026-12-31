@@ -1,9 +1,11 @@
+use fsmnt_parser_core::bytes::le_u16;
+
 use super::{
     AllocationKind, AllocationRun, BTreeMap, BTreeSet, BlockClass, Box, CurrentDirInode,
     DirLeafAppendCtx, ExtError, GroupTally, Mutator, MutatorError, MutatorResult, Read, Seek,
     aligned_dir_entry_len, allocation_units_per_group, apply_dir_append_slot,
     apply_dir_remove_slot, apply_group_tally, apply_sb_tallies, find_dir_append_slot,
-    find_dir_remove_slot, mark_bitmap_bits, project_block_range_to_alloc_units, read_desc_u16,
+    find_dir_remove_slot, mark_bitmap_bits, project_block_range_to_alloc_units,
     recompute_block_checksums, recompute_group_descriptor_checksums, refresh_dir_tail_checksum,
     resolve_dir_logical_block, validate_dir_tail_checksum, write_desc_u16, write_desc_u32_split,
 };
@@ -521,7 +523,7 @@ impl Mutator<'_> {
         let scratch =
             self.seed_block(fs, gdt_block, BlockClass::GroupDescriptor { desc_block_nr })?;
         let desc_bytes = &mut scratch.content[offset_in_block..offset_in_block + desc_size];
-        let flags = read_desc_u16(desc_bytes, 0x12) & !EXT4_BG_BLOCK_UNINIT;
+        let flags = le_u16(desc_bytes, 0x12) & !EXT4_BG_BLOCK_UNINIT;
         write_desc_u16(desc_bytes, 0x12, flags);
         write_desc_u32_split(
             desc_bytes,

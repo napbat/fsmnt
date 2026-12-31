@@ -240,6 +240,7 @@ fn record_size(boot_sector: &BootSector, size_info: i8) -> Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::file::synthetic::Geometry;
     use zerocopy::FromBytes;
 
     /// Build a 512-byte buffer representing a `BitLocker` boot sector.
@@ -300,28 +301,15 @@ mod tests {
         assert_eq!(position.value().map(std::num::NonZero::get), Some(3));
     }
 
-    /// Build a 512-byte buffer representing a valid NTFS boot sector.
-    ///
-    /// Field offsets (per `NtfsBootSector` layout): OEM ID @0x03,
-    /// `bytes_per_sector` @0x0B, `sectors_per_cluster` @0x0D,
-    /// `total_sectors` @0x28, `mft_lcn` @0x30, `mft_mirror_lcn` @0x38,
-    /// `clusters_per_mft_record` @0x40, `volume_serial_number` @0x48.
     fn make_ntfs_sector() -> [u8; 512] {
-        let mut buf = [0u8; 512];
-        buf[0] = 0xEB;
-        buf[1] = 0x52;
-        buf[2] = 0x90;
-        buf[3..11].copy_from_slice(b"NTFS    ");
-        buf[0x0B..0x0D].copy_from_slice(&512u16.to_le_bytes()); // bytes_per_sector = 512
-        buf[0x0D] = 8; // sectors_per_cluster = 8 -> cluster_size = 4096
-        buf[0x28..0x30].copy_from_slice(&0x0010_0000u64.to_le_bytes()); // total_sectors
-        buf[0x30..0x38].copy_from_slice(&4u64.to_le_bytes()); // mft_lcn
-        buf[0x38..0x40].copy_from_slice(&2u64.to_le_bytes()); // mft_mirror_lcn
-        buf[0x40] = (-10i8).cast_unsigned(); // clusters_per_mft_record = -10 -> 1024-byte records
-        buf[0x48..0x50].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes()); // serial
-        buf[510] = 0x55;
-        buf[511] = 0xAA;
-        buf
+        Geometry {
+            sectors_per_cluster: 8,
+            total_sectors: 0x0010_0000,
+            mft_lcn: 4,
+            serial_number: 0x1122_3344_5566_7788,
+            ..Geometry::default()
+        }
+        .boot_sector()
     }
 
     #[test]

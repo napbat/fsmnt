@@ -248,20 +248,8 @@ impl<R: Read + Seek> FsReadSeek<R> for FatFileValue {
     fn seek(&mut self, fs: &mut R, pos: SeekFrom) -> Result<u64> {
         let target_pos = match pos {
             SeekFrom::Start(n) => n,
-            SeekFrom::End(n) => {
-                if n >= 0 {
-                    self.data_size.saturating_add(n.unsigned_abs())
-                } else {
-                    self.data_size.saturating_sub(n.unsigned_abs())
-                }
-            }
-            SeekFrom::Current(n) => {
-                if n >= 0 {
-                    self.stream_position.saturating_add(n.unsigned_abs())
-                } else {
-                    self.stream_position.saturating_sub(n.unsigned_abs())
-                }
-            }
+            SeekFrom::End(n) => self.data_size.saturating_add_signed(n),
+            SeekFrom::Current(n) => self.stream_position.saturating_add_signed(n),
         };
 
         self.seek_to_position(fs, target_pos)?;

@@ -175,14 +175,7 @@ impl ParserError for Qnx6Error {
         let Self::Io(error) = self else {
             return None;
         };
-        #[cfg(feature = "std")]
-        {
-            Some(parser_error::ErrorKind::from(error.kind()))
-        }
-        #[cfg(not(feature = "std"))]
-        {
-            Some(error.kind())
-        }
+        Some(parser_error::io_error_kind(error))
     }
 
     fn byte_offset(&self) -> Option<u64> {

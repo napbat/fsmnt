@@ -1,3 +1,5 @@
+use fsmnt_parser_core::bytes::{le_u16, le_u32, le_u64};
+
 use super::{
     ATTR_END_MARKER, ATTR_MIN_HEADER_SIZE, ATTR_OFF_INSTANCE, ATTR_OFF_LENGTH,
     ATTR_OFF_NAME_LENGTH, ATTR_OFF_NAME_OFFSET, ATTR_OFF_NON_RESIDENT, ATTR_OFF_TYPE,
@@ -56,21 +58,6 @@ pub(super) fn apply_usa_fixup(
         page[sector_pos..sector_pos + 2].copy_from_slice(&replacement);
     }
     Ok(())
-}
-
-/// Read a little-endian u16 from a byte slice at `offset`.
-pub(super) fn le_u16(data: &[u8], offset: usize) -> u16 {
-    u16::from_le_bytes(data[offset..offset + 2].try_into().unwrap())
-}
-
-/// Read a little-endian u32 from a byte slice at `offset`.
-pub(super) fn le_u32(data: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap())
-}
-
-/// Read a little-endian u64 from a byte slice at `offset`.
-pub(super) fn le_u64(data: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes(data[offset..offset + 8].try_into().unwrap())
 }
 
 pub(super) fn usize_from_u32(value: u32) -> usize {

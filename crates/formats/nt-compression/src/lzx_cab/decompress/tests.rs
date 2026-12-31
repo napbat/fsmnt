@@ -1,7 +1,9 @@
 use super::*;
-use crate::lzx_cab::WindowSize;
+use crate::block::{BLOCK_ALIGNED, BLOCK_UNCOMPRESSED, BLOCK_VERBATIM};
 use crate::pretree::NUM_CODE_LENGTHS;
-use crate::test_bitwriter::BitWriter;
+use crate::test_bitwriter::{
+    BitWriter, encode_zero_run_3sym, encode_zero_run_4sym, write_pretree_3sym, write_pretree_4sym,
+};
 
 /// Build a CAB LZX stream header (E8 disabled).
 fn write_header_no_e8(w: &mut BitWriter) {
@@ -14,77 +16,6 @@ fn write_header_with_e8(w: &mut BitWriter, file_size: i32) {
     let fs = u32::try_from(file_size).expect("test file sizes are nonnegative");
     w.write_bits(fs >> 16, 16); // high 16 bits
     w.write_bits(fs & 0xFFFF, 16); // low 16 bits
-}
-
-/// Write a 4-symbol pretree: sym 0→00, 16→01, 17→10, 18→11.
-fn write_pretree_4sym(w: &mut BitWriter) {
-    let mut lens = [0u8; 20];
-    lens[0] = 2;
-    lens[16] = 2;
-    lens[17] = 2;
-    lens[18] = 2;
-    for &pl in &lens {
-        w.write_bits(u32::from(pl), 4);
-    }
-}
-
-/// Write a 3-symbol pretree: sym 0→0, 17→10, 18→11.
-fn write_pretree_3sym(w: &mut BitWriter) {
-    let mut lens = [0u8; 20];
-    lens[0] = 1;
-    lens[17] = 2;
-    lens[18] = 2;
-    for &pl in &lens {
-        w.write_bits(u32::from(pl), 4);
-    }
-}
-
-/// Encode a run of `count` zeros. Pretree: 0→00, 17→10, 18→11.
-fn encode_zero_run_4sym(w: &mut BitWriter, mut count: usize) {
-    while count >= 20 {
-        let run = count.min(51);
-        w.write_bits(0b11, 2); // sym 18
-        w.write_bits(
-            u32::try_from(run - 20).expect("the synthetic long run uses five bits"),
-            5,
-        );
-        count -= run;
-    }
-    if count >= 4 {
-        w.write_bits(0b10, 2); // sym 17
-        w.write_bits(
-            u32::try_from(count - 4).expect("the synthetic short run uses four bits"),
-            4,
-        );
-        count = 0;
-    }
-    for _ in 0..count {
-        w.write_bits(0b00, 2); // sym 0 (delta 0 = keep previous = 0)
-    }
-}
-
-/// Encode zeros with 3-symbol pretree (0→0, 17→10, 18→11).
-fn encode_zero_run_3sym(w: &mut BitWriter, mut count: usize) {
-    while count >= 20 {
-        let run = count.min(51);
-        w.write_bits(0b11, 2);
-        w.write_bits(
-            u32::try_from(run - 20).expect("the synthetic long run uses five bits"),
-            5,
-        );
-        count -= run;
-    }
-    if count >= 4 {
-        w.write_bits(0b10, 2);
-        w.write_bits(
-            u32::try_from(count - 4).expect("the synthetic short run uses four bits"),
-            4,
-        );
-        count = 0;
-    }
-    for _ in 0..count {
-        w.write_bits(0, 1);
-    }
 }
 
 // -- Uncompressed block tests ------------------------------------------
@@ -644,6 +575,45 @@ fn e8_integration() {
     assert_eq!(output[2], 0xE8);
     let operand = i32::from_le_bytes([output[3], output[4], output[5], output[6]]);
     assert_eq!(operand, 8);
+}
+
+/// A match reads the window before the E8 translation, also when it reaches
+/// back into a frame that is complete.
+#[test]
+fn a_match_into_an_earlier_frame_copies_untranslated_bytes() {
+    // Repeat offset R0 (position slot 0) with a length header of 6: 8 bytes.
+    const MATCH: usize = 256 + 6;
+    const CALL: [u8; 8] = [0x90, 0x90, 0xE8, 0x0A, 0x00, 0x00, 0x00, 0x90];
+
+    let mut w = BitWriter::new();
+    write_header_with_e8(&mut w, 12_000_000);
+    w.write_bits(BLOCK_UNCOMPRESSED, 3);
+    w.write_bits(32768, 24);
+    let mut data = w.into_data();
+    for repeat_offset in [32768_u32, 1, 1] {
+        data.extend_from_slice(&repeat_offset.to_le_bytes());
+    }
+    let mut frame = alloc::vec![0x90_u8; 32768];
+    frame[..8].copy_from_slice(&CALL);
+    data.extend_from_slice(&frame);
+
+    let mut w = BitWriter::new();
+    w.write_bits(BLOCK_VERBATIM, 3);
+    w.write_bits(8, 24);
+    let mut main_lens = [0_u8; 496];
+    main_lens[0] = 1;
+    main_lens[MATCH] = 1;
+    write_simple_pretree_and_deltas(&mut w, &main_lens[..256], &[0; 256]);
+    write_simple_pretree_and_deltas(&mut w, &main_lens[256..], &[0; 240]);
+    write_pretree_3sym(&mut w);
+    encode_zero_run_3sym(&mut w, 249);
+    encode_sym(&mut w, &assign_test_codes(&main_lens), MATCH);
+    data.extend_from_slice(&w.into_data());
+
+    let mut output = alloc::vec![0_u8; 32768 + 8];
+    decompress(&data, &mut output, WindowSize::KB32).expect("two blocks");
+    assert_eq!(output[..8], [0x90, 0x90, 0xE8, 0x08, 0, 0, 0, 0x90]);
+    assert_eq!(output[32768..], CALL);
 }
 
 // -- Error handling tests ----------------------------------------------

@@ -410,92 +410,24 @@ pub fn group_orphans(nodes: &[OrphanedNode]) -> Vec<RecoveredObject> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::btree::{BTN_DATA_OFFSET, BTREE_INFO_SIZE};
     use crate::catalog::OBJ_TYPE_SHIFT;
     use crate::inode::J_INODE_VAL_SIZE;
     use crate::object::{OBJ_PHYS_SIZE, OBJ_PHYSICAL};
     use crate::omap::Omap;
+    use crate::test_image::{BLK, catalog_at, catalog_node, omap_phys, omap_tree, volume_image};
     use crate::types::{Oid, Xid};
     use fsmnt_testkit::Cursor;
 
-    const BLK: usize = 4096;
-
-    fn omap_phys(tree_oid: u64) -> Vec<u8> {
-        let mut b = vec![0u8; BLK];
-        b[0x18..0x1C].copy_from_slice(&(OBJ_PHYSICAL | 0x0B).to_le_bytes());
-        b[0x30..0x38].copy_from_slice(&tree_oid.to_le_bytes());
-        b
-    }
-
-    fn omap_tree(node_oid: u64, node_paddr: u64) -> Vec<u8> {
-        let mut b = vec![0u8; BLK];
-        b[0x20..0x22].copy_from_slice(&0x0007u16.to_le_bytes());
-        b[0x24..0x28].copy_from_slice(&1u32.to_le_bytes());
-        b[0x2A..0x2C].copy_from_slice(&4u16.to_le_bytes());
-        let key_area = BTN_DATA_OFFSET + 4;
-        b[BTN_DATA_OFFSET + 2..BTN_DATA_OFFSET + 4].copy_from_slice(&16u16.to_le_bytes());
-        b[key_area..key_area + 8].copy_from_slice(&node_oid.to_le_bytes());
-        b[key_area + 8..key_area + 16].copy_from_slice(&1u64.to_le_bytes());
-        let value_end = BLK - BTREE_INFO_SIZE;
-        b[value_end - 16 + 8..value_end - 16 + 16].copy_from_slice(&node_paddr.to_le_bytes());
-        let info = BLK - BTREE_INFO_SIZE;
-        b[info + 8..info + 12].copy_from_slice(&16u32.to_le_bytes());
-        b[info + 12..info + 16].copy_from_slice(&16u32.to_le_bytes());
-        b
-    }
-
-    /// Builds a variable-kv file-system-tree leaf node.
+    /// Builds a file-system-tree leaf node.
     ///
     /// When `as_root` is set the node is also a root (carrying a `btree_info`
     /// trailer); the `obj_phys` type/subtype mark it as a catalog node.
     fn fs_leaf(records: &[(Vec<u8>, Vec<u8>)], as_root: bool, headered: bool) -> Vec<u8> {
-        let mut b = vec![0u8; BLK];
+        let mut b = catalog_node(records, if as_root { 0x0003 } else { 0x0002 }); // LEAF (+ROOT)
         if headered {
             // o_type BTREE_NODE (0x03), o_subtype FSTREE (0x0E).
             b[0x18..0x1C].copy_from_slice(&(OBJ_PHYSICAL | 0x03).to_le_bytes());
             b[0x1C..0x20].copy_from_slice(&0x0Eu32.to_le_bytes());
-        }
-        let flags: u16 = if as_root { 0x0003 } else { 0x0002 }; // LEAF (+ROOT)
-        b[0x20..0x22].copy_from_slice(&flags.to_le_bytes());
-        b[0x24..0x28].copy_from_slice(
-            &u32::try_from(records.len())
-                .expect("the test fixture value fits in u32")
-                .to_le_bytes(),
-        );
-        b[0x2A..0x2C].copy_from_slice(
-            &u16::try_from(records.len() * 8)
-                .expect("the test fixture value fits in u16")
-                .to_le_bytes(),
-        );
-        let key_area = BTN_DATA_OFFSET + records.len() * 8;
-        let value_end = BLK - BTREE_INFO_SIZE;
-        let (mut kc, mut vc) = (0usize, 0usize);
-        for (i, (key, value)) in records.iter().enumerate() {
-            let toc = BTN_DATA_OFFSET + i * 8;
-            b[toc..toc + 2].copy_from_slice(
-                &u16::try_from(kc)
-                    .expect("the test fixture value fits in u16")
-                    .to_le_bytes(),
-            );
-            b[toc + 2..toc + 4].copy_from_slice(
-                &u16::try_from(key.len())
-                    .expect("the test fixture value fits in u16")
-                    .to_le_bytes(),
-            );
-            vc += value.len();
-            b[toc + 4..toc + 6].copy_from_slice(
-                &u16::try_from(vc)
-                    .expect("the test fixture value fits in u16")
-                    .to_le_bytes(),
-            );
-            b[toc + 6..toc + 8].copy_from_slice(
-                &u16::try_from(value.len())
-                    .expect("the test fixture value fits in u16")
-                    .to_le_bytes(),
-            );
-            b[key_area + kc..key_area + kc + key.len()].copy_from_slice(key);
-            b[value_end - vc..value_end - vc + value.len()].copy_from_slice(value);
-            kc += key.len();
         }
         b
     }
@@ -508,19 +440,8 @@ mod tests {
     }
 
     fn catalog(records: &[(Vec<u8>, Vec<u8>)], root_oid: u64) -> (Catalog, Vec<u8>) {
-        let mut image = omap_phys(1);
-        image.extend(omap_tree(root_oid, 2));
-        image.extend(fs_leaf(records, true, true));
-        let omap = Omap::parse(&image[..BLK]).unwrap();
-        (
-            Catalog::new(
-                Oid(root_oid),
-                omap,
-                u32::try_from(BLK).expect("the test fixture value fits in u32"),
-                Xid(1),
-            ),
-            image,
-        )
+        let image = volume_image(root_oid, fs_leaf(records, true, true));
+        (catalog_at(&image, root_oid), image)
     }
 
     #[test]

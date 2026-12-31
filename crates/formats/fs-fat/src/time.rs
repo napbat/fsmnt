@@ -234,6 +234,44 @@ impl FatTime {
     }
 }
 
+#[cfg(any(feature = "chrono", feature = "time", feature = "std"))]
+impl FatTime {
+    /// Packs a calendar date and time.
+    ///
+    /// Returns an error for a year that FAT cannot store (1980-2107).
+    //
+    // `|` vs `^` on the DOS date/time bit-packing is an equivalent
+    // mutation: each `<<` shifts its argument into a disjoint bit range
+    // (year_offset → 9..15, month → 5..8, day → 0..4; hour → 11..15,
+    // minute → 5..10, second/2 → 0..4), so OR and XOR produce the same
+    // value for every legal input.
+    #[cfg_attr(test, mutants::skip)]
+    fn from_components(
+        year: i32,
+        month: u32,
+        day: u32,
+        hour: u32,
+        minute: u32,
+        second: u32,
+        millis: u32,
+    ) -> crate::error::Result<Self> {
+        if !(1980..=2107).contains(&year) {
+            return Err(crate::error::FatError::InvalidTime);
+        }
+        let pack =
+            |value: u32| u16::try_from(value).map_err(|_| crate::error::FatError::InvalidTime);
+        let date = pack(((year.cast_unsigned() - 1980) << 9) | (month << 5) | day)?;
+        let time = pack((hour << 11) | (minute << 5) | (second / 2))?;
+
+        // Odd seconds add 100. A leap second has more than 999 ms, so the clamp
+        // keeps the result in the valid range (0-199).
+        let tenths = second % 2 * 100 + (millis / 10).min(99);
+        let tenths = u8::try_from(tenths).map_err(|_| crate::error::FatError::InvalidTime)?;
+
+        Ok(Self::new(date, time, tenths))
+    }
+}
+
 impl Default for FatTime {
     fn default() -> Self {
         // Default to FAT epoch: 1980-01-01 00:00:00
@@ -268,47 +306,18 @@ impl From<FatTime> for chrono::DateTime<chrono::Utc> {
 impl<Tz: chrono::TimeZone> TryFrom<chrono::DateTime<Tz>> for FatTime {
     type Error = crate::error::FatError;
 
-    // `|` vs `^` on the DOS date/time bit-packing is an equivalent
-    // mutation: each `<<` shifts its argument into a disjoint bit range
-    // (year_offset → 9..15, month → 5..8, day → 0..4; hour → 11..15,
-    // minute → 5..10, second/2 → 0..4), so OR and XOR produce the same
-    // value for every legal input. cargo-mutants enumerates these
-    // anyway; skip the whole function rather than write a contrived
-    // test that pretends to distinguish them.
-    #[cfg_attr(test, mutants::skip)]
     fn try_from(dt: chrono::DateTime<Tz>) -> Result<Self, Self::Error> {
         use chrono::{Datelike, Timelike};
 
-        let year = dt.year();
-        let month = dt.month();
-        let day = dt.day();
-        let hour = dt.hour();
-        let minute = dt.minute();
-        let second = dt.second();
-        let millis = dt.timestamp_subsec_millis();
-
-        // Validate FAT date range (1980-2107)
-        if !(1980..=2107).contains(&year) {
-            return Err(crate::error::FatError::InvalidTime);
-        }
-
-        let year_offset =
-            u16::try_from(year - 1980).map_err(|_| crate::error::FatError::InvalidTime)?;
-        let month = u16::try_from(month).map_err(|_| crate::error::FatError::InvalidTime)?;
-        let day = u16::try_from(day).map_err(|_| crate::error::FatError::InvalidTime)?;
-        let hour = u16::try_from(hour).map_err(|_| crate::error::FatError::InvalidTime)?;
-        let minute = u16::try_from(minute).map_err(|_| crate::error::FatError::InvalidTime)?;
-        let second = u16::try_from(second).map_err(|_| crate::error::FatError::InvalidTime)?;
-        let date = (year_offset << 9) | (month << 5) | day;
-        let time = (hour << 11) | (minute << 5) | (second / 2);
-
-        // Calculate tenths: odd seconds add 100, plus milliseconds / 10
-        // Clamp to 99 to ensure the result fits in the valid range (0-199)
-        let subsecond_tenths =
-            u8::try_from((millis / 10).min(99)).map_err(|_| crate::error::FatError::InvalidTime)?;
-        let tenths = if second % 2 == 1 { 100 } else { 0 } + subsecond_tenths;
-
-        Ok(Self::new(date, time, tenths))
+        Self::from_components(
+            dt.year(),
+            dt.month(),
+            dt.day(),
+            dt.hour(),
+            dt.minute(),
+            dt.second(),
+            dt.timestamp_subsec_millis(),
+        )
     }
 }
 
@@ -334,35 +343,16 @@ impl TryFrom<FatTime> for time::OffsetDateTime {
 impl TryFrom<time::OffsetDateTime> for FatTime {
     type Error = crate::error::FatError;
 
-    // Same `|` vs `^` equivalence as the chrono impl: each `<<` lands in a
-    // disjoint bit range, so OR and XOR are indistinguishable.
-    #[cfg_attr(test, mutants::skip)]
     fn try_from(dt: time::OffsetDateTime) -> Result<Self, Self::Error> {
-        let year = dt.year();
-        let month = u8::from(dt.month());
-        let day = dt.day();
-        let hour = dt.hour();
-        let minute = dt.minute();
-        let second = dt.second();
-        let millis = dt.millisecond();
-
-        // Validate FAT date range (1980-2107)
-        if !(1980..=2107).contains(&year) {
-            return Err(crate::error::FatError::InvalidTime);
-        }
-
-        let year_offset =
-            u16::try_from(year - 1980).map_err(|_| crate::error::FatError::InvalidTime)?;
-        let date = (year_offset << 9) | (u16::from(month) << 5) | u16::from(day);
-        let time = (u16::from(hour) << 11) | (u16::from(minute) << 5) | u16::from(second / 2);
-
-        // Calculate tenths: odd seconds add 100, plus milliseconds / 10
-        // Clamp to 99 to ensure the result fits in the valid range (0-199)
-        let subsecond_tenths =
-            u8::try_from((millis / 10).min(99)).map_err(|_| crate::error::FatError::InvalidTime)?;
-        let tenths = if second % 2 == 1 { 100 } else { 0 } + subsecond_tenths;
-
-        Ok(Self::new(date, time, tenths))
+        Self::from_components(
+            dt.year(),
+            u8::from(dt.month()).into(),
+            dt.day().into(),
+            dt.hour().into(),
+            dt.minute().into(),
+            dt.second().into(),
+            dt.millisecond().into(),
+        )
     }
 }
 
@@ -371,13 +361,6 @@ impl TryFrom<time::OffsetDateTime> for FatTime {
 impl TryFrom<std::time::SystemTime> for FatTime {
     type Error = crate::error::FatError;
 
-    // The final `|` chains that pack the DOS date/time fields are
-    // equivalent under `| → ^` because each operand sits in a disjoint
-    // bit range (see the chrono impl above for the analysis). All
-    // other arithmetic in this function — including the FAT-epoch
-    // lower bound and the year=2107 upper bound — is anchored by the
-    // tests in the `tests` module.
-    #[cfg_attr(test, mutants::skip)]
     fn try_from(st: std::time::SystemTime) -> Result<Self, Self::Error> {
         // Calculate duration since FAT epoch (1980-01-01)
         // FAT epoch is 315,532,800 seconds after Unix epoch (1970-01-01)
@@ -393,40 +376,22 @@ impl TryFrom<std::time::SystemTime> for FatTime {
         }
 
         let secs_since_fat = secs_since_unix - FAT_EPOCH_UNIX_SECONDS;
-        let millis = u16::try_from(duration_since_unix.subsec_millis())
+
+        let days = u32::try_from(secs_since_fat / 86400)
             .map_err(|_| crate::error::FatError::InvalidTime)?;
-
-        // Convert seconds to date/time components
-        let days = secs_since_fat / 86400;
-        let time_of_day = secs_since_fat % 86400;
-
-        let hour =
-            u8::try_from(time_of_day / 3600).map_err(|_| crate::error::FatError::InvalidTime)?;
-        let minute = u8::try_from((time_of_day % 3600) / 60)
+        let time_of_day = u32::try_from(secs_since_fat % 86400)
             .map_err(|_| crate::error::FatError::InvalidTime)?;
-        let second =
-            u8::try_from(time_of_day % 60).map_err(|_| crate::error::FatError::InvalidTime)?;
-
-        // Convert days to year/month/day
-        let days = u32::try_from(days).map_err(|_| crate::error::FatError::InvalidTime)?;
         let (year, month, day) = Self::days_to_ymd(days);
 
-        if year > 2107 {
-            return Err(crate::error::FatError::InvalidTime);
-        }
-
-        let year_offset =
-            u16::try_from(year - 1980).map_err(|_| crate::error::FatError::InvalidTime)?;
-        let date = (year_offset << 9) | (u16::from(month) << 5) | u16::from(day);
-        let time = (u16::from(hour) << 11) | (u16::from(minute) << 5) | u16::from(second / 2);
-
-        // Calculate tenths: odd seconds add 100, plus milliseconds / 10
-        // Clamp to 99 to ensure the result fits in the valid range (0-199)
-        let subsecond_tenths =
-            u8::try_from((millis / 10).min(99)).map_err(|_| crate::error::FatError::InvalidTime)?;
-        let tenths = if second % 2 == 1 { 100 } else { 0 } + subsecond_tenths;
-
-        Ok(Self::new(date, time, tenths))
+        Self::from_components(
+            i32::try_from(year).map_err(|_| crate::error::FatError::InvalidTime)?,
+            month.into(),
+            day.into(),
+            time_of_day / 3600,
+            time_of_day % 3600 / 60,
+            time_of_day % 60,
+            duration_since_unix.subsec_millis(),
+        )
     }
 }
 

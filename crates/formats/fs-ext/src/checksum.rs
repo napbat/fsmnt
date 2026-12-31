@@ -130,7 +130,7 @@ pub(crate) fn compute_group_descriptor_csum_crc16(
 /// Validate a legacy-path (`GDT_CSUM` without `METADATA_CSUM`) group-descriptor checksum.
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "consumed by Task 9 round-trip tests")
+    expect(dead_code, reason = "only tests verify this checksum")
 )]
 pub(crate) fn verify_group_descriptor_crc16(
     uuid: &[u8; 16],
@@ -312,7 +312,7 @@ pub(crate) fn compute_bitmap_csum(seed: u32, block: &[u8]) -> (u16, u16) {
 /// never recorded on disk.
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "consumed by Task 8 (round-trip tests)")
+    expect(dead_code, reason = "only tests verify this checksum")
 )]
 pub(crate) fn verify_bitmap_csum(
     seed: u32,

@@ -1,6 +1,5 @@
 //! The synthetic pages and records that several test modules use.
 
-use crate::logfile::parser::{le_u32, le_u64};
 use crate::logfile::{
     ATTR_OFF_INSTANCE, ATTR_OFF_LENGTH, ATTR_OFF_NAME_LENGTH, ATTR_OFF_NAME_OFFSET,
     ATTR_OFF_NON_RESIDENT, ATTR_OFF_TYPE, CR_OFF_CLIENT_NAME, CR_OFF_CLIENT_NAME_LENGTH,
@@ -20,6 +19,7 @@ use crate::logfile::{
 };
 use alloc::string::String;
 use alloc::vec::Vec;
+use fsmnt_parser_core::bytes::{le_u32, le_u64};
 
 pub(in crate::logfile) fn test_usize_from_u32(value: u32) -> usize {
     usize::try_from(value).expect("test value fits usize")

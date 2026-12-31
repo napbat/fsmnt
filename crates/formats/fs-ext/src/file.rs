@@ -7,7 +7,7 @@ use crate::error::{ExtError, Result};
 use crate::ext::Ext;
 use crate::extent::{collect_extents_into, resolve_extent};
 use crate::inode::InodeFlags;
-use crate::io::{FsReadSeek, Read, Seek, SeekFrom};
+use crate::io::{FsReadSeek, Read, Seek, SeekFrom, seek_target};
 
 pub(crate) mod positioned;
 use positioned::ExtPositionedFile;
@@ -292,6 +292,39 @@ impl<'e> ExtFile<'e> {
         }
     }
 
+    /// The parts of the inode that map a logical block, or `None` for an
+    /// inline file.
+    fn mapping(&self) -> Option<(&'e Ext, u32, u32, &[u8; 60], InodeFlags)> {
+        match &self.backing {
+            ExtFileBacking::Mapped {
+                ext,
+                inode_number,
+                generation,
+                i_block,
+                i_flags,
+            } => Some((*ext, *inode_number, *generation, i_block, *i_flags)),
+            #[cfg(feature = "fscrypt")]
+            ExtFileBacking::EncryptedMapped {
+                ext,
+                inode_number,
+                generation,
+                i_block,
+                i_flags,
+                ..
+            } => Some((*ext, *inode_number, *generation, i_block, *i_flags)),
+            #[cfg(feature = "verity")]
+            ExtFileBacking::VerityMapped {
+                ext,
+                inode_number,
+                generation,
+                i_block,
+                i_flags,
+                ..
+            } => Some((*ext, *inode_number, *generation, i_block, *i_flags)),
+            ExtFileBacking::InlineShort { .. } | ExtFileBacking::InlineOverflow { .. } => None,
+        }
+    }
+
     /// Resolve a logical block index to its physical filesystem block number.
     ///
     /// Dispatches to the extent tree (`EXTENTS_FL`) or indirect block map
@@ -303,51 +336,11 @@ impl<'e> ExtFile<'e> {
         fs: &mut T,
         logical: u32,
     ) -> crate::error::Result<u64> {
-        let mapping = match &self.backing {
-            ExtFileBacking::Mapped {
-                ext,
-                inode_number,
-                generation,
-                i_block,
-                i_flags,
-            } => Some((*ext, *inode_number, *generation, *i_block, *i_flags)),
-            #[cfg(feature = "fscrypt")]
-            ExtFileBacking::EncryptedMapped {
-                ext,
-                inode_number,
-                generation,
-                i_block,
-                i_flags,
-                ..
-            } => Some((*ext, *inode_number, *generation, *i_block, *i_flags)),
-            #[cfg(feature = "verity")]
-            ExtFileBacking::VerityMapped {
-                ext,
-                inode_number,
-                generation,
-                i_block,
-                i_flags,
-                ..
-            } => Some((*ext, *inode_number, *generation, *i_block, *i_flags)),
-            ExtFileBacking::InlineShort { .. } | ExtFileBacking::InlineOverflow { .. } => None,
-        };
-        let Some((ext, inode_number, generation, i_block, i_flags)) = mapping else {
-            return Err(crate::error::ExtError::BlockOutOfRange {
-                block: u64::from(logical),
-            });
-        };
-
-        let extent = if i_flags.contains(InodeFlags::EXTENTS_FL) {
-            crate::extent::resolve_extent(ext, fs, inode_number, generation, &i_block, logical)?
-        } else {
-            crate::block_map::resolve_block_map(ext, fs, &i_block, logical)?.map(|phys| {
-                crate::extent::Extent {
-                    logical_block: logical,
-                    physical_block: phys,
-                    len: 1,
-                    uninitialized: false,
-                }
-            })
+        let extent = match self.mapping() {
+            Some((ext, inode_number, generation, i_block, i_flags)) => {
+                resolve_data_extent(ext, fs, inode_number, generation, i_block, i_flags, logical)?
+            }
+            None => None,
         };
 
         match extent {
@@ -384,41 +377,13 @@ impl<'e> ExtFile<'e> {
         fs: &mut T,
         out: &mut alloc::vec::Vec<u64>,
     ) -> Result<()> {
-        let mapped = match &self.backing {
-            ExtFileBacking::Mapped {
-                ext,
-                inode_number,
-                generation,
-                i_block,
-                i_flags,
-            } => Some((*ext, *inode_number, *generation, *i_block, *i_flags)),
-            #[cfg(feature = "fscrypt")]
-            ExtFileBacking::EncryptedMapped {
-                ext,
-                inode_number,
-                generation,
-                i_block,
-                i_flags,
-                ..
-            } => Some((*ext, *inode_number, *generation, *i_block, *i_flags)),
-            #[cfg(feature = "verity")]
-            ExtFileBacking::VerityMapped {
-                ext,
-                inode_number,
-                generation,
-                i_block,
-                i_flags,
-                ..
-            } => Some((*ext, *inode_number, *generation, *i_block, *i_flags)),
-            ExtFileBacking::InlineShort { .. } | ExtFileBacking::InlineOverflow { .. } => None,
-        };
-        let Some((ext, inode_number, generation, i_block, i_flags)) = mapped else {
+        let Some((ext, inode_number, generation, i_block, i_flags)) = self.mapping() else {
             return Ok(());
         };
         if i_flags.contains(InodeFlags::EXTENTS_FL) {
-            collect_extents_into(ext, fs, inode_number, generation, &i_block, out)
+            collect_extents_into(ext, fs, inode_number, generation, i_block, out)
         } else {
-            collect_block_map_blocks_into(ext, fs, &i_block, out)
+            collect_block_map_blocks_into(ext, fs, i_block, out)
         }
     }
 }
@@ -937,24 +902,8 @@ impl<R: Read + Seek> FsReadSeek<R> for ExtFile<'_> {
     }
 
     fn seek(&mut self, _fs: &mut R, pos: SeekFrom) -> Result<u64> {
-        let (base, offset) = match pos {
-            SeekFrom::Start(n) => {
-                self.stream_pos = n;
-                return Ok(n);
-            }
-            SeekFrom::End(n) => (self.size, n),
-            SeekFrom::Current(n) => (self.stream_pos, n),
-        };
-
-        let new_pos = if offset >= 0 {
-            base.checked_add(offset.unsigned_abs())
-        } else {
-            base.checked_sub(offset.unsigned_abs())
-        };
-
-        let new_pos = new_pos.ok_or_else(|| ExtError::from(IoError::invalid_input()))?;
-
-        self.stream_pos = new_pos;
+        self.stream_pos =
+            seek_target(pos, self.stream_pos, self.size).ok_or_else(IoError::invalid_input)?;
         Ok(self.stream_pos)
     }
 

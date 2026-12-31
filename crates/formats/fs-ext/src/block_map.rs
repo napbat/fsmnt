@@ -82,8 +82,6 @@ pub(crate) fn collect_block_map_blocks_into<T: Read + Seek>(
     i_block: &[u8; 60],
     out: &mut alloc::vec::Vec<u64>,
 ) -> Result<()> {
-    let n = ext.block_size / 4;
-
     // Direct blocks [0..12]
     for i in 0..DIRECT_BLOCKS as usize {
         let ptr = read_ptr(i_block, i * 4);
@@ -92,96 +90,45 @@ pub(crate) fn collect_block_map_blocks_into<T: Read + Seek>(
         }
     }
 
-    // Single indirect
-    let si_ptr = read_ptr(i_block, SINGLE_INDIRECT_OFF);
-    if let Some(si_block) = validate_ptr(ext, si_ptr)? {
-        out.push(si_block);
-        collect_indirect_blocks(ext, fs, si_block, out)?;
-    }
-
-    // Double indirect
-    let di_ptr = read_ptr(i_block, DOUBLE_INDIRECT_OFF);
-    if let Some(di_block) = validate_ptr(ext, di_ptr)? {
-        out.push(di_block);
-        collect_double_indirect_blocks(ext, fs, di_block, n, out)?;
-    }
-
-    // Triple indirect
-    let ti_ptr = read_ptr(i_block, TRIPLE_INDIRECT_OFF);
-    if let Some(ti_block) = validate_ptr(ext, ti_ptr)? {
-        out.push(ti_block);
-        collect_triple_indirect_blocks(ext, fs, ti_block, n, out)?;
+    // Single, double and triple indirect
+    for (levels, offset) in [
+        (1, SINGLE_INDIRECT_OFF),
+        (2, DOUBLE_INDIRECT_OFF),
+        (3, TRIPLE_INDIRECT_OFF),
+    ] {
+        let ptr = read_ptr(i_block, offset);
+        if let Some(block) = validate_ptr(ext, ptr)? {
+            out.push(block);
+            collect_indirect_blocks(ext, fs, block, levels, out)?;
+        }
     }
 
     Ok(())
 }
 
-/// Read one indirect block and append each non-zero data pointer to `out`.
+/// Read one pointer block and append each non-zero pointer to `out`.
+///
+/// `levels` is the number of pointer blocks on the path to a data block.
+/// Each child pointer block comes before the blocks that it refers to.
 fn collect_indirect_blocks<T: Read + Seek>(
     ext: &Ext,
     fs: &mut T,
-    indirect_block: u64,
+    pointer_block: u64,
+    levels: u32,
     out: &mut alloc::vec::Vec<u64>,
 ) -> Result<()> {
     let block_size = ext.block_size as usize;
-    let byte_offset = indirect_block * u64::from(ext.block_size);
-    fs.seek(SeekFrom::Start(byte_offset))?;
+    fs.seek(SeekFrom::Start(pointer_block * u64::from(ext.block_size)))?;
     let mut buf = alloc::vec![0u8; block_size];
     fs.read_exact(&mut buf)?;
 
-    let n = block_size / 4;
-    for i in 0..n {
+    for i in 0..block_size / 4 {
         let ptr = read_ptr(&buf, i * 4);
         if let Some(block) = validate_ptr(ext, ptr)? {
             out.push(block);
-        }
-    }
-    Ok(())
-}
-
-/// Read one double-indirect block, then collect each child indirect block.
-fn collect_double_indirect_blocks<T: Read + Seek>(
-    ext: &Ext,
-    fs: &mut T,
-    dbl_block: u64,
-    n: u32,
-    out: &mut alloc::vec::Vec<u64>,
-) -> Result<()> {
-    let block_size = ext.block_size as usize;
-    let byte_offset = dbl_block * u64::from(ext.block_size);
-    fs.seek(SeekFrom::Start(byte_offset))?;
-    let mut buf = alloc::vec![0u8; block_size];
-    fs.read_exact(&mut buf)?;
-
-    for i in 0..n as usize {
-        let ptr = read_ptr(&buf, i * 4);
-        if let Some(ind_block) = validate_ptr(ext, ptr)? {
-            out.push(ind_block);
-            collect_indirect_blocks(ext, fs, ind_block, out)?;
-        }
-    }
-    Ok(())
-}
-
-/// Read one triple-indirect block, then collect each child double-indirect block.
-fn collect_triple_indirect_blocks<T: Read + Seek>(
-    ext: &Ext,
-    fs: &mut T,
-    tpl_block: u64,
-    n: u32,
-    out: &mut alloc::vec::Vec<u64>,
-) -> Result<()> {
-    let block_size = ext.block_size as usize;
-    let byte_offset = tpl_block * u64::from(ext.block_size);
-    fs.seek(SeekFrom::Start(byte_offset))?;
-    let mut buf = alloc::vec![0u8; block_size];
-    fs.read_exact(&mut buf)?;
-
-    for i in 0..n as usize {
-        let ptr = read_ptr(&buf, i * 4);
-        if let Some(dbl_block) = validate_ptr(ext, ptr)? {
-            out.push(dbl_block);
-            collect_double_indirect_blocks(ext, fs, dbl_block, n, out)?;
+            if levels > 1 {
+                collect_indirect_blocks(ext, fs, block, levels - 1, out)?;
+            }
         }
     }
     Ok(())
@@ -276,75 +223,6 @@ pub(crate) fn resolve_block_map<T: Read + Seek>(
 mod tests {
     use super::*;
 
-    /// Minimal Ext struct for testing (only `block_size` and `blocks_count`
-    /// matter for block map resolution).
-    fn test_ext() -> Ext {
-        Ext {
-            inodes_count: 100,
-            blocks_count: 10000,
-            block_size: 4096,
-            group_count: 1,
-            inodes_per_group: 100,
-            inode_size: 256,
-            first_data_block: 0,
-            gdt_layout: crate::block_group::GdtLayout::from_parts(
-                0,
-                4096,
-                8192,
-                32,
-                0,
-                false,
-                false,
-                false,
-                [0, 0],
-                1,
-                0,
-            )
-            .expect("test layout"),
-            blocks_per_group: 8192,
-            cluster_size: 4096,
-            blocks_per_cluster: 1,
-            clusters_per_group: 8192,
-            backup_bgs: [0, 0],
-            desc_size: 32,
-            incompat: crate::feature_flags::IncompatFeatures::empty(),
-            ro_compat: crate::feature_flags::RoCompatFeatures::empty(),
-            compat: crate::feature_flags::CompatFeatures::empty(),
-            journal_inum: 0,
-            journal_uuid: [0u8; 16],
-            orphan_file_inum: 0,
-            usr_quota_inum: 0,
-            grp_quota_inum: 0,
-            prj_quota_inum: 0,
-            is_64bit: false,
-            uuid: [0u8; 16],
-            hash_seed: [0u32; 4],
-            group_descs: alloc::vec![],
-            checksum_seed: None,
-            superblock_checksum: crate::checksum::ChecksumState::Unknown,
-            encoding: 0,
-            encoding_flags: 0,
-            first_inode: 0,
-            s_encrypt_pw_salt: [0u8; 16],
-            s_encrypt_algos: [0u8; 4],
-            mmp_block: 0,
-            mmp_update_interval: 0,
-            forensics: crate::superblock::ExtSuperblockForensics {
-                mkfs_time_seconds: 0,
-                mtime_seconds: 0,
-                wtime_seconds: 0,
-                lastcheck_seconds: 0,
-                kbytes_written: 0,
-                error_count: 0,
-                mount_opts: [0u8; 64],
-                first_error: None,
-                last_error: None,
-            },
-            #[cfg(feature = "fscrypt")]
-            fscrypt_keys: crate::fscrypt::FscryptKeystore::default(),
-        }
-    }
-
     /// Build an `i_block` array with direct pointers set.
     fn make_direct_iblock(ptrs: &[u32; 15]) -> [u8; 60] {
         let mut buf = [0u8; 60];
@@ -357,7 +235,7 @@ mod tests {
 
     #[test]
     fn direct_block_resolution() {
-        let ext = test_ext();
+        let ext = Ext::single_group_for_test();
         let ptrs = [100, 101, 102, 0, 104, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         let iblock = make_direct_iblock(&ptrs);
         let mut cursor = fsmnt_testkit::Cursor::new(Vec::<u8>::new());
@@ -381,7 +259,7 @@ mod tests {
 
     #[test]
     fn direct_block_out_of_range() {
-        let ext = test_ext(); // blocks_count = 10000
+        let ext = Ext::single_group_for_test(); // blocks_count = 10000
         let ptrs = [99999, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         let iblock = make_direct_iblock(&ptrs);
         let mut cursor = fsmnt_testkit::Cursor::new(Vec::<u8>::new());
@@ -398,7 +276,7 @@ mod tests {
 
     #[test]
     fn single_indirect_resolution() {
-        let ext = test_ext(); // block_size = 4096, N = 1024
+        let ext = Ext::single_group_for_test(); // block_size = 4096, N = 1024
         // i_block[12] (single indirect) = block 50
         let mut ptrs = [0u32; 15];
         ptrs[12] = 50;
@@ -434,7 +312,7 @@ mod tests {
 
     #[test]
     fn single_indirect_null_pointer() {
-        let ext = test_ext();
+        let ext = Ext::single_group_for_test();
         // i_block[12] = 0 (no indirect block allocated)
         let ptrs = [0u32; 15];
         let iblock = make_direct_iblock(&ptrs);
@@ -446,7 +324,7 @@ mod tests {
 
     #[test]
     fn double_indirect_resolution() {
-        let ext = test_ext(); // N = 1024
+        let ext = Ext::single_group_for_test(); // N = 1024
         let mut ptrs = [0u32; 15];
         ptrs[13] = 60; // double indirect block at block 60
         let iblock = make_direct_iblock(&ptrs);
@@ -480,7 +358,7 @@ mod tests {
 
     #[test]
     fn beyond_addressable_range_returns_none() {
-        let ext = test_ext();
+        let ext = Ext::single_group_for_test();
         let ptrs = [0u32; 15];
         let iblock = make_direct_iblock(&ptrs);
         let mut cursor = fsmnt_testkit::Cursor::new(Vec::<u8>::new());

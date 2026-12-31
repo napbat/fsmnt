@@ -115,14 +115,9 @@ fn parse_sibling_link(key: &[u8], value: &[u8]) -> Result<SiblingLink> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::btree::{BTN_DATA_OFFSET, BTREE_INFO_SIZE};
     use crate::catalog::OBJ_TYPE_SHIFT;
-    use crate::object::OBJ_PHYSICAL;
-    use crate::omap::Omap;
-    use crate::types::{Oid, Xid};
+    use crate::test_image::{catalog_at, catalog_leaf, volume_image};
     use fsmnt_testkit::Cursor;
-
-    const BLK: usize = 4096;
 
     #[test]
     fn parses_a_sibling_link() {
@@ -173,76 +168,6 @@ mod tests {
 
     // --- Enumeration and resolution against a synthetic catalog -----------
 
-    fn omap_phys(tree_oid: u64) -> Vec<u8> {
-        let mut b = vec![0u8; BLK];
-        b[0x18..0x1C].copy_from_slice(&(OBJ_PHYSICAL | 0x0B).to_le_bytes());
-        b[0x30..0x38].copy_from_slice(&tree_oid.to_le_bytes());
-        b
-    }
-
-    fn omap_tree(node_oid: u64, node_paddr: u64) -> Vec<u8> {
-        let mut b = vec![0u8; BLK];
-        b[0x20..0x22].copy_from_slice(&0x0007u16.to_le_bytes());
-        b[0x24..0x28].copy_from_slice(&1u32.to_le_bytes());
-        b[0x2A..0x2C].copy_from_slice(&4u16.to_le_bytes());
-        let key_area = BTN_DATA_OFFSET + 4;
-        b[BTN_DATA_OFFSET + 2..BTN_DATA_OFFSET + 4].copy_from_slice(&16u16.to_le_bytes());
-        b[key_area..key_area + 8].copy_from_slice(&node_oid.to_le_bytes());
-        b[key_area + 8..key_area + 16].copy_from_slice(&1u64.to_le_bytes());
-        let value_end = BLK - BTREE_INFO_SIZE;
-        b[value_end - 16 + 8..value_end - 16 + 16].copy_from_slice(&node_paddr.to_le_bytes());
-        let info = BLK - BTREE_INFO_SIZE;
-        b[info + 8..info + 12].copy_from_slice(&16u32.to_le_bytes());
-        b[info + 12..info + 16].copy_from_slice(&16u32.to_le_bytes());
-        b
-    }
-
-    fn catalog_leaf(records: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
-        let mut b = vec![0u8; BLK];
-        b[0x20..0x22].copy_from_slice(&0x0003u16.to_le_bytes());
-        b[0x24..0x28].copy_from_slice(
-            &u32::try_from(records.len())
-                .expect("the test fixture value fits in u32")
-                .to_le_bytes(),
-        );
-        b[0x2A..0x2C].copy_from_slice(
-            &u16::try_from(records.len() * 8)
-                .expect("the test fixture value fits in u16")
-                .to_le_bytes(),
-        );
-        let key_area = BTN_DATA_OFFSET + records.len() * 8;
-        let value_end = BLK - BTREE_INFO_SIZE;
-        let (mut kc, mut vc) = (0usize, 0usize);
-        for (i, (key, value)) in records.iter().enumerate() {
-            let toc = BTN_DATA_OFFSET + i * 8;
-            b[toc..toc + 2].copy_from_slice(
-                &u16::try_from(kc)
-                    .expect("the test fixture value fits in u16")
-                    .to_le_bytes(),
-            );
-            b[toc + 2..toc + 4].copy_from_slice(
-                &u16::try_from(key.len())
-                    .expect("the test fixture value fits in u16")
-                    .to_le_bytes(),
-            );
-            vc += value.len();
-            b[toc + 4..toc + 6].copy_from_slice(
-                &u16::try_from(vc)
-                    .expect("the test fixture value fits in u16")
-                    .to_le_bytes(),
-            );
-            b[toc + 6..toc + 8].copy_from_slice(
-                &u16::try_from(value.len())
-                    .expect("the test fixture value fits in u16")
-                    .to_le_bytes(),
-            );
-            b[key_area + kc..key_area + kc + key.len()].copy_from_slice(key);
-            b[value_end - vc..value_end - vc + value.len()].copy_from_slice(value);
-            kc += key.len();
-        }
-        b
-    }
-
     fn key_for(obj_id: u64, kind: JObjType) -> Vec<u8> {
         ((u64::from(kind.as_value()) << OBJ_TYPE_SHIFT) | obj_id)
             .to_le_bytes()
@@ -271,19 +196,8 @@ mod tests {
     }
 
     fn catalog(records: &[(Vec<u8>, Vec<u8>)]) -> (Catalog, Cursor<Vec<u8>>) {
-        let mut image = omap_phys(1);
-        image.extend(omap_tree(90, 2));
-        image.extend(catalog_leaf(records));
-        let omap = Omap::parse(&image[..BLK]).unwrap();
-        (
-            Catalog::new(
-                Oid(90),
-                omap,
-                u32::try_from(BLK).expect("the test fixture value fits in u32"),
-                Xid(1),
-            ),
-            Cursor::new(image),
-        )
+        let image = volume_image(90, catalog_leaf(records));
+        (catalog_at(&image, 90), Cursor::new(image))
     }
 
     #[test]

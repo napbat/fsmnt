@@ -15,14 +15,14 @@
 //! way are exposed too — entering one recovers the names of everything
 //! below it.
 
-use std::path::PathBuf;
+use std::path::Path;
 
 use fs_ext::io::{Read, Seek, SeekFrom};
 use fs_ext::{Ext, ExtInode};
 use fsmnt_core::{FsEntry, FsEntryFlags, FsMetadata};
 use tracing::warn;
 
-use super::{Reader, ts_to_utc};
+use super::{Reader, metadata_of};
 
 /// Name of the synthetic top-level directory holding the sweep results.
 ///
@@ -73,7 +73,7 @@ pub(super) fn directory_metadata() -> FsMetadata {
 /// of `parent`.
 pub(super) fn directory_entry(parent: &str) -> FsEntry {
     FsEntry {
-        path: PathBuf::from(parent).join(SALVAGE_DIR),
+        path: Path::new(parent).join(SALVAGE_DIR),
         name: SALVAGE_DIR.to_string(),
         flags: FsEntryFlags::empty(),
         file_id: None,
@@ -151,19 +151,9 @@ pub(super) fn sweep<R: Read + Seek>(ext: &Ext, reader: &mut Reader<'_, R>) -> Ve
         };
         unread = rest;
         if is_in_use(&inode) {
-            let is_dir = inode.is_directory();
             found.push(SalvagedInode {
                 inum,
-                metadata: FsMetadata {
-                    size: if is_dir { 0 } else { inode.size() },
-                    is_dir,
-                    created: inode.crtime().and_then(ts_to_utc),
-                    modified: ts_to_utc(inode.mtime()),
-                    accessed: ts_to_utc(inode.atime()),
-                    readonly: false,
-                    hidden: false,
-                    system: false,
-                },
+                metadata: metadata_of(&inode),
             });
         }
         let Some(next) = inum.checked_add(1) else {
@@ -176,7 +166,7 @@ pub(super) fn sweep<R: Read + Seek>(ext: &Ext, reader: &mut Reader<'_, R>) -> Ve
 
 /// Turn sweep results into a directory listing rooted at `path`.
 pub(super) fn listing(found: &[SalvagedInode], path: &str) -> Vec<FsEntry> {
-    let parent = PathBuf::from(path);
+    let parent = Path::new(path);
     found
         .iter()
         .map(|salvaged| {

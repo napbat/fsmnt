@@ -5,8 +5,6 @@ use crate::io::{FsReadSeek, Read, Seek, SeekFrom};
 /// Adapter that bundles a value reader with its device reader.
 ///
 /// Eliminates the need to pass `&mut R` to every read/seek call.
-/// Per-crate `*Attached` wrappers (e.g. `NtfsAttributeValueAttached`)
-/// are replaced by this generic adapter.
 pub struct Attached<'a, V, R> {
     value: V,
     reader: &'a mut R,
@@ -140,13 +138,8 @@ where
     R: std::io::Read + std::io::Seek,
 {
     fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
-        let fs_pos = match pos {
-            std::io::SeekFrom::Start(n) => SeekFrom::Start(n),
-            std::io::SeekFrom::End(n) => SeekFrom::End(n),
-            std::io::SeekFrom::Current(n) => SeekFrom::Current(n),
-        };
         self.value
-            .seek(self.reader, fs_pos)
+            .seek(self.reader, pos)
             .map_err(crate::error::IntoStdIoError::into_std_io_error)
     }
 }
@@ -154,81 +147,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::{ErrorKind, IoError, ParserError};
+    use crate::io::test_support::SliceReader;
     use std::vec;
-
-    fn offset_position(base: u64, offset: i64) -> u64 {
-        if offset.is_negative() {
-            base.checked_sub(offset.unsigned_abs())
-                .expect("test seek stays at or after zero")
-        } else {
-            base.checked_add(offset.unsigned_abs())
-                .expect("test seek position fits u64")
-        }
-    }
-
-    #[derive(Debug)]
-    enum TestError {
-        Io(IoError),
-    }
-
-    impl From<IoError> for TestError {
-        fn from(e: IoError) -> Self {
-            Self::Io(e)
-        }
-    }
-
-    impl ParserError for TestError {
-        fn io_kind(&self) -> Option<ErrorKind> {
-            match self {
-                Self::Io(e) => Some(e.kind()),
-            }
-        }
-
-        fn byte_offset(&self) -> Option<u64> {
-            None
-        }
-    }
-
-    struct SliceReader {
-        data: &'static [u8],
-        pos: u64,
-    }
-
-    impl<R: Read + Seek> FsReadSeek<R> for SliceReader {
-        type Error = TestError;
-
-        fn read(&mut self, _r: &mut R, buf: &mut [u8]) -> Result<usize, TestError> {
-            let position = usize::try_from(self.pos).expect("test position fits usize");
-            let remaining = &self.data[position..];
-            let n = buf.len().min(remaining.len());
-            buf[..n].copy_from_slice(&remaining[..n]);
-            self.pos += u64::try_from(n).expect("read length fits u64");
-            Ok(n)
-        }
-
-        fn seek(&mut self, _r: &mut R, pos: SeekFrom) -> Result<u64, TestError> {
-            match pos {
-                SeekFrom::Start(n) => self.pos = n,
-                SeekFrom::Current(n) => {
-                    self.pos = offset_position(self.pos, n);
-                }
-                SeekFrom::End(n) => {
-                    let end = u64::try_from(self.data.len()).expect("slice length fits u64");
-                    self.pos = offset_position(end, n);
-                }
-            }
-            Ok(self.pos)
-        }
-
-        fn stream_position(&self) -> u64 {
-            self.pos
-        }
-
-        fn len(&self) -> u64 {
-            u64::try_from(self.data.len()).expect("slice length fits u64")
-        }
-    }
 
     #[test]
     fn new_and_into_parts() {

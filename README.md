@@ -9,7 +9,7 @@ on-disk filesystems in Rust — the parsers themselves are pure Rust; the one
 native library in the binary is libzstd, for Btrfs zstd-compressed extents —
 and presents them as a browsable volume, so files can be inspected and
 copied with ordinary OS tools — no kernel driver for the guest filesystem
-required, and nothing is ever written back to the source.
+required, and nothing is ever written back to an image or a device.
 
 | Platform      | Mount backend | Mount target              |
 |---------------|---------------|---------------------------|
@@ -35,10 +35,10 @@ auto-detected from the format's identifying structures.
 
 ## Read-only guarantees
 
-fsmnt never writes to a source. Images and devices are opened read-only,
-and the volume is presented write-protected (Dokan `WRITE_PROTECT`, FUSE
-`ro`); the parsers have no write paths at all. Two points that matter for
-evidence handling:
+fsmnt never writes to an image or a device. It opens them read-only, and the
+volume is presented write-protected (Dokan `WRITE_PROTECT`, FUSE `ro`). The one
+source that can change is a host directory, and only when the mount asks for it
+with `--read-write`. Two points that matter for evidence handling:
 
 - **Journals are never replayed onto the source.** If an ext volume has a
   dirty journal (`INCOMPAT_RECOVER`) or pending orphans
@@ -220,6 +220,7 @@ scan. The footer says how to mount one of the entries.
 
 ```sh
 fsmnt mount ./export Z: --volname Evidence               # a host directory
+fsmnt mount ./work Z: --read-write                       # a directory that programs can change
 fsmnt mount disk.img Z:                                  # an image that is one filesystem
 fsmnt mount disk.bin Z: --partition 3                    # one partition of a whole-disk image
 fsmnt mount evidence.E01 /mnt/evidence --partition 2
@@ -921,13 +922,14 @@ The background process has no console to report to, so give it a
 
 ```rust
 use fsmnt::device::HostDriveId;
-use fsmnt::{HostDrives, drivers, mount, open_device_partition};
+use fsmnt::{HostDrives, MountConfig, drivers, mount, open_device_partition};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let drive = HostDriveId::new("0");
     let registry = drivers::default_registry();
     let opened = open_device_partition::<HostDrives>(&drive, 0, &registry)?;
-    mount(opened.filesystem, "Z:", "ntfs", "Evidence", opened.size_bytes, || {})?;
+    let config = MountConfig::new("ntfs", "Evidence").with_total_bytes(opened.size_bytes);
+    mount(opened.filesystem, "Z:", &config, || {})?;
     Ok(())
 }
 ```

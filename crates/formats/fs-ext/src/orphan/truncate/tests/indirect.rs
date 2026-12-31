@@ -28,73 +28,26 @@ fn build_synthetic_overlay(
 
 /// Build a synthetic `Ext` with `blocks_count` set high enough for our tests.
 fn ext_for_indirect_tests(blocks_count: u64) -> &'static Ext {
-    use crate::checksum::ChecksumState;
-    use crate::feature_flags::{CompatFeatures, IncompatFeatures, RoCompatFeatures};
     use alloc::boxed::Box;
 
     let ext = Box::new(Ext {
-        inodes_count: 0,
         blocks_count,
-        block_size: 4096,
-        group_count: 0,
-        inodes_per_group: 1,
-        inode_size: 256,
-        first_data_block: 0,
-        gdt_layout: crate::block_group::GdtLayout::from_parts(
-            0,
-            4096,
-            0,
-            32,
-            0,
-            false,
-            false,
-            false,
-            [0, 0],
-            0,
-            0,
+        ..Ext::empty_for_test(
+            crate::block_group::GdtLayout::from_parts(
+                0,
+                4096,
+                0,
+                32,
+                0,
+                false,
+                false,
+                false,
+                [0, 0],
+                0,
+                0,
+            )
+            .expect("test layout"),
         )
-        .expect("test layout"),
-        blocks_per_group: 0,
-        cluster_size: 4096,
-        blocks_per_cluster: 1,
-        clusters_per_group: 0,
-        backup_bgs: [0, 0],
-        desc_size: 0,
-        incompat: IncompatFeatures::empty(),
-        ro_compat: RoCompatFeatures::empty(),
-        compat: CompatFeatures::empty(),
-        journal_inum: 0,
-        journal_uuid: [0u8; 16],
-        orphan_file_inum: 0,
-        usr_quota_inum: 0,
-        grp_quota_inum: 0,
-        prj_quota_inum: 0,
-        is_64bit: false,
-        uuid: [0u8; 16],
-        hash_seed: [0u32; 4],
-        group_descs: alloc::vec![],
-        checksum_seed: None,
-        superblock_checksum: ChecksumState::Unknown,
-        encoding: 0,
-        encoding_flags: 0,
-        first_inode: 0,
-        s_encrypt_pw_salt: [0u8; 16],
-        s_encrypt_algos: [0u8; 4],
-        mmp_block: 0,
-        mmp_update_interval: 0,
-        forensics: crate::superblock::ExtSuperblockForensics {
-            mkfs_time_seconds: 0,
-            mtime_seconds: 0,
-            wtime_seconds: 0,
-            lastcheck_seconds: 0,
-            kbytes_written: 0,
-            error_count: 0,
-            mount_opts: [0u8; 64],
-            first_error: None,
-            last_error: None,
-        },
-        #[cfg(feature = "fscrypt")]
-        fscrypt_keys: crate::fscrypt::FscryptKeystore::default(),
     });
     Box::leak(ext)
 }

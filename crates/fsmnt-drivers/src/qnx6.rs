@@ -1,6 +1,6 @@
 //! QNX6 Power-Safe adapter over the `fs-qnx6` parser.
 
-use std::path::PathBuf;
+use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use fs_qnx6::{Qnx6, Qnx6Error, Qnx6Inode};
@@ -110,7 +110,7 @@ impl<R: Read + Seek> Qnx6Filesystem<R> {
         Ok(Self {
             volume,
             notices,
-            resolved: PathCache::new(),
+            resolved: PathCache::new("QNX6"),
         })
     }
 
@@ -142,12 +142,7 @@ impl<R: Read + Seek> Qnx6Filesystem<R> {
             .volume
             .read_directory(directory)
             .map_err(|error| map_qnx6_error(error, path))?;
-        let normalized = normalize_path(path);
-        let parent = if normalized.is_empty() {
-            PathBuf::from("/")
-        } else {
-            PathBuf::from("/").join(normalized.as_ref())
-        };
+        let parent = Path::new("/").join(normalize_path(path).as_ref());
 
         let mut entries = Vec::new();
         entries
@@ -192,24 +187,15 @@ impl<R: Read + Seek + Send> TargetFilesystem for Qnx6Filesystem<R> {
         offset: u64,
         buffer: &mut [u8],
     ) -> FsResult<usize> {
-        let path = file.path().to_string();
-        let inode = file.context_mut::<Qnx6Inode>().ok_or_else(|| {
-            FsError::Filesystem("QNX6 received a foreign file handle".to_string())
-        })?;
+        let inode = self.resolved.file_context(file)?;
         self.volume
             .read_file_range(inode, offset, buffer)
-            .map_err(|error| map_qnx6_error(error, &path))
+            .map_err(|error| map_qnx6_error(error, file.path()))
     }
 
     fn load_open_directory(&mut self, directory: &mut OpenedDirectory) -> FsResult<Vec<FsEntry>> {
-        let path = directory.path().to_string();
-        let inode = directory
-            .context_mut::<Qnx6Inode>()
-            .ok_or_else(|| {
-                FsError::Filesystem("QNX6 received a foreign directory handle".to_string())
-            })?
-            .clone();
-        self.read_inode_directory(&path, &inode)
+        let inode = self.resolved.directory_context(directory)?.clone();
+        self.read_inode_directory(directory.path(), &inode)
     }
 
     fn read(&mut self, path: &str) -> FsResult<Vec<u8>> {
@@ -310,12 +296,6 @@ mod tests {
                 DetectedBootSector::Qnx6,
             )
             .expect("open synthetic QNX6 through the driver")
-    }
-
-    #[test]
-    fn driver_identity_is_stable() {
-        assert_eq!(Qnx6Driver.name(), "qnx6");
-        crate::test_support::assert_supports_exactly(&Qnx6Driver, &[DetectedBootSector::Qnx6]);
     }
 
     #[test]

@@ -10,7 +10,9 @@
 use serde_json::{Value, json};
 
 use fsmnt::device::{DetectedBootSector, HostDriveBusType, HostDriveId, HostDriveInfo};
-use fsmnt::{DriveLayout, ImageFormat, ImageLayout, LayoutKind, LayoutOrigin, LayoutPartition};
+use fsmnt::{
+    DriveLayout, ImageFormat, ImageLayout, LayoutKind, LayoutOrigin, LayoutPartition, MountAccess,
+};
 
 use super::{
     DrivesDocument, MountReport, MountedEvent, OpenedEvent, PartitionsDocument, Report, SourceRef,
@@ -461,6 +463,7 @@ fn the_opened_event_prints_nothing_because_the_log_has_already_said_it() {
         offset: Some(8192),
         partition: Some(1),
         size_bytes: Some(24_576),
+        access: MountAccess::ReadOnly,
         layout_origin: Some(LayoutOrigin::Table),
         truncated_by: None,
         head_absent: None,

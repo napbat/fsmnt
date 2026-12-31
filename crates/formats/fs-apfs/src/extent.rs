@@ -12,7 +12,7 @@ use zerocopy::{FromBytes, Immutable, KnownLayout, LittleEndian as LE, U64, Unali
 
 use crate::catalog::{Catalog, J_KEY_SIZE, JObjType};
 use crate::error::{ApfsError, Result};
-use crate::io::{Read, Seek, SeekFrom};
+use crate::io::{Read, Seek, SeekFrom, read_growing};
 
 /// Mask selecting the byte length of a file extent (`J_FILE_EXTENT_LEN_MASK`).
 pub const J_FILE_EXTENT_LEN_MASK: u64 = 0x00FF_FFFF_FFFF_FFFF;
@@ -255,24 +255,16 @@ impl File {
             structure: "j_dstream_t",
             reason: "logical file size exceeds the addressable range",
         })?;
-        // The size is a stated value. The buffer grows only after the bytes
-        // before it are read, so a false size fails at the first missing block.
         let mut buf = Vec::new();
-        while buf.len() < len {
-            let start = buf.len();
-            let step = (len - start).min(start.max(READ_ALL_STEP));
-            buf.try_reserve_exact(step)
-                .map_err(|_| ApfsError::Malformed {
-                    structure: "j_dstream_t",
-                    reason: "logical file size does not fit in memory",
-                })?;
-            buf.resize(start + step, 0);
-            let read = self.read_at(reader, block_size, start as u64, &mut buf[start..])?;
-            if read < step {
-                buf.truncate(start + read);
-                break;
-            }
-        }
+        read_growing(
+            &mut buf,
+            len,
+            || ApfsError::Malformed {
+                structure: "j_dstream_t",
+                reason: "logical file size does not fit in memory",
+            },
+            |offset, chunk| self.read_at(reader, block_size, offset, chunk),
+        )?;
         Ok(buf)
     }
 
@@ -285,9 +277,6 @@ impl File {
         mapped >= self.size
     }
 }
-
-/// Size of the first buffer of [`File::read_all`], in bytes.
-const READ_ALL_STEP: usize = 1024 * 1024;
 
 /// Loop predicate for [`File::read_at`].
 ///
@@ -352,14 +341,9 @@ pub(crate) fn parse_file_extent(key: &[u8], value: &[u8]) -> Result<FileExtent> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::btree::{BTN_DATA_OFFSET, BTREE_INFO_SIZE};
     use crate::catalog::OBJ_TYPE_SHIFT;
-    use crate::object::OBJ_PHYSICAL;
-    use crate::omap::Omap;
-    use crate::types::{Oid, Xid};
+    use crate::test_image::{BLK, catalog_at, catalog_leaf, volume_image};
     use fsmnt_testkit::Cursor;
-
-    const BLK: usize = 4096;
 
     #[test]
     fn parses_a_data_stream() {
@@ -431,76 +415,6 @@ mod tests {
 
     // --- File content reading against a synthetic volume ------------------
 
-    fn omap_phys(tree_oid: u64) -> Vec<u8> {
-        let mut b = vec![0u8; BLK];
-        b[0x18..0x1C].copy_from_slice(&(OBJ_PHYSICAL | 0x0B).to_le_bytes());
-        b[0x30..0x38].copy_from_slice(&tree_oid.to_le_bytes());
-        b
-    }
-
-    fn omap_tree(node_oid: u64, node_paddr: u64) -> Vec<u8> {
-        let mut b = vec![0u8; BLK];
-        b[0x20..0x22].copy_from_slice(&0x0007u16.to_le_bytes());
-        b[0x24..0x28].copy_from_slice(&1u32.to_le_bytes());
-        b[0x2A..0x2C].copy_from_slice(&4u16.to_le_bytes());
-        let key_area = BTN_DATA_OFFSET + 4;
-        b[BTN_DATA_OFFSET + 2..BTN_DATA_OFFSET + 4].copy_from_slice(&16u16.to_le_bytes());
-        b[key_area..key_area + 8].copy_from_slice(&node_oid.to_le_bytes());
-        b[key_area + 8..key_area + 16].copy_from_slice(&1u64.to_le_bytes());
-        let value_end = BLK - BTREE_INFO_SIZE;
-        b[value_end - 16 + 8..value_end - 16 + 16].copy_from_slice(&node_paddr.to_le_bytes());
-        let info = BLK - BTREE_INFO_SIZE;
-        b[info + 8..info + 12].copy_from_slice(&16u32.to_le_bytes());
-        b[info + 12..info + 16].copy_from_slice(&16u32.to_le_bytes());
-        b
-    }
-
-    fn catalog_leaf(records: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
-        let mut b = vec![0u8; BLK];
-        b[0x20..0x22].copy_from_slice(&0x0003u16.to_le_bytes());
-        b[0x24..0x28].copy_from_slice(
-            &u32::try_from(records.len())
-                .expect("the test fixture value fits in u32")
-                .to_le_bytes(),
-        );
-        b[0x2A..0x2C].copy_from_slice(
-            &u16::try_from(records.len() * 8)
-                .expect("the test fixture value fits in u16")
-                .to_le_bytes(),
-        );
-        let key_area = BTN_DATA_OFFSET + records.len() * 8;
-        let value_end = BLK - BTREE_INFO_SIZE;
-        let (mut kc, mut vc) = (0usize, 0usize);
-        for (i, (key, value)) in records.iter().enumerate() {
-            let toc = BTN_DATA_OFFSET + i * 8;
-            b[toc..toc + 2].copy_from_slice(
-                &u16::try_from(kc)
-                    .expect("the test fixture value fits in u16")
-                    .to_le_bytes(),
-            );
-            b[toc + 2..toc + 4].copy_from_slice(
-                &u16::try_from(key.len())
-                    .expect("the test fixture value fits in u16")
-                    .to_le_bytes(),
-            );
-            vc += value.len();
-            b[toc + 4..toc + 6].copy_from_slice(
-                &u16::try_from(vc)
-                    .expect("the test fixture value fits in u16")
-                    .to_le_bytes(),
-            );
-            b[toc + 6..toc + 8].copy_from_slice(
-                &u16::try_from(value.len())
-                    .expect("the test fixture value fits in u16")
-                    .to_le_bytes(),
-            );
-            b[key_area + kc..key_area + kc + key.len()].copy_from_slice(key);
-            b[value_end - vc..value_end - vc + value.len()].copy_from_slice(value);
-            kc += key.len();
-        }
-        b
-    }
-
     fn extent_key(obj_id: u64, logical: u64) -> Vec<u8> {
         let mut k = ((u64::from(JObjType::FileExtent.as_value()) << OBJ_TYPE_SHIFT) | obj_id)
             .to_le_bytes()
@@ -522,25 +436,14 @@ mod tests {
             (extent_key(5, 0), extent_value(4096, 3)),
             (extent_key(5, 4096), extent_value(4096, 4)),
         ]);
-        let mut image = omap_phys(1);
-        image.extend(omap_tree(60, 2)); // catalog root virtual oid 60 -> block 2
-        image.extend(leaf); // block 2
+        let mut image = volume_image(60, leaf);
         let mut block3 = vec![0xC3u8; BLK]; // block 3 content
         let mut block4 = vec![0xC4u8; BLK]; // block 4 content
         block3[0] = 0x01;
         block4[0] = 0x02;
         image.append(&mut block3);
         image.append(&mut block4);
-        let omap = Omap::parse(&image[..BLK]).unwrap();
-        (
-            Catalog::new(
-                Oid(60),
-                omap,
-                u32::try_from(BLK).expect("the test fixture value fits in u32"),
-                Xid(1),
-            ),
-            Cursor::new(image),
-        )
+        (catalog_at(&image, 60), Cursor::new(image))
     }
 
     #[test]
@@ -611,17 +514,9 @@ mod tests {
     fn a_hole_with_no_extent_reads_as_zeros() {
         // Inode 5 has only the first extent but a logical size of 8192.
         let leaf = catalog_leaf(&[(extent_key(5, 0), extent_value(4096, 3))]);
-        let mut image = omap_phys(1);
-        image.extend(omap_tree(60, 2));
-        image.extend(leaf);
+        let mut image = volume_image(60, leaf);
         image.append(&mut vec![0xC3u8; BLK]); // block 3
-        let omap = Omap::parse(&image[..BLK]).unwrap();
-        let catalog = Catalog::new(
-            Oid(60),
-            omap,
-            u32::try_from(BLK).expect("the test fixture value fits in u32"),
-            Xid(1),
-        );
+        let catalog = catalog_at(&image, 60);
         let mut reader = Cursor::new(image);
 
         let file = File::open(&catalog, &mut reader, 5, 8192).unwrap();

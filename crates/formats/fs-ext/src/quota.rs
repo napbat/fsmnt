@@ -25,16 +25,13 @@ use zerocopy::{FromBytes, Immutable, KnownLayout, LittleEndian as LE, Unaligned}
 use crate::error::{ExtError, Result};
 use crate::ext::Ext;
 use crate::file::ExtFile;
-use crate::io::{FsReadSeek, Read, Seek};
+use crate::io::{FsReadSeek, Read, Seek, read_growing};
 
 /// Largest quota file that the reader accepts.
 ///
 /// The reader keeps the file in memory. The size has room for more than
 /// three million records.
 const MAX_QUOTA_FILE_BYTES: u64 = 256 * 1024 * 1024;
-
-/// Size of the first read buffer of a quota file.
-const QUOTA_READ_STEP: usize = 1024 * 1024;
 
 /// Size of one "quota block" inside a quota file (1024 bytes).
 ///
@@ -293,28 +290,27 @@ fn quota_file_len(size: u64, inum: u32) -> Result<usize> {
 }
 
 /// Appends the bytes up to `end` to `buf`, which holds the start of `file`.
-///
-/// The end is a stated value. The buffer grows only after the bytes before it
-/// are read, so a false value fails at the first missing block.
 fn extend_from_file<T: Read + Seek>(
     file: &mut ExtFile<'_>,
     fs: &mut T,
     buf: &mut Vec<u8>,
     end: usize,
+    inum: u32,
 ) -> Result<()> {
-    let mut read = buf.len();
-    while read < end {
-        if read == buf.len() {
-            buf.resize((2 * read).max(QUOTA_READ_STEP).min(end), 0);
-        }
-        let n = file.read(fs, &mut buf[read..])?;
-        if n == 0 {
-            return Err(ExtError::UnexpectedEof {
-                context: "reading quota file",
-                offset: u64::try_from(read).unwrap_or(u64::MAX),
-            });
-        }
-        read += n;
+    read_growing(
+        buf,
+        end,
+        || ExtError::InvalidQuotaFile {
+            inode: inum,
+            reason: "quota file does not fit in memory",
+        },
+        |_, chunk| file.read(fs, chunk),
+    )?;
+    if buf.len() < end {
+        return Err(ExtError::UnexpectedEof {
+            context: "reading quota file",
+            offset: buf.len() as u64,
+        });
     }
     Ok(())
 }
@@ -338,7 +334,7 @@ pub(crate) fn open_quota<T: Read + Seek>(
     // The header proves that this is a quota file. Without it, the size can
     // belong to any sparse file.
     let mut buf = Vec::new();
-    extend_from_file(&mut file, fs, &mut buf, 2 * QUOTA_BLOCK_SIZE)?;
+    extend_from_file(&mut file, fs, &mut buf, 2 * QUOTA_BLOCK_SIZE, inum)?;
     validate_header(&buf, kind, inum)?;
     let file_blocks =
         u32::try_from(size_usize / QUOTA_BLOCK_SIZE).map_err(|_| ExtError::InvalidQuotaFile {
@@ -359,7 +355,7 @@ pub(crate) fn open_quota<T: Read + Seek>(
         .unwrap_or(usize::MAX)
         .saturating_mul(QUOTA_BLOCK_SIZE)
         .min(size_usize);
-    extend_from_file(&mut file, fs, &mut buf, tree_len)?;
+    extend_from_file(&mut file, fs, &mut buf, tree_len, inum)?;
     let leaves = collect_leaves(&buf, info_blocks, inum)?;
 
     Ok(QuotaIter {

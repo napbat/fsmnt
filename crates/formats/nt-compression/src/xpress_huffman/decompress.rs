@@ -10,13 +10,14 @@
 
 use alloc::format;
 
+use crate::error::err_input_truncated;
 use crate::huffman::{canonical_codes, count_per_length, validate_code_space, validate_lengths};
 use crate::{Error, LenientResult, Result};
 
 use super::{BLOCK_SIZE, HEADER_SIZE, MAX_CODE_BITS, NUM_SYMBOLS};
 
 // ---------------------------------------------------------------------------
-// Packed decode table (Phase 1)
+// Packed decode table
 // ---------------------------------------------------------------------------
 
 /// Direct-lookup table width. 10 bits = 1024 entries × 2 bytes = 2 KB,
@@ -193,18 +194,8 @@ impl PackedDecodeTable {
 }
 
 // ---------------------------------------------------------------------------
-// Cold error constructors (Phase 3)
+// Cold error constructors
 // ---------------------------------------------------------------------------
-
-#[cold]
-#[inline(never)]
-fn err_input_truncated(offset: usize, expected: usize, actual: usize) -> Error {
-    Error::InputTruncated {
-        offset,
-        expected,
-        actual,
-    }
-}
 
 #[cold]
 #[inline(never)]
@@ -231,7 +222,7 @@ fn err_u16_length_too_small(offset: usize, val: usize) -> Error {
 }
 
 // ---------------------------------------------------------------------------
-// Guard margins (Phase 2)
+// Guard margins
 // ---------------------------------------------------------------------------
 
 /// Input guard: fast path requires this many bytes remaining in the
@@ -371,7 +362,7 @@ fn decompress_block_strict(
     let mut extra_bit_count: i32 = 16;
     let mut out_pos = out_start;
 
-    // ---- Fast path (Phase 2) ----
+    // ---- Fast path ----
     // While we have enough input and output headroom, skip per-read
     // bounds checks. The guard margins guarantee all reads within
     // the fast loop body are in-bounds.
@@ -621,7 +612,7 @@ fn parse_code_lengths(header: &[u8]) -> [u8; NUM_SYMBOLS] {
 }
 
 // ---------------------------------------------------------------------------
-// Copy match (Phase 4)
+// Copy match
 // ---------------------------------------------------------------------------
 
 /// Copy `length` bytes from `output[out_pos - distance..]` to

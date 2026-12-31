@@ -131,13 +131,7 @@ pub(crate) struct JournalSource {
     /// time via `effective_num_fc_blocks()`.
     pub num_fc_blocks: u32,
     /// On-disk `s_head` (offset 0x58).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "consumed by fast-commit replay scanning in Task 11"
-        )
-    )]
+    #[cfg_attr(not(test), expect(dead_code, reason = "only tests read this field"))]
     pub fc_head: u32,
 }
 

@@ -272,6 +272,7 @@ impl<'a> arbitrary::Arbitrary<'a> for Vcn {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::file::synthetic::Geometry;
 
     #[test]
     fn test_ntfs_position_new_and_value() {
@@ -456,21 +457,13 @@ mod tests {
     /// 4096-byte cluster size. `Ntfs::new` only reads the boot sector
     /// (MFT positioning is pure arithmetic), so this is enough to obtain
     /// a real `Ntfs` with a known cluster size.
-    fn synthetic_ntfs_image() -> alloc::vec::Vec<u8> {
-        let mut buf = alloc::vec![0u8; 1024];
-        buf[0] = 0xEB;
-        buf[1] = 0x52;
-        buf[2] = 0x90;
-        buf[3..11].copy_from_slice(b"NTFS    ");
-        buf[0x0B..0x0D].copy_from_slice(&512u16.to_le_bytes()); // bytes_per_sector
-        buf[0x0D] = 8; // sectors_per_cluster -> cluster_size = 4096
-        buf[0x28..0x30].copy_from_slice(&0x1000u64.to_le_bytes()); // total_sectors
-        buf[0x30..0x38].copy_from_slice(&1u64.to_le_bytes()); // mft_lcn
-        buf[0x38..0x40].copy_from_slice(&1u64.to_le_bytes()); // mft_mirror_lcn
-        buf[0x40] = (-10i8).cast_unsigned(); // clusters_per_mft_record
-        buf[510] = 0x55;
-        buf[511] = 0xAA;
-        buf
+    fn synthetic_ntfs_image() -> [u8; 512] {
+        Geometry {
+            sectors_per_cluster: 8,
+            total_sectors: 0x1000,
+            ..Geometry::default()
+        }
+        .boot_sector()
     }
 
     #[test]

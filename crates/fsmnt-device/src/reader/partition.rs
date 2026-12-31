@@ -1,13 +1,18 @@
-//! Offset-adjusted reader for accessing partitions within a disk.
+//! Offset-adjusted access to a partition within a disk.
 
 use std::io::Result;
 
-use nostdio::{Read, Seek, SeekFrom};
+use nostdio::{Read, Seek, SeekFrom, Write};
+
+fn invalid_input(reason: &'static str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidInput, reason)
+}
 
 /// A reader that provides access to a partition within a larger disk.
 ///
 /// This wraps an underlying reader and adjusts all seek/read operations to
-/// be relative to the partition's start offset.
+/// be relative to the partition's start offset. It also writes, when the
+/// underlying reader does.
 ///
 /// The inner reader `S` can be either a borrowed reference (`&mut R`) or an
 /// owned value (`R`), making this type usable for both temporary partition
@@ -76,95 +81,93 @@ impl<S: Read + Seek> PartitionReader<S> {
     }
 }
 
+impl<S: Read + Seek> PartitionReader<S> {
+    /// Move the inner reader to the current position, and return how many of
+    /// `wanted` bytes the partition has from there.
+    fn seek_inner(&mut self, wanted: usize) -> Result<usize> {
+        let remaining = self.size.saturating_sub(self.position);
+        let available = usize::try_from(remaining).map_or(wanted, |left| left.min(wanted));
+        let start = self
+            .base_offset
+            .checked_add(self.position)
+            .ok_or_else(|| invalid_input("absolute partition position overflow"))?;
+        // Only seek the inner reader when necessary (skip for sequential
+        // access).
+        if available > 0 && self.inner_position != Some(start) {
+            self.inner.seek(SeekFrom::Start(start))?;
+            self.inner_position = Some(start);
+        }
+        Ok(available)
+    }
+
+    /// Record how far a read or a write moved the inner reader.
+    fn finish(&mut self, result: Result<usize>) -> Result<usize> {
+        // A failed call can leave the inner reader anywhere.
+        self.inner_position = None;
+        let count = result?;
+        let moved = u64::try_from(count).map_err(|_| invalid_input("length exceeds u64"))?;
+        self.position = self
+            .position
+            .checked_add(moved)
+            .ok_or_else(|| invalid_input("partition position overflow"))?;
+        self.inner_position = self.base_offset.checked_add(self.position);
+        Ok(count)
+    }
+}
+
 impl<S: Read + Seek> Read for PartitionReader<S> {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
-        // Limit the read to the partition bounds.
-        let remaining = self.size.saturating_sub(self.position);
-        let buffer_length = u64::try_from(buf.len()).unwrap_or(u64::MAX);
-        let max_read = usize::try_from(remaining.min(buffer_length)).unwrap_or(buf.len());
-
-        if max_read == 0 {
+        let available = self.seek_inner(buf.len())?;
+        if available == 0 {
             return Ok(0);
         }
+        let result = self.inner.read(&mut buf[..available]);
+        self.finish(result)
+    }
+}
 
-        // Only seek the inner reader when necessary (skip for sequential
-        // reads).
-        let abs_pos = self.base_offset.checked_add(self.position).ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "absolute partition position overflow",
-            )
-        })?;
-        if self.inner_position != Some(abs_pos) {
-            self.inner.seek(SeekFrom::Start(abs_pos))?;
+impl<S: Read + Write + Seek> Write for PartitionReader<S> {
+    /// Writes only inside the partition. At its end, this returns zero.
+    fn write(&mut self, buf: &[u8]) -> Result<usize> {
+        let available = self.seek_inner(buf.len())?;
+        if available == 0 {
+            return Ok(0);
         }
+        let result = self.inner.write(&buf[..available]);
+        self.finish(result)
+    }
 
-        let bytes_read = self.inner.read(&mut buf[..max_read])?;
-        let bytes_read = u64::try_from(bytes_read).map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "read length exceeds u64")
-        })?;
-        self.position = self.position.checked_add(bytes_read).ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "partition position overflow",
-            )
-        })?;
-        self.inner_position = Some(abs_pos.checked_add(bytes_read).ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "inner reader position overflow",
-            )
-        })?);
-        let bytes_read = usize::try_from(bytes_read).map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "read length exceeds usize")
-        })?;
-        Ok(bytes_read)
+    fn flush(&mut self) -> Result<()> {
+        self.inner.flush()
     }
 }
 
 impl<S: Read + Seek> Seek for PartitionReader<S> {
     fn seek(&mut self, pos: SeekFrom) -> Result<u64> {
         let new_pos = match pos {
-            SeekFrom::Start(offset) => i64::try_from(offset).map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek offset too large")
-            })?,
+            SeekFrom::Start(offset) => {
+                i64::try_from(offset).map_err(|_| invalid_input("seek offset too large"))?
+            }
             SeekFrom::End(offset) => {
-                let size = i64::try_from(self.size).map_err(|_| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "partition size too large for seek",
-                    )
-                })?;
-                size.checked_add(offset).ok_or_else(|| {
-                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek offset overflow")
-                })?
+                let size = i64::try_from(self.size)
+                    .map_err(|_| invalid_input("partition size too large for seek"))?;
+                size.checked_add(offset)
+                    .ok_or_else(|| invalid_input("seek offset overflow"))?
             }
             SeekFrom::Current(offset) => {
-                let pos = i64::try_from(self.position).map_err(|_| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "current position too large for seek",
-                    )
-                })?;
-                pos.checked_add(offset).ok_or_else(|| {
-                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek offset overflow")
-                })?
+                let pos = i64::try_from(self.position)
+                    .map_err(|_| invalid_input("current position too large for seek"))?;
+                pos.checked_add(offset)
+                    .ok_or_else(|| invalid_input("seek offset overflow"))?
             }
         };
 
         if new_pos < 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "seek to negative position",
-            ));
+            return Err(invalid_input("seek to negative position"));
         }
 
-        self.position = u64::try_from(new_pos).map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "seek position does not fit u64",
-            )
-        })?;
+        self.position =
+            u64::try_from(new_pos).map_err(|_| invalid_input("seek position does not fit u64"))?;
         Ok(self.position)
     }
 }
@@ -235,5 +238,20 @@ mod tests {
         let cursor = Cursor::new(vec![0u8; 10]);
         let mut reader = PartitionReader::new(cursor, 0, 10);
         assert!(reader.seek(SeekFrom::Current(-1)).is_err());
+    }
+
+    #[test]
+    fn writes_stay_inside_the_partition() {
+        let mut disk = Cursor::new(vec![0_u8; 100]);
+        let mut partition = PartitionReader::new(&mut disk, 90, 5);
+        partition.seek(SeekFrom::Start(3)).unwrap();
+        assert_eq!(partition.write(b"abcd").unwrap(), 2);
+        assert_eq!(partition.write(b"cd").unwrap(), 0);
+
+        partition.seek(SeekFrom::Start(3)).unwrap();
+        let mut read = [0; 2];
+        partition.read_exact(&mut read).unwrap();
+        assert_eq!(&read, b"ab");
+        assert_eq!(disk.get_ref()[92..96], [0, b'a', b'b', 0]);
     }
 }

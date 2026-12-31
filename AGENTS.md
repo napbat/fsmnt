@@ -47,8 +47,9 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 The root package `fsmnt` is the library that re-exports the member crates and holds the platform
 dispatch (`src/lib.rs`). Its program (`src/main.rs`) is a thin command line over the library.
 
-- `fsmnt-core`: the `TargetFilesystem` trait, the entry and metadata types, the host-directory
-  backend `DirFilesystem`, and the listing filters. It is platform-neutral.
+- `fsmnt-core`: the `TargetFilesystem` trait and its optional write side `WritableFilesystem`, the
+  entry and metadata types, the host-directory backend `DirFilesystem`, the `MountConfig` of the
+  backends, and the listing filters. It is platform-neutral.
 - `fsmnt-parser-core`: the `no_std` parser foundation. It holds the reader and error traits, the
   traversal interfaces, the BPB and filesystem detection, and the GPT and MBR structures.
 - `fsmnt-device`: the block devices. It holds `HostDriveEnumerator`, `Disk`, `PartitionReader`, the
@@ -125,7 +126,10 @@ The crates follow the
 - Name each item of a re-export. Do not use a glob (`pub use foo::*;`).
 - Treat each image and each device as hostile. Check each offset, length and count that it states
   before you use it. A malformed image gives an error, not a panic.
-- Mounts are read-only. Add no code that writes to a source.
+- A mount is read-only unless the user asks for changes. Write to a source only from an
+  implementation of `WritableFilesystem`, which a filesystem returns from `writer()`. Open an image
+  or a device for writes only through `FilesystemDriver::open_writable`. Report a missing operation
+  as `FsError::Unsupported`; do not ignore a change.
 
 ## Tests
 

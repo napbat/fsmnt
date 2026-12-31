@@ -8,7 +8,12 @@
 //! pre-processing applied before compression.
 
 use crate::bitstream::BitReader;
+use crate::block::{
+    ALIGNED_CODE_BITS, ALIGNED_TREE_SIZE, BLOCK_ALIGNED, BLOCK_UNCOMPRESSED, BLOCK_VERBATIM,
+    LEN_HEADER_COUNT, LENGTH_TREE_SIZE, MIN_MATCH_LEN, OFFSET_ADJUSTMENT,
+};
 use crate::e8::undo_e8_preprocessing;
+use crate::error::{err_input_truncated, err_invalid_data, err_output_too_small};
 use crate::huffman::{
     SmallHuffmanTable, canonical_codes, count_per_length, validate_code_space, validate_lengths,
 };
@@ -16,9 +21,7 @@ use crate::pretree::{PRE_TREE_SIZE, decode_pretree_delta};
 use crate::{Error, LenientResult, Result};
 
 use super::{
-    ALIGNED_CODE_BITS, ALIGNED_TREE_SIZE, BLOCK_ALIGNED, BLOCK_UNCOMPRESSED, BLOCK_VERBATIM,
-    E8_FILE_SIZE, FOOTER_BITS, LEN_HEADER_COUNT, LENGTH_TREE_SIZE, MAIN_TREE_SIZE, MIN_MATCH_LEN,
-    NUM_POSITION_SLOTS, OFFSET_ADJUSTMENT, POSITION_BASE, WINDOW_SIZE,
+    E8_FILE_SIZE, FOOTER_BITS, MAIN_TREE_SIZE, NUM_POSITION_SLOTS, POSITION_BASE, WINDOW_SIZE,
 };
 
 // ---------------------------------------------------------------------------
@@ -29,8 +32,7 @@ use super::{
 mod table;
 
 use table::{
-    LzxDecodeTable, err_input_truncated, err_invalid_data, err_match_offset_exceeds,
-    err_offset_below_minimum, err_output_too_small, err_position_slot_exceeds,
+    LzxDecodeTable, err_match_offset_exceeds, err_offset_below_minimum, err_position_slot_exceeds,
 };
 
 const MAIN_TABLE_BITS: u32 = 11;

@@ -1,4 +1,4 @@
-//! Data model for orphan recovery. Full surface defined in Task 13.
+//! Data model for orphan recovery.
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;

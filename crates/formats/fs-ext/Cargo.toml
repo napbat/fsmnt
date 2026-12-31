@@ -8,7 +8,6 @@ license.workspace = true
 
 [dependencies]
 bitflags = { workspace = true }
-crc32c = { workspace = true }
 crc32fast = { workspace = true }
 fsmnt-parser-core = { workspace = true, default-features = false }
 thiserror = { workspace = true }
@@ -32,6 +31,7 @@ unicode-casefold = { workspace = true, optional = true }
 unicode-normalization = { workspace = true, optional = true }
 
 [dev-dependencies]
+crc32c = { workspace = true }
 # Placeholder crate that makes `#[cfg_attr(test, mutants::skip)]`
 # compile when annotating a function/expression as equivalent or
 # diagnostic-only for `cargo-mutants`. See

@@ -20,7 +20,7 @@ pub use resident::NtfsResidentAttributeValue;
 pub use wof::NtfsWofAttributeValue;
 
 use fsmnt_parser_core::error::IoError;
-use fsmnt_parser_core::io::FsReadSeek;
+use fsmnt_parser_core::io::{FsReadSeek, seek_target};
 
 use crate::data_run_map::DataRunMap;
 use crate::error::{NtfsError, Result};
@@ -208,30 +208,9 @@ pub(crate) fn seek_contiguous(
     length: u64,
     pos: SeekFrom,
 ) -> Result<u64> {
-    // This implementation is taken from https://github.com/rust-lang/rust/blob/18c524fbae3ab1bf6ed9196168d8c68fc6aec61a/library/std/src/io/cursor.rs
-    // It handles all signed/unsigned arithmetics properly and outputs the known `io` error message.
-    let (base_pos, offset) = match pos {
-        SeekFrom::Start(n) => {
-            *stream_position = n;
-            return Ok(n);
-        }
-        SeekFrom::End(n) => (length, n),
-        SeekFrom::Current(n) => (*stream_position, n),
-    };
-
-    let new_pos = if offset >= 0 {
-        base_pos.checked_add(offset.unsigned_abs())
-    } else {
-        base_pos.checked_sub(offset.unsigned_abs())
-    };
-
-    match new_pos {
-        Some(n) => {
-            *stream_position = n;
-            Ok(*stream_position)
-        }
-        None => Err(IoError::invalid_input().into()),
-    }
+    *stream_position =
+        seek_target(pos, *stream_position, length).ok_or_else(IoError::invalid_input)?;
+    Ok(*stream_position)
 }
 
 #[cfg(test)]

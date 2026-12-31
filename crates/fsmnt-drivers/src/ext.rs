@@ -26,8 +26,8 @@ use std::io;
 use chrono::{DateTime, Utc};
 use fs_ext::io::{Read, Seek, SeekFrom};
 use fs_ext::{
-    Ext, ExtError, ExtFileKind, ExtPositionedFile, ExtTimestamp, JournalReplay, OrphanReplay,
-    OverlayReader,
+    Ext, ExtError, ExtFileKind, ExtInode, ExtPositionedFile, ExtTimestamp, JournalReplay,
+    OrphanReplay, OverlayReader,
 };
 use fsmnt_core::{
     FsEntry, FsError, FsMetadata, FsResult, OpenedDirectory, OpenedFile, OpenedTarget,
@@ -40,9 +40,9 @@ use fsmnt_device::{
 use fsmnt_parser_core::traverse::EntryKind;
 use tracing::debug;
 
-use crate::adapter::{PathCache, found, read_up_to};
+use crate::adapter::{CachedTarget, TargetCache, found, found_and, posix_components, read_up_to};
 use crate::identity;
-use cache::{CachedExtTarget, Target};
+use cache::{ExtNode, Target};
 
 /// Root inode number for ext2/ext3/ext4.
 const EXT4_ROOT_INO: u32 = 2;
@@ -67,7 +67,7 @@ pub struct ExtFilesystem<R: Read + Seek + Send> {
     notices: Vec<String>,
     /// Most recently resolved path and its reusable inode-derived state,
     /// bounded to the active mount stream.
-    resolved: PathCache<CachedExtTarget>,
+    resolved: TargetCache<ExtNode, ExtPositionedFile>,
 }
 
 impl<R: Read + Seek + Send> std::fmt::Debug for ExtFilesystem<R> {
@@ -95,6 +95,17 @@ enum Overlay {
     Journal(JournalReplay),
     /// Journal *and* orphan replay ran. Transitively owns the journal.
     Orphan(OrphanReplay),
+}
+
+impl Overlay {
+    /// The view of `source` through this overlay.
+    fn reader<'fs, R: Read + Seek>(&'fs self, source: &'fs mut R) -> Reader<'fs, R> {
+        match self {
+            Self::Clean | Self::Unreplayed => Reader::Direct(source),
+            Self::Journal(journal) => Reader::Journal(OverlayReader::new(source, journal)),
+            Self::Orphan(orphan) => Reader::Orphan(OverlayReader::new(source, orphan)),
+        }
+    }
 }
 
 /// Per-call reader view.
@@ -138,25 +149,19 @@ fn ts_to_utc(ts: ExtTimestamp) -> Option<DateTime<Utc>> {
     DateTime::try_from(ts).ok()
 }
 
-/// Split a forensic ext path into byte-exact components, resolving `.`
-/// and `..` lexically.
-///
-/// Unlike [`fsmnt_core::normalize_path`], every non-`/` byte is preserved
-/// verbatim: ext permits `\` and `:` in filenames, so rewriting them would
-/// make those entries unopenable.
-fn canonicalise_ext_path(path: &str) -> Vec<&str> {
-    let stripped = path.trim_start_matches('/');
-    let mut stack: Vec<&str> = Vec::new();
-    for component in stripped.split('/').filter(|s| !s.is_empty()) {
-        match component {
-            "." => {}
-            ".." => {
-                stack.pop();
-            }
-            other => stack.push(other),
-        }
+/// Build [`FsMetadata`] from an ext inode.
+fn metadata_of(inode: &ExtInode<'_>) -> FsMetadata {
+    let is_dir = inode.is_directory();
+    FsMetadata {
+        size: if is_dir { 0 } else { inode.size() },
+        is_dir,
+        created: inode.crtime().and_then(ts_to_utc),
+        modified: ts_to_utc(inode.mtime()),
+        accessed: ts_to_utc(inode.atime()),
+        readonly: false,
+        hidden: false,
+        system: false,
     }
-    stack
 }
 
 /// Map an [`ExtError`] onto the closest [`FsError`] variant.
@@ -282,8 +287,8 @@ impl<R: Read + Seek + Send> ExtFilesystem<R> {
                 "salvage mode engaged; the root directory need not be listable"
             );
             fs.notices.push(
-                "salvage mode: every in-use inode found by sweeping the inode tables is listed
-                 under /.fsmnt-salvage as inode-N; the root directory is presented as empty if it
+                "salvage mode: every in-use inode found by sweeping the inode tables is listed \
+                 under /.fsmnt-salvage as inode-N; the root directory is presented as empty if it \
                  cannot be listed"
                     .to_string(),
             );
@@ -318,22 +323,22 @@ impl<R: Read + Seek + Send> ExtFilesystem<R> {
         match &overlay {
             Overlay::Clean => {}
             Overlay::Journal(_) => notices.push(
-                "the volume was not cleanly unmounted; its journal was replayed into an in-memory
-                 overlay (nothing is written to the source) — pass --no-journal-replay for the
+                "the volume was not cleanly unmounted; its journal was replayed into an in-memory \
+                 overlay (nothing is written to the source) — pass --no-journal-replay for the \
                  on-disk state"
                     .to_string(),
             ),
             Overlay::Orphan(_) => notices.push(
-                "the volume was not cleanly unmounted; its journal and orphan list were replayed
-                 into an in-memory overlay (nothing is written to the source) — pass
+                "the volume was not cleanly unmounted; its journal and orphan list were replayed \
+                 into an in-memory overlay (nothing is written to the source) — pass \
                  --no-journal-replay for the on-disk state"
                     .to_string(),
             ),
             Overlay::Unreplayed => {
                 if ext.needs_journal_recovery() || ext.has_orphan_present() {
                     notices.push(
-                        "the volume was not cleanly unmounted and replay was declined: this is the
-                         on-disk state, and files touched by the pending journal or orphan list may
+                        "the volume was not cleanly unmounted and replay was declined: this is the \
+                         on-disk state, and files touched by the pending journal or orphan list may \
                          read stale"
                             .to_string(),
                     );
@@ -360,7 +365,7 @@ impl<R: Read + Seek + Send> ExtFilesystem<R> {
             salvage: false,
             salvaged: None,
             notices,
-            resolved: PathCache::new(),
+            resolved: TargetCache::new("ext"),
         })
     }
 
@@ -506,28 +511,22 @@ impl<R: Read + Seek + Send> ExtFilesystem<R> {
     /// is then walked normally — which is what makes a surviving directory
     /// browsable under its real names.
     fn resolve(&mut self, path: &str) -> FsResult<Target> {
-        if let Some(target) = self.resolved.get(path) {
-            return Ok(target.target);
+        if let Some(cached) = self.resolved.get(path) {
+            return Ok(cached.node.target);
         }
-        let stack = canonicalise_ext_path(path);
-        let Some((first, rest)) = stack.split_first() else {
-            self.resolved
-                .insert(path, CachedExtTarget::new(Target::Root));
-            return Ok(Target::Root);
+        let components = posix_components(path);
+        let target = match components.as_slice() {
+            [] => Target::Root,
+            [salvage::SALVAGE_DIR] if self.salvage => Target::SalvageRoot,
+            [salvage::SALVAGE_DIR, entry, below @ ..] if self.salvage => {
+                let inum = salvage::name_inode(entry)
+                    .ok_or_else(|| FsError::NotFound(path.to_string()))?;
+                Target::Inode(self.walk(inum, below, path)?)
+            }
+            all => Target::Inode(self.walk(EXT4_ROOT_INO, all, path)?),
         };
-        let target = if self.salvage && *first == salvage::SALVAGE_DIR {
-            let Some((entry, below)) = rest.split_first() else {
-                self.resolved
-                    .insert(path, CachedExtTarget::new(Target::SalvageRoot));
-                return Ok(Target::SalvageRoot);
-            };
-            let inum =
-                salvage::name_inode(entry).ok_or_else(|| FsError::NotFound(path.to_string()))?;
-            Target::Inode(self.walk(inum, below, path)?)
-        } else {
-            Target::Inode(self.walk(EXT4_ROOT_INO, &stack, path)?)
-        };
-        self.resolved.insert(path, CachedExtTarget::new(target));
+        let node = ExtNode { target, kind: None };
+        self.resolved.insert(path, CachedTarget::new(node));
         Ok(target)
     }
 
@@ -568,17 +567,13 @@ impl<R: Read + Seek + Send> ExtFilesystem<R> {
         })
     }
 
-    /// Resolve `path` to an inode, treating the synthetic salvage
-    /// directory as "not a file" for the callers that need one.
-    fn resolve_inode(&mut self, path: &str) -> FsResult<u32> {
-        self.resolve(path)?
-            .inode()
-            .ok_or_else(|| FsError::NotAFile(path.to_string()))
-    }
-
-    /// Returns and caches the POSIX type of an already resolved inode.
-    fn inode_kind(&mut self, path: &str, inum: u32) -> FsResult<ExtFileKind> {
-        if let Some(kind) = self.resolved.get(path).and_then(|cached| cached.kind) {
+    /// Resolves `path` to its POSIX type, which is cached with the path.
+    fn kind_at(&mut self, path: &str) -> FsResult<ExtFileKind> {
+        let Some(inum) = self.resolve(path)?.inode() else {
+            // The salvage directory is synthetic but is a directory.
+            return Ok(ExtFileKind::Directory);
+        };
+        if let Some(kind) = self.resolved.get(path).and_then(|cached| cached.node.kind) {
             return Ok(kind);
         }
         let kind = self.with_reader(|ext, reader| {
@@ -586,22 +581,20 @@ impl<R: Read + Seek + Send> ExtFilesystem<R> {
                 .map(|inode| inode.kind())
                 .map_err(|error| map_ext_error(error, path))
         })?;
-        if let Some(cached) = self.resolved.get_mut(path) {
-            cached.kind = Some(kind);
-        }
+        self.resolved.active(path)?.node.kind = Some(kind);
         Ok(kind)
     }
 
     /// Opens and detaches the active regular file once for adjacent reads.
     fn cache_file(&mut self, path: &str) -> FsResult<()> {
-        let inum = self.resolve_inode(path)?;
-        if self
-            .resolved
-            .get(path)
-            .is_some_and(|cached| cached.file.is_some())
-        {
+        if self.resolved.has_file(path) {
             return Ok(());
         }
+        // The synthetic salvage directory has no inode.
+        let inum = self
+            .resolve(path)?
+            .inode()
+            .ok_or_else(|| FsError::NotAFile(path.to_string()))?;
         let file = self.with_reader(|ext, reader| {
             let inode = ext
                 .inode(reader, inum)
@@ -614,11 +607,8 @@ impl<R: Read + Seek + Send> ExtFilesystem<R> {
                 .map(fs_ext::ExtFile::into_positioned)
                 .map_err(|error| map_ext_error(error, path))
         })?;
-        let cached = self
-            .resolved
-            .get_mut(path)
-            .ok_or_else(|| FsError::Filesystem("ext path cache was not populated".to_string()))?;
-        cached.kind = Some(ExtFileKind::RegularFile);
+        let cached = self.resolved.active(path)?;
+        cached.node.kind = Some(ExtFileKind::RegularFile);
         cached.file = Some(file);
         Ok(())
     }
@@ -638,53 +628,7 @@ impl<R: Read + Seek + Send> ExtFilesystem<R> {
 
     /// Run `f` with a reader view that routes through the active overlay.
     fn with_reader<T>(&mut self, f: impl FnOnce(&Ext, &mut Reader<'_, R>) -> T) -> T {
-        let mut reader = match &self.overlay {
-            Overlay::Clean | Overlay::Unreplayed => Reader::Direct(&mut self.reader),
-            Overlay::Journal(j) => Reader::Journal(OverlayReader::new(&mut self.reader, j)),
-            Overlay::Orphan(o) => Reader::Orphan(OverlayReader::new(&mut self.reader, o)),
-        };
-        f(&self.ext, &mut reader)
-    }
-
-    /// Runs `f` with the active positioned file and overlay reader.
-    fn with_cached_file<T>(
-        &mut self,
-        path: &str,
-        f: impl FnOnce(&Ext, &mut Reader<'_, R>, &mut ExtPositionedFile) -> FsResult<T>,
-    ) -> FsResult<T> {
-        let Self {
-            reader,
-            ext,
-            overlay,
-            resolved,
-            ..
-        } = self;
-        let file = resolved
-            .get_mut(path)
-            .and_then(|cached| cached.file.as_mut())
-            .ok_or_else(|| FsError::Filesystem("ext file cache was not populated".to_string()))?;
-        let mut reader = match overlay {
-            Overlay::Clean | Overlay::Unreplayed => Reader::Direct(reader),
-            Overlay::Journal(journal) => Reader::Journal(OverlayReader::new(reader, journal)),
-            Overlay::Orphan(orphan) => Reader::Orphan(OverlayReader::new(reader, orphan)),
-        };
-        f(ext, &mut reader, file)
-    }
-
-    /// Runs `f` with a positioned file detached into an open OS handle.
-    fn with_open_file<T>(
-        &mut self,
-        file: &mut ExtPositionedFile,
-        f: impl FnOnce(&Ext, &mut Reader<'_, R>, &mut ExtPositionedFile) -> FsResult<T>,
-    ) -> FsResult<T> {
-        let mut reader = match &self.overlay {
-            Overlay::Clean | Overlay::Unreplayed => Reader::Direct(&mut self.reader),
-            Overlay::Journal(journal) => {
-                Reader::Journal(OverlayReader::new(&mut self.reader, journal))
-            }
-            Overlay::Orphan(orphan) => Reader::Orphan(OverlayReader::new(&mut self.reader, orphan)),
-        };
-        f(&self.ext, &mut reader, file)
+        f(&self.ext, &mut self.overlay.reader(&mut self.reader))
     }
 
     fn read_target_directory(&mut self, path: &str, target: Target) -> FsResult<Vec<FsEntry>> {
@@ -734,18 +678,10 @@ impl<R: Read + Seek + Send> ExtFilesystem<R> {
 impl<R: Read + Seek + Send> TargetFilesystem for ExtFilesystem<R> {
     fn open(&mut self, path: &str) -> FsResult<OpenedTarget> {
         let metadata = self.metadata(path)?;
-        if metadata.is_dir {
-            let cached = self.resolved.take(path).ok_or_else(|| {
-                FsError::Filesystem("ext path cache was not populated".to_string())
-            })?;
-            Ok(OpenedTarget::directory(path, metadata, cached))
-        } else {
+        if !metadata.is_dir {
             self.cache_file(path)?;
-            let cached = self.resolved.take(path).ok_or_else(|| {
-                FsError::Filesystem("ext file cache was not populated".to_string())
-            })?;
-            Ok(OpenedTarget::file(path, metadata, cached))
         }
+        self.resolved.open(path, metadata)
     }
 
     fn read_open_file(
@@ -754,52 +690,34 @@ impl<R: Read + Seek + Send> TargetFilesystem for ExtFilesystem<R> {
         offset: u64,
         buffer: &mut [u8],
     ) -> FsResult<usize> {
-        let path = file.path().to_string();
-        let cached = file
-            .context_mut::<CachedExtTarget>()
-            .ok_or_else(|| FsError::Filesystem("ext received a foreign file handle".to_string()))?;
-        let stream = cached
-            .file
-            .as_mut()
-            .ok_or_else(|| FsError::Filesystem("ext open file has no data stream".to_string()))?;
-        self.with_open_file(stream, |ext, reader, stream| {
-            stream
-                .read_at(ext, reader, offset, buffer)
-                .map_err(|error| map_ext_error(error, &path))
-        })
+        let stream = self.resolved.opened_file(file)?;
+        let mut reader = self.overlay.reader(&mut self.reader);
+        stream
+            .read_at(&self.ext, &mut reader, offset, buffer)
+            .map_err(|error| map_ext_error(error, file.path()))
     }
 
     fn load_open_directory(&mut self, directory: &mut OpenedDirectory) -> FsResult<Vec<FsEntry>> {
-        let path = directory.path().to_string();
-        let target = directory
-            .context_mut::<CachedExtTarget>()
-            .ok_or_else(|| {
-                FsError::Filesystem("ext received a foreign directory handle".to_string())
-            })?
-            .target;
-        self.read_target_directory(&path, target)
+        let target = self.resolved.directory_context(directory)?.node.target;
+        self.read_target_directory(directory.path(), target)
     }
 
     fn read(&mut self, path: &str) -> FsResult<Vec<u8>> {
         self.cache_file(path)?;
-        self.with_cached_file(path, |ext, reader, file| {
-            let mut offset = 0_u64;
-            read_up_to(file.len(), |buffer| {
-                let read = file
-                    .read_at(ext, reader, offset, buffer)
-                    .map_err(|error| map_ext_error(error, path))?;
-                offset += u64::try_from(read).expect("a slice length fits u64");
-                Ok(read)
-            })
+        let file = self.resolved.file(path)?;
+        let mut reader = self.overlay.reader(&mut self.reader);
+        read_up_to(file.len(), |offset, buffer| {
+            file.read_at(&self.ext, &mut reader, offset, buffer)
+                .map_err(|error| map_ext_error(error, path))
         })
     }
 
     fn read_at(&mut self, path: &str, offset: u64, buffer: &mut [u8]) -> FsResult<usize> {
         self.cache_file(path)?;
-        self.with_cached_file(path, |ext, reader, file| {
-            file.read_at(ext, reader, offset, buffer)
-                .map_err(|error| map_ext_error(error, path))
-        })
+        let file = self.resolved.file(path)?;
+        let mut reader = self.overlay.reader(&mut self.reader);
+        file.read_at(&self.ext, &mut reader, offset, buffer)
+            .map_err(|error| map_ext_error(error, path))
     }
 
     fn try_exists(&mut self, path: &str) -> FsResult<bool> {
@@ -807,66 +725,28 @@ impl<R: Read + Seek + Send> TargetFilesystem for ExtFilesystem<R> {
     }
 
     fn try_is_dir(&mut self, path: &str) -> FsResult<bool> {
-        let inum = match self.resolve(path) {
-            Ok(target) => match target.inode() {
-                Some(inum) => inum,
-                // The salvage directory is synthetic but is a directory.
-                None => return Ok(true),
-            },
-            Err(FsError::NotFound(_)) => return Ok(false),
-            Err(e) => return Err(e),
-        };
-        self.inode_kind(path, inum)
-            .map(|kind| kind == ExtFileKind::Directory)
+        found_and(self.kind_at(path), |kind| kind == ExtFileKind::Directory)
     }
 
     fn try_is_file(&mut self, path: &str) -> FsResult<bool> {
-        let inum = match self.resolve(path) {
-            Ok(target) => match target.inode() {
-                Some(inum) => inum,
-                None => return Ok(false),
-            },
-            Err(FsError::NotFound(_)) => return Ok(false),
-            Err(e) => return Err(e),
-        };
-        self.inode_kind(path, inum)
-            .map(|kind| kind == ExtFileKind::RegularFile)
+        found_and(self.kind_at(path), |kind| kind == ExtFileKind::RegularFile)
     }
 
     fn metadata(&mut self, path: &str) -> FsResult<FsMetadata> {
+        if let Some(metadata) = self.resolved.metadata(path) {
+            return Ok(metadata);
+        }
         let Some(inum) = self.resolve(path)?.inode() else {
             return Ok(salvage::directory_metadata());
         };
-        if let Some(metadata) = self
-            .resolved
-            .get(path)
-            .and_then(|cached| cached.metadata.clone())
-        {
-            return Ok(metadata);
-        }
-        let (metadata, kind) = self.with_reader(|ext, reader| -> FsResult<_> {
-            let inode = ext
-                .inode(reader, inum)
-                .map_err(|e| map_ext_error(e, path))?;
-            let is_dir = inode.is_directory();
-            Ok((
-                FsMetadata {
-                    size: if is_dir { 0 } else { inode.size() },
-                    is_dir,
-                    created: inode.crtime().and_then(ts_to_utc),
-                    modified: ts_to_utc(inode.mtime()),
-                    accessed: ts_to_utc(inode.atime()),
-                    readonly: false,
-                    hidden: false,
-                    system: false,
-                },
-                inode.kind(),
-            ))
+        let (metadata, kind) = self.with_reader(|ext, reader| {
+            ext.inode(reader, inum)
+                .map(|inode| (metadata_of(&inode), inode.kind()))
+                .map_err(|e| map_ext_error(e, path))
         })?;
-        if let Some(cached) = self.resolved.get_mut(path) {
-            cached.kind = Some(kind);
-            cached.metadata = Some(metadata.clone());
-        }
+        let cached = self.resolved.active(path)?;
+        cached.node.kind = Some(kind);
+        cached.metadata = Some(metadata.clone());
         Ok(metadata)
     }
 
@@ -943,7 +823,7 @@ impl FilesystemDriver for ExtDriver {
                 let patched = backup::patch_from_backup(reader, group)?;
                 let mut fs = ExtFilesystem::opened(patched, replay, salvage, keys)?;
                 fs.notices.push(format!(
-                    "opened through the backup superblock (and group descriptors) of block group
+                    "opened through the backup superblock (and group descriptors) of block group \
                      {group}; the primary copies at the start of the volume were not used"
                 ));
                 Ok(Box::new(fs))

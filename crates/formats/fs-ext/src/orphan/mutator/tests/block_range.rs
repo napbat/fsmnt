@@ -35,61 +35,31 @@ fn synthetic_bigalloc_ext(
         inodes_per_group: 4,
         inode_size: 128,
         first_data_block,
-        gdt_layout: crate::block_group::GdtLayout::from_parts(
-            first_data_block,
-            1024,
-            blocks_per_group,
-            desc_size,
-            0,
-            false,
-            false,
-            false,
-            [0, 0],
-            group_count,
-            0,
-        )
-        .expect("test layout"),
         blocks_per_group,
-        cluster_size: 4096,
         blocks_per_cluster: 4,
         clusters_per_group: blocks_per_group / 4,
-        backup_bgs: [0, 0],
         desc_size,
-        incompat: crate::feature_flags::IncompatFeatures::empty(),
         ro_compat,
-        compat: crate::feature_flags::CompatFeatures::empty(),
-        journal_inum: 0,
-        journal_uuid: [0u8; 16],
-        orphan_file_inum: 0,
-        usr_quota_inum: 0,
-        grp_quota_inum: 0,
-        prj_quota_inum: 0,
         is_64bit: metadata_csum,
         uuid: [0xA5u8; 16],
-        hash_seed: [0u32; 4],
         group_descs,
         checksum_seed: metadata_csum.then_some(0x1234_5678),
-        superblock_checksum: crate::checksum::ChecksumState::Unknown,
-        encoding: 0,
-        encoding_flags: 0,
-        first_inode: 0,
-        s_encrypt_pw_salt: [0u8; 16],
-        s_encrypt_algos: [0u8; 4],
-        mmp_block: 0,
-        mmp_update_interval: 0,
-        forensics: crate::superblock::ExtSuperblockForensics {
-            mkfs_time_seconds: 0,
-            mtime_seconds: 0,
-            wtime_seconds: 0,
-            lastcheck_seconds: 0,
-            kbytes_written: 0,
-            error_count: 0,
-            mount_opts: [0u8; 64],
-            first_error: None,
-            last_error: None,
-        },
-        #[cfg(feature = "fscrypt")]
-        fscrypt_keys: crate::fscrypt::FscryptKeystore::default(),
+        ..Ext::empty_for_test(
+            crate::block_group::GdtLayout::from_parts(
+                first_data_block,
+                1024,
+                blocks_per_group,
+                desc_size,
+                0,
+                false,
+                false,
+                false,
+                [0, 0],
+                group_count,
+                0,
+            )
+            .expect("test layout"),
+        )
     }
 }
 
@@ -367,8 +337,8 @@ fn mark_block_range_finalize_recomputes_bitmap_and_group_descriptor_checksums() 
     let delta = mutator.finalize(&mut cursor).expect("finalize");
     let bitmap = finalized_bitmap(&delta, &ext, 0);
     let desc = finalized_group_desc(&delta, &ext, 0);
-    let block_bitmap_csum_lo = read_desc_u16(desc, 0x18);
-    let block_bitmap_csum_hi = read_desc_u16(desc, 0x38);
+    let block_bitmap_csum_lo = le_u16(desc, 0x18);
+    let block_bitmap_csum_hi = le_u16(desc, 0x38);
 
     assert_eq!(
         crate::checksum::verify_bitmap_csum(

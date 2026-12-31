@@ -17,6 +17,8 @@
 //! Layout reference: libyal `libfsntfs` NTFS documentation; CLFS LSN
 //! format from the `ionescu007/clfs-docs` reverse-engineering notes.
 
+use fsmnt_parser_core::bytes::{le_u16, le_u64};
+
 use crate::error::{NtfsError, Result};
 use crate::file::reference::NtfsFileReference;
 use crate::types::NtfsPosition;
@@ -188,25 +190,6 @@ impl NtfsTxfData {
     pub fn position(&self) -> NtfsPosition {
         self.position
     }
-}
-
-/// Reads a little-endian `u64` at `offset`; the caller guarantees range.
-fn le_u64(d: &[u8], o: usize) -> u64 {
-    u64::from_le_bytes([
-        d[o],
-        d[o + 1],
-        d[o + 2],
-        d[o + 3],
-        d[o + 4],
-        d[o + 5],
-        d[o + 6],
-        d[o + 7],
-    ])
-}
-
-/// Reads a little-endian `u16` at `offset`; the caller guarantees range.
-fn le_u16(d: &[u8], o: usize) -> u16 {
-    u16::from_le_bytes([d[o], d[o + 1]])
 }
 
 #[cfg(test)]

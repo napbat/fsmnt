@@ -36,6 +36,7 @@ pub(crate) use mount::handle_mount;
 pub(crate) use partitions::{handle_drives, handle_partitions};
 pub(crate) use scan::handle_scan;
 
+use fsmnt::MountConfig;
 use tracing::{info, warn};
 
 use output::{
@@ -100,18 +101,14 @@ pub(crate) fn block_on_mount(
         );
     }
     info!("mounting {} volume at {mountpoint}", report.filesystem);
-    fsmnt::mount(
-        fs,
-        mountpoint,
-        &report.fsname,
-        &report.volname,
-        report.size_bytes.unwrap_or(0),
-        move || {
-            // The pid is this process: it is the one holding the mount, and
-            // the one `fsmnt unmount` releases it from.
-            output.emit(&MountedEvent::foreground(&mp_display, std::process::id()));
-        },
-    )?;
+    let config = MountConfig::new(&report.fsname, &report.volname)
+        .with_total_bytes(report.size_bytes.unwrap_or(0))
+        .with_access(report.access);
+    fsmnt::mount(fs, mountpoint, &config, move || {
+        // The pid is this process: it is the one holding the mount, and
+        // the one `fsmnt unmount` releases it from.
+        output.emit(&MountedEvent::foreground(&mp_display, std::process::id()));
+    })?;
     let best_effort = substitutions.as_deref().map(BestEffort::new);
     output.emit(&UnmountedEvent::new(mountpoint, best_effort));
     if let Some(stats) = substitutions {

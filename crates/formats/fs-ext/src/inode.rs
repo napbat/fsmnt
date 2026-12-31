@@ -2,6 +2,7 @@ use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 use bitflags::bitflags;
+use fsmnt_parser_core::bytes::{le_u16, le_u32};
 use zerocopy::byteorder::{U16, U32};
 use zerocopy::{FromBytes, Immutable, KnownLayout, LittleEndian as LE, Unaligned};
 
@@ -361,7 +362,7 @@ impl ExtInode<'_> {
         if !(self.is_character_device() || self.is_block_device()) {
             return None;
         }
-        let block0 = read_u32_le(&self.raw.i_block, 0);
+        let block0 = le_u32(&self.raw.i_block, 0);
         let (major, minor) = if block0 != 0 {
             // include/linux/kdev_t.h:
             //   old_decode_dev(u16 val) {
@@ -378,7 +379,7 @@ impl ExtInode<'_> {
             //       unsigned major = (dev & 0xfff00) >> 8;
             //       unsigned minor = (dev & 0xff) | ((dev >> 12) & 0xfff00);
             //   }
-            let dev = read_u32_le(&self.raw.i_block, 4);
+            let dev = le_u32(&self.raw.i_block, 4);
             let major = (dev & 0xf_ff00) >> 8;
             let minor = (dev & 0xff) | ((dev >> 12) & 0xf_ff00);
             (major, minor)
@@ -584,7 +585,7 @@ impl Ext {
         let ibody_xattr_data: Option<Box<[u8]>> = {
             let xattr_start = 128 + usize::from(extra_isize);
             if xattr_start + 4 <= inode_buf.len() {
-                let magic = read_u32_le(&inode_buf, xattr_start);
+                let magic = le_u32(&inode_buf, xattr_start);
                 if magic == 0xEA02_0000 {
                     Some(inode_buf[xattr_start..].into())
                 } else {
@@ -631,7 +632,7 @@ impl Ext {
         let xattr_block = {
             let lo = u64::from(raw.i_file_acl_lo.get());
             let hi = if inode_buf.len() >= 0x78 {
-                u64::from(read_u16_le(&inode_buf, 0x76))
+                u64::from(le_u16(&inode_buf, 0x76))
             } else {
                 0
             };
@@ -651,23 +652,6 @@ impl Ext {
             xattr_block,
         })
     }
-}
-
-/// Read a little-endian u16 from `buf` at `offset`.
-pub(crate) fn read_u16_le(buf: &[u8], offset: usize) -> u16 {
-    let bytes: [u8; 2] = [buf[offset], buf[offset + 1]];
-    u16::from_le_bytes(bytes)
-}
-
-/// Read a little-endian u32 from `buf` at `offset`.
-pub(crate) fn read_u32_le(buf: &[u8], offset: usize) -> u32 {
-    let bytes: [u8; 4] = [
-        buf[offset],
-        buf[offset + 1],
-        buf[offset + 2],
-        buf[offset + 3],
-    ];
-    u32::from_le_bytes(bytes)
 }
 
 /// Parse extended timestamp fields from the raw inode buffer.
@@ -701,31 +685,31 @@ fn parse_timestamp_extras(inode_buf: &[u8], inode_size: u16) -> ExtTimestampExtr
 
     // i_ctime_extra at 0x84..0x88: needs i_extra_isize >= 8
     if extra_isize >= 8 && inode_buf.len() >= 0x88 {
-        extras.ctime_extra = read_u32_le(inode_buf, 0x84);
+        extras.ctime_extra = le_u32(inode_buf, 0x84);
         extras.present |= TS_CTIME_EXTRA;
     }
 
     // i_mtime_extra at 0x88..0x8C: needs i_extra_isize >= 12
     if extra_isize >= 12 && inode_buf.len() >= 0x8C {
-        extras.mtime_extra = read_u32_le(inode_buf, 0x88);
+        extras.mtime_extra = le_u32(inode_buf, 0x88);
         extras.present |= TS_MTIME_EXTRA;
     }
 
     // i_atime_extra at 0x8C..0x90: needs i_extra_isize >= 16
     if extra_isize >= 16 && inode_buf.len() >= 0x90 {
-        extras.atime_extra = read_u32_le(inode_buf, 0x8C);
+        extras.atime_extra = le_u32(inode_buf, 0x8C);
         extras.present |= TS_ATIME_EXTRA;
     }
 
     // i_crtime at 0x90..0x94: needs i_extra_isize >= 20
     if extra_isize >= 20 && inode_buf.len() >= 0x94 {
-        extras.crtime_base = read_u32_le(inode_buf, 0x90);
+        extras.crtime_base = le_u32(inode_buf, 0x90);
         extras.present |= TS_CRTIME_BASE;
     }
 
     // i_crtime_extra at 0x94..0x98: needs i_extra_isize >= 24
     if extra_isize >= 24 && inode_buf.len() >= 0x98 {
-        extras.crtime_extra = read_u32_le(inode_buf, 0x94);
+        extras.crtime_extra = le_u32(inode_buf, 0x94);
         extras.present |= TS_CRTIME_EXTRA;
     }
 
@@ -734,7 +718,7 @@ fn parse_timestamp_extras(inode_buf: &[u8], inode_size: u16) -> ExtTimestampExtr
 
 fn inode_extra_isize(inode_buf: &[u8], inode_size: u16) -> u16 {
     if inode_size > 128 && inode_buf.len() >= 130 {
-        read_u16_le(inode_buf, 0x80)
+        le_u16(inode_buf, 0x80)
     } else {
         0
     }

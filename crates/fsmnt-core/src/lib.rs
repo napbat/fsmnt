@@ -9,13 +9,17 @@ mod dir_fs;
 mod filesystem;
 mod filter;
 mod fstab;
+mod mount;
 mod namespace;
+mod time;
 
 pub use dir_fs::DirFilesystem;
 pub use filesystem::{
-    FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, OpenedDirectory, OpenedFile,
-    OpenedTarget, TargetFilesystem, normalize_path,
+    FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, MetadataChange, OpenedDirectory,
+    OpenedFile, OpenedTarget, TargetFilesystem, WritableFilesystem, normalize_path,
 };
 pub use filter::filter_entries;
 pub use fstab::{Fstab, FstabEntry, FstabParseError, FstabSource};
+pub use mount::{MountAccess, MountConfig};
 pub use namespace::MountNamespace;
+pub use time::{from_system_time, to_system_time};

@@ -15,6 +15,7 @@ use fs_ext::io::{Read, Seek, SeekFrom};
 use fsmnt_core::{FsError, FsResult};
 use tracing::debug;
 
+use crate::adapter::read_available;
 use crate::patched::PatchedReader;
 
 /// Byte offset of the superblock within a filesystem, and its length.
@@ -163,26 +164,6 @@ fn read_u32(buf: &[u8], offset: usize) -> u32 {
     ])
 }
 
-/// Read exactly `len` bytes at `offset`, or as many as the source still
-/// holds. A short result is normal on a truncated image.
-fn read_at<R: Read + Seek>(reader: &mut R, offset: u64, len: usize) -> FsResult<Vec<u8>> {
-    reader
-        .seek(SeekFrom::Start(offset))
-        .map_err(FsError::from)?;
-    let mut buffer = vec![0_u8; len];
-    let mut filled = 0;
-    while filled < buffer.len() {
-        match reader.read(&mut buffer[filled..]) {
-            Ok(0) => break,
-            Ok(read) => filled += read,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(FsError::from(e)),
-        }
-    }
-    buffer.truncate(filled);
-    Ok(buffer)
-}
-
 /// Every byte offset at which group `group` could begin, cheapest first.
 ///
 /// The backup superblock records the geometry needed to find it, so
@@ -239,7 +220,7 @@ fn read_backup_at<R: Read + Seek>(
     offset: u64,
     group: u32,
 ) -> FsResult<Option<(Geometry, Vec<u8>)>> {
-    let buffer = read_at(reader, offset, SUPERBLOCK_LEN)?;
+    let buffer = read_available(reader, offset, SUPERBLOCK_LEN)?;
     let Some(geometry) = Geometry::parse(&buffer) else {
         return Ok(None);
     };
@@ -284,7 +265,7 @@ pub(super) fn patch_from_backup<R: Read + Seek>(
     // The primary is a hint, not a requirement: on a medium that begins
     // inside the filesystem the bytes at 1024 are absent, and the whole
     // point of opening through a backup is that the primary may be gone.
-    let hint = read_at(&mut reader, SUPERBLOCK_OFFSET, SUPERBLOCK_LEN)
+    let hint = read_available(&mut reader, SUPERBLOCK_OFFSET, SUPERBLOCK_LEN)
         .ok()
         .and_then(|buffer| Geometry::parse(&buffer));
 
@@ -351,7 +332,7 @@ fn patch_group_descriptors<R: Read + Seek>(
     };
     // Read through the patched reader: it already serves the backup
     // superblock, and the descriptor run never overlaps it.
-    let descriptors = read_at(patched, source, len)?;
+    let descriptors = read_available(patched, source, len)?;
     if !descriptors.is_empty() {
         patched.add_patch(target, descriptors);
     }

@@ -63,3 +63,36 @@ pub struct LenientResult {
     /// Whether any decompression errors or truncation occurred.
     pub had_errors: bool,
 }
+
+#[cfg(any(feature = "lzx", feature = "lzxd", feature = "lzx-cab"))]
+#[cold]
+#[inline(never)]
+pub(crate) fn err_invalid_data(offset: usize, reason: &str) -> Error {
+    Error::InvalidData {
+        offset,
+        reason: String::from(reason),
+    }
+}
+
+#[cfg(any(feature = "lzx", feature = "lzxd", feature = "lzx-cab"))]
+#[cold]
+#[inline(never)]
+pub(crate) fn err_output_too_small(expected: usize, actual: usize) -> Error {
+    Error::OutputTooSmall { expected, actual }
+}
+
+#[cfg(any(
+    feature = "xpress-huffman",
+    feature = "lzx",
+    feature = "lzxd",
+    feature = "lzx-cab"
+))]
+#[cold]
+#[inline(never)]
+pub(crate) fn err_input_truncated(offset: usize, expected: usize, actual: usize) -> Error {
+    Error::InputTruncated {
+        offset,
+        expected,
+        actual,
+    }
+}

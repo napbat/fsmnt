@@ -336,56 +336,15 @@ impl Fat {
             .map_err(|_| FatError::BootSectorParseFailed)?;
         let ebpb = &boot_sector.ebpb;
 
-        // Validate sectors per cluster
-        Self::validate_sectors_per_cluster(bpb.sectors_per_cluster)?;
-
-        let sectors_per_cluster = u32::from(bpb.sectors_per_cluster);
-        let cluster_size = u32::from(sector_size)
-            .checked_mul(sectors_per_cluster)
-            .ok_or(FatError::BpbOverflow)?;
-        let reserved_sectors = u32::from(bpb.reserved_sectors.get());
-        let num_fats = u32::from(bpb.num_fats);
-        let sectors_per_fat = ebpb.sectors_per_fat_32.get();
-        let total_sectors = bpb.total_sectors();
-
         // FAT32 has no fixed root directory
-        let root_dir_sectors = 0u32;
-
-        // Calculate first data sector (use checked arithmetic to reject
-        // crafted BPBs whose field products overflow u32).
-        let fat_start_sector = reserved_sectors;
-        let fat_area = num_fats
-            .checked_mul(sectors_per_fat)
-            .ok_or(FatError::BpbOverflow)?;
-        let first_data_sector = reserved_sectors
-            .checked_add(fat_area)
-            .and_then(|v| v.checked_add(root_dir_sectors))
-            .ok_or(FatError::BpbOverflow)?;
-
-        // Calculate total clusters
-        let data_sectors = total_sectors.saturating_sub(first_data_sector);
-        let total_clusters = data_sectors / sectors_per_cluster;
-
-        // Determine FAT type based on cluster count (should be FAT32)
-        let fat_type = FatType::from_clusters(total_clusters);
-
-        let size = u64::from(total_sectors) * u64::from(sector_size);
-        let serial_number = ebpb.volume_serial_number.get();
-        let root_cluster = ebpb.root_cluster.get();
-
-        Ok(Self {
-            fat_type,
-            cluster_size,
+        Self::from_bpb(
+            bpb,
             sector_size,
-            size,
-            sectors_per_fat,
-            fat_start_sector,
-            root_dir_sectors,
-            first_data_sector,
-            total_clusters,
-            root_cluster,
-            serial_number,
-        })
+            ebpb.sectors_per_fat_32.get(),
+            0,
+            ebpb.root_cluster.get(),
+            ebpb.volume_serial_number.get(),
+        )
     }
 
     /// Parse a FAT12/FAT16 boot sector
@@ -394,54 +353,54 @@ impl Fat {
             .map_err(|_| FatError::BootSectorParseFailed)?;
         let ebpb = &boot_sector.ebpb;
 
-        // Validate sectors per cluster
+        // FAT12/16 have a fixed root directory of 32-byte entries. They have no root
+        // cluster field.
+        let root_dir_bytes = u32::from(bpb.root_entry_count.get()) * 32;
+        Self::from_bpb(
+            bpb,
+            sector_size,
+            u32::from(bpb.sectors_per_fat_16.get()),
+            root_dir_bytes.div_ceil(u32::from(sector_size)),
+            0,
+            ebpb.volume_serial_number.get(),
+        )
+    }
+
+    /// Calculates the geometry that the FAT types share.
+    fn from_bpb(
+        bpb: &DosBpb,
+        sector_size: u16,
+        sectors_per_fat: u32,
+        root_dir_sectors: u32,
+        root_cluster: u32,
+        serial_number: u32,
+    ) -> Result<Self> {
         Self::validate_sectors_per_cluster(bpb.sectors_per_cluster)?;
 
         let sectors_per_cluster = u32::from(bpb.sectors_per_cluster);
         let cluster_size = u32::from(sector_size)
             .checked_mul(sectors_per_cluster)
             .ok_or(FatError::BpbOverflow)?;
-        let reserved_sectors = u32::from(bpb.reserved_sectors.get());
-        let num_fats = u32::from(bpb.num_fats);
-        let sectors_per_fat = u32::from(bpb.sectors_per_fat_16.get());
         let total_sectors = bpb.total_sectors();
-
-        // Calculate root directory sectors (FAT12/16 have a fixed root directory)
-        let root_entry_count = u32::from(bpb.root_entry_count.get());
-        let root_dir_bytes = root_entry_count
-            .checked_mul(32)
-            .ok_or(FatError::BpbOverflow)?;
-        let root_dir_sectors = root_dir_bytes.div_ceil(u32::from(sector_size));
 
         // Calculate first data sector (use checked arithmetic to reject
         // crafted BPBs whose field products overflow u32).
-        let fat_start_sector = reserved_sectors;
-        let fat_area = num_fats
+        let fat_start_sector = u32::from(bpb.reserved_sectors.get());
+        let first_data_sector = u32::from(bpb.num_fats)
             .checked_mul(sectors_per_fat)
-            .ok_or(FatError::BpbOverflow)?;
-        let first_data_sector = reserved_sectors
-            .checked_add(fat_area)
-            .and_then(|v| v.checked_add(root_dir_sectors))
+            .and_then(|fat_area| fat_area.checked_add(fat_start_sector))
+            .and_then(|sectors| sectors.checked_add(root_dir_sectors))
             .ok_or(FatError::BpbOverflow)?;
 
-        // Calculate total clusters
+        // The cluster count determines the FAT type.
         let data_sectors = total_sectors.saturating_sub(first_data_sector);
         let total_clusters = data_sectors / sectors_per_cluster;
 
-        // Determine FAT type based on cluster count
-        let fat_type = FatType::from_clusters(total_clusters);
-
-        let size = u64::from(total_sectors) * u64::from(sector_size);
-        let serial_number = ebpb.volume_serial_number.get();
-
-        // FAT12/16 don't have a root cluster field; root directory is at a fixed location
-        let root_cluster = 0;
-
         Ok(Self {
-            fat_type,
+            fat_type: FatType::from_clusters(total_clusters),
             cluster_size,
             sector_size,
-            size,
+            size: u64::from(total_sectors) * u64::from(sector_size),
             sectors_per_fat,
             fat_start_sector,
             root_dir_sectors,

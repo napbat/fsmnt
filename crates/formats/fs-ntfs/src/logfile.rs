@@ -19,6 +19,7 @@ use crate::file::KnownNtfsFileRecordNumber;
 use crate::io::{Read, Seek};
 use crate::ntfs::Ntfs;
 use crate::types::NtfsPosition;
+use fsmnt_parser_core::bytes::{le_u16, le_u32, le_u64};
 use fsmnt_parser_core::io::FsReadSeek;
 
 // ---- Page signatures ----
@@ -29,10 +30,7 @@ mod recovery;
 mod views;
 
 pub use parser::operation_is_unit;
-use parser::{
-    apply_usa_fixup, le_u16, le_u32, le_u64, parse_operation_data, parse_restart_page,
-    walk_resident_data_attrs,
-};
+use parser::{apply_usa_fixup, parse_operation_data, parse_restart_page, walk_resident_data_attrs};
 use records::parse_file_name_fields;
 pub use records::{
     AttributeNameEntry, LfsRestartInfo, LogFileNameFields, LogRecordType, NtfsClientRestartArea,

@@ -22,11 +22,12 @@ use fsmnt_device::DetectedBootSector;
 use fsmnt_parser_core::FS_DETECT_PROBE_SIZE;
 use tracing::debug;
 
+use crate::adapter::read_available;
 use crate::patched::PatchedReader;
 
 /// Sector sizes at which the backup regions are looked for: the classic
 /// 512-byte layout and 4 KiB-sector media.
-const SECTOR_SIZES: [u64; 2] = [512, 4096];
+const SECTOR_SIZES: [u16; 2] = [512, 4096];
 
 /// A backup boot region found on the volume, ready to stand in for sector 0.
 pub(crate) struct BootBackup {
@@ -83,36 +84,18 @@ impl Family {
     }
 }
 
-/// Read up to `len` bytes at `offset`; a short read (end of media) returns
-/// the bytes that were there.
-fn read_at(reader: &mut (impl Read + Seek + ?Sized), offset: u64, len: u64) -> io::Result<Vec<u8>> {
-    reader.seek(SeekFrom::Start(offset))?;
-    let mut buffer = vec![0u8; usize::try_from(len).map_err(|_| io::ErrorKind::InvalidInput)?];
-    let mut filled = 0;
-    while filled < buffer.len() {
-        match reader.read(&mut buffer[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
-    buffer.truncate(filled);
-    Ok(buffer)
-}
-
 /// Classify the bytes at `offset` the way volume detection does.
 fn classify_at(
     reader: &mut (impl Read + Seek + ?Sized),
     offset: u64,
 ) -> io::Result<DetectedBootSector> {
-    let probe = read_at(reader, offset, FS_DETECT_PROBE_SIZE as u64)?;
+    let probe = read_available(reader, offset, FS_DETECT_PROBE_SIZE)?;
     Ok(DetectedBootSector::from_bytes(&probe))
 }
 
 /// `BPB_BytsPerSec` of a FAT/NTFS boot sector (`u16` at 0x0B).
-fn bpb_bytes_per_sector(sector: &[u8]) -> u64 {
-    u64::from(u16::from_le_bytes([sector[0x0B], sector[0x0C]]))
+fn bpb_bytes_per_sector(sector: &[u8]) -> u16 {
+    u16::from_le_bytes([sector[0x0B], sector[0x0C]])
 }
 
 /// If sector 0 is not a healthy `family` boot sector but a backup copy
@@ -120,7 +103,7 @@ fn bpb_bytes_per_sector(sector: &[u8]) -> u64 {
 /// fallback needed" or "no usable backup either" — the caller opens the
 /// volume normally in both cases and lets the parser report the damage.
 ///
-/// The reader position is unspecified afterwards; callers rewind.
+/// Leaves `reader` at its start.
 ///
 /// # Errors
 ///
@@ -131,6 +114,7 @@ pub(crate) fn find_if_primary_damaged(
 ) -> io::Result<Option<BootBackup>> {
     let primary = classify_at(reader, 0)?;
     if family.accepts(primary) {
+        reader.rewind()?;
         return Ok(None);
     }
     let backup = match family {
@@ -154,6 +138,7 @@ pub(crate) fn find_if_primary_damaged(
              opening from sector 0 regardless"
         );
     }
+    reader.rewind()?;
     Ok(backup)
 }
 
@@ -161,11 +146,11 @@ pub(crate) fn find_if_primary_damaged(
 /// sector 6 (`BPB_BkBootSec` is always 6 in practice).
 fn fat32_backup(reader: &mut (impl Read + Seek + ?Sized)) -> io::Result<Option<BootBackup>> {
     for sector_size in SECTOR_SIZES {
-        let offset = 6 * sector_size;
+        let offset = 6 * u64::from(sector_size);
         if classify_at(reader, offset)? != DetectedBootSector::Fat32 {
             continue;
         }
-        let region = read_at(reader, offset, 3 * sector_size)?;
+        let region = read_available(reader, offset, 3 * usize::from(sector_size))?;
         // The copy must agree that sectors are this big, or it is a
         // coincidence at the wrong scale.
         if region.len() < 512 || bpb_bytes_per_sector(&region) != sector_size {
@@ -183,13 +168,13 @@ fn fat32_backup(reader: &mut (impl Read + Seek + ?Sized)) -> io::Result<Option<B
 /// exFAT mirrors its whole 12-sector main boot region at sector 12.
 fn exfat_backup(reader: &mut (impl Read + Seek + ?Sized)) -> io::Result<Option<BootBackup>> {
     for sector_size in SECTOR_SIZES {
-        let offset = 12 * sector_size;
+        let offset = 12 * u64::from(sector_size);
         if classify_at(reader, offset)? != DetectedBootSector::ExFat {
             continue;
         }
-        let region = read_at(reader, offset, 12 * sector_size)?;
+        let region = read_available(reader, offset, 12 * usize::from(sector_size))?;
         // `BytesPerSectorShift` at 0x6C: 9 for 512, 12 for 4096.
-        if region.len() < 0x6D || (1u64 << region[0x6C]) != sector_size {
+        if region.len() < 0x6D || (1u64 << region[0x6C]) != u64::from(sector_size) {
             continue;
         }
         return Ok(Some(BootBackup {
@@ -208,13 +193,13 @@ fn exfat_backup(reader: &mut (impl Read + Seek + ?Sized)) -> io::Result<Option<B
 fn ntfs_backup(reader: &mut (impl Read + Seek + ?Sized)) -> io::Result<Option<BootBackup>> {
     let end = reader.seek(SeekFrom::End(0))?;
     for sector_size in SECTOR_SIZES {
-        let Some(offset) = end.checked_sub(sector_size) else {
+        let Some(offset) = end.checked_sub(u64::from(sector_size)) else {
             continue;
         };
         if classify_at(reader, offset)? != DetectedBootSector::Ntfs {
             continue;
         }
-        let sector = read_at(reader, offset, sector_size)?;
+        let sector = read_available(reader, offset, usize::from(sector_size))?;
         if sector.len() < 512 || bpb_bytes_per_sector(&sector) != sector_size {
             continue;
         }

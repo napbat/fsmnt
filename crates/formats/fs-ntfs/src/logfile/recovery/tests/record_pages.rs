@@ -1,6 +1,6 @@
 //! Record pages (`RCRD`).
 
-use crate::logfile::parser::{le_u16, parse_restart_page};
+use crate::logfile::parser::parse_restart_page;
 use crate::logfile::recovery::parse_record_pages;
 use crate::logfile::tests::support::{
     build_dummy_restart_info, build_synthetic_rstr_page, test_usize_from_u32,
@@ -13,6 +13,7 @@ use crate::logfile::{
 };
 use crate::types::NtfsPosition;
 use alloc::vec::Vec;
+use fsmnt_parser_core::bytes::le_u16;
 
 /// Build a complete synthetic v1.1 `$LogFile` blob: two restart
 /// pages followed by the log record area, with one RCRD page that

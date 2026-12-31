@@ -160,72 +160,26 @@ fn collect_unlinked_host_runs_emits_correct_logical_clusters_per_extent() {
 }
 
 fn indirect_map_test_ext(blocks_count: u64, block_size: u32) -> &'static crate::ext::Ext {
-    use crate::checksum::ChecksumState;
-    use crate::feature_flags::{CompatFeatures, IncompatFeatures, RoCompatFeatures};
-
     Box::leak(Box::new(crate::ext::Ext {
-        inodes_count: 0,
         blocks_count,
         block_size,
-        group_count: 0,
-        inodes_per_group: 1,
-        inode_size: 256,
-        first_data_block: 0,
-        gdt_layout: crate::block_group::GdtLayout::from_parts(
-            0,
-            block_size,
-            0,
-            32,
-            0,
-            false,
-            false,
-            false,
-            [0, 0],
-            0,
-            0,
-        )
-        .expect("test layout"),
-        blocks_per_group: 0,
         cluster_size: block_size,
-        blocks_per_cluster: 1,
-        clusters_per_group: 0,
-        backup_bgs: [0, 0],
-        desc_size: 0,
-        incompat: IncompatFeatures::empty(),
-        ro_compat: RoCompatFeatures::empty(),
-        compat: CompatFeatures::empty(),
-        journal_inum: 0,
-        journal_uuid: [0u8; 16],
-        orphan_file_inum: 0,
-        usr_quota_inum: 0,
-        grp_quota_inum: 0,
-        prj_quota_inum: 0,
-        is_64bit: false,
-        uuid: [0u8; 16],
-        hash_seed: [0u32; 4],
-        group_descs: alloc::vec![],
-        checksum_seed: None,
-        superblock_checksum: ChecksumState::Unknown,
-        encoding: 0,
-        encoding_flags: 0,
-        first_inode: 0,
-        s_encrypt_pw_salt: [0u8; 16],
-        s_encrypt_algos: [0u8; 4],
-        mmp_block: 0,
-        mmp_update_interval: 0,
-        forensics: crate::superblock::ExtSuperblockForensics {
-            mkfs_time_seconds: 0,
-            mtime_seconds: 0,
-            wtime_seconds: 0,
-            lastcheck_seconds: 0,
-            kbytes_written: 0,
-            error_count: 0,
-            mount_opts: [0u8; 64],
-            first_error: None,
-            last_error: None,
-        },
-        #[cfg(feature = "fscrypt")]
-        fscrypt_keys: crate::fscrypt::FscryptKeystore::default(),
+        ..crate::ext::Ext::empty_for_test(
+            crate::block_group::GdtLayout::from_parts(
+                0,
+                block_size,
+                0,
+                32,
+                0,
+                false,
+                false,
+                false,
+                [0, 0],
+                0,
+                0,
+            )
+            .expect("test layout"),
+        )
     }))
 }
 
@@ -527,9 +481,6 @@ fn journal_plan_and_into_plans_forward_non_default_plan() {
 /// `Ext::dummy_for_test_bigalloc` but lets the caller choose
 /// `block_size` (which `dummy_for_test_bigalloc` pins at 4096).
 fn leak_dummy_ext_with_block_size(block_size: u32) -> &'static crate::ext::Ext {
-    use crate::checksum::ChecksumState;
-    use crate::feature_flags::{CompatFeatures, IncompatFeatures, RoCompatFeatures};
-
     let gdt_layout = crate::block_group::GdtLayout::from_parts(
         0,
         block_size,
@@ -546,55 +497,9 @@ fn leak_dummy_ext_with_block_size(block_size: u32) -> &'static crate::ext::Ext {
     .expect("dummy gdt layout");
 
     let ext = alloc::boxed::Box::new(crate::ext::Ext {
-        inodes_count: 0,
-        blocks_count: 1024,
         block_size,
-        group_count: 0,
-        inodes_per_group: 1,
-        inode_size: 256,
-        first_data_block: 0,
-        gdt_layout,
-        blocks_per_group: 0,
         cluster_size: block_size,
-        blocks_per_cluster: 1,
-        clusters_per_group: 0,
-        backup_bgs: [0, 0],
-        desc_size: 0,
-        incompat: IncompatFeatures::empty(),
-        ro_compat: RoCompatFeatures::empty(),
-        compat: CompatFeatures::empty(),
-        journal_inum: 0,
-        journal_uuid: [0u8; 16],
-        orphan_file_inum: 0,
-        usr_quota_inum: 0,
-        grp_quota_inum: 0,
-        prj_quota_inum: 0,
-        is_64bit: false,
-        uuid: [0u8; 16],
-        hash_seed: [0u32; 4],
-        group_descs: alloc::vec![],
-        checksum_seed: None,
-        superblock_checksum: ChecksumState::Unknown,
-        encoding: 0,
-        encoding_flags: 0,
-        first_inode: 0,
-        s_encrypt_pw_salt: [0u8; 16],
-        s_encrypt_algos: [0u8; 4],
-        mmp_block: 0,
-        mmp_update_interval: 0,
-        forensics: crate::superblock::ExtSuperblockForensics {
-            mkfs_time_seconds: 0,
-            mtime_seconds: 0,
-            wtime_seconds: 0,
-            lastcheck_seconds: 0,
-            kbytes_written: 0,
-            error_count: 0,
-            mount_opts: [0u8; 64],
-            first_error: None,
-            last_error: None,
-        },
-        #[cfg(feature = "fscrypt")]
-        fscrypt_keys: crate::fscrypt::FscryptKeystore::default(),
+        ..crate::ext::Ext::empty_for_test(gdt_layout)
     });
     alloc::boxed::Box::leak(ext)
 }

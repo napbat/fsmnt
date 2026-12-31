@@ -278,13 +278,7 @@ fn collect_tagged_index_blocks<T: Read + Seek>(
 
 /// Walk the entire extent tree and append every physical block number to `out`.
 ///
-/// Each leaf `Extent` contributes `extent.physical_block .. physical_block + len`
-/// block numbers. Index nodes themselves occupy physical blocks too; those are
-/// collected via `index_blocks`. Uninitialized extents are included because
-/// the blocks are allocated even if the data is not yet committed.
-///
-/// Returns `Err(InvalidExtentHeader)` if any node has a bad magic.
-/// Returns `Err(BlockOutOfRange)` if a child pointer exceeds `blocks_count`.
+/// The order and the errors are those of [`collect_tagged_extent_blocks_into`].
 pub(crate) fn collect_extents_into<T: Read + Seek>(
     ext: &Ext,
     fs: &mut T,
@@ -293,109 +287,17 @@ pub(crate) fn collect_extents_into<T: Read + Seek>(
     i_block: &[u8; 60],
     out: &mut alloc::vec::Vec<u64>,
 ) -> Result<()> {
-    collect_node(ext, fs, inode, generation, i_block, out)
-}
-
-/// Recursive helper: walk one node, collecting leaf physical blocks and
-/// recursing into index children.
-fn collect_node<T: Read + Seek>(
-    ext: &Ext,
-    fs: &mut T,
-    inode: u32,
-    generation: u32,
-    node: &[u8],
-    out: &mut alloc::vec::Vec<u64>,
-) -> Result<()> {
-    let hdr = parse_header(node, inode)?;
-    let depth = hdr.eh_depth.get();
-    let entries = hdr.eh_entries.get();
-
-    if depth > MAX_DEPTH {
-        return Err(ExtError::InvalidExtentHeader { inode });
-    }
-
-    let entry_data = &node[12..];
-
-    if depth == 0 {
-        collect_leaf_blocks(ext, entry_data, entries, out)?;
-    } else {
-        collect_index_blocks(ext, fs, inode, generation, entry_data, entries, out)?;
-    }
-
-    Ok(())
-}
-
-/// Append all physical blocks from leaf entries into `out`.
-///
-/// Returns `Err(BlockOutOfRange)` if any physical block number in a leaf
-/// extent meets or exceeds `ext.blocks_count`.
-fn collect_leaf_blocks(
-    ext: &Ext,
-    entry_data: &[u8],
-    entries: u16,
-    out: &mut alloc::vec::Vec<u64>,
-) -> Result<()> {
-    for i in 0..u32::from(entries) {
-        let off = (i as usize) * 12;
-        let end = off + 12;
-        if end > entry_data.len() {
-            break;
+    let mut tagged = alloc::vec::Vec::new();
+    collect_tagged_extent_blocks_into(ext, fs, inode, generation, i_block, &mut tagged)?;
+    for allocation in tagged {
+        match allocation {
+            ExtentAllocation::Data {
+                physical_start,
+                block_len,
+                ..
+            } => out.extend(physical_start..physical_start + u64::from(block_len)),
+            ExtentAllocation::IndexBlock(block) => out.push(block),
         }
-        let Some(raw) = RawExtent::ref_from_bytes(&entry_data[off..end]).ok() else {
-            break;
-        };
-        let decoded = decode_extent(raw);
-        for b in 0..u64::from(decoded.len) {
-            let block = decoded.physical_block + b;
-            if block >= ext.blocks_count {
-                return Err(ExtError::BlockOutOfRange { block });
-            }
-            out.push(block);
-        }
-    }
-    Ok(())
-}
-
-/// Recurse into index children, collecting their physical blocks.
-fn collect_index_blocks<T: Read + Seek>(
-    ext: &Ext,
-    fs: &mut T,
-    inode: u32,
-    generation: u32,
-    entry_data: &[u8],
-    entries: u16,
-    out: &mut alloc::vec::Vec<u64>,
-) -> Result<()> {
-    for i in 0..u32::from(entries) {
-        let off = (i as usize) * 12;
-        let end = off + 12;
-        if end > entry_data.len() {
-            break;
-        }
-        let Some(idx) = RawExtentIndex::ref_from_bytes(&entry_data[off..end]).ok() else {
-            break;
-        };
-        let child_block = index_child_block(idx);
-        if child_block >= ext.blocks_count {
-            return Err(ExtError::BlockOutOfRange { block: child_block });
-        }
-
-        // The index block itself is an allocated block.
-        out.push(child_block);
-
-        let byte_offset = child_block * u64::from(ext.block_size);
-        fs.seek(SeekFrom::Start(byte_offset))?;
-        let mut buf = vec![0u8; ext.block_size as usize];
-        fs.read_exact(&mut buf)?;
-
-        if let Some(seed) = ext.checksum_seed {
-            let state = crate::checksum::verify_extent_block(seed, inode, generation, &buf);
-            if state != crate::checksum::ChecksumState::Valid {
-                return Err(ExtError::InvalidExtentHeader { inode });
-            }
-        }
-
-        collect_node(ext, fs, inode, generation, &buf, out)?;
     }
     Ok(())
 }
@@ -564,78 +466,9 @@ mod tests {
         buf
     }
 
-    /// Minimal Ext struct for testing (only `block_size` and `blocks_count`
-    /// matter for extent resolution).
-    fn test_ext() -> Ext {
-        Ext {
-            inodes_count: 100,
-            blocks_count: 10000,
-            block_size: 4096,
-            group_count: 1,
-            inodes_per_group: 100,
-            inode_size: 256,
-            first_data_block: 0,
-            gdt_layout: crate::block_group::GdtLayout::from_parts(
-                0,
-                4096,
-                8192,
-                32,
-                0,
-                false,
-                false,
-                false,
-                [0, 0],
-                1,
-                0,
-            )
-            .expect("test layout"),
-            blocks_per_group: 8192,
-            cluster_size: 4096,
-            blocks_per_cluster: 1,
-            clusters_per_group: 8192,
-            backup_bgs: [0, 0],
-            desc_size: 32,
-            incompat: crate::feature_flags::IncompatFeatures::empty(),
-            ro_compat: crate::feature_flags::RoCompatFeatures::empty(),
-            compat: crate::feature_flags::CompatFeatures::empty(),
-            journal_inum: 0,
-            journal_uuid: [0u8; 16],
-            orphan_file_inum: 0,
-            usr_quota_inum: 0,
-            grp_quota_inum: 0,
-            prj_quota_inum: 0,
-            is_64bit: false,
-            uuid: [0u8; 16],
-            hash_seed: [0u32; 4],
-            group_descs: alloc::vec![],
-            checksum_seed: None,
-            superblock_checksum: crate::checksum::ChecksumState::Unknown,
-            encoding: 0,
-            encoding_flags: 0,
-            first_inode: 0,
-            s_encrypt_pw_salt: [0u8; 16],
-            s_encrypt_algos: [0u8; 4],
-            mmp_block: 0,
-            mmp_update_interval: 0,
-            forensics: crate::superblock::ExtSuperblockForensics {
-                mkfs_time_seconds: 0,
-                mtime_seconds: 0,
-                wtime_seconds: 0,
-                lastcheck_seconds: 0,
-                kbytes_written: 0,
-                error_count: 0,
-                mount_opts: [0u8; 64],
-                first_error: None,
-                last_error: None,
-            },
-            #[cfg(feature = "fscrypt")]
-            fscrypt_keys: crate::fscrypt::FscryptKeystore::default(),
-        }
-    }
-
     #[test]
     fn depth0_single_extent_hit() {
-        let ext = test_ext();
+        let ext = Ext::single_group_for_test();
         // Extent: logical blocks 0-4 -> physical block 100
         let iblock = make_leaf_iblock(&[(0, 5, 0, 100)]);
         let mut cursor = fsmnt_testkit::Cursor::new(Vec::<u8>::new());
@@ -665,7 +498,7 @@ mod tests {
 
     #[test]
     fn depth0_multiple_extents() {
-        let ext = test_ext();
+        let ext = Ext::single_group_for_test();
         // Two extents: blocks 0-2 -> phys 100, blocks 10-11 -> phys 200
         let iblock = make_leaf_iblock(&[(0, 3, 0, 100), (10, 2, 0, 200)]);
         let mut cursor = fsmnt_testkit::Cursor::new(Vec::<u8>::new());
@@ -688,7 +521,7 @@ mod tests {
 
     #[test]
     fn depth0_uninitialized_extent() {
-        let ext = test_ext();
+        let ext = Ext::single_group_for_test();
         // ee_len = 32769 -> uninitialized, actual length = 1
         let iblock = make_leaf_iblock(&[(0, 32769, 0, 500)]);
         let mut cursor = fsmnt_testkit::Cursor::new(Vec::<u8>::new());
@@ -702,7 +535,7 @@ mod tests {
 
     #[test]
     fn bad_magic_returns_error() {
-        let ext = test_ext();
+        let ext = Ext::single_group_for_test();
         let mut iblock = [0u8; 60];
         // Write wrong magic
         iblock[0..2].copy_from_slice(&0xBEEFu16.to_le_bytes());
@@ -718,7 +551,7 @@ mod tests {
 
     #[test]
     fn depth_exceeds_max_returns_error() {
-        let ext = test_ext();
+        let ext = Ext::single_group_for_test();
         let mut iblock = [0u8; 60];
         // Valid magic but depth = 6 (exceeds MAX_DEPTH of 5)
         iblock[0..2].copy_from_slice(&EXTENT_MAGIC.to_le_bytes());
@@ -735,7 +568,7 @@ mod tests {
 
     #[test]
     fn zero_entries_returns_none() {
-        let ext = test_ext();
+        let ext = Ext::single_group_for_test();
         let mut iblock = [0u8; 60];
         iblock[0..2].copy_from_slice(&EXTENT_MAGIC.to_le_bytes());
         // eh_entries = 0, depth = 0
@@ -747,7 +580,7 @@ mod tests {
 
     #[test]
     fn extent_48bit_physical_block() {
-        let ext = test_ext();
+        let ext = Ext::single_group_for_test();
         // ee_start_hi = 1, ee_start_lo = 0 -> physical = 0x1_0000_0000
         let iblock = make_leaf_iblock(&[(0, 1, 1, 0)]);
         let mut cursor = fsmnt_testkit::Cursor::new(Vec::<u8>::new());
@@ -759,7 +592,7 @@ mod tests {
 
     #[test]
     fn depth1_index_block_out_of_range() {
-        let ext = test_ext(); // blocks_count = 10000
+        let ext = Ext::single_group_for_test(); // blocks_count = 10000
         let mut iblock = [0u8; 60];
 
         // Header: depth=1, entries=1
@@ -786,7 +619,7 @@ mod tests {
 
     #[test]
     fn depth1_resolves_through_child_block() {
-        let mut ext = test_ext();
+        let mut ext = Ext::single_group_for_test();
         ext.block_size = 4096;
         ext.blocks_count = 10000;
 
@@ -840,7 +673,7 @@ mod tests {
 
     #[test]
     fn depth1_bad_extent_tail_is_error_when_checksums_enabled() {
-        let mut ext = test_ext();
+        let mut ext = Ext::single_group_for_test();
         ext.block_size = 4096;
         ext.blocks_count = 10000;
         ext.checksum_seed = Some(0x1234_5678);
@@ -878,7 +711,7 @@ mod tests {
     /// must be rejected by `collect_extents_into` with `BlockOutOfRange`.
     #[test]
     fn leaf_extent_physical_block_at_blocks_count_is_rejected() {
-        let mut ext = test_ext(); // blocks_count = 10000
+        let mut ext = Ext::single_group_for_test(); // blocks_count = 10000
         ext.blocks_count = 10000;
         // Extent: logical 0, len=3, physical_block=9999 -> blocks 9999, 10000, 10001
         // Block 10000 == blocks_count, so the second block must be rejected.
@@ -898,7 +731,7 @@ mod tests {
     /// range validation as the plain extent collector.
     #[test]
     fn tagged_leaf_extent_physical_block_at_blocks_count_is_rejected() {
-        let mut ext = test_ext(); // blocks_count = 10000
+        let mut ext = Ext::single_group_for_test(); // blocks_count = 10000
         ext.blocks_count = 10000;
         // Extent: physical blocks 9999, 10000, 10001. Block 10000 is the
         // first out-of-range block and must be reported.
@@ -918,7 +751,7 @@ mod tests {
     /// `blocks_count` must succeed and emit every block number.
     #[test]
     fn leaf_extent_within_blocks_count_succeeds() {
-        let mut ext = test_ext();
+        let mut ext = Ext::single_group_for_test();
         ext.blocks_count = 10000;
         // Extent: logical 0, len=5, physical_block=100 -> blocks 100..104 (all < 10000)
         let iblock = make_leaf_iblock(&[(0, 5, 0, 100)]);

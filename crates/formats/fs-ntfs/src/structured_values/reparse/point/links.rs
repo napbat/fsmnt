@@ -7,6 +7,25 @@ use super::{
     symlink_flags,
 };
 
+/// Reads one UTF-16LE name from the path buffer of a link.
+fn read_name(
+    path_buffer: &[u8],
+    offset: u16,
+    length: u16,
+    beyond_buffer: &'static str,
+    too_large: &'static str,
+) -> Result<ArrayVec<u8, MAX_PATH_BUFFER_SIZE>> {
+    let invalid = |reason| NtfsError::InvalidReparsePointData {
+        position: NtfsPosition::none(),
+        reason,
+    };
+    let start = usize::from(offset);
+    let bytes = path_buffer
+        .get(start..start + usize::from(length))
+        .ok_or_else(|| invalid(beyond_buffer))?;
+    ArrayVec::try_from(bytes).map_err(|_| invalid(too_large))
+}
+
 /// Parsed symbolic link reparse point.
 ///
 /// A symbolic link has two names:
@@ -51,47 +70,23 @@ impl NtfsSymbolicLink {
             reason: "failed to parse symbolic link header",
         })?;
 
-        let substitute_name_offset = usize::from(header.substitute_name_offset.get());
-        let substitute_name_length = usize::from(header.substitute_name_length.get());
-        let print_name_offset = usize::from(header.print_name_offset.get());
-        let print_name_length = usize::from(header.print_name_length.get());
-        let flags = header.flags.get();
-
         let path_buffer = &data[SYMLINK_REPARSE_DATA_HEADER_SIZE..];
+        let substitute_name = read_name(
+            path_buffer,
+            header.substitute_name_offset.get(),
+            header.substitute_name_length.get(),
+            "substitute name extends beyond path buffer",
+            "substitute name too large",
+        )?;
+        let print_name = read_name(
+            path_buffer,
+            header.print_name_offset.get(),
+            header.print_name_length.get(),
+            "print name extends beyond path buffer",
+            "print name too large",
+        )?;
 
-        // Extract substitute name
-        let substitute_name_end = substitute_name_offset + substitute_name_length;
-        if substitute_name_end > path_buffer.len() {
-            return Err(NtfsError::InvalidReparsePointData {
-                position: NtfsPosition::none(),
-                reason: "substitute name extends beyond path buffer",
-            });
-        }
-        let mut substitute_name = ArrayVec::new();
-        substitute_name
-            .try_extend_from_slice(&path_buffer[substitute_name_offset..substitute_name_end])
-            .map_err(|_| NtfsError::InvalidReparsePointData {
-                position: NtfsPosition::none(),
-                reason: "substitute name too large",
-            })?;
-
-        // Extract print name
-        let print_name_end = print_name_offset + print_name_length;
-        if print_name_end > path_buffer.len() {
-            return Err(NtfsError::InvalidReparsePointData {
-                position: NtfsPosition::none(),
-                reason: "print name extends beyond path buffer",
-            });
-        }
-        let mut print_name = ArrayVec::new();
-        print_name
-            .try_extend_from_slice(&path_buffer[print_name_offset..print_name_end])
-            .map_err(|_| NtfsError::InvalidReparsePointData {
-                position: NtfsPosition::none(),
-                reason: "print name too large",
-            })?;
-
-        let is_relative = flags & symlink_flags::SYMLINK_FLAG_RELATIVE != 0;
+        let is_relative = header.flags.get() & symlink_flags::SYMLINK_FLAG_RELATIVE != 0;
 
         Ok(Self {
             substitute_name,
@@ -182,44 +177,21 @@ impl NtfsMountPoint {
             reason: "failed to parse mount point header",
         })?;
 
-        let substitute_name_offset = usize::from(header.substitute_name_offset.get());
-        let substitute_name_length = usize::from(header.substitute_name_length.get());
-        let print_name_offset = usize::from(header.print_name_offset.get());
-        let print_name_length = usize::from(header.print_name_length.get());
-
         let path_buffer = &data[MOUNT_POINT_REPARSE_DATA_HEADER_SIZE..];
-
-        // Extract substitute name
-        let substitute_name_end = substitute_name_offset + substitute_name_length;
-        if substitute_name_end > path_buffer.len() {
-            return Err(NtfsError::InvalidReparsePointData {
-                position: NtfsPosition::none(),
-                reason: "substitute name extends beyond path buffer",
-            });
-        }
-        let mut substitute_name = ArrayVec::new();
-        substitute_name
-            .try_extend_from_slice(&path_buffer[substitute_name_offset..substitute_name_end])
-            .map_err(|_| NtfsError::InvalidReparsePointData {
-                position: NtfsPosition::none(),
-                reason: "substitute name too large",
-            })?;
-
-        // Extract print name
-        let print_name_end = print_name_offset + print_name_length;
-        if print_name_end > path_buffer.len() {
-            return Err(NtfsError::InvalidReparsePointData {
-                position: NtfsPosition::none(),
-                reason: "print name extends beyond path buffer",
-            });
-        }
-        let mut print_name = ArrayVec::new();
-        print_name
-            .try_extend_from_slice(&path_buffer[print_name_offset..print_name_end])
-            .map_err(|_| NtfsError::InvalidReparsePointData {
-                position: NtfsPosition::none(),
-                reason: "print name too large",
-            })?;
+        let substitute_name = read_name(
+            path_buffer,
+            header.substitute_name_offset.get(),
+            header.substitute_name_length.get(),
+            "substitute name extends beyond path buffer",
+            "substitute name too large",
+        )?;
+        let print_name = read_name(
+            path_buffer,
+            header.print_name_offset.get(),
+            header.print_name_length.get(),
+            "print name extends beyond path buffer",
+            "print name too large",
+        )?;
 
         Ok(Self {
             substitute_name,

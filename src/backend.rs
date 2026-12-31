@@ -4,17 +4,14 @@
 //! surface; this module chooses the backend crate at compile time so
 //! callers never name `fsmnt_fuse` or `fsmnt_dokan` themselves.
 
-use fsmnt_core::TargetFilesystem;
+use fsmnt_core::{MountConfig, TargetFilesystem};
 
-/// Mount a [`TargetFilesystem`] as a read-only volume.
+/// Mount a [`TargetFilesystem`] as a volume.
 ///
 /// - `mountpoint` — directory path (Unix) or drive letter / directory
 ///   (Windows, e.g. `"Z:"`).
-/// - `fsname` — filesystem type label (e.g. `"ntfs"`, `"fat32"`).
-/// - `volname` — volume label shown in the OS file manager.
-/// - `total_bytes` — total size of the underlying volume in bytes, reported
-///   by the OS in volume properties.  Pass 0 to fall back to the
-///   filesystem's [`TargetFilesystem::total_size`].
+/// - `config` — the labels, the size and the access of the volume. The default
+///   access is read-only.
 /// - `on_mount` — called once the volume is successfully mounted and
 ///   accessible, *before* blocking.
 ///
@@ -27,27 +24,26 @@ use fsmnt_core::TargetFilesystem;
 /// # Errors
 ///
 /// Returns an error if the platform mount backend fails to create the
-/// volume (e.g. missing FUSE/Dokan driver or an invalid mountpoint), or on
+/// volume (e.g. missing FUSE/Dokan driver or an invalid mountpoint), if `config`
+/// asks for a read-write mount of a filesystem that cannot write, or on
 /// platforms with no mount backend.
 pub fn mount(
     fs: Box<dyn TargetFilesystem>,
     mountpoint: &str,
-    fsname: &str,
-    volname: &str,
-    total_bytes: u64,
+    config: &MountConfig,
     on_mount: impl FnOnce(),
 ) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(unix)]
     {
-        fsmnt_fuse::mount(fs, mountpoint, fsname, volname, total_bytes, on_mount)
+        fsmnt_fuse::mount(fs, mountpoint, config, on_mount)
     }
     #[cfg(windows)]
     {
-        fsmnt_dokan::mount(fs, mountpoint, fsname, volname, total_bytes, on_mount)
+        fsmnt_dokan::mount(fs, mountpoint, config, on_mount)
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (fs, mountpoint, fsname, volname, total_bytes, on_mount);
+        let _ = (fs, mountpoint, config, on_mount);
         Err("fsmnt is not supported on this platform".into())
     }
 }

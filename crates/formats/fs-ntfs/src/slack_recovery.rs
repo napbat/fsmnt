@@ -292,29 +292,7 @@ impl<'s> NtfsSlackEntryScanner<'s> {
             return None;
         }
 
-        let key_start = INDEX_ENTRY_HEADER_SIZE;
-        let key_end = key_start + key_length;
-        if key_end > remaining {
-            return None;
-        }
-
-        let key_slice = &entry_data[key_start..key_end];
-        let entry_position = self.position + offset;
-        let key_position = entry_position + key_start;
-
-        let file_name = NtfsFileName::key_from_slice(key_slice, key_position).ok()?;
-        let file_ref_bytes: [u8; 8] = entry_data[..8].try_into().ok()?;
-        let file_reference = NtfsFileReference::new(file_ref_bytes);
-
-        let validation = self.validate(&file_name, file_reference);
-        let entry = NtfsRecoveredEntry {
-            file_reference,
-            file_name,
-            validation,
-            position: entry_position,
-        };
-
-        Some((entry, index_entry_length))
+        self.recover_entry(entry_data, offset, index_entry_length, key_length)
     }
 
     fn try_parse_zeroed_key(
@@ -341,9 +319,25 @@ impl<'s> NtfsSlackEntryScanner<'s> {
             return None;
         }
 
+        self.recover_entry(
+            entry_data,
+            offset,
+            estimated_entry_length,
+            estimated_key_length,
+        )
+    }
+
+    /// Parses the `FILE_NAME` key of an entry whose lengths are plausible.
+    fn recover_entry(
+        &self,
+        entry_data: &[u8],
+        offset: usize,
+        entry_length: usize,
+        key_length: usize,
+    ) -> Option<(NtfsRecoveredEntry, usize)> {
         let key_start = INDEX_ENTRY_HEADER_SIZE;
-        let key_end = key_start + estimated_key_length;
-        if key_end > remaining {
+        let key_end = key_start + key_length;
+        if key_end > entry_data.len() {
             return None;
         }
 
@@ -363,7 +357,7 @@ impl<'s> NtfsSlackEntryScanner<'s> {
             position: entry_position,
         };
 
-        Some((entry, estimated_entry_length))
+        Some((entry, entry_length))
     }
 
     fn validate(

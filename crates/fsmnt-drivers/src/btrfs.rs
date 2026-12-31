@@ -1,7 +1,7 @@
 //! Read-only Btrfs adapter over the no_std-capable `fs-btrfs` parser.
 
 use std::io::SeekFrom;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use fs_btrfs::{
@@ -20,7 +20,9 @@ use fsmnt_device::{
 };
 use tracing::debug;
 
-use crate::adapter::{PathCache, string_from_bytes};
+use crate::adapter::{
+    CachedTarget, TargetCache, found, found_and, posix_components, string_from_bytes,
+};
 use crate::identity;
 
 fn map_btrfs_error(error: BtrfsError, path: &str) -> FsError {
@@ -152,24 +154,6 @@ fn inspect_btrfs_member(
     }
 }
 
-fn canonicalise_btrfs_path(path: &str) -> Vec<&str> {
-    let mut components = Vec::new();
-    for component in path
-        .trim_start_matches('/')
-        .split('/')
-        .filter(|component| !component.is_empty())
-    {
-        match component {
-            "." => {}
-            ".." => {
-                components.pop();
-            }
-            name => components.push(name),
-        }
-    }
-    components
-}
-
 fn timestamp_to_utc(timestamp: BtrfsTimestamp) -> Option<DateTime<Utc>> {
     DateTime::from_timestamp(timestamp.seconds(), timestamp.nanoseconds())
 }
@@ -203,7 +187,7 @@ fn entry_flags(file_type: BtrfsFileType, inode: &BtrfsInode) -> FsEntryFlags {
 pub struct BtrfsFilesystem<R: fs_btrfs::io::Read + fs_btrfs::io::Seek> {
     volume: Btrfs<R>,
     root: BtrfsEntry,
-    resolved: PathCache<CachedBtrfsTarget>,
+    resolved: TargetCache<BtrfsNode, BtrfsFile>,
 }
 
 impl<R: fs_btrfs::io::Read + fs_btrfs::io::Seek> std::fmt::Debug for BtrfsFilesystem<R> {
@@ -214,20 +198,10 @@ impl<R: fs_btrfs::io::Read + fs_btrfs::io::Seek> std::fmt::Debug for BtrfsFilesy
     }
 }
 
-struct CachedBtrfsTarget {
+/// The entry that a path names, with its inode once a caller needs it.
+struct BtrfsNode {
     entry: BtrfsEntry,
     inode: Option<BtrfsInode>,
-    file: Option<BtrfsFile>,
-}
-
-impl CachedBtrfsTarget {
-    const fn new(entry: BtrfsEntry) -> Self {
-        Self {
-            entry,
-            inode: None,
-            file: None,
-        }
-    }
 }
 
 impl<R: fs_btrfs::io::Read + fs_btrfs::io::Seek> BtrfsFilesystem<R> {
@@ -321,7 +295,7 @@ impl<R: fs_btrfs::io::Read + fs_btrfs::io::Seek> BtrfsFilesystem<R> {
             FilesystemRoot::TopLevel => volume.top_level_root(),
             FilesystemRoot::Id(tree_id) => volume.subvolume_root(*tree_id),
             FilesystemRoot::Path(path) => {
-                let components = canonicalise_btrfs_path(path);
+                let components = posix_components(path);
                 volume.subvolume_at_path(components.iter().map(|component| component.as_bytes()))
             }
             FilesystemRoot::Index(_) | FilesystemRoot::Name(_) | FilesystemRoot::Role(_) => {
@@ -344,7 +318,7 @@ impl<R: fs_btrfs::io::Read + fs_btrfs::io::Seek> BtrfsFilesystem<R> {
         Ok(Self {
             volume,
             root: entry,
-            resolved: PathCache::new(),
+            resolved: TargetCache::new("Btrfs"),
         })
     }
 
@@ -362,9 +336,9 @@ impl<R: fs_btrfs::io::Read + fs_btrfs::io::Seek> BtrfsFilesystem<R> {
 
     fn resolve(&mut self, path: &str) -> FsResult<BtrfsEntry> {
         if let Some(cached) = self.resolved.get(path) {
-            return Ok(cached.entry);
+            return Ok(cached.node.entry);
         }
-        let components = canonicalise_btrfs_path(path);
+        let components = posix_components(path);
         let entry = self
             .volume
             .resolve_path_from(
@@ -372,47 +346,35 @@ impl<R: fs_btrfs::io::Read + fs_btrfs::io::Seek> BtrfsFilesystem<R> {
                 components.iter().map(|component| component.as_bytes()),
             )
             .map_err(|error| map_btrfs_error(error, path))?;
-        self.resolved.insert(path, CachedBtrfsTarget::new(entry));
+        let node = BtrfsNode { entry, inode: None };
+        self.resolved.insert(path, CachedTarget::new(node));
         Ok(entry)
     }
 
-    fn inode_at(&mut self, path: &str) -> FsResult<BtrfsInode> {
+    fn inode_at(&mut self, path: &str) -> FsResult<&BtrfsInode> {
         let entry = self.resolve(path)?;
-        if let Some(inode) = self
-            .resolved
-            .get(path)
-            .and_then(|cached| cached.inode.clone())
-        {
-            return Ok(inode);
+        match &mut self.resolved.active(path)?.node.inode {
+            Some(inode) => Ok(inode),
+            slot @ None => {
+                let inode = self
+                    .volume
+                    .inode(entry)
+                    .map_err(|error| map_btrfs_error(error, path))?;
+                Ok(slot.insert(inode))
+            }
         }
-        let inode = self
-            .volume
-            .inode(entry)
-            .map_err(|error| map_btrfs_error(error, path))?;
-        if let Some(cached) = self.resolved.get_mut(path) {
-            cached.inode = Some(inode.clone());
-        }
-        Ok(inode)
     }
 
     fn cache_file(&mut self, path: &str) -> FsResult<()> {
-        let entry = self.resolve(path)?;
-        if self
-            .resolved
-            .get(path)
-            .is_some_and(|cached| cached.file.is_some())
-        {
+        if self.resolved.has_file(path) {
             return Ok(());
         }
+        let entry = self.resolve(path)?;
         let file = self
             .volume
             .open_file(entry)
             .map_err(|error| map_btrfs_error(error, path))?;
-        let cached = self
-            .resolved
-            .get_mut(path)
-            .ok_or_else(|| FsError::Filesystem("Btrfs path cache was not populated".to_string()))?;
-        cached.file = Some(file);
+        self.resolved.active(path)?.file = Some(file);
         Ok(())
     }
 
@@ -446,35 +408,26 @@ impl<R: fs_btrfs::io::Read + fs_btrfs::io::Seek> BtrfsFilesystem<R> {
             .volume
             .read_dir(directory)
             .map_err(|error| map_btrfs_error(error, path))?;
-        let normalized = canonicalise_btrfs_path(path).join("/");
-        let parent = if normalized.is_empty() {
-            PathBuf::from("/")
+        let normalized = posix_components(path).join("/");
+        let parent = Path::new(if normalized.is_empty() {
+            "/"
         } else {
-            PathBuf::from(normalized)
-        };
+            &normalized
+        });
         raw_entries
             .into_iter()
-            .map(|entry| self.directory_entry(&parent, entry, path))
+            .map(|entry| self.directory_entry(parent, entry, path))
             .collect()
     }
 }
 
 impl<R: fs_btrfs::io::Read + fs_btrfs::io::Seek + Send> TargetFilesystem for BtrfsFilesystem<R> {
     fn open(&mut self, path: &str) -> FsResult<OpenedTarget> {
-        let inode = self.inode_at(path)?;
-        let metadata = metadata_of(&inode);
-        if metadata.is_dir {
-            let cached = self.resolved.take(path).ok_or_else(|| {
-                FsError::Filesystem("Btrfs path cache was not populated".to_string())
-            })?;
-            Ok(OpenedTarget::directory(path, metadata, cached))
-        } else {
+        let metadata = self.metadata(path)?;
+        if !metadata.is_dir {
             self.cache_file(path)?;
-            let cached = self.resolved.take(path).ok_or_else(|| {
-                FsError::Filesystem("Btrfs file cache was not populated".to_string())
-            })?;
-            Ok(OpenedTarget::file(path, metadata, cached))
         }
+        self.resolved.open(path, metadata)
     }
 
     fn read_open_file(
@@ -483,79 +436,47 @@ impl<R: fs_btrfs::io::Read + fs_btrfs::io::Seek + Send> TargetFilesystem for Btr
         offset: u64,
         buffer: &mut [u8],
     ) -> FsResult<usize> {
-        let path = file.path().to_string();
-        let cached = file.context_mut::<CachedBtrfsTarget>().ok_or_else(|| {
-            FsError::Filesystem("Btrfs received a foreign file handle".to_string())
-        })?;
-        let stream = cached
-            .file
-            .as_mut()
-            .ok_or_else(|| FsError::Filesystem("Btrfs open file has no data stream".to_string()))?;
-        stream
+        self.resolved
+            .opened_file(file)?
             .read_at(&mut self.volume, offset, buffer)
-            .map_err(|error| map_btrfs_error(error, &path))
+            .map_err(|error| map_btrfs_error(error, file.path()))
     }
 
     fn load_open_directory(&mut self, directory: &mut OpenedDirectory) -> FsResult<Vec<FsEntry>> {
-        let path = directory.path().to_string();
-        let entry = directory
-            .context_mut::<CachedBtrfsTarget>()
-            .ok_or_else(|| {
-                FsError::Filesystem("Btrfs received a foreign directory handle".to_string())
-            })?
-            .entry;
-        self.read_directory_entry(&path, entry)
+        let entry = self.resolved.directory_context(directory)?.node.entry;
+        self.read_directory_entry(directory.path(), entry)
     }
 
     fn read(&mut self, path: &str) -> FsResult<Vec<u8>> {
         self.cache_file(path)?;
-        let file = self
-            .resolved
-            .get_mut(path)
-            .and_then(|cached| cached.file.as_mut())
-            .ok_or_else(|| FsError::Filesystem("Btrfs file cache was not populated".to_string()))?;
-        file.read_all(&mut self.volume)
+        self.resolved
+            .file(path)?
+            .read_all(&mut self.volume)
             .map_err(|error| map_btrfs_error(error, path))
     }
 
     fn read_at(&mut self, path: &str, offset: u64, buffer: &mut [u8]) -> FsResult<usize> {
         self.cache_file(path)?;
-        let file = self
-            .resolved
-            .get_mut(path)
-            .and_then(|cached| cached.file.as_mut())
-            .ok_or_else(|| FsError::Filesystem("Btrfs file cache was not populated".to_string()))?;
-        file.read_at(&mut self.volume, offset, buffer)
+        self.resolved
+            .file(path)?
+            .read_at(&mut self.volume, offset, buffer)
             .map_err(|error| map_btrfs_error(error, path))
     }
 
     fn try_exists(&mut self, path: &str) -> FsResult<bool> {
-        match self.resolve(path) {
-            Ok(_) => Ok(true),
-            Err(FsError::NotFound(_)) => Ok(false),
-            Err(error) => Err(error),
-        }
+        found(self.resolve(path))
     }
 
     fn try_is_dir(&mut self, path: &str) -> FsResult<bool> {
-        match self.metadata(path) {
-            Ok(metadata) => Ok(metadata.is_dir),
-            Err(FsError::NotFound(_)) => Ok(false),
-            Err(error) => Err(error),
-        }
+        found_and(self.metadata(path), |metadata| metadata.is_dir)
     }
 
     fn try_is_file(&mut self, path: &str) -> FsResult<bool> {
-        match self.metadata(path) {
-            Ok(metadata) => Ok(!metadata.is_dir),
-            Err(FsError::NotFound(_)) => Ok(false),
-            Err(error) => Err(error),
-        }
+        found_and(self.metadata(path), |metadata| !metadata.is_dir)
     }
 
     fn metadata(&mut self, path: &str) -> FsResult<FsMetadata> {
-        let inode = self.inode_at(path)?;
-        Ok(metadata_of(&inode))
+        self.inode_at(path).map(metadata_of)
     }
 
     fn read_dir(&mut self, path: &str) -> FsResult<Vec<FsEntry>> {
@@ -749,25 +670,6 @@ mod tests {
     }
 
     #[test]
-    fn driver_supports_only_btrfs() {
-        let driver = BtrfsDriver;
-        crate::test_support::assert_supports_exactly(&driver, &[DetectedBootSector::Btrfs]);
-    }
-
-    #[test]
-    fn driver_name_is_stable() {
-        assert_eq!(BtrfsDriver.name(), "btrfs");
-    }
-
-    #[test]
-    fn path_resolution_preserves_btrfs_filename_bytes() {
-        assert_eq!(
-            canonicalise_btrfs_path("/a\\b/C:literal/./child/../tail"),
-            ["a\\b", "C:literal", "tail"]
-        );
-    }
-
-    #[test]
     fn invalid_superblock_is_reported_before_bootstrap() {
         let reader = Box::new(std::io::Cursor::new(vec![0_u8; 0x1_1000]));
         let Err(error) = BtrfsDriver.open(reader, DetectedBootSector::Btrfs) else {
@@ -819,27 +721,12 @@ mod tests {
         };
         let mut filesystem =
             BtrfsFilesystem::new(Cursor::new(image)).expect("tracked Btrfs fixture must open");
-        let mut first = filesystem
-            .open("hello.txt")
-            .expect("first open")
-            .into_file()
-            .expect("regular file");
-        let mut second = filesystem
-            .open("hello.txt")
-            .expect("second open")
-            .into_file()
-            .expect("regular file");
-
-        let mut later = [0_u8; 5];
-        let mut earlier = [0_u8; 5];
-        filesystem
-            .read_open_file(&mut second, 5, &mut later)
-            .expect("second handle read");
-        filesystem
-            .read_open_file(&mut first, 0, &mut earlier)
-            .expect("first handle read");
-        assert_eq!(&later, b" from");
-        assert_eq!(&earlier, b"hello");
+        crate::test_support::assert_open_handles_are_independent(
+            &mut filesystem,
+            "hello.txt",
+            (5, b" from"),
+            (0, b"hello"),
+        );
     }
 
     #[test]

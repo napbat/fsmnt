@@ -268,74 +268,14 @@ impl Omap {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::btree::{BTN_DATA_OFFSET, BTREE_INFO_SIZE};
     use crate::object::OBJ_PHYSICAL;
+    use crate::test_image::{BLK, omap_phys, omap_tree_block};
     use fsmnt_testkit::{CountingReader, Cursor};
 
-    const BLK: usize = 4096;
-
-    /// Builds an `omap_phys_t` block whose mapping tree is at `tree_oid`.
+    /// Builds an `omap_phys_t` block that also counts two snapshots.
     fn omap_block(tree_oid: u64) -> Vec<u8> {
-        let mut b = vec![0u8; BLK];
-        b[0x18..0x1C].copy_from_slice(&(OBJ_PHYSICAL | 0x0B).to_le_bytes()); // OMAP
+        let mut b = omap_phys(tree_oid);
         b[0x24..0x28].copy_from_slice(&2u32.to_le_bytes()); // om_snap_count
-        b[0x30..0x38].copy_from_slice(&tree_oid.to_le_bytes()); // om_tree_oid
-        b
-    }
-
-    /// Builds a single root+leaf object-map B-tree node.
-    ///
-    /// `entries` is `(oid, xid, val_flags, val_size, paddr)`, pre-sorted by
-    /// `(oid, xid)`.
-    fn omap_tree_block(entries: &[(u64, u64, u32, u32, u64)]) -> Vec<u8> {
-        let mut b = vec![0u8; BLK];
-        // btn_flags = ROOT | LEAF | FIXED_KV_SIZE.
-        b[0x20..0x22].copy_from_slice(&0x0007u16.to_le_bytes());
-        b[0x24..0x28].copy_from_slice(
-            &u32::try_from(entries.len())
-                .expect("the test fixture value fits in u32")
-                .to_le_bytes(),
-        ); // btn_nkeys
-        let toc_len = entries.len() * 4;
-        b[0x2A..0x2C].copy_from_slice(
-            &u16::try_from(toc_len)
-                .expect("the test fixture value fits in u16")
-                .to_le_bytes(),
-        ); // table_space.len
-
-        let key_area = BTN_DATA_OFFSET + toc_len;
-        let value_end = BLK - BTREE_INFO_SIZE;
-        for (i, &(oid, xid, flags, size, paddr)) in entries.iter().enumerate() {
-            let toc = BTN_DATA_OFFSET + i * 4;
-            b[toc..toc + 2].copy_from_slice(
-                &u16::try_from(i * 16)
-                    .expect("the test fixture value fits in u16")
-                    .to_le_bytes(),
-            );
-            b[toc + 2..toc + 4].copy_from_slice(
-                &u16::try_from((i + 1) * 16)
-                    .expect("the test fixture value fits in u16")
-                    .to_le_bytes(),
-            );
-
-            let ks = key_area + i * 16;
-            b[ks..ks + 8].copy_from_slice(&oid.to_le_bytes());
-            b[ks + 8..ks + 16].copy_from_slice(&xid.to_le_bytes());
-
-            let vs = value_end - (i + 1) * 16;
-            b[vs..vs + 4].copy_from_slice(&flags.to_le_bytes());
-            b[vs + 4..vs + 8].copy_from_slice(&size.to_le_bytes());
-            b[vs + 8..vs + 16].copy_from_slice(&paddr.to_le_bytes());
-        }
-        // btree_info: bt_key_size 16, bt_val_size 16.
-        let info = BLK - BTREE_INFO_SIZE;
-        b[info + 4..info + 8].copy_from_slice(
-            &u32::try_from(BLK)
-                .expect("the test fixture value fits in u32")
-                .to_le_bytes(),
-        ); // bt_node_size
-        b[info + 8..info + 12].copy_from_slice(&16u32.to_le_bytes()); // bt_key_size
-        b[info + 12..info + 16].copy_from_slice(&16u32.to_le_bytes()); // bt_val_size
         b
     }
 

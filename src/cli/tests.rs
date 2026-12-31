@@ -647,3 +647,17 @@ mod device {
         assert!(parse_partition_address("0:x").is_err());
     }
 }
+
+#[test]
+fn only_a_directory_can_be_mounted_read_write() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let text = dir.path().to_string_lossy().into_owned();
+    let args = mount(&["fsmnt", "mount", &text, "Z:", "--read-write"]);
+    let source = resolve(&args.source, args.source_kind()).expect("directory");
+    check_options(&args, &source).expect("a directory can change");
+
+    let args = mount(&["fsmnt", "mount", "disk.bin", "Z:", "--read-write"]);
+    let source = resolve(&args.source, args.source_kind()).expect("image");
+    let error = check_options(&args, &source).expect_err("no driver can write to an image");
+    assert!(error.to_string().contains("--read-write"), "{error}");
+}

@@ -1,3 +1,5 @@
+use fsmnt_parser_core::bytes::{le_u16, le_u32};
+
 use super::{
     EXTENT_ENTRY_SIZE, EXTENT_HEADER_SIZE, Ext, ExtError, ExtentReplayReason, ExtentSurgeryOutcome,
     IndexRecord, LeafRecord, MAX_EXTENT_DEPTH, MAX_INITIALIZED_EXTENT_LEN,
@@ -77,9 +79,9 @@ pub(super) fn read_index_record(buf: &[u8], idx: usize, inum: u32) -> Result<Ind
     if off + EXTENT_ENTRY_SIZE > buf.len() {
         return Err(ExtError::InvalidExtentHeader { inode: inum });
     }
-    let logical = read_u32_le(buf, off);
-    let child_lo = read_u32_le(buf, off + 4);
-    let child_hi = read_u16_le(buf, off + 8);
+    let logical = le_u32(buf, off);
+    let child_lo = le_u32(buf, off + 4);
+    let child_hi = le_u16(buf, off + 8);
     let child = (u64::from(child_hi) << 32) | u64::from(child_lo);
     Ok(IndexRecord { logical, child })
 }
@@ -97,8 +99,8 @@ pub(super) fn read_leaf_record(buf: &[u8], idx: usize, inum: u32) -> Result<Leaf
     if off + EXTENT_ENTRY_SIZE > buf.len() {
         return Err(ExtError::InvalidExtentHeader { inode: inum });
     }
-    let logical = read_u32_le(buf, off);
-    let raw_len = read_u16_le(buf, off + 4);
+    let logical = le_u32(buf, off);
+    let raw_len = le_u16(buf, off + 4);
     let unwritten = raw_len > UNWRITTEN_FLAG;
     let len = if unwritten {
         raw_len - UNWRITTEN_FLAG
@@ -108,8 +110,8 @@ pub(super) fn read_leaf_record(buf: &[u8], idx: usize, inum: u32) -> Result<Leaf
     if len == 0 {
         return Err(ExtError::InvalidExtentHeader { inode: inum });
     }
-    let pblk_hi = read_u16_le(buf, off + 6);
-    let pblk_lo = read_u32_le(buf, off + 8);
+    let pblk_hi = le_u16(buf, off + 6);
+    let pblk_lo = le_u32(buf, off + 8);
     let pblk = (u64::from(pblk_hi) << 32) | u64::from(pblk_lo);
     Ok(LeafRecord {
         logical,
@@ -545,14 +547,6 @@ impl LeafRecord {
 
 pub(super) fn entry_offset(idx: usize) -> usize {
     EXTENT_HEADER_SIZE + idx * EXTENT_ENTRY_SIZE
-}
-
-pub(super) fn read_u16_le(buf: &[u8], offset: usize) -> u16 {
-    u16::from_le_bytes(buf[offset..offset + 2].try_into().expect("len 2"))
-}
-
-pub(super) fn read_u32_le(buf: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(buf[offset..offset + 4].try_into().expect("len 4"))
 }
 
 pub(super) fn mutator_error_to_ext(err: MutatorError) -> ExtError {

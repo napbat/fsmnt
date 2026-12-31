@@ -780,14 +780,7 @@ impl ParserError for NtfsError {
         let Self::Io(e) = self else {
             return None;
         };
-        #[cfg(feature = "std")]
-        {
-            Some(fse::ErrorKind::from(e.kind()))
-        }
-        #[cfg(not(feature = "std"))]
-        {
-            Some(e.kind())
-        }
+        Some(fse::io_error_kind(e))
     }
 
     fn byte_offset(&self) -> Option<u64> {

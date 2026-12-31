@@ -3,6 +3,7 @@
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
+use crate::file::zeroed_buffer;
 use crate::{BtrfsError, Result};
 
 /// Reconstruct one data-stripe segment.
@@ -43,14 +44,15 @@ struct RecoveryState {
 
 impl RecoveryState {
     fn new(data_stripes: usize, parity_stripes: usize, length: usize) -> Result<Self> {
+        let zeroed = || zeroed_buffer(length, length as u64);
         Ok(Self {
             data_stripes,
             parity_stripes,
-            known_p: zeroed(length)?,
-            known_q: (parity_stripes == 2).then(|| zeroed(length)).transpose()?,
-            p: zeroed(length)?,
-            q: (parity_stripes == 2).then(|| zeroed(length)).transpose()?,
-            scratch: zeroed(length)?,
+            known_p: zeroed()?,
+            known_q: (parity_stripes == 2).then(zeroed).transpose()?,
+            p: zeroed()?,
+            q: (parity_stripes == 2).then(zeroed).transpose()?,
+            scratch: zeroed()?,
             missing_data: Vec::with_capacity(parity_stripes),
             p_available: false,
             q_available: false,
@@ -203,19 +205,6 @@ impl RecoveryState {
             parity_stripes: self.parity_stripes,
         }
     }
-}
-
-fn zeroed(length: usize) -> Result<Vec<u8>> {
-    let reported_size =
-        u64::try_from(length).map_err(|_| BtrfsError::FileTooLarge { size: u64::MAX })?;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(length)
-        .map_err(|_| BtrfsError::FileTooLarge {
-            size: reported_size,
-        })?;
-    bytes.resize(length, 0);
-    Ok(bytes)
 }
 
 fn xor_assign(output: &mut [u8], input: &[u8]) {

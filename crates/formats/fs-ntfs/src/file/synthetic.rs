@@ -21,22 +21,55 @@ pub(crate) const RECORD_SIZE: usize = 1024;
 pub(crate) const RECORD_LCN: u64 = 8;
 pub(crate) const RECORD_POSITION: u64 = RECORD_LCN * 512;
 
-/// Builds a 512-byte NTFS boot sector with `sector_size=512`,
-/// `sectors_per_cluster=1`, 1024-byte file records, and a small volume.
+/// The fields of a synthetic boot sector that differ between tests.
+pub(crate) struct Geometry {
+    pub sectors_per_cluster: u8,
+    pub total_sectors: u64,
+    pub mft_lcn: u64,
+    pub mft_mirror_lcn: u64,
+    pub serial_number: u64,
+}
+
+impl Default for Geometry {
+    fn default() -> Self {
+        Self {
+            sectors_per_cluster: 1,
+            total_sectors: 65536,
+            mft_lcn: 1,
+            mft_mirror_lcn: 2,
+            serial_number: 0,
+        }
+    }
+}
+
+impl Geometry {
+    /// Builds a valid NTFS boot sector with 512-byte sectors and 1024-byte
+    /// file records.
+    pub(crate) fn boot_sector(&self) -> [u8; SECTOR_SIZE] {
+        let mut bs = [0u8; SECTOR_SIZE];
+        fsmnt_testkit::write_ntfs_boot_sector(&mut bs);
+        bs[0x0D] = self.sectors_per_cluster;
+        bs[0x28..0x30].copy_from_slice(&self.total_sectors.to_le_bytes());
+        bs[0x30..0x38].copy_from_slice(&self.mft_lcn.to_le_bytes());
+        bs[0x38..0x40].copy_from_slice(&self.mft_mirror_lcn.to_le_bytes());
+        bs[0x40] = (-10i8).cast_unsigned(); // clusters_per_mft_record => 2^10 bytes
+        bs[0x44] = (-12i8).cast_unsigned(); // clusters_per_index_buffer => 2^12 bytes
+        bs[0x48..0x50].copy_from_slice(&self.serial_number.to_le_bytes());
+        bs
+    }
+}
+
+/// Builds the boot sector of a small volume with 512-byte clusters. The MFT
+/// is at byte 1024 and its mirror is at byte 32768.
 pub(crate) fn boot_sector() -> [u8; SECTOR_SIZE] {
-    let mut bs = [0u8; SECTOR_SIZE];
-    bs[0..3].copy_from_slice(&[0xEB, 0x52, 0x90]);
-    bs[3..11].copy_from_slice(b"NTFS    "); // OEM ID
-    bs[0x0B..0x0D].copy_from_slice(&512u16.to_le_bytes()); // bytes per sector
-    bs[0x0D] = 1; // sectors per cluster
-    bs[0x28..0x30].copy_from_slice(&4096u64.to_le_bytes()); // total sectors
-    bs[0x30..0x38].copy_from_slice(&2u64.to_le_bytes()); // MFT LCN (byte 1024)
-    bs[0x38..0x40].copy_from_slice(&64u64.to_le_bytes()); // MFT mirror LCN (byte 32768)
-    bs[0x40] = 0xF6; // clusters_per_mft_record = -10 => 2^10 = 1024-byte records
-    bs[0x48..0x50].copy_from_slice(&0x0123_4567_89AB_CDEFu64.to_le_bytes()); // serial
-    bs[510] = 0x55;
-    bs[511] = 0xAA;
-    bs
+    Geometry {
+        total_sectors: 4096,
+        mft_lcn: 2,
+        mft_mirror_lcn: 64,
+        serial_number: 0x0123_4567_89AB_CDEF,
+        ..Geometry::default()
+    }
+    .boot_sector()
 }
 
 /// A resident attribute to embed in a synthetic FILE record.

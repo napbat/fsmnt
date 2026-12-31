@@ -27,6 +27,7 @@ use crate::fscrypt::{
     CENSUS_MAX_DEPTH, CENSUS_MAX_DIRECTORIES, KeyCensus, child_path, hex, key_reference,
 };
 
+use super::dir::EXT4_FT_DIR;
 use super::{EXT4_ROOT_INO, Reader};
 
 /// Register each supplied master key with the opened filesystem.
@@ -171,8 +172,6 @@ fn child_directories<R: Read + Seek>(
     inum: u32,
     path: &str,
 ) -> Vec<(String, u32)> {
-    /// `EXT4_FT_DIR`, the dirent type byte for a directory.
-    const EXT4_FT_DIR: u8 = 2;
     /// The type byte every entry carries on a filesystem without the
     /// FILETYPE feature (ext2, and ext3 as originally formatted).
     const EXT4_FT_UNKNOWN: u8 = 0;
