@@ -4,8 +4,7 @@ mod write;
 
 use std::sync::{Mutex, MutexGuard};
 
-use dokan::status::{STATUS_OBJECT_NAME_NOT_FOUND, STATUS_UNSUCCESSFUL};
-use dokan::{CreateFileInfo, DiskSpaceInfo, FileInfo, NtStatus, OperationResult};
+use dokan::{CreatedFile, DiskSpace, EntryKind, FileInfo, NtStatus, OperationResult};
 use fsmnt_core::{FsEntry, FsError, MountConfig, OpenedTarget, TargetFilesystem};
 use tracing::warn;
 
@@ -75,21 +74,21 @@ impl DokanFs {
     /// Open an existing `path` of a read-only volume, reusing metadata learned
     /// from a directory listing when possible and deferring parser state until
     /// an operation needs it.
-    pub(super) fn open_path(&self, path: Box<str>) -> OperationResult<CreateFileInfo<FileHandle>> {
+    pub(super) fn open_path(&self, path: Box<str>) -> OperationResult<CreatedFile<FileHandle>> {
         let cached = self.metadata.lock().unwrap().get(&path);
         let (metadata, target) = match cached {
             Some(CachedMetadata::Found(metadata)) => (metadata, None),
-            Some(CachedMetadata::Missing) => return Err(STATUS_OBJECT_NAME_NOT_FOUND),
+            Some(CachedMetadata::Missing) => return Err(NtStatus::OBJECT_NAME_NOT_FOUND),
             None => {
                 let target = self.resolve_target(&mut self.fs(), &path)?;
                 (target.metadata().clone(), Some(target))
             }
         };
         let is_dir = metadata.is_dir;
-        Ok(CreateFileInfo {
+        Ok(CreatedFile {
             context: FileHandle::new(Node::new(path, metadata, target)),
-            is_dir,
-            new_file_created: false,
+            kind: entry_kind(is_dir),
+            is_new: false,
         })
     }
 
@@ -116,11 +115,11 @@ impl DokanFs {
     ) -> OperationResult<&'node mut OpenedTarget> {
         if node.target.is_none() {
             if node.removed {
-                return Err(STATUS_OBJECT_NAME_NOT_FOUND);
+                return Err(NtStatus::OBJECT_NAME_NOT_FOUND);
             }
             node.target = Some(self.resolve_target(fs, &node.path)?);
         }
-        node.target.as_mut().ok_or(STATUS_UNSUCCESSFUL)
+        node.target.as_mut().ok_or(NtStatus::UNSUCCESSFUL)
     }
 
     /// Seed child metadata from the listing that already supplied it.
@@ -165,7 +164,7 @@ impl DokanFs {
 
         let path = node.path.clone();
         let OpenedTarget::Directory(directory) = self.ensure_target(&mut fs, &mut node)? else {
-            return Err(STATUS_UNSUCCESSFUL);
+            return Err(NtStatus::UNSUCCESSFUL);
         };
         let entries = fs
             .opened_directory_entries(directory)
@@ -187,7 +186,7 @@ impl DokanFs {
         let mut node = handle.node.lock();
         let path = node.path.clone();
         let OpenedTarget::File(file) = self.ensure_target(&mut fs, &mut node)? else {
-            return Err(STATUS_UNSUCCESSFUL);
+            return Err(NtStatus::UNSUCCESSFUL);
         };
         fs.read_open_file(file, offset, buffer).map_err(|error| {
             warn!(%path, offset, %error, "failed to read from the mounted volume");
@@ -205,17 +204,25 @@ impl DokanFs {
         meta_to_file_info(&handle.node.lock().metadata, false)
     }
 
-    pub(super) fn disk_space(&self) -> DiskSpaceInfo {
+    pub(super) fn disk_space(&self) -> DiskSpace {
         let free_bytes = if self.writable {
             self.fs().free_space().unwrap_or(self.total_bytes)
         } else {
             self.free_bytes
         };
-        DiskSpaceInfo {
-            byte_count: self.total_bytes,
-            free_byte_count: free_bytes,
-            available_byte_count: free_bytes,
+        DiskSpace {
+            total: self.total_bytes,
+            free: free_bytes,
+            available: free_bytes,
         }
+    }
+}
+
+fn entry_kind(is_dir: bool) -> EntryKind {
+    if is_dir {
+        EntryKind::Directory
+    } else {
+        EntryKind::File
     }
 }
 

@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use fsmnt_core::{MountConfig, TargetFilesystem};
 
-use dokan::{FileSystemMounter, MountFlags, MountOptions};
+use dokan::{MountFlags, MountOptions};
 use tracing::debug;
 use widestring::{U16CStr, U16CString};
 use windows_sys::Win32::{
@@ -143,17 +143,14 @@ pub fn mount(
     }
 
     let handler = DokanFs::new(fs, config);
-    let options = MountOptions {
-        flags: if config.is_writable() {
-            MountFlags::empty()
-        } else {
-            MountFlags::WRITE_PROTECT
-        },
-        ..Default::default()
+    let flags = if config.is_writable() {
+        MountFlags::empty()
+    } else {
+        MountFlags::WRITE_PROTECT
     };
-
-    let mounter = FileSystemMounter::new(handler, &wide_path, options);
-    let file_system = mounter.mount()?;
+    let volume = MountOptions::new()
+        .flags(flags)
+        .mount(handler, &wide_path)?;
     debug!(
         mountpoint,
         fsname = config.fsname,
@@ -168,9 +165,9 @@ pub fn mount(
     UNMOUNTED.store(false, Ordering::SeqCst);
     set_ctrl_handler(true);
 
-    // Watch for the stop signal on a second thread, because dropping
-    // `file_system` is what blocks until the volume is closed.  Waiting on
-    // the drop rather than on the signal alone means another process
+    // Watch for the stop signal on a second thread, because `wait`
+    // blocks until the volume is closed.  Waiting on
+    // the volume rather than on the signal alone means another process
     // removing the mount point (see [`unmount`]) also ends the mount.
     let closed = Arc::new(AtomicBool::new(false));
     let watcher = {
@@ -189,7 +186,7 @@ pub fn mount(
 
     // Dokan callbacks keep running on other threads until the volume is
     // released.
-    drop(file_system);
+    volume.wait();
     closed.store(true, Ordering::SeqCst);
     let _ = watcher.join();
 
@@ -218,9 +215,7 @@ pub fn mount(
 pub fn unmount(mountpoint: &str) -> Result<(), Box<dyn std::error::Error>> {
     let wide_path = U16CString::from_str(mountpoint)?;
 
-    dokan::init();
     let removed = remove_mount_point(&wide_path, mountpoint);
-    dokan::shutdown();
     debug!(
         mountpoint,
         removed, "asked the driver to remove the mount point"
@@ -252,7 +247,7 @@ pub fn unmount(mountpoint: &str) -> Result<(), Box<dyn std::error::Error>> {
 fn remove_mount_point(wide_path: &U16CStr, mountpoint: &str) -> bool {
     let deadline = Instant::now() + UNMOUNT_RETRY_WINDOW;
     loop {
-        if dokan::unmount(wide_path) {
+        if dokan::unmount(wide_path).is_ok() {
             return true;
         }
         if !is_mounted(mountpoint) || Instant::now() >= deadline {
