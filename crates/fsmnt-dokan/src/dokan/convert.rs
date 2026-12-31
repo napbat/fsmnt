@@ -77,7 +77,7 @@ pub(super) fn meta_to_file_info(m: &FsMetadata, writable: bool) -> FileInfo {
         creation_time: to_system_time(m.created),
         last_access_time: to_system_time(m.accessed),
         last_write_time: to_system_time(m.modified),
-        file_size: m.size,
+        size: m.size,
         number_of_links: 1,
         file_index: 0,
     }
