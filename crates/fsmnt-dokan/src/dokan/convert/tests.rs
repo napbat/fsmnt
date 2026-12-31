@@ -2,7 +2,7 @@
 
 use std::time::{Duration, UNIX_EPOCH};
 
-use dokan::{FileAttributes, FileTimeOperation};
+use dokan::{FileAttributes, FileTimeOperation, FileTimes};
 use fsmnt_core::{FsMetadata, MetadataChange, from_system_time};
 use widestring::U16CString;
 
@@ -26,17 +26,9 @@ fn attributes_depend_on_the_access_of_the_mount() {
         ..FsMetadata::default()
     };
     for (metadata, writable, expected) in [
-        (
-            &plain,
-            false,
-            FileAttributes::READ_ONLY | FileAttributes::NORMAL,
-        ),
-        (
-            &system,
-            false,
-            FileAttributes::READ_ONLY | FileAttributes::NORMAL,
-        ),
-        (&plain, true, FileAttributes::NORMAL),
+        (&plain, false, FileAttributes::READ_ONLY),
+        (&system, false, FileAttributes::READ_ONLY),
+        (&plain, true, FileAttributes::empty()),
         (
             &system,
             true,
@@ -68,11 +60,11 @@ fn only_different_attributes_change() {
 #[test]
 fn only_set_times_change() {
     let time = UNIX_EPOCH + Duration::from_secs(5);
-    let change = time_change(
-        FileTimeOperation::DontChange,
-        FileTimeOperation::DisableUpdate,
-        FileTimeOperation::SetTime(time),
-    );
+    let change = time_change(&FileTimes {
+        creation: FileTimeOperation::DontChange,
+        last_access: FileTimeOperation::DisableUpdate,
+        last_write: FileTimeOperation::SetTime(time),
+    });
     assert_eq!(
         change,
         Ok(MetadataChange {

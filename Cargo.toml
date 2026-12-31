@@ -159,7 +159,7 @@ libc = "0.2"
 linux-raw-sys = { version = "0.12", default-features = false }
 
 # Windows mount backend (Dokan)
-dokan = { git = "https://github.com/coconutbird/dokan-rust.git", rev = "f4b374fb7a2c18b6af4a3d35bf7b669885a234a7" }
+dokan = { git = "https://github.com/coconutbird/dokan-rust.git", rev = "91b6fc2f6ee8a25a237e7767ca63ef366f46f58b" }
 widestring = "1.2"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",

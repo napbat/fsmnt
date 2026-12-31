@@ -483,7 +483,7 @@ dependencies = [
 [[package]]
 name = "dokan"
 version = "0.5.0+dokan231"
-source = "git+https://github.com/coconutbird/dokan-rust.git?rev=f4b374fb7a2c18b6af4a3d35bf7b669885a234a7#f4b374fb7a2c18b6af4a3d35bf7b669885a234a7"
+source = "git+https://github.com/coconutbird/dokan-rust.git?rev=91b6fc2f6ee8a25a237e7767ca63ef366f46f58b#91b6fc2f6ee8a25a237e7767ca63ef366f46f58b"
 dependencies = [
  "bitflags",
  "dokan-sys",
@@ -493,7 +493,7 @@ dependencies = [
 [[package]]
 name = "dokan-sys"
 version = "0.5.0+dokan231"
-source = "git+https://github.com/coconutbird/dokan-rust.git?rev=f4b374fb7a2c18b6af4a3d35bf7b669885a234a7#f4b374fb7a2c18b6af4a3d35bf7b669885a234a7"
+source = "git+https://github.com/coconutbird/dokan-rust.git?rev=91b6fc2f6ee8a25a237e7767ca63ef366f46f58b#91b6fc2f6ee8a25a237e7767ca63ef366f46f58b"
 dependencies = [
  "cc",
 ]

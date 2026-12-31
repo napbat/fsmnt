@@ -34,16 +34,6 @@ impl CreateRequest {
     fn writes(&self) -> bool {
         self.access.intersects(WRITE_ACCESS)
     }
-
-    /// Whether the request replaces the content of an existing file.
-    fn overwrites(&self) -> bool {
-        matches!(
-            self.disposition,
-            CreateDisposition::Supersede
-                | CreateDisposition::Overwrite
-                | CreateDisposition::OverwriteIf
-        )
-    }
 }
 
 impl DokanFs {
@@ -55,7 +45,7 @@ impl DokanFs {
     ) -> OperationResult<CreatedFile<FileHandle>> {
         if !self.writable {
             // Reject any open that implies writing or deletion.
-            if request.overwrites()
+            if request.disposition.replaces_existing()
                 || request.disposition == CreateDisposition::Create
                 || request.options.contains(CreateOptions::DELETE_ON_CLOSE)
             {
@@ -64,17 +54,7 @@ impl DokanFs {
             return self.open_path(path);
         }
 
-        self.create_writable(path, request).map_err(|error| {
-            // After ACCESS_DENIED for a request with this right, the Dokan
-            // library opens the parent and uses that handle for the file. A
-            // rename or delete would then hit the parent. Programs see the same
-            // Win32 error for both values.
-            if error == NtStatus::ACCESS_DENIED && request.access.contains(AccessRights::DELETE) {
-                NtStatus::CANNOT_DELETE
-            } else {
-                error
-            }
-        })
+        self.create_writable(path, request)
     }
 
     fn create_writable(
@@ -387,19 +367,19 @@ fn check_existing(
         if request.options.contains(CreateOptions::NON_DIRECTORY_FILE) {
             return Err(NtStatus::FILE_IS_A_DIRECTORY);
         }
-        if request.overwrites() {
+        if request.disposition.replaces_existing() {
             return Err(NtStatus::INVALID_PARAMETER);
         }
     } else {
         if request.options.contains(CreateOptions::DIRECTORY_FILE) {
             return Err(NtStatus::NOT_A_DIRECTORY);
         }
-        if metadata.readonly && (request.writes() || request.overwrites()) {
+        if metadata.readonly && (request.writes() || request.disposition.replaces_existing()) {
             return Err(NtStatus::ACCESS_DENIED);
         }
         // A program must know that it replaces a hidden or system file.
         let has = |flag| request.attributes.contains(flag);
-        if request.overwrites()
+        if request.disposition.replaces_existing()
             && (metadata.hidden && !has(FileAttributes::HIDDEN)
                 || metadata.system && !has(FileAttributes::SYSTEM))
         {
@@ -419,12 +399,12 @@ fn open_existing(
     metadata: FsMetadata,
     request: &CreateRequest,
 ) -> OperationResult<(FsMetadata, Option<OpenedFile>)> {
-    if metadata.is_dir || !(request.writes() || request.overwrites()) {
+    if metadata.is_dir || !(request.writes() || request.disposition.replaces_existing()) {
         return Ok((metadata, None));
     }
     let writer = writer(fs)?;
     let mut file = writer.open_writable(path).map_err(|e| status(&e))?;
-    if !request.overwrites() {
+    if !request.disposition.replaces_existing() {
         return Ok((metadata, Some(file)));
     }
     writer
@@ -441,10 +421,7 @@ fn create_new(
     path: &str,
     request: &CreateRequest,
 ) -> OperationResult<(FsMetadata, Option<OpenedFile>)> {
-    if matches!(
-        request.disposition,
-        CreateDisposition::Open | CreateDisposition::Overwrite
-    ) {
+    if !request.disposition.creates_missing() {
         return Err(NtStatus::OBJECT_NAME_NOT_FOUND);
     }
     let failed = |error| match error {
@@ -452,7 +429,7 @@ fn create_new(
         error => status(&error),
     };
     let directory = request.options.contains(CreateOptions::DIRECTORY_FILE);
-    if directory && request.overwrites() {
+    if directory && request.disposition.replaces_existing() {
         return Err(NtStatus::INVALID_PARAMETER);
     }
     let writer = writer(fs)?;

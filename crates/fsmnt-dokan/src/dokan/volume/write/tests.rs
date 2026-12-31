@@ -182,17 +182,10 @@ fn a_read_only_file_is_protected() {
     assert_eq!(volume.check_remove(&handle), Err(NtStatus::CANNOT_DELETE));
     close(&volume, handle);
 
-    // The Dokan library must not take the parent for this file.
-    let with_delete = CreateRequest {
-        access: AccessRights::WRITE_DATA | AccessRights::DELETE,
-        ..READ
-    };
-    for (request, expected) in [
-        (&WRITE, NtStatus::ACCESS_DENIED),
-        (&with_delete, NtStatus::CANNOT_DELETE),
-    ] {
-        assert_eq!(open(&volume, "file", request).err(), Some(expected));
-    }
+    assert_eq!(
+        open(&volume, "file", &WRITE).err(),
+        Some(NtStatus::ACCESS_DENIED)
+    );
 
     let handle = open(&volume, "file", &READ).expect("open for reads");
     assert_eq!(
@@ -335,7 +328,7 @@ fn a_time_survives_the_close_of_a_written_file() {
         ..MetadataChange::default()
     };
     assert_eq!(volume.set_times(&handle, &change), Ok(()));
-    assert_eq!(volume.file_info(&handle).last_write_time, time);
+    assert_eq!(volume.file_info(&handle).times.last_write, time);
     close(&volume, handle);
     let metadata = fs::metadata(directory.path().join("file")).expect("read metadata");
     assert_eq!(metadata.modified().expect("a time"), time);
