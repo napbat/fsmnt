@@ -483,7 +483,8 @@ dependencies = [
 [[package]]
 name = "dokan"
 version = "0.5.0+dokan231"
-source = "git+https://github.com/coconutbird/dokan-rust.git?rev=b55561693b58a00a68df57960184da2afbe0397d#b55561693b58a00a68df57960184da2afbe0397d"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "871c4671b3bc02739845da09f5a8a4fcc5666fb4fecabce5507c1960d7c787e4"
 dependencies = [
  "bitflags",
  "dokan-sys",
@@ -493,7 +494,8 @@ dependencies = [
 [[package]]
 name = "dokan-sys"
 version = "0.5.0+dokan231"
-source = "git+https://github.com/coconutbird/dokan-rust.git?rev=b55561693b58a00a68df57960184da2afbe0397d#b55561693b58a00a68df57960184da2afbe0397d"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "36c64091dd6d9339c7699596dd17da52338d644d663108fe0700c5148e5d6726"
 dependencies = [
  "cc",
 ]

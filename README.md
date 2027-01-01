@@ -138,8 +138,7 @@ or once, globally: `mise settings add minimum_release_age_excludes github:napbat
 cargo build --release        # binaries at target/release/fsmnt and fsmnt-proxy-server
 ```
 
-To install straight from git instead (the crate is not on crates.io because
-the Windows backend depends on a git revision of `dokan`):
+To install straight from git instead (the crate is not on crates.io):
 
 ```sh
 cargo install --git https://github.com/napbat/fsmnt --locked fsmnt fsmnt-proxy
