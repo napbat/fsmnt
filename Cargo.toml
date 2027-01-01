@@ -8,7 +8,7 @@ resolver = "3"
 members = ["crates/fsmnt-*", "crates/formats/*"]
 
 [workspace.package]
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.100"
 repository = "https://github.com/napbat/fsmnt"
