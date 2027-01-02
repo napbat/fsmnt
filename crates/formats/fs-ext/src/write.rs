@@ -47,8 +47,9 @@
 //!
 //! On a volume without a journal, new blocks and inodes are in use before
 //! anything refers to them, and old ones are in use until nothing refers to
-//! them. A crash can leave blocks and inodes that no name leads to. The state
-//! in the superblock tells a checker to look for them. An indexed directory
+//! them. A crash can leave blocks and inodes that no name leads to, and a moved
+//! file or directory with both names. The state in the superblock tells a checker
+//! to repair this. An indexed directory
 //! cannot get a new leaf in this order. So such a directory loses its index
 //! when a leaf is full, and goes on without one.
 
