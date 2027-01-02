@@ -126,7 +126,9 @@ impl HostDriveInfo {
 /// All open methods provide **read-only** access with platform-specific
 /// flags to prevent kernel side-effects (e.g. automount on macOS).
 pub trait HostDriveEnumerator {
-    /// The reader type returned by [`open_drive`](Self::open_drive).
+    /// The reader type returned by [`open_drive`](Self::open_drive). It must read
+    /// any bytes, also if the system only reads whole sectors. See
+    /// [`SectorReader`](crate::SectorReader).
     type Reader: ReadAt + 'static;
 
     /// Enumerate all physical drives on the host.
@@ -262,7 +264,8 @@ impl LogicalVolume {
 
 /// Platform support for resolving physical extents into logical volumes.
 pub trait HostVolumeResolver: HostDriveEnumerator {
-    /// Reader type returned for operating-system logical block views.
+    /// Reader type returned for operating-system logical block views. It must read
+    /// any bytes, as [`Reader`](HostDriveEnumerator::Reader) does.
     type VolumeReader: ReadAt + 'static;
 
     /// Discover logical volumes backed by `extent`.

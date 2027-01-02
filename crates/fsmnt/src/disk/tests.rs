@@ -26,7 +26,10 @@ fn a_missing_right_is_found_in_each_error() {
     for error in [
         DiskError::Drive(HostDriveError::NotFound("7".to_string())),
         DiskError::Io(io::ErrorKind::NotFound.into()),
-        DiskError::NoVolume { path: "x".into() },
+        DiskError::NoVolume {
+            path: "x".into(),
+            unread: Vec::new(),
+        },
     ] {
         assert!(!error.is_access_denied(), "{error:?}");
     }
@@ -39,6 +42,7 @@ fn a_verbatim_path_becomes_a_path_below_a_mount_point() {
         (r"\\?\C:\Users\x", r"C:\Users\x"),
         (r"\\?\C:\", r"C:\"),
         (r"D:\a", r"D:\a"),
+        (r"\\?\UNC\host\share\a", r"\\host\share\a"),
     ] {
         assert_eq!(
             plain_path(Path::new(path)).ok(),

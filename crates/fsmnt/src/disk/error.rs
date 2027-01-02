@@ -4,7 +4,7 @@ use std::error::Error;
 use std::io;
 use std::path::PathBuf;
 
-use fsmnt_device::{AssemblyError, DeviceSetError, HostDriveError, SectorError};
+use fsmnt_device::{AssemblyError, DeviceSetError, HostDriveError, HostDriveId, SectorError};
 use fsmnt_image::ImageOpenError;
 use fsmnt_vfs::{FsError, FsErrorKind};
 
@@ -46,11 +46,17 @@ pub enum DiskError {
         /// The index that the caller asked for.
         index: usize,
     },
-    /// No partition of an accessible drive holds the path.
-    #[error("no drive that this process can read holds {path:?}")]
+    /// No volume on a drive that could be read holds the path.
+    #[error(
+        "no drive that this process can read holds {path:?}{}",
+        unread_drives(unread)
+    )]
     NoVolume {
         /// The path that the caller asked for.
         path: PathBuf,
+        /// The drives whose partitions could not be read. The path can be on one
+        /// of them.
+        unread: Vec<HostDriveId>,
     },
     /// The library does not write to a drive, only to an image.
     #[error("fsmnt does not write to {disk}")]
@@ -80,6 +86,14 @@ impl DiskError {
     pub fn is_access_denied(&self) -> bool {
         is_access_denied(self)
     }
+}
+
+fn unread_drives(drives: &[HostDriveId]) -> String {
+    if drives.is_empty() {
+        return String::new();
+    }
+    let names: Vec<_> = drives.iter().map(ToString::to_string).collect();
+    format!(" (could not read drive {})", names.join(", "))
 }
 
 fn is_access_denied(error: &(dyn Error + 'static)) -> bool {
