@@ -37,6 +37,8 @@ struct Shared {
 #[derive(Debug, Default)]
 struct State {
     closed: Range<u64>,
+    /// Whether reads go through the closed gate.
+    only_writes: bool,
     waiting: usize,
 }
 
@@ -57,9 +59,13 @@ impl Gate {
         self.0.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn pass(&self, offset: u64, length: usize) {
+    fn pass(&self, offset: u64, length: usize, is_write: bool) {
         let end = offset.saturating_add(length as u64);
-        let is_closed = |state: &mut State| offset < state.closed.end && state.closed.start < end;
+        let is_closed = |state: &mut State| {
+            (is_write || !state.only_writes)
+                && offset < state.closed.end
+                && state.closed.start < end
+        };
         let mut state = self.state();
         if !is_closed(&mut state) {
             return;
@@ -77,7 +83,7 @@ impl Gate {
     /// Shows that `second` finishes while `first` waits for its bytes. Returns
     /// both results.
     ///
-    /// `first` must read bytes of `closed`, and `second` must not. Both run in
+    /// `first` must read or write bytes of `closed`, and `second` must not. Both run in
     /// threads of their own.
     ///
     /// # Panics
@@ -90,7 +96,36 @@ impl Gate {
         first: impl FnOnce() -> A + Send,
         second: impl FnOnce() -> B + Send,
     ) -> (A, B) {
-        self.state().closed = closed;
+        self.run(closed, false, first, second)
+    }
+
+    /// Does the same as [`finishes_during`](Self::finishes_during), but only the writes
+    /// to `closed` wait. So `second` can read these bytes.
+    ///
+    /// # Panics
+    ///
+    /// See [`finishes_during`](Self::finishes_during).
+    pub fn finishes_during_write<A: Send, B: Send>(
+        &self,
+        closed: Range<u64>,
+        first: impl FnOnce() -> A + Send,
+        second: impl FnOnce() -> B + Send,
+    ) -> (A, B) {
+        self.run(closed, true, first, second)
+    }
+
+    fn run<A: Send, B: Send>(
+        &self,
+        closed: Range<u64>,
+        only_writes: bool,
+        first: impl FnOnce() -> A + Send,
+        second: impl FnOnce() -> B + Send,
+    ) -> (A, B) {
+        {
+            let mut state = self.state();
+            state.closed = closed;
+            state.only_writes = only_writes;
+        }
         std::thread::scope(|scope| {
             // An open gate lets all threads end, also after a panic below.
             let _open = OpenOnDrop(self);
@@ -103,7 +138,7 @@ impl Gate {
             drop(state);
             assert!(
                 !timeout.timed_out(),
-                "the first request does not read the closed bytes"
+                "the first request does not reach the closed bytes"
             );
 
             let (sender, receiver) = mpsc::channel();
@@ -140,7 +175,7 @@ impl Drop for OpenOnDrop<'_> {
 
 impl<S: ReadAt> ReadAt for BlockingSource<S> {
     fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<usize> {
-        self.gate.pass(offset, buffer.len());
+        self.gate.pass(offset, buffer.len(), false);
         self.inner.read_at(offset, buffer)
     }
 
@@ -151,7 +186,7 @@ impl<S: ReadAt> ReadAt for BlockingSource<S> {
 
 impl<S: WriteAt> WriteAt for BlockingSource<S> {
     fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
-        self.gate.pass(offset, data.len());
+        self.gate.pass(offset, data.len(), true);
         self.inner.write_at(offset, data)
     }
 

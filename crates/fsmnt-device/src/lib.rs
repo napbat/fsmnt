@@ -83,7 +83,7 @@ pub use host::{
 pub use reader::SeekSource;
 pub use reader::{
     AbsentHead, LeadingGapReader, PartitionReader, RangeError, ReadSubstitutions, SectorError,
-    SectorReader, TolerantReader,
+    SectorReader, SectorWriter, TolerantReader,
 };
 pub use source::{
     AssembledVolume, AssemblyError, BlockZone, BlockZoneCondition, BlockZoneReporter,

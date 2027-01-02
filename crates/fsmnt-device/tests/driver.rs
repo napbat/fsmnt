@@ -3,13 +3,13 @@
 
 use fsmnt_device::{
     AssembledVolume, BlockMap, DeviceMember, DeviceSet, DiskReader, LeadingGapReader, Mapping,
-    ParityLayout, PartitionReader, Place, ReadAt, ReadSubstitutions, SecondParity, SectorReader,
+    ParityLayout, PartitionReader, Place, ReadAt, ReadSubstitutions, SecondParity, SectorWriter,
     Segment, SourceMemberId, Syndrome, TolerantReader, WriteAt, detect_boot_sector_at,
 };
 use fsmnt_parser_core::io::{self, ErrorKind};
 use fsmnt_testkit::{
-    BlockingSource, FailingAllocator, Gate, count_allocations, fail_each_allocation,
-    is_out_of_memory, stack_depth,
+    BlockingSource, FailingAllocator, Gate, checked_locks, count_allocations, fail_each_allocation,
+    is_out_of_memory, stack_depth, stress,
 };
 
 #[global_allocator]
@@ -67,9 +67,9 @@ impl WriteAt for Disk {
 }
 
 /// The readers between a filesystem and a device: a partition over whole sectors.
-fn partition(disk: Disk) -> PartitionReader<SectorReader<Disk>> {
+fn partition(disk: Disk) -> PartitionReader<SectorWriter<Disk>> {
     let length = disk.size().expect("size");
-    let sectors = SectorReader::new(disk, length, 512).expect("geometry");
+    let sectors = SectorWriter::new(disk, length, 512, checked_locks()).expect("geometry");
     PartitionReader::new(sectors, 1024, length - 1024)
 }
 
@@ -258,7 +258,7 @@ fn a_request_does_not_wait_for_another_one() {
     let length = 16 * 1024;
 
     let (disk, gate) = source();
-    let sectors = SectorReader::new(disk, length, 512).expect("geometry");
+    let sectors = SectorWriter::new(disk, length, 512, checked_locks()).expect("geometry");
     assert_parallel(&gate, &PartitionReader::new(sectors, 0, length));
 
     let (disk, gate) = source();
@@ -310,4 +310,101 @@ fn a_read_uses_little_stack() {
         result.expect(name);
         assert!(depth < STACK_LIMIT, "{name}: {depth} bytes");
     }
+}
+
+/// A device that lets other threads run between the read and the write of a sector.
+struct SlowDisk(Disk);
+
+impl ReadAt for SlowDisk {
+    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self.0.read_at(offset, buffer);
+        std::thread::yield_now();
+        count
+    }
+
+    fn size(&self) -> io::Result<u64> {
+        self.0.size()
+    }
+}
+
+impl WriteAt for SlowDisk {
+    fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<usize> {
+        std::thread::yield_now();
+        self.0.write_at(offset, data)
+    }
+
+    fn flush(&self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+fn writer<S: WriteAt>(source: S) -> SectorWriter<S> {
+    let length = source.size().expect("size");
+    SectorWriter::new(source, length, 512, checked_locks()).expect("geometry")
+}
+
+/// Each thread has 64 bytes of each sector. It writes them, and only it changes them.
+#[test]
+fn writes_to_different_bytes_of_a_sector_all_stay() {
+    const SECTORS: usize = 3;
+    let disk = writer(SlowDisk(Disk::new(vec![0; SECTORS * 512])));
+    stress(8, 1500, |thread, random| {
+        let offset = random.below(SECTORS) * 512 + thread * 64;
+        let value = random.next().to_le_bytes()[0];
+        let start = random.below(64);
+        let bytes = vec![value; 64 - start];
+        let offset = (offset + start) as u64;
+        disk.write_all_at(offset, &bytes).expect("write");
+        let mut found = vec![0; bytes.len()];
+        disk.read_exact_at(offset, &mut found).expect("read");
+        assert_eq!(found, bytes, "thread {thread}");
+    });
+}
+
+/// A write of a whole sector does not read it, but another one must not put back the
+/// bytes from before.
+#[test]
+fn a_part_of_a_sector_does_not_undo_a_write_of_all() {
+    let disk = writer(SlowDisk(Disk::new(vec![0; 1024])));
+    for round in 1..=1000_u32 {
+        let value = round.to_le_bytes()[0] | 1;
+        std::thread::scope(|scope| {
+            scope.spawn(|| disk.write_all_at(0, &[value; 1024]).expect("write"));
+            scope.spawn(|| disk.write_all_at(500, &[0xAA; 24]).expect("write"));
+        });
+        let mut found = [0; 1024];
+        disk.read_exact_at(0, &mut found).expect("read");
+        for (index, &byte) in found.iter().enumerate() {
+            let is_shared = (500..524).contains(&index);
+            assert!(
+                byte == value || is_shared && byte == 0xAA,
+                "byte {index}: {byte}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_write_waits_only_for_its_own_sector() {
+    let (source, gate) = BlockingSource::new(Disk::new(bytes(8192)));
+    let disk = writer(source);
+    let write = |offset, length| {
+        move |disk: &SectorWriter<_>| {
+            disk.write_all_at(offset, &vec![1; length]).expect("write");
+        }
+    };
+    // A part of a sector, and then whole ones, wait in the device.
+    for (first, length) in [(100, 10), (0, 512)] {
+        gate.finishes_during_write(
+            0..512,
+            || write(first, length)(&disk),
+            || {
+                write(600, 10)(&disk);
+                write(512, 1024)(&disk);
+                disk.read_exact_at(0, &mut [0; 700]).expect("read");
+            },
+        );
+    }
+    // Two writes of the same whole sectors change no other bytes.
+    gate.finishes_during_write(0..512, || write(0, 512)(&disk), || write(512, 7680)(&disk));
 }

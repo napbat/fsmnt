@@ -5,7 +5,7 @@ use super::*;
 
 #[test]
 fn no_change_is_lost_and_no_reader_sees_a_part_of_one() {
-    let lock = Lock::new(Locks::DEFAULT, (0_u32, 0_u32)).expect("lock");
+    let lock = Lock::new(Locks::DEFAULT, LockRank::Metadata, (0_u32, 0_u32)).expect("lock");
     thread::scope(|scope| {
         for _ in 0..4 {
             scope.spawn(|| {
@@ -29,7 +29,7 @@ fn no_change_is_lost_and_no_reader_sees_a_part_of_one() {
 
 #[test]
 fn threads_share_a_value_at_the_same_time() {
-    let lock = Lock::new(Locks::DEFAULT, ()).expect("lock");
+    let lock = Lock::new(Locks::DEFAULT, LockRank::Metadata, ()).expect("lock");
     let all_inside = Barrier::new(4);
     thread::scope(|scope| {
         for _ in 0..4 {
@@ -43,7 +43,7 @@ fn threads_share_a_value_at_the_same_time() {
 
 #[test]
 fn a_lock_opens_after_a_panic() {
-    let lock = Lock::new(Locks::DEFAULT, 1).expect("lock");
+    let lock = Lock::new(Locks::DEFAULT, LockRank::Metadata, 1).expect("lock");
     let result = thread::scope(|scope| {
         scope
             .spawn(|| {

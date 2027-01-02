@@ -195,20 +195,26 @@ def check_kernel(target_directory: str) -> None:
         print(f"{KERNEL}: linked; {QEMU} is not there, so the kernel did not run")
         return
     image = Path(target_directory) / KERNEL_TARGET / "release" / KERNEL
-    completed = subprocess.run(
-        (
-            *(qemu, "-display", "none", "-serial", "stdio", "-no-reboot"),
-            # A network card needs the ROM of another package.
-            *("-nic", "none"),
-            *("-m", "256", "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"),
-            *("-kernel", str(image)),
-        ),
-        check=False,
-        text=True,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        timeout=300,
-    )
+    try:
+        completed = subprocess.run(
+            (
+                *(qemu, "-display", "none", "-serial", "stdio", "-no-reboot"),
+                # A network card needs the ROM of another package.
+                *("-nic", "none"),
+                *("-m", "256", "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"),
+                *("-kernel", str(image)),
+            ),
+            check=False,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=300,
+        )
+    except subprocess.TimeoutExpired as error:
+        sys.stdout.write((error.stdout or b"").decode(errors="replace"))
+        raise SystemExit(
+            f"{KERNEL}: the kernel hangs; a request can wait for a lock of another one"
+        ) from None
     sys.stdout.write(completed.stdout)
     if completed.returncode != KERNEL_SUCCESS:
         sys.stderr.write(completed.stderr)

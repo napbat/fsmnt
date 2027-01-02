@@ -24,7 +24,7 @@ mod block_cache;
 pub use block_cache::BlockCache;
 
 mod chain;
-pub use chain::{ChainCursor, ClusterChains, read_chain};
+pub use chain::{ChainCursor, ChainStart, ClusterChains, read_chain, visit_chain};
 
 mod grow;
 pub use grow::read_growing;

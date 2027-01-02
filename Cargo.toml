@@ -50,6 +50,7 @@ fs-apfs = { path = "crates/formats/fs-apfs", default-features = false }
 fs-btrfs = { path = "crates/formats/fs-btrfs", default-features = false }
 fs-exfat = { path = "crates/formats/fs-exfat", default-features = false }
 fs-ext = { path = "crates/formats/fs-ext", default-features = false }
+fs-f2fs = { path = "crates/formats/fs-f2fs", default-features = false }
 fs-qnx6 = { path = "crates/formats/fs-qnx6", default-features = false }
 # Format-neutral Linux fscrypt (file-based encryption). Shared by every
 # filesystem the kernel wires it into — ext4 today, f2fs/ubifs/ceph next —

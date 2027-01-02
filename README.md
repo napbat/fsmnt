@@ -1027,7 +1027,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 - `Disk::reader` and `Partition::reader` give the decoded bytes, without a
   filesystem. `Disk::writer` and `Partition::writer` can also change them, in a
-  raw image or a fixed VHD. `ImageWriter::create` makes such an image. The
+  raw image, a VHD or a VHDX. `ImageWriter::create` makes such an image, and
+  `ImageWriter::create_child` makes one that keeps the changes of another. The
   library does not write to a drive.
 - `Volume::from_members` opens a filesystem on several partitions, in any mix of
   drives and images. `Volume::from_reader` opens one in any bytes, such as a
@@ -1096,7 +1097,7 @@ program can take the library or only the layers that it needs:
 | `fsmnt-vfs` | the filesystem traits, the file tree, the host-directory backend |
 | `fsmnt-device` | the bytes of a disk: partitions, damaged media, volumes over several disks |
 | `fsmnt-hostfile` | files and devices of the host that many threads read at the same time |
-| `fsmnt-image` | raw, EWF, VHD and VHDX readers, and the image writer |
+| `fsmnt-image` | readers for raw, EWF, VHD and VHDX images, and writers for all except EWF |
 | `fsmnt-driver-api` | the plug-in point for filesystem drivers |
 | `fsmnt-drivers` | the drivers for the formats below |
 | `fsmnt-host` | the drives and volumes of this computer |

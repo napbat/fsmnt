@@ -147,8 +147,9 @@ fail. These rules apply to the product code of those crates.
 - A volume that only reads holds no lock while it waits for a source. Keep a buffer or a cache in a
   `fsmnt_parser_core::memory::Spare`. Each request takes one and puts it back.
 - A volume that changes uses `fsmnt_parser_core::sync::Lock`, which can sleep. Hold a `spin` lock only
-  for a few instructions, and never during I/O. Lock in this order: an open file, then the metadata
-  of the volume, then a `spin` lock.
+  for a few instructions, and never during I/O. Lock in the order of `LockRank`, and a
+  `spin` lock last. In a test, `checked_locks` and `DataSource` of `fsmnt-testkit` find a wrong order
+  and a lock of the metadata during I/O for data.
   - Have the lock of the metadata alone only for the changes of the metadata. Write the data of a file
     without it: reserve the space, write the data, then record the space and the size.
   - Share the lock of an open file for a read and for a write of its data. Have it alone only to cut

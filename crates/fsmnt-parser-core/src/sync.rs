@@ -10,8 +10,11 @@
 use alloc::boxed::Box;
 use core::cell::UnsafeCell;
 use core::fmt;
+use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
 
+use crate::ErrorKind;
+use crate::io;
 use crate::memory::OutOfMemory;
 
 /// A lock of the system. Many threads can share it, or one has it alone.
@@ -20,12 +23,26 @@ use crate::memory::OutOfMemory;
 /// want the lock alone should get it before new ones that share it, so that they
 /// do not wait without an end.
 ///
-/// An `ERESOURCE` of Windows and an `rw_semaphore` of Linux are such locks.
+/// An `ERESOURCE` of Windows and an `rw_semaphore` of Linux are such locks. Both must
+/// stay at one address, which the [`Box`] of [`Locks`] gives.
+///
+/// # In a kernel
+///
+/// - The thread that locks also unlocks, and it holds no lock two times. So a lock
+///   function can enter a critical region (`KeEnterCriticalRegion`), and the unlock
+///   function can leave it.
+/// - Call the library only where a thread can sleep, at `PASSIVE_LEVEL` on Windows.
+/// - A thread can allocate while it holds a lock. If the system can call the volume to
+///   get memory, prevent that around each call of the library, on Linux with
+///   `memalloc_nofs_save`.
+/// - There is no function that only tries. Thus a request that must not wait, such as
+///   fast I/O with `Wait` unset, goes to a thread that can.
 ///
 /// # Safety
 ///
 /// While a thread has the lock alone, no other thread has it in any way. The work
-/// of a thread before its unlock is visible to each thread that locks later.
+/// of a thread before its unlock is visible to each thread that locks later. A
+/// program can forget a guard, so the drop of a lock that is not open must be sound.
 #[expect(
     unsafe_code,
     reason = "the access to a locked value relies on the lock of the system"
@@ -50,6 +67,29 @@ pub unsafe trait RawLock: Send + Sync {
     ///
     /// The calling thread has the lock alone.
     unsafe fn unlock_exclusive(&self);
+}
+
+/// What a [`Lock`] protects. A thread takes its locks in the order of these values, and
+/// never holds two of the same rank.
+///
+/// A system that checks the order of locks needs this. Linux puts all locks that one
+/// line makes into one class, and reports a thread that holds two of a class. So give
+/// each rank a class of its own (`lockdep_set_class`).
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[non_exhaustive]
+pub enum LockRank {
+    /// An open file.
+    File,
+    /// The length of an open file, and the space that it has.
+    FileGrowth,
+    /// The journal of a volume. A commit writes without the lock of the metadata.
+    Journal,
+    /// The metadata of a volume.
+    Metadata,
+    /// The tables of a disk image.
+    Image,
+    /// A part of a device.
+    Device,
 }
 
 /// Why there is no new lock.
@@ -78,9 +118,18 @@ impl From<OutOfMemory> for LockError {
     }
 }
 
+impl From<LockError> for io::Error {
+    fn from(error: LockError) -> Self {
+        match error {
+            LockError::OutOfMemory => ErrorKind::OutOfMemory.into(),
+            LockError::NoSource => ErrorKind::Other.with_error(error),
+        }
+    }
+}
+
 /// How to make the locks of a volume.
 #[derive(Clone, Copy)]
-pub struct Locks(fn() -> Result<Box<dyn RawLock>, LockError>);
+pub struct Locks(fn(LockRank) -> Result<Box<dyn RawLock>, LockError>);
 
 impl Locks {
     /// The locks of the standard library. Without `std` there is no lock, and
@@ -90,7 +139,7 @@ impl Locks {
     /// Makes each lock with a function of the system. Use
     /// [`try_box`](crate::memory::try_box) in it.
     #[must_use]
-    pub const fn new(make: fn() -> Result<Box<dyn RawLock>, LockError>) -> Self {
+    pub const fn new(make: fn(LockRank) -> Result<Box<dyn RawLock>, LockError>) -> Self {
         Self(make)
     }
 }
@@ -117,12 +166,12 @@ impl PartialEq for Locks {
 impl Eq for Locks {}
 
 #[cfg(not(feature = "std"))]
-fn default_lock() -> Result<Box<dyn RawLock>, LockError> {
+fn default_lock(_rank: LockRank) -> Result<Box<dyn RawLock>, LockError> {
     Err(LockError::NoSource)
 }
 
 #[cfg(feature = "std")]
-fn default_lock() -> Result<Box<dyn RawLock>, LockError> {
+fn default_lock(_rank: LockRank) -> Result<Box<dyn RawLock>, LockError> {
     Ok(crate::memory::try_box(host::HostLock::default())?)
 }
 
@@ -142,14 +191,14 @@ pub struct Lock<T> {
 unsafe impl<T: Send + Sync> Sync for Lock<T> {}
 
 impl<T> Lock<T> {
-    /// Puts `value` behind a new lock.
+    /// Puts `value` behind a new lock. `rank` tells the order of the locks.
     ///
     /// # Errors
     ///
     /// Returns an error if the system gives no lock.
-    pub fn new(locks: Locks, value: T) -> Result<Self, LockError> {
+    pub fn new(locks: Locks, rank: LockRank, value: T) -> Result<Self, LockError> {
         Ok(Self {
-            raw: (locks.0)()?,
+            raw: (locks.0)(rank)?,
             value: UnsafeCell::new(value),
         })
     }
@@ -157,13 +206,19 @@ impl<T> Lock<T> {
     /// Waits until no thread has the value alone, and shares it.
     pub fn share(&self) -> SharedGuard<'_, T> {
         self.raw.lock_shared();
-        SharedGuard { lock: self }
+        SharedGuard {
+            lock: self,
+            thread: PhantomData,
+        }
     }
 
     /// Waits until no other thread uses the value.
     pub fn lock(&self) -> Guard<'_, T> {
         self.raw.lock_exclusive();
-        Guard { lock: self }
+        Guard {
+            lock: self,
+            thread: PhantomData,
+        }
     }
 
     /// Returns the value without a wait, because nobody else has the lock.
@@ -178,11 +233,26 @@ impl<T> fmt::Debug for Lock<T> {
     }
 }
 
-/// Shares the value of a [`Lock`] until the drop.
+/// Keeps a guard in the thread that locked, because only that thread can unlock.
+type OneThread = *const ();
+
+/// Shares the value of a [`Lock`] until the drop. It cannot go to another thread:
+///
+/// ```compile_fail,E0277
+/// use fsmnt_parser_core::sync::SharedGuard;
+///
+/// fn sends<T: Send>() {}
+/// sends::<SharedGuard<'static, u8>>();
+/// ```
 #[must_use = "the drop of the guard opens the lock"]
 pub struct SharedGuard<'a, T> {
     lock: &'a Lock<T>,
+    thread: PhantomData<OneThread>,
 }
+
+// SAFETY: A shared reference to the guard gives only a `&T`.
+#[expect(unsafe_code, reason = "only the drop needs the thread of the guard")]
+unsafe impl<T: Send + Sync> Sync for SharedGuard<'_, T> {}
 
 impl<T> Deref for SharedGuard<'_, T> {
     type Target = T;
@@ -208,11 +278,23 @@ impl<T> fmt::Debug for SharedGuard<'_, T> {
     }
 }
 
-/// Has the value of a [`Lock`] alone until the drop.
+/// Has the value of a [`Lock`] alone until the drop. It cannot go to another thread:
+///
+/// ```compile_fail,E0277
+/// use fsmnt_parser_core::sync::Guard;
+///
+/// fn sends<T: Send>() {}
+/// sends::<Guard<'static, u8>>();
+/// ```
 #[must_use = "the drop of the guard opens the lock"]
 pub struct Guard<'a, T> {
     lock: &'a Lock<T>,
+    thread: PhantomData<OneThread>,
 }
+
+// SAFETY: A shared reference to the guard gives only a `&T`.
+#[expect(unsafe_code, reason = "only the drop needs the thread of the guard")]
+unsafe impl<T: Send + Sync> Sync for Guard<'_, T> {}
 
 impl<T> Deref for Guard<'_, T> {
     type Target = T;

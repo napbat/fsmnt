@@ -13,7 +13,7 @@ use fsmnt_parser_core::io::{self, ErrorKind};
 
 pub use leading_gap::{AbsentHead, LeadingGapReader};
 pub use partition::PartitionReader;
-pub use sector::{SectorError, SectorReader};
+pub use sector::{SectorError, SectorReader, SectorWriter};
 #[cfg(feature = "std")]
 pub use seek::SeekSource;
 pub use tolerant::{ReadSubstitutions, TolerantReader};

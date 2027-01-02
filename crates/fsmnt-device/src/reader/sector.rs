@@ -4,13 +4,18 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use fsmnt_parser_core::io::{self, ErrorKind, ReadAt, WriteAt};
+use fsmnt_parser_core::io::{self, ErrorKind, ReadAt};
 use fsmnt_parser_core::memory::{Spare, try_zeroed};
+use fsmnt_parser_core::sync::LockError;
 use thiserror::Error;
 
 use super::clamp;
 
-/// Why a [`SectorReader`] cannot be made.
+mod writer;
+
+pub use writer::SectorWriter;
+
+/// Why a [`SectorReader`] or a [`SectorWriter`] cannot be made.
 #[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum SectorError {
@@ -25,15 +30,21 @@ pub enum SectorError {
         /// The sector size in bytes.
         sector_size: u32,
     },
+    /// The system gives no lock to a [`SectorWriter`].
+    #[error("cannot order the writes: {0}")]
+    Lock(#[from] LockError),
 }
 
 impl From<SectorError> for io::Error {
     fn from(error: SectorError) -> Self {
-        ErrorKind::InvalidInput.with_error(error)
+        match error {
+            SectorError::Lock(error) => error.into(),
+            error => ErrorKind::InvalidInput.with_error(error),
+        }
     }
 }
 
-/// Reads and writes any bytes of a source with requests for whole sectors.
+/// Reads any bytes of a source with requests for whole sectors.
 ///
 /// A raw device of Windows, and each device in a kernel, refuses a request whose
 /// offset or length is not a multiple of its sector size. A parser reads smaller
@@ -44,11 +55,7 @@ impl From<SectorError> for io::Error {
 /// a buffer of its own. It keeps some of them, so the next small read from the
 /// same sector needs no request.
 ///
-/// # Writes at the same time
-///
-/// A write of a part of a sector reads the sector, changes it, and writes it
-/// back. The caller must not run two such writes to the same sector at the same
-/// time, also if their bytes are different: one of them can be lost.
+/// [`SectorWriter`] also writes.
 pub struct SectorReader<S> {
     inner: S,
     length: u64,
@@ -200,36 +207,6 @@ impl<S: ReadAt> ReadAt for SectorReader<S> {
     }
 }
 
-impl<S: WriteAt> WriteAt for SectorReader<S> {
-    fn write_at(&self, mut offset: u64, data: &[u8]) -> io::Result<usize> {
-        let wanted = clamp(data.len(), self.length.saturating_sub(offset));
-        let mut data = &data[..wanted];
-        while !data.is_empty() {
-            let (count, result) = match self.piece(offset, data.len()) {
-                Piece::Whole(count) => (count, self.inner.write_all_at(offset, &data[..count])),
-                Piece::Part { sector, start, end } => {
-                    let mut buffer = self.load(sector)?;
-                    buffer.content = None;
-                    buffer.bytes[start..end].copy_from_slice(&data[..end - start]);
-                    let result = self.inner.write_all_at(sector, &buffer.bytes);
-                    self.buffers.put(buffer);
-                    (end - start, result)
-                }
-            };
-            // A write that failed can also have changed the device.
-            self.writes.fetch_add(1, Ordering::Release);
-            result?;
-            offset += count as u64;
-            data = &data[count..];
-        }
-        Ok(wanted)
-    }
-
-    fn flush(&self) -> io::Result<()> {
-        self.inner.flush()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,32 +230,6 @@ mod tests {
                 assert_eq!(output[..count], expected[from..(from + length).min(32)]);
             }
         }
-    }
-
-    #[test]
-    fn each_write_changes_only_its_bytes() {
-        for start in 0..32 {
-            for length in 1..=32 - start {
-                let reader = reader();
-                let mut expected = reader.inner.bytes();
-                let mut before = [0; 32];
-                // The reader keeps a sector from before the write.
-                reader.read_exact_at(1, &mut before[..2]).expect("read");
-                expected[start..start + length].fill(0xff);
-                let data = alloc::vec![0xff; length];
-                reader.write_all_at(start as u64, &data).expect("write");
-                assert_eq!(reader.inner.bytes(), expected);
-                reader.read_exact_at(1, &mut before[..2]).expect("read");
-                assert_eq!(before[..2], expected[1..3]);
-            }
-        }
-    }
-
-    #[test]
-    fn a_write_stops_at_the_end() {
-        let reader = reader();
-        assert_eq!(reader.write_at(30, &[1; 8]).expect("write"), 2);
-        assert_eq!(reader.write_at(32, &[1; 8]).expect("write"), 0);
     }
 
     #[test]

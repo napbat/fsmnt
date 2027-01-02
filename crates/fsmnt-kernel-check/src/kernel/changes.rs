@@ -10,9 +10,15 @@ use fsmnt_vfs::{FsErrorKind, FsResult, TargetFilesystem, WritableFilesystem};
 use super::console;
 use super::examine::{Limit, Outcome, fails, report};
 use super::image::{Disk, Image, image};
+use super::locks::LOCKS;
 use super::requests::Source;
 use super::stack;
 use super::volumes::{Case, NUMBERS};
+use super::writes;
+
+/// The formats whose driver writes the content of a file without the lock of the
+/// metadata. Put a format here when its driver does that.
+const WRITES_IN_PARALLEL: &[DetectedBootSector] = &[];
 
 /// The empty volumes, and what is on them after the changes.
 static CASES: [(Image, Case); 2] = [
@@ -39,7 +45,7 @@ static CASES: [(Image, Case); 2] = [
 const CREATED: &str = "/a new file.txt";
 const MOVED: &str = "/a directory/numbers.txt";
 
-type Change = fn(&mut dyn WritableFilesystem) -> FsResult<()>;
+type Change = fn(&dyn WritableFilesystem) -> FsResult<()>;
 
 const CHANGES: [(&str, Change); 7] = [
     ("create a directory", |writer| {
@@ -70,12 +76,17 @@ pub(super) fn check(registry: &DriverRegistry) {
         let disk = Disk::new(*image);
         for (name, change) in CHANGES {
             examine_change(name, change, &disk, || {
-                let options = FilesystemOpenOptions::new();
+                let options = FilesystemOpenOptions::new().with_locks(LOCKS);
                 let device = Box::new(disk.clone());
                 registry
                     .open_writable(device, case.format, &options)
                     .expect("open the volume for changes")
             });
+        }
+        if WRITES_IN_PARALLEL.contains(&case.format) {
+            writes::check(registry, case.format, &disk);
+        } else {
+            console::print(format_args!("  no second request during a write of data\n"));
         }
         case.check(registry, || Ok(try_box(Source(disk.clone()))?));
     }
@@ -92,13 +103,12 @@ fn examine_change(
     let before = disk.copy();
     let mut number = 0;
     loop {
-        let mut volume = open();
+        let volume = open();
         let writer = volume.writer().expect("the volume can change");
         match fails(name, number, || change(writer)) {
             None => break,
             Some(Outcome::Done) => {}
             Some(Outcome::OutOfMemory) => {
-                let writer = volume.writer().expect("the volume can change");
                 match change(writer) {
                     Ok(()) => {}
                     // The file is there, and only the memory for its handle was not.
@@ -115,7 +125,7 @@ fn examine_change(
     }
 
     disk.restore(&before);
-    let mut volume = open();
+    let volume = open();
     let writer = volume.writer().expect("the volume can change");
     let (result, depth) = stack::depth(|| change(writer));
     result.unwrap_or_else(|error| panic!("{name}: {error}"));

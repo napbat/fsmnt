@@ -35,6 +35,19 @@ impl<F> fmt::Debug for OpenFile<F> {
     }
 }
 
+/// Recognizes the handles of one [`OpenFiles`].
+#[derive(Clone, Debug)]
+pub struct FilesOwner(Shared<()>);
+
+impl FilesOwner {
+    /// Returns the state of an open file, or `None` if the handle belongs to
+    /// another volume.
+    #[must_use]
+    pub fn get<'h, F>(&self, handle: &'h OpenFile<F>) -> Option<&'h F> {
+        Shared::is_same(&self.0, &handle.volume).then_some(&*handle.file)
+    }
+}
+
 /// The open files of one volume.
 pub struct OpenFiles<F> {
     volume: Shared<()>,
@@ -60,15 +73,11 @@ impl<F> OpenFiles<F> {
         })
     }
 
-    /// Makes sure that the next [`open`](Self::open) cannot fail, and returns the
-    /// state for it. Call this before a change that ends with an open file.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if an allocation fails.
-    pub fn prepare(&mut self, file: F) -> Result<Shared<F>, OutOfMemory> {
-        self.files.get_mut().try_reserve(1)?;
-        Shared::try_new(file)
+    /// Returns what tells the handles of this volume from other ones, for a check
+    /// that does not need the list.
+    #[must_use]
+    pub fn owner(&self) -> FilesOwner {
+        FilesOwner(self.volume.clone())
     }
 
     /// Opens the file that `is_same` finds, or else `file`.
@@ -143,6 +152,8 @@ mod tests {
         assert!(core::ptr::eq(pointers[0], pointers[1]));
         let other = OpenFiles::new().expect("memory");
         assert!(other.get(&first).is_none());
+        assert!(files.owner().get(&first).is_some());
+        assert!(other.owner().get(&first).is_none());
     }
 
     #[test]
