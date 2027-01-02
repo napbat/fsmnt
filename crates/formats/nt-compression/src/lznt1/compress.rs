@@ -4,6 +4,9 @@
 //! a chunk-local hash chain, and encodes with LZNT1's position-dependent
 //! variable-width match format.
 
+use zerocopy::FromZeros;
+
+use crate::error::zeroed_box;
 use crate::{Error, Result};
 
 use super::{CHUNK_SIGNATURE, CHUNK_SIZE, bit_widths};
@@ -19,17 +22,29 @@ pub fn compress_bound(input_len: usize) -> usize {
     input_len + num_chunks * 2 + 2
 }
 
+/// The buffers of the compressor, which are on the heap.
+#[derive(FromZeros)]
+struct Workspace {
+    chunk: [u8; CHUNK_SIZE],
+    head: [u16; HASH_SIZE],
+}
+
 /// Compress `input` using LZNT1.
 ///
 /// Returns the number of bytes written to `output`.
 ///
 /// # Errors
 ///
-/// Returns an error when `output` is too small for the encoded stream.
+/// Returns an error when `output` is too small for the encoded stream, or
+/// without memory for the match finder.
 pub fn compress(input: &[u8], output: &mut [u8]) -> Result<usize> {
     let mut in_pos = 0;
     let mut out_pos = 0;
-    let mut compressed = [0u8; CHUNK_SIZE];
+    let mut workspace = zeroed_box::<Workspace>()?;
+    let Workspace {
+        chunk: compressed,
+        head,
+    } = &mut *workspace;
 
     while in_pos < input.len() {
         let chunk_end = (in_pos + CHUNK_SIZE).min(input.len());
@@ -37,7 +52,7 @@ pub fn compress(input: &[u8], output: &mut [u8]) -> Result<usize> {
 
         // Try to compress the chunk.
         // Worst case for compressed data: same size as uncompressed.
-        match compress_chunk(chunk_data, &mut compressed[..chunk_data.len()]) {
+        match compress_chunk(chunk_data, &mut compressed[..chunk_data.len()], head) {
             Some(compressed_len) if compressed_len < chunk_data.len() => {
                 write_chunk_header(output, &mut out_pos, compressed_len, true)?;
                 write_bytes(output, &mut out_pos, &compressed[..compressed_len])?;
@@ -118,8 +133,8 @@ fn hash3(data: &[u8], pos: usize) -> usize {
 
 /// Compress a single chunk. Returns `Some(compressed_len)` on success,
 /// `None` if the chunk can't be compressed smaller.
-fn compress_chunk(chunk: &[u8], output: &mut [u8]) -> Option<usize> {
-    let mut head = [0u16; HASH_SIZE];
+fn compress_chunk(chunk: &[u8], output: &mut [u8], head: &mut [u16; HASH_SIZE]) -> Option<usize> {
+    head.fill(0);
     let mut out_pos = 0;
     let mut in_pos = 0;
 
@@ -140,7 +155,7 @@ fn compress_chunk(chunk: &[u8], output: &mut [u8]) -> Option<usize> {
             }
 
             // Try to find a match.
-            let best_match = find_chunk_match(chunk, in_pos, &head);
+            let best_match = find_chunk_match(chunk, in_pos, head);
 
             if let Some((displacement, length)) = best_match {
                 flags |= 1 << bit;
@@ -159,7 +174,7 @@ fn compress_chunk(chunk: &[u8], output: &mut [u8]) -> Option<usize> {
                     if out_pos >= output.len() {
                         return None;
                     }
-                    update_hash(chunk, in_pos, &mut head);
+                    update_hash(chunk, in_pos, head);
                     output[out_pos] = chunk[in_pos];
                     out_pos += 1;
                     in_pos += 1;
@@ -178,14 +193,14 @@ fn compress_chunk(chunk: &[u8], output: &mut [u8]) -> Option<usize> {
 
                 // Update hash for all positions in the match.
                 for i in 0..length {
-                    update_hash(chunk, in_pos + i, &mut head);
+                    update_hash(chunk, in_pos + i, head);
                 }
                 in_pos += length;
             } else {
                 if out_pos >= output.len() {
                     return None;
                 }
-                update_hash(chunk, in_pos, &mut head);
+                update_hash(chunk, in_pos, head);
                 output[out_pos] = chunk[in_pos];
                 out_pos += 1;
                 in_pos += 1;

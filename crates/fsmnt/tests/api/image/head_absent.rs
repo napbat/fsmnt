@@ -80,7 +80,7 @@ fn a_slice_that_begins_inside_a_filesystem_opens_as_the_whole_volume() {
         return;
     };
 
-    let mut opened = open_image_with_options(
+    let opened = open_image_with_options(
         tail.path(),
         &drivers::default_registry(),
         salvage_options(true),

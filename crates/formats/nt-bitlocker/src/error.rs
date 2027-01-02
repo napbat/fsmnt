@@ -1,3 +1,7 @@
+use alloc::collections::TryReserveError;
+
+use fsmnt_parser_core::memory::OutOfMemory;
+
 use crate::io;
 
 /// Result type returned by `BitLocker` parsing and unlock operations.
@@ -73,9 +77,25 @@ pub enum BitLockerError {
         detail: &'static str,
     },
 
+    /// The system has no memory for the operation.
+    #[error("out of memory")]
+    OutOfMemory,
+
     /// An error from the underlying volume reader.
     #[error(transparent)]
     Io(#[from] io::Error),
+}
+
+impl From<OutOfMemory> for BitLockerError {
+    fn from(_: OutOfMemory) -> Self {
+        Self::OutOfMemory
+    }
+}
+
+impl From<TryReserveError> for BitLockerError {
+    fn from(_: TryReserveError) -> Self {
+        Self::OutOfMemory
+    }
 }
 
 /// Reason an individual redundant FVE metadata block was rejected.

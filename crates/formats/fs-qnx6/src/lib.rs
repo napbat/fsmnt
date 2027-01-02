@@ -10,8 +10,7 @@
 //! copy is paired with its live record in the preceding copy. The recovered
 //! name remains readable and is explicitly marked deleted.
 //!
-//! The crate is `no_std` by default. Enable `std` when opening ordinary
-//! `std::io::Read + std::io::Seek` sources.
+//! The crate is `no_std` by default. Enable `std` to open a `std::fs::File`.
 
 #![cfg_attr(all(not(feature = "std"), not(test)), no_std)]
 #![cfg_attr(docsrs, feature(doc_cfg))]

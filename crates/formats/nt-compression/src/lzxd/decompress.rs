@@ -8,7 +8,7 @@
 use crate::bitstream::BitReader;
 use crate::block::decoder::{BlockDecoder, Variant, copy_within_output};
 use crate::error::{err_input_truncated, err_invalid_data};
-use crate::{LenientResult, Result};
+use crate::{Error, LenientResult, Result};
 
 use super::WindowSize;
 
@@ -34,7 +34,7 @@ pub fn decompress(
     window_size: WindowSize,
     reference_data: &[u8],
 ) -> Result<usize> {
-    let mut ctx = DecompressCtx::new(input, window_size, reference_data);
+    let mut ctx = DecompressCtx::new(input, window_size, reference_data)?;
     ctx.run(output)?;
     Ok(ctx.decoder.out_pos)
 }
@@ -44,19 +44,27 @@ pub fn decompress(
 /// Zero-fills the output buffer upfront, then decompresses as far
 /// as possible. On errors the damaged region stays zeroed and
 /// `had_errors` is set.
+///
+/// # Errors
+///
+/// Returns [`Error::OutOfMemory`] without memory for the tables of the decoder.
 pub fn decompress_lenient(
     input: &[u8],
     output: &mut [u8],
     window_size: WindowSize,
     reference_data: &[u8],
-) -> LenientResult {
+) -> Result<LenientResult> {
     output.fill(0);
-    let mut ctx = DecompressCtx::new(input, window_size, reference_data);
-    let had_errors = ctx.run(output).is_err();
-    LenientResult {
+    let mut ctx = DecompressCtx::new(input, window_size, reference_data)?;
+    let had_errors = match ctx.run(output) {
+        Ok(()) => false,
+        Err(Error::OutOfMemory) => return Err(Error::OutOfMemory),
+        Err(_) => true,
+    };
+    Ok(LenientResult {
         bytes_written: ctx.decoder.out_pos,
         had_errors,
-    }
+    })
 }
 
 struct Lzxd<'a> {
@@ -145,12 +153,12 @@ struct DecompressCtx<'a> {
 }
 
 impl<'a> DecompressCtx<'a> {
-    fn new(input: &'a [u8], window_size: WindowSize, reference_data: &'a [u8]) -> Self {
-        Self {
+    fn new(input: &'a [u8], window_size: WindowSize, reference_data: &'a [u8]) -> Result<Self> {
+        Ok(Self {
             input,
             input_pos: 0,
-            decoder: BlockDecoder::new(Lzxd { reference_data }, window_size.position_slots()),
-        }
+            decoder: BlockDecoder::new(Lzxd { reference_data }, window_size.position_slots())?,
+        })
     }
 
     /// Run decompression across all chunks.

@@ -97,7 +97,7 @@ pub(crate) fn handle_volumes(
         .map(|volume| UnreadableRow {
             manager: volume.manager.to_string(),
             name: volume.name,
-            reason: volume.reason,
+            reason: volume.reason.to_string(),
         })
         .collect();
     output.emit(&VolumesDocument {

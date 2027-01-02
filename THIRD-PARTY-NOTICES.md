@@ -49,6 +49,10 @@ those projects.
 
 ## Dependencies
 
+`fs-btrfs` reads Zstandard extents with **`structured-zstd`**, which has the
+license Apache-2.0 only. That license is not compatible with GPL-2.0-only. A
+program with such a license must turn off the `zstd` feature of `fs-btrfs`.
+
 Crates consumed from crates.io keep their own licenses, which are not
 reproduced here. Generate a complete dependency-license report with
 [`cargo-about`](https://github.com/EmbarkStudios/cargo-about) or audit them

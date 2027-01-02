@@ -50,7 +50,8 @@ fn lenient_on_valid_matches_strict() {
     let strict_n = decompress(input, &mut strict_out, WindowSize::KB128, &[]).expect("strict");
 
     let mut lenient_out = [0u8; 3];
-    let lenient_r = decompress_lenient(input, &mut lenient_out, WindowSize::KB128, &[]);
+    let lenient_r =
+        decompress_lenient(input, &mut lenient_out, WindowSize::KB128, &[]).expect("memory");
 
     assert_eq!(strict_n, lenient_r.bytes_written);
     assert!(!lenient_r.had_errors);

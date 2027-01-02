@@ -1,15 +1,15 @@
 //! QNX6 directory traversal and paired-snapshot tombstone recovery.
 
-use alloc::collections::BTreeSet;
-use alloc::vec;
 use alloc::vec::Vec;
+
+use fsmnt_parser_core::memory::{try_push, try_to_vec, try_zeroed};
 
 use super::{
     DIRECTORY_ENTRY_BYTES, DIRECTORY_ENTRY_SIZE, DirectoryListing, DirectoryRecord,
     DirectoryRecordName, DirectoryTombstone, LONG_NAME_MARKER, LONG_NAME_MAX, Qnx6,
     Qnx6DirectoryEntry, SHORT_NAME_MAX,
 };
-use crate::io::{Read, Seek};
+use crate::io::ReadAt;
 use crate::tree::TreeDescriptor;
 use crate::{Qnx6Error, Qnx6Inode, Result, SuperblockCopy};
 
@@ -23,7 +23,7 @@ fn tombstone_at(tombstones: &[DirectoryTombstone], offset: u64) -> Option<&Direc
         .and_then(|index| tombstones.get(index))
 }
 
-impl<R: Read + Seek> Qnx6<R> {
+impl<R: ReadAt> Qnx6<R> {
     /// Resolve a slash-separated byte path from the root inode.
     ///
     /// Empty components and `.` are ignored. `..` is resolved through the
@@ -33,7 +33,7 @@ impl<R: Read + Seek> Qnx6<R> {
     ///
     /// Returns [`Qnx6Error::NotFound`] for an absent component and propagates
     /// directory, inode, pointer, and I/O errors.
-    pub fn resolve_path(&mut self, path: &[u8]) -> Result<Qnx6Inode> {
+    pub fn resolve_path(&self, path: &[u8]) -> Result<Qnx6Inode> {
         let mut current = self.root_inode()?;
         for component in path
             .split(|byte| *byte == b'/')
@@ -50,7 +50,7 @@ impl<R: Read + Seek> Qnx6<R> {
     ///
     /// Returns an error if `directory` is not a directory, the name is not
     /// present, or directory/inode data cannot be read.
-    pub fn lookup(&mut self, directory: &Qnx6Inode, name: &[u8]) -> Result<Qnx6Inode> {
+    pub fn lookup(&self, directory: &Qnx6Inode, name: &[u8]) -> Result<Qnx6Inode> {
         let recover =
             directory.snapshot() == self.active_copy && self.recovery_snapshot().is_some();
         let (found, tombstones) = self.lookup_in_snapshot(directory, name, recover)?;
@@ -70,7 +70,7 @@ impl<R: Read + Seek> Qnx6<R> {
     }
 
     fn lookup_in_snapshot(
-        &mut self,
+        &self,
         directory: &Qnx6Inode,
         name: &[u8],
         collect_tombstones: bool,
@@ -90,10 +90,10 @@ impl<R: Read + Seek> Qnx6<R> {
             };
             if parsed.inode == 0 {
                 if collect_tombstones {
-                    tombstones
-                        .try_reserve(1)
-                        .map_err(|_| Qnx6Error::AllocationFailed)?;
-                    tombstones.push(DirectoryTombstone::new(offset, parsed.name)?);
+                    try_push(
+                        &mut tombstones,
+                        DirectoryTombstone::new(offset, parsed.name)?,
+                    )?;
                 }
                 continue;
             }
@@ -108,7 +108,7 @@ impl<R: Read + Seek> Qnx6<R> {
     }
 
     fn lookup_recovered(
-        &mut self,
+        &self,
         directory: &Qnx6Inode,
         name: &[u8],
         tombstones: &[DirectoryTombstone],
@@ -148,7 +148,7 @@ impl<R: Read + Seek> Qnx6<R> {
     ///
     /// Returns an error when the inode is not a directory or when any fixed
     /// record, long-name block, pointer, or source read is invalid.
-    pub fn read_directory(&mut self, inode: &Qnx6Inode) -> Result<Vec<Qnx6DirectoryEntry>> {
+    pub fn read_directory(&self, inode: &Qnx6Inode) -> Result<Vec<Qnx6DirectoryEntry>> {
         let deleted = inode.snapshot() != self.active_copy;
         let recover = !deleted && self.recovery_snapshot().is_some();
         let DirectoryListing {
@@ -169,30 +169,29 @@ impl<R: Read + Seek> Qnx6<R> {
             tombstone_at(&tombstones, entry.record_offset)
                 .is_some_and(|tombstone| entry.matches_tombstone(tombstone))
         });
-        let mut names: BTreeSet<&[u8]> = entries.iter().map(Qnx6DirectoryEntry::name).collect();
-        let mut is_new = Vec::new();
-        is_new
-            .try_reserve_exact(deleted_entries.len())
-            .map_err(|_| Qnx6Error::AllocationFailed)?;
-        is_new.extend(
-            deleted_entries
-                .iter()
-                .map(|entry| names.insert(entry.name())),
-        );
-        entries
-            .try_reserve(deleted_entries.len())
-            .map_err(|_| Qnx6Error::AllocationFailed)?;
-        entries.extend(
-            deleted_entries
-                .into_iter()
-                .zip(is_new)
-                .filter_map(|(entry, is_new)| is_new.then_some(entry)),
-        );
+        // A name that the newest snapshot also has is not deleted. The sorted
+        // indexes find it without one comparison for each pair.
+        let mut by_name = Vec::new();
+        by_name.try_reserve_exact(entries.len())?;
+        by_name.extend(0..entries.len());
+        by_name.sort_unstable_by(|left, right| entries[*left].name.cmp(&entries[*right].name));
+        deleted_entries.retain(|deleted| {
+            by_name
+                .binary_search_by(|index| entries[*index].name.cmp(&deleted.name))
+                .is_err()
+        });
+        deleted_entries.sort_unstable_by(|left, right| {
+            (&left.name, left.record_offset).cmp(&(&right.name, right.record_offset))
+        });
+        deleted_entries.dedup_by(|later, first| later.name == first.name);
+        deleted_entries.sort_unstable_by_key(|entry| entry.record_offset);
+        entries.try_reserve(deleted_entries.len())?;
+        entries.append(&mut deleted_entries);
         Ok(entries)
     }
 
     fn read_directory_snapshot(
-        &mut self,
+        &self,
         inode: &Qnx6Inode,
         collect_tombstones: bool,
         deleted: bool,
@@ -213,18 +212,15 @@ impl<R: Read + Seek> Qnx6<R> {
             };
             if parsed.inode == 0 {
                 if collect_tombstones {
-                    tombstones
-                        .try_reserve(1)
-                        .map_err(|_| Qnx6Error::AllocationFailed)?;
-                    tombstones.push(DirectoryTombstone::new(offset, parsed.name)?);
+                    try_push(
+                        &mut tombstones,
+                        DirectoryTombstone::new(offset, parsed.name)?,
+                    )?;
                 }
                 continue;
             }
             let entry = self.directory_entry_from_record(parsed, offset, snapshot, deleted)?;
-            entries
-                .try_reserve(1)
-                .map_err(|_| Qnx6Error::AllocationFailed)?;
-            entries.push(entry);
+            try_push(&mut entries, entry)?;
         }
         Ok(DirectoryListing {
             entries,
@@ -232,7 +228,7 @@ impl<R: Read + Seek> Qnx6<R> {
         })
     }
 
-    fn alternate_directory(&mut self, directory: &Qnx6Inode) -> Option<Qnx6Inode> {
+    fn alternate_directory(&self, directory: &Qnx6Inode) -> Option<Qnx6Inode> {
         if directory.snapshot() != self.active_copy {
             return None;
         }
@@ -246,7 +242,7 @@ impl<R: Read + Seek> Qnx6<R> {
     }
 
     fn directory_name_matches(
-        &mut self,
+        &self,
         snapshot: SuperblockCopy,
         record_name: DirectoryRecordName<'_>,
         name: &[u8],
@@ -269,7 +265,7 @@ impl<R: Read + Seek> Qnx6<R> {
     }
 
     fn directory_entry_from_record(
-        &mut self,
+        &self,
         parsed: DirectoryRecord<'_>,
         offset: u64,
         snapshot: SuperblockCopy,
@@ -278,10 +274,7 @@ impl<R: Read + Seek> Qnx6<R> {
         let inode = parsed.inode;
         match parsed.name {
             DirectoryRecordName::Short(bytes) => {
-                let mut name = Vec::new();
-                name.try_reserve_exact(bytes.len())
-                    .map_err(|_| Qnx6Error::AllocationFailed)?;
-                name.extend_from_slice(bytes);
+                let name = try_to_vec(bytes)?;
                 Ok(Qnx6DirectoryEntry {
                     inode,
                     name,
@@ -375,15 +368,15 @@ impl<R: Read + Seek> Qnx6<R> {
         Ok(Some(DirectoryRecord { inode, name }))
     }
 
-    fn read_long_name(&mut self, snapshot: SuperblockCopy, index: u32) -> Result<Vec<u8>> {
+    fn read_long_name(&self, snapshot: SuperblockCopy, index: u32) -> Result<Vec<u8>> {
         let (descriptor, offset, length) = self.long_name_location(snapshot, index)?;
-        let mut name = vec![0_u8; length];
+        let mut name = try_zeroed(length)?;
         self.read_metadata_exact(&descriptor, "long-filename", offset, &mut name)?;
         Ok(name)
     }
 
     fn long_name_location(
-        &mut self,
+        &self,
         snapshot: SuperblockCopy,
         index: u32,
     ) -> Result<(TreeDescriptor, u64, usize)> {
@@ -404,7 +397,7 @@ impl<R: Read + Seek> Qnx6<R> {
     }
 
     fn read_metadata_exact(
-        &mut self,
+        &self,
         descriptor: &TreeDescriptor,
         tree: &'static str,
         offset: u64,

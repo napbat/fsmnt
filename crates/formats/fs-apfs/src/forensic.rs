@@ -9,18 +9,15 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-#[cfg(not(feature = "std"))]
-use alloc::collections::BTreeMap;
-#[cfg(feature = "std")]
-use std::collections::BTreeMap;
-
 use crate::catalog::{Catalog, JObjType};
 use crate::clones::ClassifiedExtent;
 use crate::directory::{DirEntry, DirEntryType};
 use crate::error::{ApfsError, Result};
 use crate::inode::{Inode, ROOT_DIR_INO_NUM};
 use crate::io::{Read, Seek};
+use crate::sorted::SortedRecords;
 use crate::time::ApfsTimestamp;
+use fsmnt_parser_core::memory::{try_collect, try_push, try_to_string};
 
 /// Maximum directory depth walked while building a timeline.
 const MAX_TIMELINE_DEPTH: u32 = 256;
@@ -52,22 +49,37 @@ pub struct TimelineEvent {
 }
 
 /// Produces the four timeline events of one inode.
-#[must_use]
-pub fn inode_events(inode: &Inode, obj_id: u64, path: &str) -> Vec<TimelineEvent> {
-    [
+///
+/// # Errors
+///
+/// Returns [`ApfsError::OutOfMemory`] without memory for the events.
+pub fn inode_events(inode: &Inode, obj_id: u64, path: &str) -> Result<Vec<TimelineEvent>> {
+    let mut events = Vec::new();
+    push_events(&mut events, inode, obj_id, path)?;
+    Ok(events)
+}
+
+fn push_events(
+    events: &mut Vec<TimelineEvent>,
+    inode: &Inode,
+    obj_id: u64,
+    path: &str,
+) -> Result<()> {
+    for (kind, time) in [
         (TimestampKind::Created, inode.created()),
         (TimestampKind::Modified, inode.modified()),
         (TimestampKind::Changed, inode.changed()),
         (TimestampKind::Accessed, inode.accessed()),
-    ]
-    .into_iter()
-    .map(|(kind, time)| TimelineEvent {
-        time,
-        kind,
-        obj_id,
-        path: String::from(path),
-    })
-    .collect()
+    ] {
+        let event = TimelineEvent {
+            time,
+            kind,
+            obj_id,
+            path: try_to_string(path)?,
+        };
+        try_push(events, event)?;
+    }
+    Ok(())
 }
 
 /// Builds a chronological timeline of every inode reachable from a volume's
@@ -91,56 +103,61 @@ pub fn build_timeline<T: Read + Seek>(
     catalog: &Catalog,
     hashed: bool,
 ) -> Result<Vec<TimelineEvent>> {
-    let mut inodes: BTreeMap<u64, Inode> = BTreeMap::new();
+    let mut inodes = SortedRecords::new();
     for record in catalog.records_of_kind(reader, JObjType::Inode)? {
-        inodes.insert(record.key_header.obj_id, Inode::parse(&record.value)?);
+        inodes.push(record.key_header.obj_id, Inode::parse(&record.value)?)?;
     }
-    let mut children: BTreeMap<u64, Vec<DirEntry>> = BTreeMap::new();
+    inodes.sort();
+    let mut children = SortedRecords::new();
     for record in catalog.records_of_kind(reader, JObjType::DirRec)? {
-        let entry = DirEntry::from_record(&record, hashed)?;
-        children
-            .entry(record.key_header.obj_id)
-            .or_default()
-            .push(entry);
+        children.push(
+            record.key_header.obj_id,
+            DirEntry::from_record(&record, hashed)?,
+        )?;
     }
+    children.sort();
 
     let mut events = Vec::new();
-    if let Some(root) = inodes.get(&ROOT_DIR_INO_NUM) {
-        events.extend(inode_events(root, ROOT_DIR_INO_NUM, "/"));
+    if let Some(root) = inodes.all(ROOT_DIR_INO_NUM).next_back() {
+        push_events(&mut events, root, ROOT_DIR_INO_NUM, "/")?;
     }
-    walk_timeline(&inodes, &children, ROOT_DIR_INO_NUM, "", 0, &mut events)?;
-    events.sort_by(|a, b| a.time.cmp(&b.time).then(a.obj_id.cmp(&b.obj_id)));
+    walk_timeline(&inodes, &children, &mut events)?;
+    events.sort_unstable_by(|a, b| {
+        (a.time, a.obj_id, &a.path, a.kind as u8).cmp(&(b.time, b.obj_id, &b.path, b.kind as u8))
+    });
     Ok(events)
 }
 
-/// Recursively collects timeline events from a directory and its children,
-/// using the in-memory inode and directory-entry indexes.
+/// Collects the timeline events of everything below the root directory, using
+/// the in-memory inode and directory-entry indexes.
 fn walk_timeline(
-    inodes: &BTreeMap<u64, Inode>,
-    children: &BTreeMap<u64, Vec<DirEntry>>,
-    dir_id: u64,
-    prefix: &str,
-    depth: u32,
+    inodes: &SortedRecords<u64, Inode>,
+    children: &SortedRecords<u64, DirEntry>,
     events: &mut Vec<TimelineEvent>,
 ) -> Result<()> {
-    if depth >= MAX_TIMELINE_DEPTH {
-        return Err(ApfsError::Malformed {
-            structure: "directory tree",
-            reason: "directory nesting exceeds the timeline depth limit",
-        });
-    }
-    let Some(entries) = children.get(&dir_id) else {
-        return Ok(());
-    };
-    for entry in entries {
-        let mut path = String::from(prefix);
-        path.push('/');
-        path.push_str(&entry.name);
-        if let Some(inode) = inodes.get(&entry.file_id) {
-            events.extend(inode_events(inode, entry.file_id, &path));
+    // The directories that are still to do, with their depth. The last one comes
+    // first, so a cycle gets to the depth limit at once.
+    let mut pending = Vec::new();
+    try_push(&mut pending, (ROOT_DIR_INO_NUM, String::new(), 0))?;
+    while let Some((dir_id, prefix, depth)) = pending.pop() {
+        if depth >= MAX_TIMELINE_DEPTH {
+            return Err(ApfsError::Malformed {
+                structure: "directory tree",
+                reason: "directory nesting exceeds the timeline depth limit",
+            });
         }
-        if entry.file_type == DirEntryType::Directory {
-            walk_timeline(inodes, children, entry.file_id, &path, depth + 1, events)?;
+        for entry in children.all(dir_id) {
+            let mut path = String::new();
+            path.try_reserve_exact(prefix.len() + 1 + entry.name.len())?;
+            path.push_str(&prefix);
+            path.push('/');
+            path.push_str(&entry.name);
+            if let Some(inode) = inodes.all(entry.file_id).next_back() {
+                push_events(events, inode, entry.file_id, &path)?;
+            }
+            if entry.file_type == DirEntryType::Directory {
+                try_push(&mut pending, (entry.file_id, path, depth + 1))?;
+            }
         }
     }
     Ok(())
@@ -161,40 +178,32 @@ pub struct CloneSet {
 /// extents (from [`classify_extents`](crate::clones::classify_extents)). Files
 /// that share a physical extent with a reference count above one are grouped
 /// into a [`CloneSet`].
-#[must_use]
-pub fn build_clone_map(files: &[(u64, Vec<ClassifiedExtent>)]) -> Vec<CloneSet> {
-    // physical block -> the object ids sharing it.
-    let mut groups: Vec<(u64, Vec<u64>)> = Vec::new();
+///
+/// # Errors
+///
+/// Returns [`ApfsError::OutOfMemory`] without memory for the map.
+pub fn build_clone_map(files: &[(u64, Vec<ClassifiedExtent>)]) -> Result<Vec<CloneSet>> {
+    // Each physical block with an object that uses it.
+    let mut uses = Vec::new();
     for (obj_id, extents) in files {
-        for extent in extents {
-            if !extent.is_shared() {
-                continue;
-            }
-            let block = extent.extent.phys_block_num;
-            match groups.iter_mut().find(|(b, _)| *b == block) {
-                Some((_, members)) => {
-                    if !members.contains(obj_id) {
-                        members.push(*obj_id);
-                    }
-                }
-                None => groups.push((block, alloc::vec![*obj_id])),
-            }
+        for extent in extents.iter().filter(|extent| extent.is_shared()) {
+            try_push(&mut uses, (extent.extent.phys_block_num, *obj_id))?;
         }
     }
+    uses.sort_unstable();
+    uses.dedup();
 
-    let mut clone_sets: Vec<CloneSet> = groups
-        .into_iter()
-        .filter(|(_, members)| members.len() > 1)
-        .map(|(physical_block, mut members)| {
-            members.sort_unstable();
-            CloneSet {
-                physical_block,
-                members,
-            }
-        })
-        .collect();
-    clone_sets.sort_by_key(|set| set.physical_block);
-    clone_sets
+    let mut clone_sets = Vec::new();
+    for users in uses.chunk_by(|(left, _), (right, _)| left == right) {
+        if users.len() > 1 {
+            let clone_set = CloneSet {
+                physical_block: users[0].0,
+                members: try_collect(users.iter().map(|(_, obj_id)| *obj_id))?,
+            };
+            try_push(&mut clone_sets, clone_set)?;
+        }
+    }
+    Ok(clone_sets)
 }
 
 #[cfg(test)]
@@ -312,7 +321,7 @@ mod tests {
     #[test]
     fn inode_events_yields_four_events() {
         let inode = Inode::parse(&[0u8; J_INODE_VAL_SIZE]).unwrap();
-        let events = inode_events(&inode, 5, "/file");
+        let events = inode_events(&inode, 5, "/file").unwrap();
         assert_eq!(events.len(), 4);
         assert_eq!(events[0].kind, TimestampKind::Created);
         assert_eq!(events[3].kind, TimestampKind::Accessed);
@@ -340,7 +349,7 @@ mod tests {
             (11u64, alloc::vec![classified(500, 2)]),
             (12u64, alloc::vec![classified(600, 1)]),
         ];
-        let map = build_clone_map(&files);
+        let map = build_clone_map(&files).unwrap();
         assert_eq!(map.len(), 1);
         assert_eq!(map[0].physical_block, 500);
         assert_eq!(map[0].members, vec![10, 11]);
@@ -352,7 +361,7 @@ mod tests {
             (10u64, alloc::vec![classified(500, 1)]),
             (11u64, alloc::vec![classified(600, 1)]),
         ];
-        assert_eq!(build_clone_map(&files), [] as [CloneSet; 0]);
+        assert_eq!(build_clone_map(&files).unwrap(), [] as [CloneSet; 0]);
     }
 
     #[test]
@@ -362,6 +371,30 @@ mod tests {
         // single-member group. The filter `members.len() > 1` must drop it;
         // a `>= 1` mutant would let it through as a fake clone set.
         let files = [(10u64, alloc::vec![classified(500, 2)])];
-        assert_eq!(build_clone_map(&files), [] as [CloneSet; 0]);
+        assert_eq!(build_clone_map(&files).unwrap(), [] as [CloneSet; 0]);
+    }
+
+    #[test]
+    fn a_timeline_without_memory_is_an_error() {
+        let records = [
+            inode_record(2, 0o040_755, 50),
+            drec_record(2, "sub", 20, 4),
+            inode_record(20, 0o040_755, 150),
+            drec_record(20, "deep.txt", 30, 8),
+            inode_record(30, 0o100_644, 200),
+        ];
+        let image = volume_image(400, catalog_leaf(&records));
+        let files = [
+            (10, alloc::vec![classified(500, 2)]),
+            (11, alloc::vec![classified(500, 2)]),
+        ];
+        fsmnt_testkit::fail_each_allocation(
+            || (catalog_at(&image, 400), Cursor::new(image.clone())),
+            |(catalog, mut reader)| {
+                build_clone_map(&files)?;
+                build_timeline(&mut reader, &catalog, true)
+            },
+            |error| matches!(error, ApfsError::OutOfMemory),
+        );
     }
 }

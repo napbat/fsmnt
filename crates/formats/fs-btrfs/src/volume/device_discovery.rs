@@ -2,9 +2,10 @@
 
 use alloc::vec::Vec;
 
-use super::{BootstrapCandidate, Btrfs, bootstrap_candidates};
+use super::{Btrfs, BtrfsMembers, bootstrap_candidates};
 use crate::{BtrfsError, Result};
-use fsmnt_parser_core::io::{Read, Seek};
+use fsmnt_parser_core::io::ReadAt;
+use fsmnt_parser_core::memory::try_push;
 
 /// Identity of one physical member referenced by a Btrfs chunk mapping.
 ///
@@ -38,7 +39,7 @@ impl BtrfsDeviceIdentity {
     }
 }
 
-impl<R: Read + Seek> Btrfs<R> {
+impl<R: ReadAt> BtrfsMembers<R> {
     /// Discover every physical member referenced by the filesystem's chunk tree.
     ///
     /// This loads only the system and chunk mappings. It does not require every
@@ -50,18 +51,13 @@ impl<R: Read + Seek> Btrfs<R> {
     /// Returns [`BtrfsError`] when no live or backup bootstrap root can provide
     /// a structurally valid chunk tree.
     pub fn discover_device_identities(&mut self) -> Result<Vec<BtrfsDeviceIdentity>> {
-        let candidates = bootstrap_candidates(self.superblock());
-        let live = BootstrapCandidate::live(self.superblock());
+        let candidates = bootstrap_candidates(self.superblock())?;
         let mut first_error = None;
 
         for candidate in candidates {
-            self.prepare_bootstrap(candidate);
-            match self.load_chunk_mappings(candidate) {
-                Ok(()) => {
-                    let identities = self.loaded_device_identities();
-                    self.prepare_bootstrap(live);
-                    return Ok(identities);
-                }
+            self.0.prepare_bootstrap(candidate);
+            match self.0.load_chunk_mappings(candidate) {
+                Ok(()) => return self.0.loaded_device_identities(),
                 Err(error) => {
                     if first_error.is_none() {
                         first_error = Some(error);
@@ -70,25 +66,27 @@ impl<R: Read + Seek> Btrfs<R> {
             }
         }
 
-        self.prepare_bootstrap(live);
         Err(first_error.unwrap_or(BtrfsError::IntegerOverflow))
     }
+}
 
-    fn loaded_device_identities(&self) -> Vec<BtrfsDeviceIdentity> {
+impl<R> Btrfs<R> {
+    fn loaded_device_identities(&self) -> Result<Vec<BtrfsDeviceIdentity>> {
         let mut identities = Vec::new();
-        identities.push(BtrfsDeviceIdentity::new(
-            self.primary.superblock.device_id(),
-            *self.primary.superblock.device_uuid(),
-        ));
+        let primary = &self.primary.superblock;
+        try_push(
+            &mut identities,
+            BtrfsDeviceIdentity::new(primary.device_id(), *primary.device_uuid()),
+        )?;
         for chunk in &self.chunks {
             for stripe in &chunk.stripes {
                 let identity = BtrfsDeviceIdentity::new(stripe.device_id, stripe.device_uuid);
                 if !identities.contains(&identity) {
-                    identities.push(identity);
+                    try_push(&mut identities, identity)?;
                 }
             }
         }
         identities.sort_unstable();
-        identities
+        Ok(identities)
     }
 }

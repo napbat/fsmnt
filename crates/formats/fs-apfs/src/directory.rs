@@ -6,12 +6,14 @@
 //!
 //! Apple File System Reference, `07-file-system-objects.md`.
 
+use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::catalog::{Catalog, CatalogRecord, J_KEY_SIZE, JObjType};
 use crate::error::{ApfsError, Result};
 use crate::io::{Read, Seek};
+use fsmnt_parser_core::memory::{try_lossy_string, try_push, try_to_vec};
 
 /// Mask selecting the name length from a hashed drec key (`J_DREC_LEN_MASK`).
 pub const J_DREC_LEN_MASK: u32 = 0x0000_03FF;
@@ -103,7 +105,7 @@ impl DirEntry {
     fn from_parts(key: &[u8], value: &[u8], hashed: bool) -> Result<Self> {
         let (name, name_hash) = parse_drec_name(key, hashed)?;
         let (file_id, date_added, flags) = parse_drec_value(value)?;
-        let xfields = value.get(J_DREC_VAL_SIZE..).unwrap_or(&[]).to_vec();
+        let xfields = try_to_vec(value.get(J_DREC_VAL_SIZE..).unwrap_or(&[]))?;
         Ok(Self {
             name,
             file_id,
@@ -121,7 +123,15 @@ impl DirEntry {
 /// `name_len_and_hash`) and the legacy `j_drec_key_t` (a 2-byte `name_len`).
 fn parse_drec_name(key: &[u8], hashed: bool) -> Result<(String, Option<u32>)> {
     let (name, hash) = parse_drec_name_bytes(key, hashed)?;
-    Ok((String::from_utf8_lossy(name).into_owned(), hash))
+    Ok((try_lossy_string(name)?, hash))
+}
+
+/// A name as text. Only a name that is not UTF-8 needs memory.
+fn lossy_text(name: &[u8]) -> Result<Cow<'_, str>> {
+    match core::str::from_utf8(name) {
+        Ok(text) => Ok(Cow::Borrowed(text)),
+        Err(_) => Ok(Cow::Owned(try_lossy_string(name)?)),
+    }
 }
 
 /// Borrows the name bytes (and hash, if present) from a `DIR_REC` key.
@@ -245,7 +255,10 @@ impl<'a> Directory<'a> {
         self.catalog
             .visit_records_for(reader, self.dir_id, |header, key, value| {
                 if header.kind == JObjType::DirRec {
-                    entries.push(DirEntry::from_parts(key, value, self.cmp.hashed)?);
+                    try_push(
+                        &mut entries,
+                        DirEntry::from_parts(key, value, self.cmp.hashed)?,
+                    )?;
                 }
                 Ok(())
             })?;
@@ -275,7 +288,7 @@ impl<'a> Directory<'a> {
                         return Ok(false);
                     }
                     let (stored_name, _) = parse_drec_name_bytes(key, false)?;
-                    if String::from_utf8_lossy(stored_name).as_ref() != name {
+                    if lossy_text(stored_name)?.as_ref() != name {
                         return Ok(false);
                     }
                     found = Some(DirEntry::from_parts(key, value, false)?);
@@ -296,7 +309,7 @@ impl<'a> Directory<'a> {
                 if stored_hash != Some(target_hash) {
                     return Ok(false);
                 }
-                let stored_name = String::from_utf8_lossy(stored_name);
+                let stored_name = lossy_text(stored_name)?;
                 if !crate::unicode::names_equal(stored_name.as_ref(), name, fold) {
                     return Ok(false);
                 }
@@ -321,7 +334,7 @@ impl<'a> Directory<'a> {
                 if stored_hash == Some(target_hash) {
                     return Ok(false);
                 }
-                let stored_name = String::from_utf8_lossy(stored_name);
+                let stored_name = lossy_text(stored_name)?;
                 if !crate::unicode::names_equal(stored_name.as_ref(), name, fold) {
                     return Ok(false);
                 }

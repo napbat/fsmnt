@@ -6,6 +6,15 @@
 //! compression.
 #![no_std]
 
+#[cfg(any(
+    test,
+    feature = "xpress-huffman",
+    feature = "lzx",
+    feature = "lzxd",
+    feature = "lzx-cab",
+    feature = "compress-lznt1",
+    feature = "compress-xpress"
+))]
 extern crate alloc;
 
 #[cfg(any(test, feature = "lzx", feature = "lzxd", feature = "lzx-cab"))]
@@ -156,7 +165,7 @@ pub fn decompress(algorithm: Algorithm, input: &[u8], output: &mut [u8]) -> Resu
         )))]
         _ => Err(Error::InvalidData {
             offset: 0,
-            reason: alloc::format!("algorithm {algorithm} not enabled"),
+            reason: "this build does not have the algorithm",
         }),
     }
 }
@@ -165,6 +174,11 @@ pub fn decompress(algorithm: Algorithm, input: &[u8], output: &mut [u8]) -> Resu
 ///
 /// Decompresses as much as possible, zero-filling damaged regions.
 /// Returns bytes written and whether errors were encountered.
+///
+/// # Errors
+///
+/// Returns [`Error::OutOfMemory`] without memory for the tables of the decoder.
+/// No input gives an error.
 #[cfg_attr(
     not(any(
         feature = "lznt1",
@@ -177,12 +191,16 @@ pub fn decompress(algorithm: Algorithm, input: &[u8], output: &mut [u8]) -> Resu
         reason = "without an algorithm feature, each arm that reads the input is absent"
     )
 )]
-pub fn decompress_lenient(algorithm: Algorithm, input: &[u8], output: &mut [u8]) -> LenientResult {
+pub fn decompress_lenient(
+    algorithm: Algorithm,
+    input: &[u8],
+    output: &mut [u8],
+) -> Result<LenientResult> {
     match algorithm {
         #[cfg(feature = "lznt1")]
-        Algorithm::Lznt1 => lznt1::decompress_lenient(input, output),
+        Algorithm::Lznt1 => Ok(lznt1::decompress_lenient(input, output)),
         #[cfg(feature = "xpress")]
-        Algorithm::Xpress => xpress::decompress_lenient(input, output),
+        Algorithm::Xpress => Ok(xpress::decompress_lenient(input, output)),
         #[cfg(feature = "xpress-huffman")]
         Algorithm::XpressHuffman => xpress_huffman::decompress_lenient(input, output),
         #[cfg(feature = "lzx")]
@@ -195,10 +213,10 @@ pub fn decompress_lenient(algorithm: Algorithm, input: &[u8], output: &mut [u8])
         )))]
         _ => {
             output.fill(0);
-            LenientResult {
+            Ok(LenientResult {
                 bytes_written: output.len(),
                 had_errors: true,
-            }
+            })
         }
     }
 }
@@ -242,7 +260,7 @@ pub fn compress(algorithm: Algorithm, input: &[u8], output: &mut [u8]) -> Result
         )))]
         _ => Err(Error::InvalidData {
             offset: 0,
-            reason: alloc::format!("compression for algorithm {algorithm} not enabled"),
+            reason: "this build cannot compress with the algorithm",
         }),
     }
 }
@@ -320,7 +338,7 @@ mod tests {
     #[cfg(feature = "lznt1")]
     fn dispatch_lenient_lznt1_empty() {
         let mut output = [0u8; 0];
-        let r = decompress_lenient(Algorithm::Lznt1, &[], &mut output);
+        let r = decompress_lenient(Algorithm::Lznt1, &[], &mut output).expect("memory");
         assert_eq!(r.bytes_written, 0);
         assert!(!r.had_errors);
     }

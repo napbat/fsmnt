@@ -712,6 +712,7 @@ dependencies = [
  "fsmnt-driver-api",
  "fsmnt-drivers",
  "fsmnt-host",
+ "fsmnt-hostfile",
  "fsmnt-image",
  "fsmnt-mount",
  "fsmnt-proxy",
@@ -836,6 +837,19 @@ dependencies = [
  "thiserror",
  "tracing",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "fsmnt-kernel-check"
+version = "0.5.0"
+dependencies = [
+ "fsmnt-device",
+ "fsmnt-driver-api",
+ "fsmnt-drivers",
+ "fsmnt-parser-core",
+ "fsmnt-vfs",
+ "sha2",
+ "spin",
 ]
 
 [[package]]
@@ -1102,6 +1116,7 @@ dependencies = [
  "crc32fast",
  "flate2",
  "fsmnt-parser-core",
+ "fsmnt-testkit",
  "thiserror",
 ]
 
@@ -1110,6 +1125,7 @@ name = "linux-md"
 version = "0.5.0"
 dependencies = [
  "fsmnt-parser-core",
+ "fsmnt-testkit",
  "thiserror",
 ]
 
@@ -1230,6 +1246,7 @@ dependencies = [
  "ccm",
  "crc32fast",
  "fsmnt-parser-core",
+ "fsmnt-testkit",
  "secrecy",
  "sha2",
  "thiserror",

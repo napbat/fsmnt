@@ -1,6 +1,7 @@
 use alloc::vec::Vec;
 
 use crate::{BitLockerError, Result};
+use fsmnt_parser_core::memory::try_to_vec;
 use zeroize::Zeroizing;
 
 /// Unwrap a key encrypted with AES-CCM (16-byte MAC tag, 12-byte nonce).
@@ -13,26 +14,37 @@ use zeroize::Zeroizing;
 /// Returns `KeyUnwrapFailed` if authentication fails (wrong key or corrupt data).
 /// Returns `InvalidCredentialFormat` if key or nonce sizes are invalid.
 pub fn unwrap_aes_ccm(kek: &[u8], nonce: &[u8; 12], wrapped: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-    use ccm::aead::{Aead, KeyInit};
+    use ccm::aead::{AeadInPlace, KeyInit};
 
+    const TAG_SIZE: usize = 16;
     type Aes128Ccm16 = ccm::Ccm<aes::Aes128, ccm::consts::U16, ccm::consts::U12>;
     type Aes256Ccm16 = ccm::Ccm<aes::Aes256, ccm::consts::U16, ccm::consts::U12>;
 
-    let plaintext = match kek.len() {
-        16 => Aes128Ccm16::new(kek.into())
-            .decrypt(nonce.into(), wrapped)
-            .map_err(|_| BitLockerError::KeyUnwrapFailed)?,
-        32 => Aes256Ccm16::new(kek.into())
-            .decrypt(nonce.into(), wrapped)
-            .map_err(|_| BitLockerError::KeyUnwrapFailed)?,
+    let (data, tag) = wrapped
+        .split_last_chunk::<TAG_SIZE>()
+        .ok_or(BitLockerError::KeyUnwrapFailed)?;
+    let mut plaintext = Zeroizing::new(try_to_vec(data)?);
+    let unwrapped = match kek.len() {
+        16 => Aes128Ccm16::new(kek.into()).decrypt_in_place_detached(
+            nonce.into(),
+            &[],
+            &mut plaintext,
+            tag.into(),
+        ),
+        32 => Aes256Ccm16::new(kek.into()).decrypt_in_place_detached(
+            nonce.into(),
+            &[],
+            &mut plaintext,
+            tag.into(),
+        ),
         _ => {
             return Err(BitLockerError::InvalidCredentialFormat {
                 detail: "AES-CCM key must be 16 or 32 bytes",
             });
         }
     };
-
-    Ok(Zeroizing::new(plaintext))
+    unwrapped.map_err(|_| BitLockerError::KeyUnwrapFailed)?;
+    Ok(plaintext)
 }
 
 #[cfg(test)]

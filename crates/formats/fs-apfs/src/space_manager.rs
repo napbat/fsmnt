@@ -7,9 +7,10 @@
 //!
 //! Apple File System Reference, `16-space-manager.md`.
 
-use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
+use fsmnt_parser_core::memory::{OutOfMemory, try_push};
+use fsmnt_parser_core::traverse::{FsId, FsIdSet};
 use zerocopy::{FromBytes, I64, Immutable, KnownLayout, LittleEndian as LE, U32, U64, Unaligned};
 
 use crate::checkpoint::read_block;
@@ -368,7 +369,7 @@ impl SpaceManager {
         let mut extents: Vec<FreeExtent> = Vec::new();
         // Each chunk owns its bitmap. The check stops one hostile bitmap from
         // adding thousands of extents for each of millions of chunks.
-        let mut bitmaps = BTreeSet::new();
+        let mut bitmaps = FsIdSet::new();
         for chunk_index in 0..self.main_device.chunk_count {
             let chunk_start = chunk_index.saturating_mul(blocks_per_chunk);
             let info = self.chunk_info(reader, chunk_index)?;
@@ -377,7 +378,7 @@ impl SpaceManager {
             if bitmap_addr <= 0 {
                 // Uniform chunk: every block free, or every block allocated.
                 if info.ci_free_count.get() != 0 {
-                    push_free(&mut extents, chunk_start, block_count);
+                    push_free(&mut extents, chunk_start, block_count)?;
                 }
                 continue;
             }
@@ -385,7 +386,7 @@ impl SpaceManager {
                 structure: "chunk_info_t",
                 reason: "bitmap address is negative",
             })?;
-            if !bitmaps.insert(bitmap_addr) {
+            if !bitmaps.insert(FsId(bitmap_addr))? {
                 return Err(ApfsError::Malformed {
                     structure: "chunk_info_t",
                     reason: "two chunks share a bitmap block",
@@ -405,14 +406,14 @@ impl SpaceManager {
                 let allocated = bitmap[idx / 8] & (1 << (idx % 8)) != 0;
                 if allocated {
                     if let Some(start) = run_start.take() {
-                        push_free(&mut extents, chunk_start + start, bit - start);
+                        push_free(&mut extents, chunk_start + start, bit - start)?;
                     }
                 } else if run_start.is_none() {
                     run_start = Some(bit);
                 }
             }
             if let Some(start) = run_start {
-                push_free(&mut extents, chunk_start + start, block_count - start);
+                push_free(&mut extents, chunk_start + start, block_count - start)?;
             }
         }
         Ok(extents)
@@ -430,17 +431,17 @@ pub struct FreeExtent {
 
 /// Appends a free run, coalescing it with the previous extent when the two
 /// are contiguous.
-fn push_free(extents: &mut Vec<FreeExtent>, start: u64, length: u64) {
+fn push_free(extents: &mut Vec<FreeExtent>, start: u64, length: u64) -> Result<(), OutOfMemory> {
     if length == 0 {
-        return;
+        return Ok(());
     }
     if let Some(last) = extents.last_mut()
         && last.start.saturating_add(last.length) == start
     {
         last.length += length;
-        return;
+        return Ok(());
     }
-    extents.push(FreeExtent { start, length });
+    try_push(extents, FreeExtent { start, length })
 }
 
 #[cfg(test)]

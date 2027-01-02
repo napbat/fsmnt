@@ -84,7 +84,7 @@ fn a_record_with_a_new_owner_is_not_the_deleted_file() {
 
 #[test]
 fn a_link_tells_where_it_leads() {
-    let mut volume = volume();
+    let volume = volume();
     assert!(volume.metadata("link").expect("metadata").is_symlink);
     assert_eq!(volume.read_link("link").expect("link"), b"../docs/kept.txt");
     let entries = volume.read_dir("").expect("listing");

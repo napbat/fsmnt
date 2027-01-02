@@ -1,5 +1,7 @@
 use alloc::vec::Vec;
 
+use fsmnt_parser_core::memory::{try_push, try_to_vec};
+
 use crate::{BtrfsError, Result};
 
 use super::{SUPERBLOCK_MIRROR_OFFSETS, SUPERBLOCK_SIZE};
@@ -188,10 +190,11 @@ impl BtrfsZonedDevice {
             };
             let mirror_address = SUPERBLOCK_MIRROR_OFFSETS[mirror];
             for read_offset in pair_candidates(first, second, mirror_address)? {
-                locations.push(SuperblockLocation {
+                let location = SuperblockLocation {
                     read_offset,
                     mirror_address,
-                });
+                };
+                try_push(&mut locations, location)?;
             }
         }
         if locations.is_empty() {
@@ -271,7 +274,7 @@ fn pair_candidates(first: BtrfsZone, second: BtrfsZone, mirror_address: u64) -> 
         if !second.zone_type.is_conventional() {
             return Err(BtrfsError::InvalidZoneGeometry { start: first.start });
         }
-        return Ok(alloc::vec![first.start]);
+        return Ok(try_to_vec(&[first.start])?);
     }
     if second.zone_type.is_conventional() {
         return Err(BtrfsError::InvalidZoneGeometry {
@@ -287,10 +290,10 @@ fn pair_candidates(first: BtrfsZone, second: BtrfsZone, mirror_address: u64) -> 
         return Ok(Vec::new());
     }
     if first_full && second_full {
-        return Ok(alloc::vec![
+        return Ok(try_to_vec(&[
             final_superblock(first)?,
-            final_superblock(second)?
-        ]);
+            final_superblock(second)?,
+        ])?);
     }
 
     let next_write = if !first_full && (second_empty || second_full) {
@@ -321,7 +324,7 @@ fn pair_candidates(first: BtrfsZone, second: BtrfsZone, mirror_address: u64) -> 
             mirror: mirror_address,
         });
     }
-    Ok(alloc::vec![read_offset])
+    Ok(try_to_vec(&[read_offset])?)
 }
 
 fn zone_is_full(zone: BtrfsZone) -> Result<bool> {

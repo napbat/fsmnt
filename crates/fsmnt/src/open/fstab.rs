@@ -165,7 +165,7 @@ const MAX_FSTAB_BYTES: u64 = 1024 * 1024;
 /// Child mounts are attached shallow-to-deep so a nested mount point such as
 /// `/boot/efi` is attached after the `/boot` it lives in.
 fn compose_fstab_namespace(
-    mut root_fs: Box<dyn TargetFilesystem>,
+    root_fs: Box<dyn TargetFilesystem>,
     fstab_path: &str,
     siblings: &mut impl FstabSiblings,
 ) -> Result<MountNamespace, FstabError> {
@@ -218,7 +218,7 @@ fn compose_fstab_namespace(
             }
             return Err(FstabError::Mount {
                 mount_point: entry.mount_point().to_owned(),
-                source: error,
+                source: Box::new(error),
             });
         }
         debug!(

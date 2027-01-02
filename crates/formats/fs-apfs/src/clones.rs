@@ -177,7 +177,8 @@ pub fn classify_extents<T: Read + Seek>(
     extent_refs: &ExtentRefs,
     reader: &mut T,
 ) -> Result<Vec<ClassifiedExtent>> {
-    let mut classified = Vec::with_capacity(file.extents().len());
+    let mut classified = Vec::new();
+    classified.try_reserve_exact(file.extents().len())?;
     for &extent in file.extents() {
         let refcnt = extent_refs
             .lookup(reader, extent.phys_block_num)?

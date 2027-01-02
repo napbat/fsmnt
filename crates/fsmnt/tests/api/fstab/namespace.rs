@@ -238,7 +238,6 @@ fn insert_direct_child(
     };
     entries.entry(name.to_string()).or_insert_with(|| FsEntry {
         name: name.to_string(),
-        path: PathBuf::from(candidate),
         flags: FsEntryFlags::empty(),
         file_id: None,
         metadata: FsMetadata {
@@ -270,7 +269,7 @@ fn fstab_resolves_cross_drive_uuids_and_routes_nested_mounts() {
         "/etc/fstab",
     )
     .expect("compose fixture namespace");
-    let mut filesystem = opened.filesystem;
+    let filesystem = opened.filesystem;
 
     assert_eq!(filesystem.read("/root.txt").expect("root"), b"root");
     assert_eq!(

@@ -1,12 +1,12 @@
 //! Subvolume root discovery and explicit selection.
 
-use fsmnt_parser_core::io::{Read, Seek};
+use fsmnt_parser_core::io::ReadAt;
 
 use super::Btrfs;
 use crate::item::{BtrfsFileType, FIRST_FREE_OBJECT_ID, FS_TREE_OBJECT_ID};
 use crate::{BtrfsEntry, BtrfsError, Result};
 
-impl<R: Read + Seek> Btrfs<R> {
+impl<R: ReadAt> Btrfs<R> {
     /// Tree identifier selected by the filesystem's default-subvolume entry.
     ///
     /// This is the top-level filesystem tree (ID 5) when no explicit default
@@ -16,8 +16,7 @@ impl<R: Read + Seek> Btrfs<R> {
     ///
     /// Returns an error if volume initialization or default-root validation
     /// fails.
-    pub fn default_subvolume_id(&mut self) -> Result<u64> {
-        self.initialize()?;
+    pub fn default_subvolume_id(&self) -> Result<u64> {
         Ok(self.default_tree_id)
     }
 
@@ -27,7 +26,7 @@ impl<R: Read + Seek> Btrfs<R> {
     ///
     /// Returns an error if the top-level tree or its root inode cannot be read
     /// and validated.
-    pub fn top_level_root(&mut self) -> Result<BtrfsEntry> {
+    pub fn top_level_root(&self) -> Result<BtrfsEntry> {
         self.subvolume_root(FS_TREE_OBJECT_ID)
     }
 
@@ -38,8 +37,7 @@ impl<R: Read + Seek> Btrfs<R> {
     /// Returns [`BtrfsError::TreeRootNotFound`] when `tree_id` does not name a
     /// filesystem tree, or another parsing/I/O error when its root cannot be
     /// validated.
-    pub fn subvolume_root(&mut self, tree_id: u64) -> Result<BtrfsEntry> {
-        self.initialize()?;
+    pub fn subvolume_root(&self, tree_id: u64) -> Result<BtrfsEntry> {
         if !crate::item::valid_filesystem_tree_id(tree_id) {
             return Err(BtrfsError::TreeRootNotFound { tree_id });
         }
@@ -65,7 +63,7 @@ impl<R: Read + Seek> Btrfs<R> {
     /// Returns [`BtrfsError::NotASubvolume`] when the path exists but does not
     /// end at a subvolume root, or the first lookup, tree, or I/O error.
     pub fn subvolume_at_path<'component>(
-        &mut self,
+        &self,
         components: impl IntoIterator<Item = &'component [u8]>,
     ) -> Result<BtrfsEntry> {
         let top_level = self.top_level_root()?;
@@ -82,7 +80,7 @@ impl<R: Read + Seek> Btrfs<R> {
     ///
     /// Returns the first directory lookup, tree, or I/O error encountered.
     pub fn resolve_path_from<'component>(
-        &mut self,
+        &self,
         root: BtrfsEntry,
         components: impl IntoIterator<Item = &'component [u8]>,
     ) -> Result<BtrfsEntry> {

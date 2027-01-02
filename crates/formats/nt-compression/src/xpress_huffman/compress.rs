@@ -40,6 +40,8 @@ impl core::fmt::Debug for Compressor {
 /// Buffers whose contents are rebuilt for each 64 KiB block.
 struct BlockWorkspace {
     symbols: Vec<SymbolEntry>,
+    /// The number of uses of each symbol.
+    frequencies: Vec<u32>,
     stream: Vec<u8>,
     lengths: Vec<u8>,
     codes: Vec<(u32, u8)>,
@@ -50,6 +52,7 @@ impl BlockWorkspace {
     fn new() -> Self {
         Self {
             symbols: Vec::with_capacity(65536),
+            frequencies: alloc::vec![0; NUM_SYMBOLS],
             stream: Vec::with_capacity(65536),
             lengths: Vec::with_capacity(NUM_SYMBOLS),
             codes: Vec::with_capacity(NUM_SYMBOLS),
@@ -164,10 +167,11 @@ fn tokenize_block(
     block: &[u8],
     finder: &mut MatchFinder,
     symbols: &mut Vec<SymbolEntry>,
-) -> [u32; NUM_SYMBOLS] {
+    frequencies: &mut [u32],
+) {
     finder.reset();
     symbols.clear();
-    let mut frequencies = [0u32; NUM_SYMBOLS];
+    frequencies.fill(0);
 
     finder.tokenize_streaming(block, |token| match token {
         Token::Literal(byte) => {
@@ -207,8 +211,6 @@ fn tokenize_block(
             });
         }
     });
-
-    frequencies
 }
 
 /// Compress a single 64KB block.
@@ -218,11 +220,16 @@ fn compress_block(
     finder: &mut MatchFinder,
     workspace: &mut BlockWorkspace,
 ) -> Result<usize> {
-    let freqs = tokenize_block(block, finder, &mut workspace.symbols);
+    tokenize_block(
+        block,
+        finder,
+        &mut workspace.symbols,
+        &mut workspace.frequencies,
+    );
 
     // Step 3: Build Huffman code lengths.
     build_code_lengths_into(
-        &freqs,
+        &workspace.frequencies,
         u8::try_from(MAX_CODE_BITS).expect("XPRESS Huffman codes are capped at 15 bits"),
         &mut workspace.lengths,
         &mut workspace.huffman,
@@ -233,7 +240,7 @@ fn compress_block(
         // Edge case: no symbols (shouldn't happen with non-empty block).
         return Err(Error::InvalidData {
             offset: 0,
-            reason: "XPRESS Huffman block produced no symbols".into(),
+            reason: "XPRESS Huffman block produced no symbols",
         });
     }
 

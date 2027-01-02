@@ -9,6 +9,7 @@
 use alloc::string::String;
 
 use bitflags::bitflags;
+use fsmnt_parser_core::memory::{OutOfMemory, try_lossy_string};
 use zerocopy::{FromBytes, Immutable, KnownLayout, LittleEndian as LE, U16, U32, U64, Unaligned};
 
 use crate::error::{ApfsError, Result};
@@ -305,7 +306,7 @@ impl ApfsSuperblock {
 
         Ok(Self {
             fs_index: raw.apfs_fs_index.get(),
-            name: volume_name(&raw.apfs_volname),
+            name: volume_name(&raw.apfs_volname)?,
             role: VolumeRole::from_field(raw.apfs_role.get()),
             features: ApfsFeatures::from_bits_retain(raw.apfs_features.get()),
             readonly_compatible_features: raw.apfs_readonly_compatible_features.get(),
@@ -360,9 +361,9 @@ impl ApfsSuperblock {
 
 /// Extracts the volume name from the fixed `apfs_volname` field, stopping at
 /// the first NUL and decoding the rest as lossy UTF-8.
-fn volume_name(field: &[u8; APFS_VOLNAME_LEN]) -> String {
+fn volume_name(field: &[u8; APFS_VOLNAME_LEN]) -> Result<String, OutOfMemory> {
     let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
-    String::from_utf8_lossy(&field[..end]).into_owned()
+    try_lossy_string(&field[..end])
 }
 
 #[cfg(test)]

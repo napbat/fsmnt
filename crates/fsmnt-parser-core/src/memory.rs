@@ -4,6 +4,10 @@
 //! `Box::new`, `vec![..]` and `push` stop the system then. The functions of this
 //! module, and `try_reserve` of the collections, return an error instead.
 
+mod map;
+
+pub use map::TryMap;
+
 use alloc::alloc::{Layout, alloc};
 use alloc::boxed::Box;
 use alloc::collections::TryReserveError;
@@ -48,21 +52,36 @@ impl From<OutOfMemory> for io::Error {
 /// # Errors
 ///
 /// Returns an error if the allocation fails. `value` is then dropped.
+pub fn try_box<T>(value: T) -> Result<Box<T>, OutOfMemory> {
+    try_box_with(|| value)
+}
+
+/// Makes a value on the heap.
+///
+/// It gets the memory first, and `make` runs only then. So an optimized build can
+/// write a large value, such as the key schedule of a cipher, directly to its
+/// place, and the value does not need the stack.
+///
+/// # Errors
+///
+/// Returns an error if the allocation fails. `make` does not run then.
 #[expect(
     unsafe_code,
     reason = "the stable standard library has no fallible Box::new"
 )]
-pub fn try_box<T>(value: T) -> Result<Box<T>, OutOfMemory> {
+#[inline]
+pub fn try_box_with<T>(make: impl FnOnce() -> T) -> Result<Box<T>, OutOfMemory> {
     let layout = Layout::new::<T>();
     if layout.size() == 0 {
         // A box of a type without a size does not allocate.
-        return Ok(Box::new(value));
+        return Ok(Box::new(make()));
     }
     // SAFETY: The size of the layout is not zero.
     let memory = unsafe { alloc(layout) };
     let memory = NonNull::new(memory.cast::<T>()).ok_or(OutOfMemory)?;
-    // SAFETY: The memory is new, and its layout is that of `T`.
-    unsafe { memory.write(value) };
+    // SAFETY: The memory is new, and its layout is that of `T`. If `make` panics,
+    // the memory is lost, and nothing reads it.
+    unsafe { memory.write(make()) };
     // SAFETY: The global allocator gave the memory for the layout of `T`, the
     // memory holds a value, and nothing else owns it.
     Ok(unsafe { Box::from_raw(memory.as_ptr()) })
@@ -145,6 +164,28 @@ pub fn try_lossy_string(bytes: &[u8]) -> Result<String, OutOfMemory> {
         }
     }
     Ok(text)
+}
+
+/// Makes a string from the result of `format_args!`.
+///
+/// # Errors
+///
+/// Returns an error if the allocation fails.
+pub fn try_format(text: fmt::Arguments<'_>) -> Result<String, OutOfMemory> {
+    /// A string whose growth can fail.
+    struct Output(String);
+
+    impl fmt::Write for Output {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            self.0.try_reserve(text.len()).map_err(|_| fmt::Error)?;
+            self.0.push_str(text);
+            Ok(())
+        }
+    }
+
+    let mut output = Output(String::new());
+    fmt::write(&mut output, text).map_err(|_| OutOfMemory)?;
+    Ok(output.0)
 }
 
 /// Makes a vector from the values of an iterator.

@@ -134,7 +134,8 @@ impl EfiJumpstart {
                 reason: "extent array extends past the block",
             })?;
 
-        let mut extents = Vec::with_capacity(num_extents);
+        let mut extents = Vec::new();
+        extents.try_reserve_exact(num_extents)?;
         for i in 0..num_extents {
             let start = NEJ_EXTENTS_OFFSET + i * PRANGE_SIZE;
             let slice = block

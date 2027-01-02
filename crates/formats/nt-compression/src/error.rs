@@ -1,7 +1,6 @@
 //! Error types for nt-compression.
 
-use alloc::string::String;
-
+use fsmnt_parser_core::memory::OutOfMemory;
 use thiserror::Error;
 
 /// Central result type for nt-compression.
@@ -43,7 +42,7 @@ pub enum Error {
         /// Byte offset associated with the invalid data.
         offset: usize,
         /// Human-readable explanation of the violated invariant.
-        reason: String,
+        reason: &'static str,
     },
 
     /// Canonical code lengths cannot form a valid Huffman table.
@@ -52,6 +51,28 @@ pub enum Error {
         /// Static explanation of the table defect.
         reason: &'static str,
     },
+
+    /// The system has no memory for the tables of the decoder.
+    #[error("out of memory")]
+    OutOfMemory,
+}
+
+impl From<OutOfMemory> for Error {
+    fn from(_: OutOfMemory) -> Self {
+        Self::OutOfMemory
+    }
+}
+
+/// Makes a zeroed `T` on the heap, without a copy of it on the stack.
+#[cfg(any(
+    feature = "xpress-huffman",
+    feature = "lzx",
+    feature = "lzxd",
+    feature = "lzx-cab",
+    feature = "compress-lznt1"
+))]
+pub(crate) fn zeroed_box<T: zerocopy::FromZeros>() -> Result<alloc::boxed::Box<T>> {
+    T::new_box_zeroed().map_err(|_| Error::OutOfMemory)
 }
 
 /// Result of lenient (forensic) decompression.
@@ -67,11 +88,8 @@ pub struct LenientResult {
 #[cfg(any(feature = "lzx", feature = "lzxd", feature = "lzx-cab"))]
 #[cold]
 #[inline(never)]
-pub(crate) fn err_invalid_data(offset: usize, reason: &str) -> Error {
-    Error::InvalidData {
-        offset,
-        reason: String::from(reason),
-    }
+pub(crate) fn err_invalid_data(offset: usize, reason: &'static str) -> Error {
+    Error::InvalidData { offset, reason }
 }
 
 #[cfg(any(feature = "lzx", feature = "lzxd", feature = "lzx-cab"))]

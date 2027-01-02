@@ -9,9 +9,10 @@
 use alloc::vec::Vec;
 
 use bitflags::bitflags;
+use fsmnt_parser_core::memory::{OutOfMemory, try_push};
 
 use crate::error::{ApfsError, Result};
-use crate::io::{Read, Seek, SeekFrom};
+use crate::io::ReadAt;
 use crate::object::OBJ_PHYS_SIZE;
 
 /// Byte-address marker selecting the Fusion tier-2 (hard-drive) device
@@ -196,7 +197,8 @@ impl FusionWbcList {
             });
         }
 
-        let mut entries = Vec::with_capacity(index_end - index_begin);
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(index_end - index_begin)?;
         for i in index_begin..index_end {
             let base = FUSION_WBC_LIST_ENTRIES_OFFSET + i * FUSION_WBC_LIST_ENTRY_SIZE;
             let i64_at = |off: usize| {
@@ -293,28 +295,41 @@ impl FusionCache {
 
     /// Records a cached run: `length` blocks starting at hard-drive block
     /// `tier2_start` are mirrored from main-device block `main_start`.
-    pub fn add_run(&mut self, tier2_start: u64, main_start: u64, length: u64) {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the cache cannot grow.
+    pub fn add_run(
+        &mut self,
+        tier2_start: u64,
+        main_start: u64,
+        length: u64,
+    ) -> Result<(), OutOfMemory> {
         if length != 0 {
-            self.runs.push((tier2_start, main_start, length));
+            try_push(&mut self.runs, (tier2_start, main_start, length))?;
         }
+        Ok(())
     }
 
     /// Builds a cache from a write-back-cache list block.
     ///
     /// Each [`FusionWbcEntry`] maps a hard-drive run (`target_lba`) to its
     /// solid-state copy (`wbc_lba`); a negative address is skipped.
-    #[must_use]
-    pub fn from_wbc_list(list: &FusionWbcList) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error without memory for the cache.
+    pub fn from_wbc_list(list: &FusionWbcList) -> Result<Self, OutOfMemory> {
         let mut cache = Self::new();
         for entry in &list.entries {
             if let (Ok(tier2), Ok(main)) = (
                 u64::try_from(entry.target_lba),
                 u64::try_from(entry.wbc_lba),
             ) {
-                cache.add_run(tier2, main, entry.length);
+                cache.add_run(tier2, main, entry.length)?;
             }
         }
-        cache
+        Ok(cache)
     }
 
     /// The main-device block holding the cached copy of `tier2_block`, if
@@ -340,30 +355,28 @@ impl FusionCache {
 ///
 /// A Fusion container spans a fast solid-state device and a slower hard
 /// drive; block addresses are tagged to select the device (see
-/// [`decode_address`]). `FusionReader` implements [`Read`] + [`Seek`] over
-/// the tagged address space the rest of the crate already computes, so an
+/// [`decode_address`]). `FusionReader` implements [`ReadAt`] over the
+/// tagged address space the rest of the crate already computes, so an
 /// `Apfs` mounted on it resolves every block to the correct device — and a
 /// hard-drive block present in the write-back cache to its SSD copy —
 /// without any change to the single-reader path used for non-Fusion
-/// containers.
+/// containers. Give the parsers a [`ReadCursor`](crate::io::ReadCursor) of it.
 pub struct FusionReader<M, T2> {
     main: M,
     tier2: Option<T2>,
     block_size: u32,
     cache: FusionCache,
-    pos: u64,
 }
 
 impl<M, T2> core::fmt::Debug for FusionReader<M, T2> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("FusionReader")
             .field("block_size", &self.block_size)
-            .field("pos", &self.pos)
             .finish_non_exhaustive()
     }
 }
 
-impl<M: Read + Seek, T2: Read + Seek> FusionReader<M, T2> {
+impl<M: ReadAt, T2: ReadAt> FusionReader<M, T2> {
     /// Creates a Fusion reader over the `main` (solid-state) device and an
     /// optional `tier2` (hard-drive) device.
     ///
@@ -377,13 +390,12 @@ impl<M: Read + Seek, T2: Read + Seek> FusionReader<M, T2> {
             tier2,
             block_size,
             cache,
-            pos: 0,
         }
     }
 }
 
-impl<M: Read + Seek, T2: Read + Seek> Read for FusionReader<M, T2> {
-    fn read(&mut self, buf: &mut [u8]) -> crate::io::Result<usize> {
+impl<M: ReadAt, T2: ReadAt> ReadAt for FusionReader<M, T2> {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> crate::io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
@@ -392,8 +404,8 @@ impl<M: Read + Seek, T2: Read + Seek> Read for FusionReader<M, T2> {
             // A zero block size cannot map an address to a device.
             return Err(crate::io::ErrorKind::InvalidInput.into());
         }
-        let block = self.pos / block_size;
-        let intra = self.pos % block_size;
+        let block = offset / block_size;
+        let intra = offset % block_size;
         let decoded = decode_address(block, self.block_size);
 
         // Route the read: a tier-2 block goes to the hard drive unless the
@@ -416,38 +428,23 @@ impl<M: Read + Seek, T2: Read + Seek> Read for FusionReader<M, T2> {
         // routed to a single device.
         let span = usize::try_from(block_size - intra).unwrap_or(usize::MAX);
         let want = buf.len().min(span);
-        let read = if from_tier2 {
+        if from_tier2 {
             // The address references the hard drive, but no tier-2 reader
             // was supplied — fail loudly rather than read wrong bytes.
             let tier2 = self
                 .tier2
-                .as_mut()
+                .as_ref()
                 .ok_or(crate::io::Error::from(crate::io::ErrorKind::InvalidData))?;
-            tier2.seek(SeekFrom::Start(real_offset))?;
-            tier2.read(&mut buf[..want])?
+            tier2.read_at(real_offset, &mut buf[..want])
         } else {
-            self.main.seek(SeekFrom::Start(real_offset))?;
-            self.main.read(&mut buf[..want])?
-        };
-        self.pos += read as u64;
-        Ok(read)
+            self.main.read_at(real_offset, &mut buf[..want])
+        }
     }
-}
 
-impl<M: Read + Seek, T2: Read + Seek> Seek for FusionReader<M, T2> {
-    fn seek(&mut self, pos: SeekFrom) -> crate::io::Result<u64> {
-        let target = match pos {
-            SeekFrom::Start(offset) => offset,
-            SeekFrom::Current(delta) => self
-                .pos
-                .checked_add_signed(delta)
-                .ok_or(crate::io::Error::from(crate::io::ErrorKind::InvalidInput))?,
-            // A Fusion container has no single end offset — the two devices
-            // occupy disjoint regions of the tagged address space.
-            SeekFrom::End(_) => return Err(crate::io::ErrorKind::InvalidInput.into()),
-        };
-        self.pos = target;
-        Ok(target)
+    /// Returns `u64::MAX`, because the two devices occupy disjoint regions of the
+    /// tagged address space.
+    fn size(&self) -> crate::io::Result<u64> {
+        Ok(u64::MAX)
     }
 }
 
@@ -713,13 +710,9 @@ mod tests {
     }
 
     /// Reads block `tagged` (a Fusion-tagged block number) in full.
-    fn read_block<M: Read + Seek, T2: Read + Seek>(
-        fr: &mut FusionReader<M, T2>,
-        tagged: u64,
-    ) -> Vec<u8> {
-        fr.seek(SeekFrom::Start(tagged * u64::from(BS))).unwrap();
+    fn read_block<M: ReadAt, T2: ReadAt>(fr: &FusionReader<M, T2>, tagged: u64) -> Vec<u8> {
         let mut buf = vec![0u8; BS as usize];
-        let n = fr.read(&mut buf).unwrap();
+        let n = fr.read_at(tagged * u64::from(BS), &mut buf).unwrap();
         buf.truncate(n);
         buf
     }
@@ -733,7 +726,7 @@ mod tests {
                 length: 4,
             }],
         };
-        let cache = FusionCache::from_wbc_list(&list);
+        let cache = FusionCache::from_wbc_list(&list).unwrap();
         assert_eq!(cache.cached_block(900), Some(200));
         assert_eq!(cache.cached_block(903), Some(203));
         assert_eq!(cache.cached_block(904), None); // past the run
@@ -746,8 +739,8 @@ mod tests {
         // them by recency. A block covered by a later, lower-start run
         // must still resolve rather than being lost to an early return.
         let mut cache = FusionCache::new();
-        cache.add_run(900, 200, 4); // tier-2 900..904 cached at SSD 200..204
-        cache.add_run(100, 50, 4); // tier-2 100..104 cached at SSD 50..54
+        cache.add_run(900, 200, 4).unwrap(); // tier-2 900..904 cached at SSD 200..204
+        cache.add_run(100, 50, 4).unwrap(); // tier-2 100..104 cached at SSD 50..54
         assert_eq!(cache.cached_block(102), Some(52));
         assert_eq!(cache.cached_block(901), Some(201));
         assert_eq!(cache.cached_block(500), None);
@@ -757,13 +750,13 @@ mod tests {
     fn fusion_reader_routes_to_the_tagged_device() {
         let main = device(4, 2, 0xAA);
         let tier2 = device(5, 3, 0xBB);
-        let mut fr = FusionReader::new(main, Some(tier2), BS, FusionCache::new());
+        let fr = FusionReader::new(main, Some(tier2), BS, FusionCache::new());
 
         // An untagged address reads from the main (solid-state) device.
-        assert!(read_block(&mut fr, 2).iter().all(|&b| b == 0xAA));
+        assert!(read_block(&fr, 2).iter().all(|&b| b == 0xAA));
         // A tier-2-tagged address reads from the hard-drive device.
         let tagged = tier2_marker(BS) | 3;
-        assert!(read_block(&mut fr, tagged).iter().all(|&b| b == 0xBB));
+        assert!(read_block(&fr, tagged).iter().all(|&b| b == 0xBB));
     }
 
     #[test]
@@ -772,25 +765,24 @@ mod tests {
         let main = device(4, 2, 0xAA);
         let tier2 = device(5, 3, 0xBB);
         let mut cache = FusionCache::new();
-        cache.add_run(3, 2, 1);
-        let mut fr = FusionReader::new(main, Some(tier2), BS, cache);
+        cache.add_run(3, 2, 1).unwrap();
+        let fr = FusionReader::new(main, Some(tier2), BS, cache);
 
         // The tier-2-tagged read resolves to the SSD copy, not the drive.
         let tagged = tier2_marker(BS) | 3;
-        assert!(read_block(&mut fr, tagged).iter().all(|&b| b == 0xAA));
+        assert!(read_block(&fr, tagged).iter().all(|&b| b == 0xAA));
     }
 
     #[test]
     fn fusion_reader_without_a_tier2_device_errors_on_a_tier2_read() {
         let main = device(4, 2, 0xAA);
-        let mut fr: FusionReader<_, Cursor<Vec<u8>>> =
+        let fr: FusionReader<_, Cursor<Vec<u8>>> =
             FusionReader::new(main, None, BS, FusionCache::new());
         // A main-device read still works.
-        assert!(read_block(&mut fr, 2).iter().all(|&b| b == 0xAA));
+        assert!(read_block(&fr, 2).iter().all(|&b| b == 0xAA));
         // A tier-2 read with no hard-drive reader fails loudly.
-        fr.seek(SeekFrom::Start((tier2_marker(BS) | 3) * u64::from(BS)))
-            .unwrap();
-        assert!(fr.read(&mut [0u8; BS as usize]).is_err());
+        let offset = (tier2_marker(BS) | 3) * u64::from(BS);
+        assert!(fr.read_at(offset, &mut [0u8; BS as usize]).is_err());
     }
 
     #[test]
@@ -805,38 +797,15 @@ mod tests {
         // Block 2: all 0xBB — must not appear in the truncated read.
         data[2 * BS as usize..3 * BS as usize].fill(0xBB);
         let main = Cursor::new(data);
-        let mut fr: FusionReader<_, Cursor<Vec<u8>>> =
+        let fr: FusionReader<_, Cursor<Vec<u8>>> =
             FusionReader::new(main, None, BS, FusionCache::new());
 
         let intra: u64 = 100;
-        fr.seek(SeekFrom::Start(u64::from(BS) + intra)).unwrap();
         // Ask for far more than the rest of the block; the implementation
         // must cap at `BS - intra` bytes.
         let mut buf = vec![0u8; 2 * BS as usize];
-        let n = fr.read(&mut buf).unwrap();
+        let n = fr.read_at(u64::from(BS) + intra, &mut buf).unwrap();
         assert_eq!(n as u64, u64::from(BS) - intra);
         assert!(buf[..n].iter().all(|&b| b == 0xAA));
-    }
-
-    #[test]
-    fn fusion_reader_advances_position_by_bytes_read() {
-        // `self.pos += read` must accumulate; a `-=` typo would underflow
-        // on the very first read, and a `*=` typo would leave `pos` stuck
-        // at zero. We seek to a known offset, read twice, and confirm the
-        // position advances by exactly the number of bytes returned.
-        let main = device(4, 0, 0xCC);
-        let mut fr: FusionReader<_, Cursor<Vec<u8>>> =
-            FusionReader::new(main, None, BS, FusionCache::new());
-
-        let start: u64 = 200;
-        fr.seek(SeekFrom::Start(start)).unwrap();
-        let mut buf = [0u8; 64];
-        let read1 = fr.read(&mut buf).unwrap();
-        assert_eq!(read1, 64);
-        assert_eq!(fr.stream_position().unwrap(), start + 64);
-
-        let read2 = fr.read(&mut buf).unwrap();
-        assert_eq!(read2, 64);
-        assert_eq!(fr.stream_position().unwrap(), start + 128);
     }
 }

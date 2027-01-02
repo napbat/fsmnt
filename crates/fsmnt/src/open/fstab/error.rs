@@ -52,7 +52,7 @@ pub enum FstabError {
         mount_point: String,
         /// Why the mount failed.
         #[source]
-        source: FstabMountError,
+        source: Box<FstabMountError>,
     },
 }
 

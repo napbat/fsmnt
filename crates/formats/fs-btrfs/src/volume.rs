@@ -16,14 +16,16 @@ use alloc::vec::Vec;
 
 use crate::chunk::{CHUNK_ITEM_KEY, ChunkMapping, merge_chunk, parse_system_chunks};
 use crate::item::{
-    BtrfsFileType, BtrfsInode, DIR_INDEX_KEY, DIR_ITEM_KEY, DirectoryLookup, FIRST_FREE_OBJECT_ID,
-    FS_TREE_OBJECT_ID, INODE_ITEM_KEY, ROOT_ITEM_KEY, ROOT_TREE_DIR_OBJECT_ID, ROOT_TREE_OBJECT_ID,
-    RawDirectoryEntry, RootItem, find_directory_entry, name_hash, parse_directory_entries,
+    BtrfsFileType, BtrfsInode, CHECKSUM_TREE_OBJECT_ID, DIR_INDEX_KEY, DIR_ITEM_KEY,
+    DirectoryLookup, FIRST_FREE_OBJECT_ID, FS_TREE_OBJECT_ID, INODE_ITEM_KEY, ROOT_ITEM_KEY,
+    ROOT_TREE_DIR_OBJECT_ID, ROOT_TREE_OBJECT_ID, RawDirectoryEntry, RootItem,
+    find_directory_entry, name_hash, parse_directory_entries,
 };
-use crate::tree::{TreeBlock, TreeItem, TreeRoot};
+use crate::tree::{BlockHeader, BlockPointer, ItemRef, TreeBlock, TreeItem, TreeRoot};
 use crate::{BtrfsDeviceSource, BtrfsError, BtrfsSuperblock, DiskKey, Result};
 pub use device_discovery::BtrfsDeviceIdentity;
-use fsmnt_parser_core::io::{Read, Seek};
+use fsmnt_parser_core::io::ReadAt;
+use fsmnt_parser_core::memory::{Spare, try_push, try_zeroed};
 use global_roots::{CachedRoot, GlobalRootState};
 use log::LogOverlay;
 pub use recovery::BtrfsRecovery;
@@ -36,13 +38,6 @@ use validation::{
 struct Device<R> {
     reader: R,
     superblock: BtrfsSuperblock,
-}
-
-#[derive(Clone, Copy)]
-struct TreeRange {
-    owner: u64,
-    start: DiskKey,
-    end: DiskKey,
 }
 
 /// Stable identifier for an object in one Btrfs filesystem tree.
@@ -109,20 +104,36 @@ impl BtrfsDirEntry {
     }
 }
 
-/// Opened Btrfs volume backed by one or more seekable device readers.
+/// What one request of a volume leaves for the next one.
 ///
-/// [`Btrfs::new`] and [`Btrfs::from_devices`] validate every available
-/// superblock mirror immediately and select the newest valid generation. Tree
-/// and chunk metadata is loaded lazily by the first traversal operation, or
-/// explicitly with [`Btrfs::initialize`].
+/// Each value comes from the committed trees, which do not change.
+#[derive(Default)]
+struct VolumeCache {
+    roots: Vec<CachedRoot>,
+    inode: Option<(BtrfsEntry, BtrfsInode)>,
+}
+
+/// The number of subvolume roots that a [`VolumeCache`] keeps.
+const CACHED_ROOTS: usize = 32;
+
+/// Opened Btrfs volume backed by one or more devices.
+///
+/// Opening it validates every available superblock mirror, selects the newest
+/// valid generation, and loads the chunk tree, the root tree, a pending tree
+/// log and the default subvolume. The volume does not change after that, so
+/// many threads can read it at the same time. No lock is held during a read of
+/// a device. [`BtrfsMembers`] gives access to the superblocks before that.
 pub struct Btrfs<R> {
     primary: Device<R>,
     additional: Vec<Device<R>>,
     tree_uuids: Vec<[u8; 16]>,
     chunks: Vec<ChunkMapping>,
     root_tree: Option<TreeRoot>,
-    cached_roots: Vec<CachedRoot>,
-    cached_inode: Option<(BtrfsEntry, BtrfsInode)>,
+    /// The roots that the bootstrap found.
+    roots: Vec<CachedRoot>,
+    cache: Spare<VolumeCache>,
+    /// Buffers with the size of a tree block.
+    node_buffers: Spare<Vec<u8>>,
     raid_stripe_root: Option<TreeRoot>,
     remap_root: Option<TreeRoot>,
     global_roots: GlobalRootState,
@@ -131,7 +142,6 @@ pub struct Btrfs<R> {
     active_generation: u64,
     active_total_bytes: u64,
     recovery: Option<BtrfsRecovery>,
-    initialized: bool,
 }
 
 impl<R> core::fmt::Debug for Btrfs<R> {
@@ -140,44 +150,59 @@ impl<R> core::fmt::Debug for Btrfs<R> {
             .field("default_tree_id", &self.default_tree_id)
             .field("active_generation", &self.active_generation)
             .field("active_total_bytes", &self.active_total_bytes)
-            .field("initialized", &self.initialized)
             .finish_non_exhaustive()
     }
 }
 
-impl<R: Read + Seek> Btrfs<R> {
-    /// Open a single-device Btrfs volume and select its best superblock mirror.
+/// The devices of one Btrfs filesystem, with only their superblocks validated.
+///
+/// The filesystem does not need to be complete yet. Use it to find the missing
+/// members, and then [`open`](Self::open) the volume.
+pub struct BtrfsMembers<R>(Btrfs<R>);
+
+impl<R> core::fmt::Debug for BtrfsMembers<R> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BtrfsMembers")
+            .field("devices", &(self.0.additional.len() + 1))
+            .finish_non_exhaustive()
+    }
+}
+
+impl<R: ReadAt> BtrfsMembers<R> {
+    /// Selects the best superblock mirror of a single device.
     ///
     /// # Errors
     ///
     /// Returns [`BtrfsError`] when no valid superblock mirror is readable.
     pub fn new(reader: R) -> Result<Self> {
-        Self::from_devices(alloc::vec![reader])
+        let mut readers = Vec::new();
+        try_push(&mut readers, reader)?;
+        Self::from_devices(readers)
     }
 
-    /// Open every raw member of one Btrfs filesystem.
+    /// Takes every raw member of one Btrfs filesystem.
     ///
     /// Device order is irrelevant. The member carrying the newest valid
     /// superblock supplies the authoritative roots. Supplied members must share
     /// an FSID and declared member count and have unique device IDs and UUIDs.
-    /// Members may be omitted when every chunk needed by the requested read
-    /// remains recoverable through its redundancy profile.
     ///
     /// # Errors
     ///
     /// Returns [`BtrfsError`] for duplicate, foreign, unreadable, excessive, or
-    /// structurally invalid device members. Initialization or a later read
-    /// reports chunks that exceed the supplied members' redundancy.
+    /// structurally invalid device members.
     pub fn from_devices(readers: Vec<R>) -> Result<Self> {
-        Self::from_device_sources(readers.into_iter().map(BtrfsDeviceSource::new).collect())
+        let mut sources = Vec::new();
+        sources.try_reserve_exact(readers.len())?;
+        sources.extend(readers.into_iter().map(BtrfsDeviceSource::new));
+        Self::from_device_sources(sources)
     }
 
-    /// Open Btrfs members with explicit conventional or zoned source geometry.
+    /// Takes Btrfs members with explicit conventional or zoned source geometry.
     ///
     /// Device order is irrelevant. Each zoned member must include the sparse
     /// two-zone reports for every superblock log pair that fits on that
     /// member. Members are otherwise validated identically to
-    /// [`Btrfs::from_devices`].
+    /// [`from_devices`](Self::from_devices).
     ///
     /// # Errors
     ///
@@ -185,13 +210,14 @@ impl<R: Read + Seek> Btrfs<R> {
     /// superblocks, duplicate or foreign members, and inconsistent device
     /// counts.
     pub fn from_device_sources(sources: Vec<BtrfsDeviceSource<R>>) -> Result<Self> {
-        let mut devices = Vec::with_capacity(sources.len());
+        let mut devices = Vec::new();
+        devices.try_reserve_exact(sources.len())?;
         for source in sources {
-            let (mut reader, zoned) = source.into_parts();
+            let (reader, zoned) = source.into_parts();
             let superblock = if let Some(zoned) = zoned.as_ref() {
-                crate::superblock::read_best_zoned_superblock(&mut reader, zoned)?
+                crate::superblock::read_best_zoned_superblock(&reader, zoned)?
             } else {
-                crate::superblock::read_best_superblock(&mut reader)?
+                crate::superblock::read_best_superblock(&reader)?
             };
             devices.push(Device { reader, superblock });
         }
@@ -213,7 +239,8 @@ impl<R: Read + Seek> Btrfs<R> {
         validate_devices(&primary, &additional)?;
         let active_generation = primary.superblock.generation();
         let active_total_bytes = primary.superblock.total_bytes();
-        let mut tree_uuids = Vec::with_capacity(additional.len().saturating_add(1));
+        let mut tree_uuids = Vec::new();
+        tree_uuids.try_reserve_exact(additional.len().saturating_add(1))?;
         tree_uuids.push(*primary.superblock.tree_uuid());
         for device in &additional {
             let uuid = *device.superblock.tree_uuid();
@@ -222,14 +249,15 @@ impl<R: Read + Seek> Btrfs<R> {
             }
         }
 
-        Ok(Self {
+        Ok(Self(Btrfs {
             primary,
             additional,
             tree_uuids,
             chunks: Vec::new(),
             root_tree: None,
-            cached_roots: Vec::new(),
-            cached_inode: None,
+            roots: Vec::new(),
+            cache: Spare::new(),
+            node_buffers: Spare::new(),
             raid_stripe_root: None,
             remap_root: None,
             global_roots: GlobalRootState::default(),
@@ -238,33 +266,33 @@ impl<R: Read + Seek> Btrfs<R> {
             active_generation,
             active_total_bytes,
             recovery: None,
-            initialized: false,
-        })
+        }))
     }
 
-    /// Load the chunk tree, root tree, and default subvolume.
+    /// Validated metadata from the selected authoritative superblock mirror.
+    #[must_use]
+    pub const fn superblock(&self) -> &BtrfsSuperblock {
+        self.0.superblock()
+    }
+
+    /// Loads the chunk tree, the root tree and the default subvolume.
     ///
-    /// Calling this method more than once is harmless.
+    /// Members may be absent when every chunk remains recoverable through its
+    /// redundancy profile.
     ///
     /// # Errors
     ///
     /// Returns [`BtrfsError`] if logical mapping, a tree block, a root item,
     /// or the default root inode is invalid.
-    pub fn initialize(&mut self) -> Result<()> {
-        if self.initialized {
-            return Ok(());
-        }
+    pub fn open(self) -> Result<Btrfs<R>> {
+        let mut volume = self.0;
 
-        let candidates = bootstrap_candidates(self.superblock());
-        let live = BootstrapCandidate::live(self.superblock());
+        let candidates = bootstrap_candidates(volume.superblock())?;
         let mut first_error = None;
         for candidate in candidates {
-            self.prepare_bootstrap(candidate);
-            match self.initialize_from(candidate) {
-                Ok(()) => {
-                    self.initialized = true;
-                    return Ok(());
-                }
+            volume.prepare_bootstrap(candidate);
+            match volume.initialize_from(candidate) {
+                Ok(()) => return Ok(volume),
                 Err(error) => {
                     if first_error.is_none() {
                         first_error = Some(error);
@@ -272,8 +300,38 @@ impl<R: Read + Seek> Btrfs<R> {
                 }
             }
         }
-        self.prepare_bootstrap(live);
         Err(first_error.unwrap_or(BtrfsError::IntegerOverflow))
+    }
+}
+
+impl<R: ReadAt> Btrfs<R> {
+    /// Open a single-device Btrfs volume.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`BtrfsMembers::new`] and [`BtrfsMembers::open`].
+    pub fn new(reader: R) -> Result<Self> {
+        BtrfsMembers::new(reader)?.open()
+    }
+
+    /// Open every raw member of one Btrfs filesystem.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`BtrfsMembers::from_devices`] and
+    /// [`BtrfsMembers::open`].
+    pub fn from_devices(readers: Vec<R>) -> Result<Self> {
+        BtrfsMembers::from_devices(readers)?.open()
+    }
+
+    /// Open Btrfs members with explicit conventional or zoned source geometry.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`BtrfsMembers::from_device_sources`] and
+    /// [`BtrfsMembers::open`].
+    pub fn from_device_sources(sources: Vec<BtrfsDeviceSource<R>>) -> Result<Self> {
+        BtrfsMembers::from_device_sources(sources)?.open()
     }
 
     fn initialize_from(&mut self, candidate: BootstrapCandidate) -> Result<()> {
@@ -281,10 +339,7 @@ impl<R: Read + Seek> Btrfs<R> {
         self.validate_chunk_devices()?;
 
         self.root_tree = Some(candidate.root_tree);
-        self.cached_roots.clear();
-        self.cached_inode = None;
-        self.cached_roots
-            .push(CachedRoot::new(0, candidate.root_tree));
+        try_push(&mut self.roots, CachedRoot::new(0, candidate.root_tree))?;
         self.validate_direct_remap_root()?;
         self.load_raid_stripe_root()?;
         self.log_overlay = if candidate.replay_log {
@@ -298,6 +353,17 @@ impl<R: Read + Seek> Btrfs<R> {
         self.default_tree_id = self.find_default_tree_id()?.unwrap_or(FS_TREE_OBJECT_ID);
         let default_root = self.lookup_tree_root(self.default_tree_id)?;
         self.inode_from_root(default_root, FIRST_FREE_OBJECT_ID)?;
+        // Each read of a file needs the checksum tree.
+        for tree_id in [self.default_tree_id, CHECKSUM_TREE_OBJECT_ID] {
+            if !self
+                .roots
+                .iter()
+                .any(|cached| cached.root.tree_id == tree_id)
+                && let Ok(root) = self.find_tree_root(tree_id)
+            {
+                try_push(&mut self.roots, root)?;
+            }
+        }
         Ok(())
     }
 
@@ -325,8 +391,8 @@ impl<R: Read + Seek> Btrfs<R> {
     fn prepare_bootstrap(&mut self, candidate: BootstrapCandidate) {
         self.chunks.clear();
         self.root_tree = None;
-        self.cached_roots.clear();
-        self.cached_inode = None;
+        self.roots.clear();
+        self.cache = Spare::new();
         self.raid_stripe_root = None;
         self.remap_root = match (
             self.superblock().remap_root(),
@@ -347,7 +413,6 @@ impl<R: Read + Seek> Btrfs<R> {
         self.active_generation = candidate.generation;
         self.active_total_bytes = candidate.total_bytes;
         self.recovery = candidate.recovery;
-        self.initialized = false;
     }
 
     /// Validated metadata from the selected authoritative superblock mirror.
@@ -382,11 +447,6 @@ impl<R: Read + Seek> Btrfs<R> {
         &self.primary.reader
     }
 
-    /// Mutable access to the primary underlying device reader.
-    pub const fn reader_mut(&mut self) -> &mut R {
-        &mut self.primary.reader
-    }
-
     /// Consume the volume wrapper and return its primary reader.
     #[must_use]
     pub fn into_inner(self) -> R {
@@ -394,21 +454,24 @@ impl<R: Read + Seek> Btrfs<R> {
     }
 
     /// Consume the volume wrapper and return every reader, primary first.
-    #[must_use]
-    pub fn into_readers(self) -> Vec<R> {
-        let mut readers = Vec::with_capacity(self.additional.len().saturating_add(1));
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BtrfsError::OutOfMemory`] without memory for the vector.
+    pub fn into_readers(self) -> Result<Vec<R>> {
+        let mut readers = Vec::new();
+        readers.try_reserve_exact(self.additional.len().saturating_add(1))?;
         readers.push(self.primary.reader);
         readers.extend(self.additional.into_iter().map(|device| device.reader));
-        readers
+        Ok(readers)
     }
 
     /// Root directory of the configured default subvolume.
     ///
     /// # Errors
     ///
-    /// Returns [`BtrfsError`] if volume initialization or the root inode fails.
-    pub fn root(&mut self) -> Result<BtrfsEntry> {
-        self.initialize()?;
+    /// Returns [`BtrfsError`] if the root inode cannot be read.
+    pub fn root(&self) -> Result<BtrfsEntry> {
         self.subvolume_root(self.default_tree_id)
     }
 
@@ -418,8 +481,7 @@ impl<R: Read + Seek> Btrfs<R> {
     ///
     /// Returns [`BtrfsError::NotADirectory`] for a non-directory parent,
     /// [`BtrfsError::NotFound`] for an absent name, or a parsing/I/O error.
-    pub fn lookup(&mut self, parent: BtrfsEntry, name: &[u8]) -> Result<BtrfsEntry> {
-        self.initialize()?;
+    pub fn lookup(&self, parent: BtrfsEntry, name: &[u8]) -> Result<BtrfsEntry> {
         if !self.inode(parent)?.file_type().is_directory() {
             return Err(BtrfsError::NotADirectory);
         }
@@ -461,7 +523,7 @@ impl<R: Read + Seek> Btrfs<R> {
     ///
     /// Returns the first lookup, tree, or I/O error encountered.
     pub fn resolve_path<'component>(
-        &mut self,
+        &self,
         components: impl IntoIterator<Item = &'component [u8]>,
     ) -> Result<BtrfsEntry> {
         let root = self.root()?;
@@ -474,16 +536,17 @@ impl<R: Read + Seek> Btrfs<R> {
     ///
     /// Returns [`BtrfsError::NotFound`] when the inode item is absent, or a
     /// tree/I/O error when it cannot be parsed.
-    pub fn inode(&mut self, entry: BtrfsEntry) -> Result<BtrfsInode> {
-        self.initialize()?;
-        if let Some((cached_entry, inode)) = &self.cached_inode
-            && *cached_entry == entry
-        {
-            return Ok(inode.clone());
+    pub fn inode(&self, entry: BtrfsEntry) -> Result<BtrfsInode> {
+        let cached = self.cached(|cache| {
+            let (cached_entry, inode) = cache.inode.as_ref()?;
+            (*cached_entry == entry).then(|| inode.clone())
+        });
+        if let Some(inode) = cached {
+            return Ok(inode);
         }
         let root = self.lookup_tree_root(entry.tree_id)?;
         let inode = self.inode_from_root(root, entry.object_id)?;
-        self.cached_inode = Some((entry, inode.clone()));
+        self.update_cache(|cache| cache.inode = Some((entry, inode.clone())));
         Ok(inode)
     }
 
@@ -496,8 +559,7 @@ impl<R: Read + Seek> Btrfs<R> {
     ///
     /// Returns [`BtrfsError::NotADirectory`] for a non-directory or the first
     /// tree, item, or I/O error encountered.
-    pub fn read_dir(&mut self, directory: BtrfsEntry) -> Result<Vec<BtrfsDirEntry>> {
-        self.initialize()?;
+    pub fn read_dir(&self, directory: BtrfsEntry) -> Result<Vec<BtrfsDirEntry>> {
         if !self.inode(directory)?.file_type().is_directory() {
             return Err(BtrfsError::NotADirectory);
         }
@@ -510,14 +572,17 @@ impl<R: Read + Seek> Btrfs<R> {
         let mut entries = Vec::new();
         for item in items {
             for raw in parse_directory_entries(item.key, &item.data)? {
-                entries.push(self.resolve_directory_entry(directory.tree_id, raw)?);
+                try_push(
+                    &mut entries,
+                    self.resolve_directory_entry(directory.tree_id, raw)?,
+                )?;
             }
         }
         Ok(entries)
     }
 
     pub(crate) fn collect_items(
-        &mut self,
+        &self,
         root: TreeRoot,
         start: DiskKey,
         end: DiskKey,
@@ -528,25 +593,28 @@ impl<R: Read + Seek> Btrfs<R> {
     }
 
     pub(super) fn collect_items_raw(
-        &mut self,
+        &self,
         root: TreeRoot,
         start: DiskKey,
         end: DiskKey,
     ) -> Result<Vec<TreeItem>> {
         let mut items = Vec::new();
-        let range = TreeRange {
-            owner: root.tree_id,
-            start,
-            end,
-        };
-        self.collect_block(
-            root.logical,
-            root.level,
-            range,
-            root.expected_generation,
-            None,
-            &mut items,
-        )?;
+        // The keys of a block must increase, and the first key of a child must
+        // be the one of its pointer. So no block can come two times.
+        let mut pending = Vec::new();
+        try_push(&mut pending, BlockPointer::from(root))?;
+        while let Some(next) = pending.pop() {
+            let block = self.read_tree_block(next, root.tree_id)?;
+            for item in block.items() {
+                if item.key >= start && item.key <= end {
+                    try_push(&mut items, item.to_item()?)?;
+                }
+            }
+            for child in block.children_in(start, end) {
+                try_push(&mut pending, child)?;
+            }
+            self.node_buffers.put(block.into_data());
+        }
         Ok(items)
     }
 
@@ -556,163 +624,81 @@ impl<R: Read + Seek> Btrfs<R> {
         object_id: u64,
         request_start: u64,
         request_end: u64,
-    ) -> Vec<TreeItem> {
+    ) -> Result<Vec<TreeItem>> {
         self.log_overlay
             .logged_extents(tree_id, object_id, request_start, request_end)
     }
 
-    fn collect_block(
-        &mut self,
-        logical: u64,
-        level: u8,
-        range: TreeRange,
-        expected_generation: Option<u64>,
-        expected_first_key: Option<DiskKey>,
-        output: &mut Vec<TreeItem>,
-    ) -> Result<()> {
-        let block = self.read_tree_block(
-            logical,
-            level,
-            range.owner,
-            expected_generation,
-            expected_first_key,
-        )?;
-        match block {
-            TreeBlock::Leaf { items, .. } => {
-                output.extend(
-                    items
-                        .into_iter()
-                        .filter(|item| item.key >= range.start && item.key <= range.end),
-                );
-            }
-            TreeBlock::Node { pointers, .. } => {
-                for (index, pointer) in pointers.iter().enumerate() {
-                    let next = pointers.get(index + 1).map(|next_pointer| next_pointer.key);
-                    let overlaps = pointer.key <= range.end
-                        && next.is_none_or(|next_key| next_key > range.start);
-                    if overlaps {
-                        self.collect_block(
-                            pointer.logical,
-                            level - 1,
-                            range,
-                            Some(pointer.generation),
-                            Some(pointer.key),
-                            output,
-                        )?;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
+    /// Finds the item with the largest key that is not after `target`.
     pub(crate) fn find_predecessor(
-        &mut self,
+        &self,
         root: TreeRoot,
         target: DiskKey,
     ) -> Result<Option<TreeItem>> {
-        self.find_predecessor_block(
-            root.tree_id,
-            root.logical,
-            root.level,
-            target,
-            root.expected_generation,
-            None,
-        )
-    }
-
-    fn find_predecessor_block(
-        &mut self,
-        expected_owner: u64,
-        logical: u64,
-        level: u8,
-        target: DiskKey,
-        expected_generation: Option<u64>,
-        expected_first_key: Option<DiskKey>,
-    ) -> Result<Option<TreeItem>> {
-        let block = self.read_tree_block(
-            logical,
-            level,
-            expected_owner,
-            expected_generation,
-            expected_first_key,
-        )?;
-        match block {
-            TreeBlock::Leaf { items, .. } => Ok(items
-                .into_iter()
-                .take_while(|item| item.key <= target)
-                .last()),
-            TreeBlock::Node { pointers, .. } => {
-                let pointer = pointers.iter().rev().find(|pointer| pointer.key <= target);
-                match pointer {
-                    Some(pointer) => self.find_predecessor_block(
-                        expected_owner,
-                        pointer.logical,
-                        level - 1,
-                        target,
-                        Some(pointer.generation),
-                        Some(pointer.key),
-                    ),
-                    None => Ok(None),
-                }
+        let mut next = BlockPointer::from(root);
+        loop {
+            let block = self.read_tree_block(next, root.tree_id)?;
+            let child = block.children().rev().find(|(key, _)| *key <= target);
+            let found = match child {
+                Some(_) => None,
+                None => block
+                    .items()
+                    .rev()
+                    .find(|item| item.key <= target)
+                    .map(ItemRef::to_item)
+                    .transpose()?,
+            };
+            self.node_buffers.put(block.into_data());
+            match child {
+                // The level decreases with each step.
+                Some((_, pointer)) => next = pointer,
+                None => return Ok(found),
             }
         }
     }
 
-    fn read_tree_block(
-        &mut self,
-        logical: u64,
-        level: u8,
-        expected_owner: u64,
-        expected_generation: Option<u64>,
-        expected_first_key: Option<DiskKey>,
-    ) -> Result<TreeBlock> {
+    fn read_tree_block(&self, pointer: BlockPointer, expected_owner: u64) -> Result<TreeBlock> {
+        let logical = pointer.logical;
         let node_size = usize::try_from(self.superblock().node_size())
             .map_err(|_| BtrfsError::IntegerOverflow)?;
-        let mut data = alloc::vec![0_u8; node_size];
+        let mut data = match self.node_buffers.take() {
+            Some(data) => data,
+            None => try_zeroed(node_size)?,
+        };
         let apply_remap = expected_owner != remap::REMAP_TREE_OBJECT_ID;
         let replica_count = self.logical_replica_count(logical, apply_remap)?;
         let mut last_error = None;
         for replica in 0..replica_count {
-            if let Err(error) =
-                self.read_logical_exact_from_replica(logical, &mut data, replica, apply_remap)
-            {
-                last_error = Some(error);
-                continue;
-            }
-            match TreeBlock::parse_with_uuids(
-                &data,
-                logical,
-                level,
-                &self.tree_uuids,
-                self.superblock().checksum_type(),
-                self.superblock().sector_size(),
-            ) {
-                Ok(block) => {
-                    let (generation, owner) = match &block {
-                        TreeBlock::Leaf {
-                            generation, owner, ..
-                        }
-                        | TreeBlock::Node {
-                            generation, owner, ..
-                        } => (*generation, *owner),
-                    };
-                    match validate_tree_identity(
-                        expected_owner,
-                        expected_generation,
-                        expected_first_key,
-                        owner,
-                        generation,
-                        block.first_key(),
+            let header = self
+                .read_logical_exact_from_replica(logical, &mut data, replica, apply_remap)
+                .and_then(|()| {
+                    BlockHeader::parse(
+                        &data,
                         logical,
-                    ) {
-                        Ok(()) => return Ok(block),
-                        Err(error) => last_error = Some(error),
-                    }
-                }
+                        pointer.level,
+                        &self.tree_uuids,
+                        self.superblock().checksum_type(),
+                        self.superblock().sector_size(),
+                    )
+                })
+                .and_then(|header| {
+                    validate_tree_identity(
+                        expected_owner,
+                        pointer.generation,
+                        pointer.first_key,
+                        header.owner,
+                        header.generation,
+                        header.first_key(&data),
+                        logical,
+                    )?;
+                    Ok(header)
+                });
+            match header {
+                Ok(header) => return Ok(TreeBlock::new(header, data)),
                 Err(error) => last_error = Some(error),
             }
         }
+        self.node_buffers.put(data);
         Err(last_error.unwrap_or(BtrfsError::MalformedTreeBlock { logical }))
     }
 
@@ -753,86 +739,103 @@ impl<R: Read + Seek> Btrfs<R> {
         })
     }
 
-    pub(crate) fn lookup_tree_root(&mut self, tree_id: u64) -> Result<TreeRoot> {
-        if let Some(root) = self
-            .cached_roots
-            .iter()
-            .find(|cached| cached.root.tree_id == tree_id)
-        {
-            return Ok(root.root);
+    /// Gives a value of the cache, if no other request uses the cache now.
+    fn cached<T>(&self, find: impl FnOnce(&VolumeCache) -> Option<T>) -> Option<T> {
+        let cache = self.cache.take()?;
+        let value = find(&cache);
+        self.cache.put(cache);
+        value
+    }
+
+    fn update_cache(&self, update: impl FnOnce(&mut VolumeCache)) {
+        let mut cache = self.cache.take().unwrap_or_default();
+        update(&mut cache);
+        self.cache.put(cache);
+    }
+
+    /// Gives a root that is known, or else calls `read` and keeps its result.
+    fn tree_root(
+        &self,
+        matches: impl Fn(&CachedRoot) -> bool,
+        read: impl FnOnce() -> Result<CachedRoot>,
+    ) -> Result<TreeRoot> {
+        if let Some(known) = self.roots.iter().find(|cached| matches(cached)) {
+            return Ok(known.root);
         }
-        let root_tree = self.root_tree.ok_or(BtrfsError::TreeRootNotFound {
-            tree_id: ROOT_TREE_OBJECT_ID,
-        })?;
+        let cached = self.cached(|cache| cache.roots.iter().find(|root| matches(root)).copied());
+        if let Some(cached) = cached {
+            return Ok(cached.root);
+        }
+        let found = read()?;
+        self.update_cache(|cache| {
+            if cache.roots.len() == CACHED_ROOTS {
+                cache.roots.remove(0);
+            }
+            // Without memory, the next request reads the root again.
+            let _ = try_push(&mut cache.roots, found);
+        });
+        Ok(found.root)
+    }
+
+    pub(crate) fn lookup_tree_root(&self, tree_id: u64) -> Result<TreeRoot> {
+        self.tree_root(
+            |cached| cached.root.tree_id == tree_id,
+            || self.find_tree_root(tree_id),
+        )
+    }
+
+    /// Reads the newest root of a tree from the root tree.
+    fn find_tree_root(&self, tree_id: u64) -> Result<CachedRoot> {
         let items = self.collect_items(
-            root_tree,
+            self.root_tree()?,
             DiskKey::range_start(tree_id, ROOT_ITEM_KEY),
             DiskKey::range_end(tree_id, ROOT_ITEM_KEY),
         )?;
         let mut newest = None;
-        let sector_size = self.superblock().sector_size();
-        let super_generation = self.active_generation;
         for item in items {
-            let candidate = RootItem::parse(item.key, &item.data, sector_size, super_generation)?;
+            let candidate = self.parse_root_item(&item)?;
             if should_replace_root(newest.as_ref(), &candidate) {
                 newest = Some(candidate);
             }
         }
         let root_item = newest.ok_or(BtrfsError::TreeRootNotFound { tree_id })?;
-        let root = TreeRoot {
-            tree_id,
-            logical: root_item.logical,
-            level: root_item.level,
-            expected_generation: Some(root_item.generation),
-        };
-        self.cached_roots
-            .push(CachedRoot::new(root_item.key_offset, root));
-        Ok(root)
+        Ok(CachedRoot::from_item(tree_id, &root_item))
     }
 
-    pub(super) fn lookup_tree_root_exact(
-        &mut self,
-        tree_id: u64,
-        key_offset: u64,
-    ) -> Result<TreeRoot> {
-        if let Some(cached) = self
-            .cached_roots
-            .iter()
-            .find(|cached| cached.root.tree_id == tree_id && cached.key_offset == key_offset)
-        {
-            return Ok(cached.root);
-        }
-        let root_tree = self.root_tree.ok_or(BtrfsError::TreeRootNotFound {
+    pub(super) fn lookup_tree_root_exact(&self, tree_id: u64, key_offset: u64) -> Result<TreeRoot> {
+        self.tree_root(
+            |cached| cached.root.tree_id == tree_id && cached.key_offset == key_offset,
+            || {
+                let key = DiskKey {
+                    object_id: tree_id,
+                    item_type: ROOT_ITEM_KEY,
+                    offset: key_offset,
+                };
+                let items = self.collect_items_raw(self.root_tree()?, key, key)?;
+                let item = items
+                    .first()
+                    .ok_or(BtrfsError::TreeRootNotFound { tree_id })?;
+                Ok(CachedRoot::from_item(tree_id, &self.parse_root_item(item)?))
+            },
+        )
+    }
+
+    fn root_tree(&self) -> Result<TreeRoot> {
+        self.root_tree.ok_or(BtrfsError::TreeRootNotFound {
             tree_id: ROOT_TREE_OBJECT_ID,
-        })?;
-        let key = DiskKey {
-            object_id: tree_id,
-            item_type: ROOT_ITEM_KEY,
-            offset: key_offset,
-        };
-        let item = self
-            .collect_items_raw(root_tree, key, key)?
-            .into_iter()
-            .next()
-            .ok_or(BtrfsError::TreeRootNotFound { tree_id })?;
-        let root_item = RootItem::parse(
+        })
+    }
+
+    fn parse_root_item(&self, item: &TreeItem) -> Result<RootItem> {
+        RootItem::parse(
             item.key,
             &item.data,
             self.superblock().sector_size(),
             self.active_generation,
-        )?;
-        let root = TreeRoot {
-            tree_id,
-            logical: root_item.logical,
-            level: root_item.level,
-            expected_generation: Some(root_item.generation),
-        };
-        self.cached_roots
-            .push(CachedRoot::new(root_item.key_offset, root));
-        Ok(root)
+        )
     }
 
-    fn inode_from_root(&mut self, root: TreeRoot, object_id: u64) -> Result<BtrfsInode> {
+    fn inode_from_root(&self, root: TreeRoot, object_id: u64) -> Result<BtrfsInode> {
         let key = DiskKey {
             object_id,
             item_type: INODE_ITEM_KEY,
@@ -846,12 +849,9 @@ impl<R: Read + Seek> Btrfs<R> {
         BtrfsInode::parse(item.key, &item.data, self.active_generation)
     }
 
-    fn find_default_tree_id(&mut self) -> Result<Option<u64>> {
-        let root_tree = self.root_tree.ok_or(BtrfsError::TreeRootNotFound {
-            tree_id: ROOT_TREE_OBJECT_ID,
-        })?;
+    fn find_default_tree_id(&self) -> Result<Option<u64>> {
         let items = self.collect_items(
-            root_tree,
+            self.root_tree()?,
             DiskKey::range_start(ROOT_TREE_DIR_OBJECT_ID, DIR_ITEM_KEY),
             DiskKey::range_end(ROOT_TREE_DIR_OBJECT_ID, DIR_ITEM_KEY),
         )?;
@@ -866,7 +866,7 @@ impl<R: Read + Seek> Btrfs<R> {
     }
 
     fn resolve_directory_entry(
-        &mut self,
+        &self,
         parent_tree_id: u64,
         raw: RawDirectoryEntry,
     ) -> Result<BtrfsDirEntry> {
@@ -885,7 +885,7 @@ impl<R: Read + Seek> Btrfs<R> {
     }
 
     fn resolve_directory_location(
-        &mut self,
+        &self,
         parent_tree_id: u64,
         raw: DirectoryLookup,
     ) -> Result<BtrfsEntry> {

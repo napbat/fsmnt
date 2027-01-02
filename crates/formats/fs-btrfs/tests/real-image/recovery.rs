@@ -1,56 +1,39 @@
 //! Recovery checks against a fixture with multiple committed root generations.
 
-use std::cell::Cell;
-use std::fs::File;
 use std::path::Path;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
+use fs_btrfs::io::ReadAt;
 use fs_btrfs::{Btrfs, BtrfsSuperblock};
-use fsmnt_testkit::{MutatingReader, fixture_path};
+use fsmnt_testkit::fixture_path;
+
+use crate::image_file::{Corrupting, ImageFile};
 
 const FIXTURE: &str = "testdata/btrfs-root-recovery.img";
 const STABLE_CONTENTS: &[u8] = b"survives historical root recovery\n";
 
-fn corrupt_tree_reader(
+/// Opens an image and damages the tree blocks at the logical addresses.
+fn corrupt_trees<'c>(
     path: &Path,
     superblock: &BtrfsSuperblock,
-    logical: u64,
-    corruptions: Rc<Cell<u32>>,
-) -> MutatingReader<File, impl FnMut(u64, &mut [u8])> {
-    corrupt_trees_reader(path, superblock, [logical], corruptions)
-}
-
-fn corrupt_trees_reader(
-    path: &Path,
-    superblock: &BtrfsSuperblock,
-    logicals: impl IntoIterator<Item = u64>,
-    corruptions: Rc<Cell<u32>>,
-) -> MutatingReader<File, impl FnMut(u64, &mut [u8])> {
+    logicals: Vec<u64>,
+    corruptions: &'c AtomicU32,
+) -> impl ReadAt + use<'c> {
     let tree_uuid = *superblock.tree_uuid();
-    let logicals = logicals
-        .into_iter()
-        .map(u64::to_le_bytes)
-        .collect::<Vec<_>>();
-    MutatingReader::new(
-        File::open(path).expect("recovery fixture"),
-        move |_physical, data: &mut [u8]| {
-            if data.len() > 101
-                && data.get(32..48) == Some(tree_uuid.as_slice())
-                && logicals
-                    .iter()
-                    .any(|logical| data.get(48..56) == Some(logical.as_slice()))
-            {
-                data[101] ^= 1;
-                corruptions.set(corruptions.get().saturating_add(1));
-            }
-        },
-    )
+    Corrupting::open(path, corruptions, move |_, data: &mut [u8]| {
+        let is_target = data.len() > 101
+            && data.get(32..48) == Some(tree_uuid.as_slice())
+            && logicals
+                .iter()
+                .any(|logical| data.get(48..56) == Some(&logical.to_le_bytes()));
+        if is_target {
+            data[101] ^= 1;
+        }
+        is_target
+    })
 }
 
-fn read_stable<R>(volume: &mut Btrfs<R>) -> Vec<u8>
-where
-    R: fs_btrfs::io::Read + fs_btrfs::io::Seek,
-{
+fn read_stable(volume: &Btrfs<impl ReadAt>) -> Vec<u8> {
     let entry = volume
         .resolve_path([b"stable.txt".as_slice()])
         .expect("stable recovery file");
@@ -63,8 +46,8 @@ fn corrupt_live_root_recovers_through_historical_root() {
     if !path.exists() {
         return;
     }
-    let baseline =
-        Btrfs::new(File::open(&path).expect("recovery fixture")).expect("open recovery fixture");
+    let baseline = Btrfs::new(ImageFile::open(&path).expect("recovery fixture"))
+        .expect("open recovery fixture");
     let live_generation = baseline.superblock().generation();
     let live_root = baseline.superblock().root();
     assert_eq!(baseline.superblock().root_backups().len(), 4);
@@ -73,27 +56,19 @@ fn corrupt_live_root_recovers_through_historical_root() {
             && backup.root_tree().logical() != live_root
     }));
 
-    let corruptions = Rc::new(Cell::new(0_u32));
-    let reader = corrupt_tree_reader(
-        &path,
-        baseline.superblock(),
-        live_root,
-        Rc::clone(&corruptions),
-    );
-    let mut recovered = Btrfs::new(reader).expect("open corrupt-root fixture");
-    recovered
-        .initialize()
-        .expect("recover from historical root tree");
+    let corruptions = AtomicU32::new(0);
+    let reader = corrupt_trees(&path, baseline.superblock(), vec![live_root], &corruptions);
+    let recovered = Btrfs::new(reader).expect("open corrupt-root fixture");
 
     let recovery = recovered.recovery().expect("historical recovery metadata");
     assert!(recovery.generation() < live_generation);
     assert!(!recovery.used_backup_chunk_tree());
     assert_eq!(recovered.active_generation(), recovery.generation());
     assert!(
-        corruptions.get() >= 2,
+        corruptions.load(Ordering::Relaxed) >= 2,
         "both live-root metadata replicas must be rejected"
     );
-    assert_eq!(read_stable(&mut recovered), STABLE_CONTENTS);
+    assert_eq!(read_stable(&recovered), STABLE_CONTENTS);
 }
 
 #[test]
@@ -102,8 +77,8 @@ fn corrupt_live_and_historical_roots_fail_closed() {
     if !path.exists() {
         return;
     }
-    let baseline =
-        Btrfs::new(File::open(&path).expect("recovery fixture")).expect("open recovery fixture");
+    let baseline = Btrfs::new(ImageFile::open(&path).expect("recovery fixture"))
+        .expect("open recovery fixture");
     let mut roots = vec![baseline.superblock().root()];
     roots.extend(
         baseline
@@ -115,12 +90,9 @@ fn corrupt_live_and_historical_roots_fail_closed() {
     roots.sort_unstable();
     roots.dedup();
 
-    let corruptions = Rc::new(Cell::new(0_u32));
-    let reader = corrupt_trees_reader(&path, baseline.superblock(), roots, Rc::clone(&corruptions));
-    let mut damaged = Btrfs::new(reader).expect("open damaged fixture");
-    let error = damaged
-        .initialize()
-        .expect_err("all candidate roots must be rejected");
+    let corruptions = AtomicU32::new(0);
+    let reader = corrupt_trees(&path, baseline.superblock(), roots, &corruptions);
+    let error = Btrfs::new(reader).expect_err("all candidate roots must be rejected");
 
     assert!(
         matches!(
@@ -132,9 +104,8 @@ fn corrupt_live_and_historical_roots_fail_closed() {
         ),
         "the live-root checksum error must remain authoritative: {error:?}"
     );
-    assert_eq!(damaged.recovery(), None);
     assert!(
-        corruptions.get() >= 2,
+        corruptions.load(Ordering::Relaxed) >= 2,
         "both live-root metadata replicas must be rejected"
     );
 }
@@ -145,8 +116,8 @@ fn corrupt_live_chunk_root_recovers_with_historical_chunk_tree() {
     if !path.exists() {
         return;
     }
-    let baseline =
-        Btrfs::new(File::open(&path).expect("recovery fixture")).expect("open recovery fixture");
+    let baseline = Btrfs::new(ImageFile::open(&path).expect("recovery fixture"))
+        .expect("open recovery fixture");
     let live_generation = baseline.superblock().generation();
     let live_chunk_root = baseline.superblock().chunk_root();
     assert!(baseline.superblock().root_backups().iter().any(|backup| {
@@ -154,25 +125,22 @@ fn corrupt_live_chunk_root_recovers_with_historical_chunk_tree() {
             && backup.root_tree().generation() < live_generation
     }));
 
-    let corruptions = Rc::new(Cell::new(0_u32));
-    let reader = corrupt_tree_reader(
+    let corruptions = AtomicU32::new(0);
+    let reader = corrupt_trees(
         &path,
         baseline.superblock(),
-        live_chunk_root,
-        Rc::clone(&corruptions),
+        vec![live_chunk_root],
+        &corruptions,
     );
-    let mut recovered = Btrfs::new(reader).expect("open corrupt-chunk fixture");
-    recovered
-        .initialize()
-        .expect("recover with historical chunk tree");
+    let recovered = Btrfs::new(reader).expect("open corrupt-chunk fixture");
 
     let recovery = recovered.recovery().expect("historical recovery metadata");
     assert!(recovery.generation() < live_generation);
     assert!(recovery.used_backup_chunk_tree());
     assert_eq!(recovered.active_generation(), recovery.generation());
     assert!(
-        corruptions.get() >= 2,
+        corruptions.load(Ordering::Relaxed) >= 2,
         "both live chunk-root replicas must be rejected"
     );
-    assert_eq!(read_stable(&mut recovered), STABLE_CONTENTS);
+    assert_eq!(read_stable(&recovered), STABLE_CONTENTS);
 }

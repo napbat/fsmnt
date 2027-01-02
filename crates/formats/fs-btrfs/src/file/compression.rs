@@ -1,9 +1,59 @@
 //! Btrfs extent decompression with reusable output storage.
 
+use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
 
+use fsmnt_parser_core::memory::OutOfMemory;
+use miniz_oxide::inflate::TINFLStatus;
+use miniz_oxide::inflate::core::{DecompressorOxide, decompress as inflate, inflate_flags};
+
+use super::resize_zeroed;
 use crate::item::Compression;
-use crate::{BtrfsError, Result};
+use crate::{BtrfsError, DecompressionFault, Result};
+
+#[cfg(feature = "zstd")]
+mod zstd;
+
+/// Memory of the decoders that one extent after the other can use.
+#[derive(Default)]
+pub(super) struct DecodeScratch {
+    /// Empty until the first zlib extent. One element then: the state has
+    /// about 10 KiB, which is too much for the stack of a driver.
+    zlib: Vec<DecompressorOxide>,
+    lzo: Vec<u8>,
+    #[cfg(feature = "zstd")]
+    zstd: Vec<u8>,
+}
+
+impl core::fmt::Debug for DecodeScratch {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DecodeScratch").finish_non_exhaustive()
+    }
+}
+
+/// Why a decoder stops. The caller adds which extent it is.
+enum Failure {
+    Memory,
+    Encoded(DecompressionFault),
+}
+
+impl From<DecompressionFault> for Failure {
+    fn from(fault: DecompressionFault) -> Self {
+        Self::Encoded(fault)
+    }
+}
+
+impl From<TryReserveError> for Failure {
+    fn from(_: TryReserveError) -> Self {
+        Self::Memory
+    }
+}
+
+impl From<OutOfMemory> for Failure {
+    fn from(_: OutOfMemory) -> Self {
+        Self::Memory
+    }
+}
 
 /// Decompress one extent into a newly allocated buffer.
 #[cfg(feature = "fuzzing")]
@@ -14,234 +64,155 @@ pub(crate) fn decompress(
     sector_size: u32,
 ) -> Result<Vec<u8>> {
     let mut output = Vec::new();
-    decompress_into(data, compression, output_length, sector_size, &mut output)?;
+    decompress_into(
+        0,
+        data,
+        compression,
+        output_length,
+        sector_size,
+        &mut DecodeScratch::default(),
+        &mut output,
+    )?;
     Ok(output)
 }
 
-/// Decompress one extent while retaining `output`'s allocation.
+/// Decompress the extent at `logical` while retaining `output`'s allocation.
 pub(super) fn decompress_into(
+    logical: u64,
     data: &[u8],
     compression: Compression,
     output_length: u64,
     sector_size: u32,
-    output: &mut Vec<u8>,
-) -> Result<()> {
-    if compression == Compression::None {
-        replace_from_slice(output, data)?;
-        return Ok(());
-    }
-
-    #[cfg(feature = "std")]
-    {
-        decompress_with_std(data, compression, output_length, sector_size, output)
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        let _ = (data, output_length, sector_size, output);
-        Err(BtrfsError::CompressionUnavailable {
-            compression: compression.raw(),
-        })
-    }
-}
-
-#[cfg(feature = "std")]
-fn decompress_with_std(
-    data: &[u8],
-    compression: Compression,
-    output_length: u64,
-    sector_size: u32,
+    scratch: &mut DecodeScratch,
     output: &mut Vec<u8>,
 ) -> Result<()> {
     let output_length = usize::try_from(output_length).map_err(|_| BtrfsError::IntegerOverflow)?;
-    match compression {
+    let decoded = match compression {
         Compression::None => replace_from_slice(output, data),
-        Compression::Zlib => {
-            let mut decoder = flate2::read::ZlibDecoder::new(data);
-            read_decoded_exact(&mut decoder, output_length, compression, output)
+        Compression::Zlib => decompress_zlib(data, output_length, &mut scratch.zlib, output),
+        #[cfg(feature = "zstd")]
+        Compression::Zstd => zstd::decompress(data, output_length, &mut scratch.zstd, output),
+        #[cfg(not(feature = "zstd"))]
+        Compression::Zstd => return Err(BtrfsError::ZstdDisabled),
+        Compression::Lzo => {
+            let sector_size =
+                usize::try_from(sector_size).map_err(|_| BtrfsError::IntegerOverflow)?;
+            decompress_lzo(data, output_length, sector_size, &mut scratch.lzo, output)
         }
-        Compression::Zstd => {
-            // The kernel ends decoding at the first frame and ignores the
-            // sector padding that fills `disk_num_bytes`. The zstd crate
-            // otherwise assumes concatenated frames and treats that padding
-            // as another frame header.
-            let mut decoder = zstd::stream::read::Decoder::new(data)
-                .map_err(|error| {
-                    decode_error(
-                        compression,
-                        alloc::format!(
-                            "{error}; encoded length {}, prefix {:02x?}",
-                            data.len(),
-                            data.get(..8).unwrap_or(data)
-                        ),
-                    )
-                })?
-                .single_frame();
-            read_decoded_exact(&mut decoder, output_length, compression, output)
-                .map_err(|error| add_zstd_frame_context(error, data))
-        }
-        Compression::Lzo => decompress_lzo(
-            data,
-            output_length,
-            usize::try_from(sector_size).map_err(|_| BtrfsError::IntegerOverflow)?,
-            output,
-        ),
-    }
+    };
+    decoded.map_err(|failure| match failure {
+        Failure::Memory => BtrfsError::OutOfMemory,
+        Failure::Encoded(fault) => BtrfsError::DecompressionFailed {
+            compression: compression.raw(),
+            logical,
+            fault,
+        },
+    })
 }
 
-#[cfg(feature = "std")]
-fn read_decoded_exact(
-    decoder: &mut impl std::io::Read,
+fn decompress_zlib(
+    data: &[u8],
     output_length: usize,
-    compression: Compression,
+    state: &mut Vec<DecompressorOxide>,
     output: &mut Vec<u8>,
-) -> Result<()> {
-    use std::io::Read as _;
-
-    super::clear_and_reserve(output, output_length, output_length as u64)?;
-    let limit = u64::try_from(output_length).map_err(|_| BtrfsError::IntegerOverflow)?;
-    decoder
-        .take(limit)
-        .read_to_end(output)
-        .map_err(|error| decode_error(compression, error.to_string()))?;
-    if output.len() != output_length {
-        return Err(decode_error(
-            compression,
-            alloc::format!(
-                "decoded {} byte(s), but the extent requires {output_length}",
-                output.len()
-            ),
-        ));
+) -> Result<(), Failure> {
+    resize_output(output, output_length)?;
+    if state.is_empty() {
+        state.try_reserve_exact(1)?;
+        state.resize_with(1, DecompressorOxide::new);
     }
-    Ok(())
+    let decoder = &mut state[0];
+    decoder.init();
+    let (status, _, decoded_length) = inflate(
+        decoder,
+        data,
+        output,
+        0,
+        inflate_flags::TINFL_FLAG_PARSE_ZLIB_HEADER
+            | inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
+    );
+    match status {
+        // The stream of an inline extent can hold more than `ram_bytes`.
+        TINFLStatus::Done | TINFLStatus::HasMoreOutput => {
+            check_decoded_length(decoded_length, output_length)
+        }
+        TINFLStatus::NeedsMoreInput | TINFLStatus::FailedCannotMakeProgress => {
+            Err(DecompressionFault::Truncated.into())
+        }
+        TINFLStatus::Adler32Mismatch => Err(DecompressionFault::Checksum.into()),
+        TINFLStatus::BadParam | TINFLStatus::Failed => Err(DecompressionFault::Malformed.into()),
+    }
 }
 
-#[cfg(feature = "std")]
+/// Decodes the LZO container of Btrfs: the total length, and then a segment with
+/// its length for each sector. No length crosses the end of a sector.
 fn decompress_lzo(
     data: &[u8],
     output_length: usize,
     sector_size: usize,
+    decoded: &mut Vec<u8>,
     output: &mut Vec<u8>,
-) -> Result<()> {
-    if data.len() < 4 || sector_size < 4 {
-        return Err(decode_error(Compression::Lzo, "truncated LZO header"));
+) -> Result<(), Failure> {
+    const LENGTH_SIZE: usize = 4;
+    if sector_size < LENGTH_SIZE {
+        return Err(DecompressionFault::Malformed.into());
     }
-    let total_length = usize::try_from(u32::from_le_bytes(
-        data[..4]
-            .try_into()
-            .map_err(|_| decode_error(Compression::Lzo, "truncated LZO length"))?,
-    ))
-    .map_err(|_| BtrfsError::IntegerOverflow)?;
-    if total_length > data.len() {
-        return Err(decode_error(
-            Compression::Lzo,
-            "LZO total length exceeds the extent",
-        ));
-    }
+    let total_length = lzo_length(data, 0)?;
+    let data = data
+        .get(..total_length)
+        .ok_or(DecompressionFault::Truncated)?;
 
-    super::clear_and_reserve(output, output_length, output_length as u64)?;
-    let mut decoded = super::zeroed_buffer(sector_size, sector_size as u64)?;
-    let mut position = 4_usize;
+    output.clear();
+    output.try_reserve_exact(output_length)?;
+    resize_output(decoded, sector_size)?;
+    let mut position = LENGTH_SIZE;
     while position < total_length && output.len() < output_length {
         let sector_remaining = sector_size - (position % sector_size);
-        if sector_remaining < 4 {
+        if sector_remaining < LENGTH_SIZE {
             if total_length - position <= sector_remaining {
                 break;
             }
-            position = position
-                .checked_add(sector_remaining)
-                .ok_or(BtrfsError::IntegerOverflow)?;
+            position += sector_remaining;
         }
-        let header_end = position.checked_add(4).ok_or(BtrfsError::IntegerOverflow)?;
-        if header_end > total_length {
-            return Err(decode_error(
-                Compression::Lzo,
-                "truncated LZO segment header",
-            ));
-        }
-        let segment_length = usize::try_from(u32::from_le_bytes(
-            data[position..header_end]
-                .try_into()
-                .map_err(|_| decode_error(Compression::Lzo, "truncated LZO segment length"))?,
-        ))
-        .map_err(|_| BtrfsError::IntegerOverflow)?;
-        position = header_end;
-        let segment_end = position
-            .checked_add(segment_length)
-            .ok_or(BtrfsError::IntegerOverflow)?;
-        if segment_end > total_length {
-            return Err(decode_error(Compression::Lzo, "truncated LZO segment"));
-        }
-        let decoded_length =
-            lzokay::decompress::decompress(&data[position..segment_end], &mut decoded)
-                .map_err(|error| decode_error(Compression::Lzo, alloc::format!("{error:?}")))?;
+        let segment_length = lzo_length(data, position)?;
+        position += LENGTH_SIZE;
+        let segment = data[position..]
+            .get(..segment_length)
+            .ok_or(DecompressionFault::Truncated)?;
+        let decoded_length = lzokay::decompress::decompress(segment, decoded)
+            .map_err(|_| DecompressionFault::Malformed)?;
         let required = output_length - output.len();
         output.extend_from_slice(&decoded[..decoded_length.min(required)]);
-        position = segment_end;
+        position += segment_length;
     }
-    if output.len() != output_length {
-        return Err(decode_error(
-            Compression::Lzo,
-            "decoded LZO length differs from ram_bytes",
-        ));
-    }
-    Ok(())
+    check_decoded_length(output.len(), output_length)
 }
 
-fn replace_from_slice(output: &mut Vec<u8>, data: &[u8]) -> Result<()> {
-    super::clear_and_reserve(output, data.len(), data.len() as u64)?;
+fn lzo_length(data: &[u8], position: usize) -> Result<usize, DecompressionFault> {
+    let bytes = data
+        .get(position..)
+        .and_then(|data| data.first_chunk())
+        .ok_or(DecompressionFault::Truncated)?;
+    usize::try_from(u32::from_le_bytes(*bytes)).map_err(|_| DecompressionFault::Malformed)
+}
+
+fn check_decoded_length(actual: usize, expected: usize) -> Result<(), Failure> {
+    if actual == expected {
+        return Ok(());
+    }
+    Err(DecompressionFault::Length { expected, actual }.into())
+}
+
+fn resize_output(output: &mut Vec<u8>, length: usize) -> Result<(), Failure> {
+    resize_zeroed(output, length).map_err(|_| Failure::Memory)
+}
+
+fn replace_from_slice(output: &mut Vec<u8>, data: &[u8]) -> Result<(), Failure> {
+    output.clear();
+    output.try_reserve_exact(data.len())?;
     output.extend_from_slice(data);
     Ok(())
 }
 
-#[cfg(feature = "std")]
-fn decode_error(compression: Compression, reason: impl Into<alloc::string::String>) -> BtrfsError {
-    BtrfsError::DecompressionFailed {
-        compression: compression.raw(),
-        reason: reason.into(),
-    }
-}
-
-#[cfg(feature = "std")]
-fn add_zstd_frame_context(error: BtrfsError, data: &[u8]) -> BtrfsError {
-    let frame_offsets: Vec<usize> = data
-        .windows(4)
-        .enumerate()
-        .filter_map(|(offset, window)| (window == [0x28, 0xb5, 0x2f, 0xfd]).then_some(offset))
-        .collect();
-    match error {
-        BtrfsError::DecompressionFailed {
-            compression,
-            reason,
-        } => BtrfsError::DecompressionFailed {
-            compression,
-            reason: alloc::format!("{reason}; zstd frame offsets {frame_offsets:?}"),
-        },
-        other => other,
-    }
-}
-
-#[cfg(all(test, feature = "std"))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn zstd_decoder_stops_before_sector_padding_and_reuses_output() {
-        let source = alloc::vec![0x5a_u8; 128 * 1024];
-        let mut encoded = zstd::stream::encode_all(source.as_slice(), 3).expect("compress");
-        encoded.resize(encoded.len().next_multiple_of(4096), 0);
-        let mut decoded = Vec::with_capacity(source.len());
-        let allocation = decoded.as_ptr();
-
-        decompress_into(
-            &encoded,
-            Compression::Zstd,
-            u64::try_from(source.len()).expect("source length"),
-            4096,
-            &mut decoded,
-        )
-        .expect("decode padded extent");
-
-        assert_eq!(decoded, source);
-        assert_eq!(decoded.as_ptr(), allocation);
-    }
-}
+#[cfg(test)]
+mod tests;

@@ -1,5 +1,6 @@
 //! Volumes that a volume manager puts together from several disks.
 
+use std::io;
 use std::sync::Arc;
 
 use fsmnt_device::{AssembledVolume, BlockMap, DeviceMember, ReadAt, SourceMemberId};
@@ -153,7 +154,7 @@ impl ManagedVolume {
                 reader: member.reader(),
             })
             .collect();
-        let found = find_volumes(&readers);
+        let found = find_volumes(&readers).map_err(io::Error::from)?;
         unreadable.extend(found.unreadable);
         let sources: Arc<[Source]> = kept.into();
         Ok(found

@@ -26,7 +26,7 @@ pub(crate) fn handle_deleted(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let source = resolve(&args.source, args.source_kind())?;
     let OpenedMedia {
-        mut filesystem,
+        filesystem,
         substitutions,
     } = open_media(&args.media, &source)?;
     let mut files = filesystem.deleted_files(&mut fsmnt::NoProgress)?;

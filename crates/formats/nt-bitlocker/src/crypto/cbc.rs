@@ -1,4 +1,3 @@
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
@@ -94,87 +93,37 @@ impl AesCbcDecryptor {
 impl SectorDecryptor for AesCbcDecryptor {
     fn decrypt_sector_in_place(&self, sector_num: u64, data: &mut [u8]) {
         let iv = self.compute_essiv_iv(sector_num);
-        // Hand-rolled CBC decrypt: walk blocks in reverse so each block's
-        // "previous ciphertext" (needed for XOR) is still intact when we
-        // reach it.  No key clone, no wrapper allocation.
         cbc_decrypt_in_place(&self.inner, &iv, data);
     }
 }
 
-/// CBC-decrypt `data` in-place using the pre-expanded key in `inner`.
+/// CBC-decrypt `data` in-place using the pre-expanded key in `key`.
 ///
-/// Two-pass approach that enables AES-NI pipelining:
-///
-/// 1. **Batch ECB decrypt** — save a copy of each ciphertext block, then
-///    decrypt all blocks in-place via `decrypt_blocks_mut`.  AES-NI can
-///    pipeline 8 blocks per call (~4× throughput vs one-at-a-time).
-///
-/// 2. **XOR pass** — walk backwards `XORing` each decrypted block with the
-///    *original* ciphertext of the previous block (or the IV for block 0).
-///
-/// The saved ciphertext costs one stack-allocated array per sector (512 bytes
-/// for a 512-byte sector), but eliminates all per-block function calls in
-/// the decrypt pass.
+/// It goes from the end to the start, because each block needs the ciphertext
+/// of the block before it. The batch matters for a processor without AES
+/// instructions: the software cipher works on several blocks at the same time.
 fn cbc_decrypt_in_place(key: &CbcInner, iv: &[u8; 16], data: &mut [u8]) {
-    let n_blocks = data.len() / 16;
-    if n_blocks == 0 {
-        return;
-    }
-
-    // Save original ciphertext for the XOR pass (stack-allocated for
-    // typical 512-byte sectors; heap-fallback for larger sector sizes).
-    let mut ct_copy = [0u8; 512];
-    let ct: &[u8] = if data.len() <= 512 {
-        ct_copy[..data.len()].copy_from_slice(data);
-        &ct_copy[..data.len()]
-    } else {
-        // Sector sizes > 512 are rare (4096 at most).  One allocation
-        // per sector in this path is acceptable.
-        &Box::from(&*data)
-    };
-
-    // Pass 1: batch ECB-decrypt all blocks in-place.
-    // Process 8 blocks at a time — `decrypt_blocks` pipelines AES-NI
-    // rounds across all 8 blocks for ~4× throughput.
-    let mut i = 0;
-    while i + 8 <= n_blocks {
-        let off = i * 16;
-        let mut batch: [aes::Block; 8] = Default::default();
-        for (j, b) in batch.iter_mut().enumerate() {
-            b.copy_from_slice(&data[off + j * 16..off + j * 16 + 16]);
+    const BATCH: usize = 8;
+    let (blocks, _) = data.as_chunks_mut::<16>();
+    let mut end = blocks.len();
+    while end != 0 {
+        let start = end.saturating_sub(BATCH);
+        let mut batch = [aes::Block::default(); BATCH];
+        let batch = &mut batch[..end - start];
+        for (copy, block) in batch.iter_mut().zip(&blocks[start..end]) {
+            copy.copy_from_slice(block);
         }
         match key {
-            CbcInner::Aes128(c) => c.decrypt_blocks(&mut batch),
-            CbcInner::Aes256(c) => c.decrypt_blocks(&mut batch),
+            CbcInner::Aes128(cipher) => cipher.decrypt_blocks(batch),
+            CbcInner::Aes256(cipher) => cipher.decrypt_blocks(batch),
         }
-        for (j, b) in batch.iter().enumerate() {
-            data[off + j * 16..off + j * 16 + 16].copy_from_slice(b);
+        for (index, plain) in (start..end).zip(batch).rev() {
+            let previous = if index == 0 { *iv } else { blocks[index - 1] };
+            for ((byte, plain), previous) in blocks[index].iter_mut().zip(plain).zip(previous) {
+                *byte = *plain ^ previous;
+            }
         }
-        i += 8;
-    }
-    // Remaining blocks (< 8).
-    for idx in i..n_blocks {
-        let off = idx * 16;
-        let mut b = aes::Block::default();
-        b.copy_from_slice(&data[off..off + 16]);
-        match key {
-            CbcInner::Aes128(c) => c.decrypt_block(&mut b),
-            CbcInner::Aes256(c) => c.decrypt_block(&mut b),
-        }
-        data[off..off + 16].copy_from_slice(&b);
-    }
-
-    // Pass 2: XOR each decrypted block with the previous ciphertext.
-    // Block 0 XORs with the IV; blocks 1..n XOR with ct[i-1].
-    for i in (1..n_blocks).rev() {
-        let ct_off = (i - 1) * 16;
-        let d_off = i * 16;
-        for j in 0..16 {
-            data[d_off + j] ^= ct[ct_off + j];
-        }
-    }
-    for j in 0..16 {
-        data[j] ^= iv[j];
+        end = start;
     }
 }
 
@@ -350,6 +299,20 @@ mod tests {
 
         cbc_decrypt_in_place(&key, &iv, &mut data);
         assert_eq!(data, plaintext);
+    }
+
+    #[test]
+    fn cbc_round_trip_of_each_sector_size() {
+        let key = CbcInner::Aes128(aes::Aes128::new([0x42u8; 16].as_ref().into()));
+        for blocks in [1, 7, 8, 9, 32, 256] {
+            let plaintext: Vec<u8> = (0..blocks * 16)
+                .map(|i: usize| i.to_le_bytes()[0])
+                .collect();
+            let mut data = plaintext.clone();
+            cbc_encrypt_in_place(&key, &[7; 16], &mut data);
+            cbc_decrypt_in_place(&key, &[7; 16], &mut data);
+            assert_eq!(data, plaintext, "{blocks} block(s)");
+        }
     }
 
     #[test]

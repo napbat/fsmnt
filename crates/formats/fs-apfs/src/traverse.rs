@@ -10,6 +10,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use fsmnt_parser_core::memory::{try_lossy_string, try_to_string};
 use fsmnt_parser_core::traverse::{EntryKind, FsDirEntry, FsDirectory, FsId};
 
 use crate::apfs::Apfs;
@@ -160,7 +161,10 @@ impl Volume {
             integrity_meta_oid: superblock.integrity_meta_oid,
             fext_tree_oid: superblock.fext_tree_oid,
             xid,
-            snapshot: Some(snapshot.clone()),
+            snapshot: Some(Snapshot {
+                name: try_to_string(&snapshot.name)?,
+                ..*snapshot
+            }),
         })
     }
 
@@ -278,7 +282,7 @@ impl Volume {
             if xattr.name == SYMLINK_XATTR_NAME {
                 let raw = xattr.read(&self.catalog, reader, self.block_size)?;
                 let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-                return Ok(String::from_utf8_lossy(&raw[..end]).into_owned());
+                return Ok(try_lossy_string(&raw[..end])?);
             }
         }
         Err(ApfsError::NotFound {
@@ -298,9 +302,9 @@ impl Volume {
     /// Returns the volume's root directory as a traversal handle, usable with
     /// [`fsmnt_parser_core::traverse::walk_dir`].
     #[must_use]
-    pub fn root(&self) -> ApfsDir {
+    pub fn root(&self) -> ApfsDir<'_> {
         ApfsDir {
-            catalog: self.catalog.clone(),
+            catalog: &self.catalog,
             dir_id: ROOT_DIR_INO_NUM,
             cmp: self.cmp,
         }
@@ -323,23 +327,23 @@ fn entry_kind(file_type: DirEntryType) -> EntryKind {
 
 /// An APFS directory as a `fsmnt-parser-core` traversal handle.
 #[derive(Debug, Clone)]
-pub struct ApfsDir {
-    catalog: Catalog,
+pub struct ApfsDir<'a> {
+    catalog: &'a Catalog,
     dir_id: u64,
     cmp: NameComparison,
 }
 
 /// One entry of an [`ApfsDir`], as a `fsmnt-parser-core` traversal entry.
 #[derive(Debug, Clone)]
-pub struct ApfsTraversalEntry {
-    catalog: Catalog,
+pub struct ApfsTraversalEntry<'a> {
+    catalog: &'a Catalog,
     cmp: NameComparison,
     entry: DirEntry,
 }
 
-impl<R: Read + Seek> FsDirEntry<R> for ApfsTraversalEntry {
+impl<'a, R: Read + Seek> FsDirEntry<R> for ApfsTraversalEntry<'a> {
     type Error = ApfsError;
-    type Dir = ApfsDir;
+    type Dir = ApfsDir<'a>;
 
     fn kind(&self) -> EntryKind {
         entry_kind(self.entry.file_type)
@@ -353,10 +357,10 @@ impl<R: Read + Seek> FsDirEntry<R> for ApfsTraversalEntry {
         Some(FsId(self.entry.file_id))
     }
 
-    fn open_dir(&self, _reader: &mut R) -> Result<Option<ApfsDir>> {
+    fn open_dir(&self, _reader: &mut R) -> Result<Option<ApfsDir<'a>>> {
         if self.entry.file_type == DirEntryType::Directory {
             Ok(Some(ApfsDir {
-                catalog: self.catalog.clone(),
+                catalog: self.catalog,
                 dir_id: self.entry.file_id,
                 cmp: self.cmp,
             }))
@@ -366,56 +370,40 @@ impl<R: Read + Seek> FsDirEntry<R> for ApfsTraversalEntry {
     }
 }
 
-/// A lending iterator over an [`ApfsDir`]'s entries.
-pub struct ApfsEntryIter {
-    items: Vec<ApfsTraversalEntry>,
-    index: usize,
+/// An iterator over an [`ApfsDir`]'s entries.
+#[derive(Debug)]
+pub struct ApfsEntryIter<'a> {
+    catalog: &'a Catalog,
+    cmp: NameComparison,
+    entries: alloc::vec::IntoIter<DirEntry>,
 }
 
-impl core::fmt::Debug for ApfsEntryIter {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("ApfsEntryIter")
-            .field("index", &self.index)
-            .finish_non_exhaustive()
+impl<'a> fsmnt_parser_core::iter::FsTryIteratorType for ApfsEntryIter<'a> {
+    type Error = ApfsError;
+    type Item<'b> = ApfsTraversalEntry<'a>;
+}
+
+impl<'a, R: Read + Seek> fsmnt_parser_core::iter::FsTryIterator<R> for ApfsEntryIter<'a> {
+    fn try_next(&mut self, _reader: &mut R) -> Result<Option<ApfsTraversalEntry<'a>>> {
+        Ok(self.entries.next().map(|entry| ApfsTraversalEntry {
+            catalog: self.catalog,
+            cmp: self.cmp,
+            entry,
+        }))
     }
 }
 
-impl fsmnt_parser_core::iter::FsTryIteratorType for ApfsEntryIter {
+impl<'a, R: Read + Seek> FsDirectory<R> for ApfsDir<'a> {
     type Error = ApfsError;
-    type Item<'a> = ApfsTraversalEntry;
-}
+    type EntryIter = ApfsEntryIter<'a>;
 
-impl<R: Read + Seek> fsmnt_parser_core::iter::FsTryIterator<R> for ApfsEntryIter {
-    // Index-update mutation `self.index += 1` → `self.index *= 1` keeps
-    // the iterator on the same entry forever; the test harness detects
-    // the resulting infinite loop as a timeout. Iteration coverage is
-    // exercised by `walk_dir_enumerates_the_tree`.
-    #[cfg_attr(test, mutants::skip)]
-    fn try_next(&mut self, _reader: &mut R) -> Result<Option<ApfsTraversalEntry>> {
-        let item = self.items.get(self.index).cloned();
-        if item.is_some() {
-            self.index += 1;
-        }
-        Ok(item)
-    }
-}
-
-impl<R: Read + Seek> FsDirectory<R> for ApfsDir {
-    type Error = ApfsError;
-    type EntryIter = ApfsEntryIter;
-
-    fn entries(&mut self, reader: &mut R) -> Result<ApfsEntryIter> {
-        let dir = Directory::new(&self.catalog, self.dir_id, self.cmp);
-        let items = dir
-            .entries(reader)?
-            .into_iter()
-            .map(|entry| ApfsTraversalEntry {
-                catalog: self.catalog.clone(),
-                cmp: self.cmp,
-                entry,
-            })
-            .collect();
-        Ok(ApfsEntryIter { items, index: 0 })
+    fn entries(&mut self, reader: &mut R) -> Result<ApfsEntryIter<'a>> {
+        let entries = Directory::new(self.catalog, self.dir_id, self.cmp).entries(reader)?;
+        Ok(ApfsEntryIter {
+            catalog: self.catalog,
+            cmp: self.cmp,
+            entries: entries.into_iter(),
+        })
     }
 
     fn id(&self) -> Option<FsId> {
@@ -430,9 +418,8 @@ mod tests {
     use crate::directory::J_DREC_LEN_MASK;
     use crate::test_image::{BLK, catalog_at, catalog_leaf, omap_phys, omap_tree, volume_image};
     use crate::types::{Oid, Xid};
-    use fsmnt_parser_core::traverse::walk_dir;
+    use fsmnt_parser_core::traverse::{FsIdSet, walk_dir};
     use fsmnt_testkit::Cursor;
-    use std::collections::BTreeSet;
 
     fn drec(dir_id: u64, name: &str, child: u64, file_type: u16) -> (Vec<u8>, Vec<u8>) {
         let mut key = ((u64::from(JObjType::DirRec.as_value()) << OBJ_TYPE_SHIFT) | dir_id)
@@ -514,13 +501,13 @@ mod tests {
     fn walk_dir_enumerates_the_tree() {
         let (vol, mut reader) = volume();
         let mut root = vol.root();
-        let mut seen = BTreeSet::new();
+        let mut seen = FsIdSet::new();
         let mut names = Vec::new();
         walk_dir(
             &mut reader,
             &mut root,
             &mut seen,
-            &mut |entry: ApfsTraversalEntry| {
+            &mut |entry: ApfsTraversalEntry<'_>| {
                 names.push(entry.entry.name.clone());
             },
         )
@@ -790,19 +777,19 @@ mod tests {
         let mut root = vol.root();
         // The root directory's id is the well-known root-inode number.
         assert_eq!(
-            <ApfsDir as FsDirectory<Cursor<Vec<u8>>>>::id(&root),
+            <ApfsDir<'_> as FsDirectory<Cursor<Vec<u8>>>>::id(&root),
             Some(FsId(ROOT_DIR_INO_NUM))
         );
         let mut iter = root.entries(&mut reader).unwrap();
         let mut found = std::collections::BTreeMap::<Vec<u8>, FsId>::new();
-        while let Some(entry) = <ApfsEntryIter as fsmnt_parser_core::iter::FsTryIterator<
+        while let Some(entry) = <ApfsEntryIter<'_> as fsmnt_parser_core::iter::FsTryIterator<
             Cursor<Vec<u8>>,
         >>::try_next(&mut iter, &mut reader)
         .unwrap()
         {
-            let name =
-                <ApfsTraversalEntry as FsDirEntry<Cursor<Vec<u8>>>>::name_bytes(&entry).to_vec();
-            let id = <ApfsTraversalEntry as FsDirEntry<Cursor<Vec<u8>>>>::id(&entry).unwrap();
+            let name = <ApfsTraversalEntry<'_> as FsDirEntry<Cursor<Vec<u8>>>>::name_bytes(&entry)
+                .to_vec();
+            let id = <ApfsTraversalEntry<'_> as FsDirEntry<Cursor<Vec<u8>>>>::id(&entry).unwrap();
             found.insert(name, id);
         }
         // The root holds "sub" (id 10) and "a.txt" (id 11) — name_bytes
@@ -810,5 +797,59 @@ mod tests {
         assert_eq!(found.get(&b"sub"[..]).copied(), Some(FsId(10)));
         assert_eq!(found.get(&b"a.txt"[..]).copied(), Some(FsId(11)));
         assert_eq!(found.len(), 2);
+    }
+
+    #[test]
+    fn a_lookup_without_memory_is_an_error() {
+        fsmnt_testkit::fail_each_allocation(
+            volume,
+            |(volume, mut reader)| {
+                let id = volume.resolve_path(&mut reader, "/sub/b.txt")?;
+                let file = crate::extent::File::open(&volume.catalog, &mut reader, id, 9)?;
+                file.read_at(&mut reader, volume.block_size, 0, &mut [0; 9])?;
+                let mut names = Vec::new();
+                names.try_reserve(3)?;
+                let mut seen = FsIdSet::new();
+                walk_dir(
+                    &mut reader,
+                    &mut volume.root(),
+                    &mut seen,
+                    &mut |entry: ApfsTraversalEntry<'_>| names.push(entry.entry.file_id),
+                )?;
+                assert_eq!(names, [10, 12, 11]);
+                volume.read_dir(&mut reader, 2)
+            },
+            |error| {
+                matches!(error, ApfsError::OutOfMemory)
+                    || matches!(error, ApfsError::Io(error) if fsmnt_testkit::is_out_of_memory(error))
+            },
+        );
+    }
+
+    #[test]
+    fn a_lookup_needs_a_small_stack() {
+        let (volume, mut reader) = volume();
+        let (id, depth) =
+            fsmnt_testkit::stack_depth(|| volume.resolve_path(&mut reader, "/sub/b.txt"));
+        assert_eq!(id.unwrap(), 12);
+        let limit = if cfg!(debug_assertions) { 64 } else { 8 } * 1024;
+        assert!(depth < limit, "{depth}");
+    }
+
+    #[test]
+    fn threads_read_one_volume_at_the_same_time() {
+        let (volume, reader) = volume();
+        let image = reader.into_inner();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let mut reader = crate::io::ReadCursor::new(&image);
+                    for _ in 0..200 {
+                        let id = volume.resolve_path(&mut reader, "/sub/b.txt");
+                        assert_eq!(id.unwrap(), 12);
+                    }
+                });
+            }
+        });
     }
 }

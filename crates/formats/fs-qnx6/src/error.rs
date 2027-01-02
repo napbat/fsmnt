@@ -1,5 +1,8 @@
 //! QNX6 parser errors.
 
+use alloc::collections::TryReserveError;
+
+use fsmnt_parser_core::memory::OutOfMemory;
 use thiserror::Error;
 
 use crate::SuperblockCopy;
@@ -153,6 +156,18 @@ pub enum Qnx6Error {
     /// The underlying source could not be read or sought.
     #[error("QNX6 I/O error: {0:?}")]
     Io(io::Error),
+}
+
+impl From<OutOfMemory> for Qnx6Error {
+    fn from(_: OutOfMemory) -> Self {
+        Self::AllocationFailed
+    }
+}
+
+impl From<TryReserveError> for Qnx6Error {
+    fn from(_: TryReserveError) -> Self {
+        Self::AllocationFailed
+    }
 }
 
 impl From<io::Error> for Qnx6Error {

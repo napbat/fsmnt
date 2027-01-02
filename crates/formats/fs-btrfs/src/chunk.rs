@@ -9,6 +9,7 @@ use crate::bytes::slice;
 use crate::key::DiskKey;
 use crate::key::{DISK_KEY_SIZE, RawDiskKey};
 use crate::{BtrfsError, Result};
+use fsmnt_parser_core::memory::{try_push, try_to_vec};
 use validation::valid_profile_geometry;
 use zerocopy::{
     FromBytes, Immutable, IntoBytes, KnownLayout, LittleEndian as LE, U16, U32, U64, Unaligned,
@@ -237,7 +238,8 @@ impl ChunkMapping {
             return Err(BtrfsError::InvalidChunk { logical });
         }
 
-        let mut stripes = Vec::with_capacity(stripe_count);
+        let mut stripes = Vec::new();
+        stripes.try_reserve_exact(stripe_count)?;
         let serialized_stripes = data
             .get(CHUNK_HEADER_SIZE..expected)
             .ok_or(BtrfsError::InvalidChunk { logical })?;
@@ -418,7 +420,8 @@ impl ChunkMapping {
     }
 
     fn map_mirrored(&self, relative: u64, maximum: u64) -> Result<MappedSegment> {
-        let mut locations = Vec::with_capacity(self.stripes.len());
+        let mut locations = Vec::new();
+        locations.try_reserve_exact(self.stripes.len())?;
         for stripe in &self.stripes {
             locations.push(PhysicalLocation {
                 device_id: stripe.device_id,
@@ -455,11 +458,11 @@ impl ChunkMapping {
             .and_then(|value| value.checked_add(within_stripe))
             .ok_or(BtrfsError::IntegerOverflow)?;
         Ok(MappedSegment {
-            locations: alloc::vec![PhysicalLocation {
+            locations: try_to_vec(&[PhysicalLocation {
                 device_id: stripe.device_id,
                 device_uuid: stripe.device_uuid,
                 offset: physical,
-            }],
+            }])?,
             length: usize::try_from(contiguous).map_err(|_| BtrfsError::IntegerOverflow)?,
             raid56: None,
         })
@@ -482,7 +485,8 @@ impl ChunkMapping {
         let stripe_set_offset = stripe_set
             .checked_mul(self.stripe_length)
             .ok_or(BtrfsError::IntegerOverflow)?;
-        let mut locations = Vec::with_capacity(copies);
+        let mut locations = Vec::new();
+        locations.try_reserve_exact(copies)?;
         for stripe in &self.stripes[first_replica..first_replica + copies] {
             let physical = stripe
                 .offset
@@ -540,7 +544,8 @@ impl ChunkMapping {
             .checked_add(stripe_set_offset)
             .and_then(|offset| offset.checked_add(within_stripe))
             .ok_or(BtrfsError::IntegerOverflow)?;
-        let mut recovery_stripes = Vec::with_capacity(self.stripes.len());
+        let mut recovery_stripes = Vec::new();
+        recovery_stripes.try_reserve_exact(self.stripes.len())?;
         for logical_index in 0..self.stripes.len() {
             let logical_index =
                 u64::try_from(logical_index).map_err(|_| BtrfsError::IntegerOverflow)?;
@@ -563,11 +568,11 @@ impl ChunkMapping {
             });
         }
         Ok(MappedSegment {
-            locations: alloc::vec![PhysicalLocation {
+            locations: try_to_vec(&[PhysicalLocation {
                 device_id: stripe.device_id,
                 device_uuid: stripe.device_uuid,
                 offset: physical,
-            }],
+            }])?,
             length: usize::try_from(contiguous).map_err(|_| BtrfsError::IntegerOverflow)?,
             raid56: Some(Raid56Segment {
                 stripes: recovery_stripes,
@@ -624,12 +629,8 @@ pub(crate) fn parse_system_chunks(
             .checked_add(DISK_KEY_SIZE)
             .ok_or(BtrfsError::IntegerOverflow)?;
         let chunk_data = slice(data, chunk_start, size)?;
-        chunks.push(ChunkMapping::parse(
-            key.offset,
-            chunk_data,
-            sector_size,
-            incompat_flags,
-        )?);
+        let chunk = ChunkMapping::parse(key.offset, chunk_data, sector_size, incompat_flags)?;
+        try_push(&mut chunks, chunk)?;
         position = chunk_start
             .checked_add(size)
             .ok_or(BtrfsError::IntegerOverflow)?;
@@ -650,7 +651,7 @@ pub(crate) fn merge_chunk(chunks: &mut Vec<ChunkMapping>, candidate: ChunkMappin
             logical: candidate.logical,
         });
     }
-    chunks.push(candidate);
+    try_push(chunks, candidate)?;
     sort_and_validate_chunks(chunks)
 }
 

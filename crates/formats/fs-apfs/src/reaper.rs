@@ -217,7 +217,8 @@ impl ReapList {
             });
         }
 
-        let mut entries = Vec::with_capacity(count);
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(count)?;
         for i in 0..count {
             let base = NRL_ENTRIES_OFFSET + i * REAP_LIST_ENTRY_SIZE;
             let u32_at = |off: usize| {
@@ -248,13 +249,11 @@ impl ReapList {
     }
 
     /// The valid entries of the list — objects pending reap.
-    #[must_use]
-    pub fn pending(&self) -> Vec<ReapListEntry> {
+    pub fn pending(&self) -> impl Iterator<Item = ReapListEntry> + '_ {
         self.entries
             .iter()
             .copied()
             .filter(|entry| entry.flags.contains(ReapListEntryFlags::VALID))
-            .collect()
     }
 }
 
@@ -311,7 +310,7 @@ mod tests {
         // Entry 1: not valid.
         let list = ReapList::parse(&b).unwrap();
         assert_eq!(list.entries.len(), 2);
-        let pending = list.pending();
+        let pending = list.pending().collect::<Vec<_>>();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].oid, 900);
     }
@@ -438,7 +437,7 @@ mod tests {
         assert_eq!(list.entries[0].oid, 100);
         assert_eq!(list.entries[1].oid, 200);
         // Both entries must surface from `pending`, in order.
-        let pending = list.pending();
+        let pending = list.pending().collect::<Vec<_>>();
         assert_eq!(pending.len(), 2);
         assert_eq!(pending[0].oid, 100);
         assert_eq!(pending[1].oid, 200);

@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 fsmnt-parser-core = { workspace = true }
 thiserror = { workspace = true }
+zerocopy = { workspace = true, features = ["alloc", "derive"] }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 cpufeatures = { workspace = true, optional = true }
@@ -30,6 +31,15 @@ compress-lzx = ["lzx"]
 divan = { workspace = true }
 fsmnt-testkit = { workspace = true, features = ["compression"] }
 proptest = { workspace = true }
+
+[[test]]
+name = "memory"
+required-features = [
+    "compress-lznt1",
+    "compress-xpress",
+    "compress-xpress-huffman",
+    "compress-lzx",
+]
 
 [[test]]
 name = "fast-path-differential"

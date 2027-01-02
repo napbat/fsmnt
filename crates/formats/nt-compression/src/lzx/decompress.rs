@@ -7,13 +7,15 @@
 //! After decompression, E8 post-processing reverses x86 CALL target
 //! pre-processing applied before compression.
 
+use zerocopy::FromZeros;
+
 use crate::bitstream::BitReader;
 use crate::block::{
     ALIGNED_CODE_BITS, ALIGNED_TREE_SIZE, BLOCK_ALIGNED, BLOCK_UNCOMPRESSED, BLOCK_VERBATIM,
     LEN_HEADER_COUNT, LENGTH_TREE_SIZE, MIN_MATCH_LEN, OFFSET_ADJUSTMENT,
 };
 use crate::e8::undo_e8_preprocessing;
-use crate::error::{err_input_truncated, err_invalid_data, err_output_too_small};
+use crate::error::{err_input_truncated, err_invalid_data, err_output_too_small, zeroed_box};
 use crate::huffman::{
     SmallHuffmanTable, canonical_codes, count_per_length, validate_code_space, validate_lengths,
 };
@@ -31,9 +33,7 @@ use super::{
 /// Per-tree table bit widths (matched to wimlib).
 mod table;
 
-use table::{
-    LzxDecodeTable, err_match_offset_exceeds, err_offset_below_minimum, err_position_slot_exceeds,
-};
+use table::LzxDecodeTable;
 
 const MAIN_TABLE_BITS: u32 = 11;
 const LENGTH_TABLE_BITS: u32 = 9;
@@ -119,8 +119,9 @@ const OUTPUT_GUARD: usize = 257;
 /// Returns an error when the bitstream is malformed or references data
 /// outside the available input or output window.
 pub fn decompress(input: &[u8], output: &mut [u8]) -> Result<usize> {
+    let mut workspace = zeroed_box::<Workspace>()?;
     let mut ctx = DecompressCtx::new(input, output.len());
-    let written = ctx.run(output)?;
+    let written = ctx.run(output, &mut workspace)?;
     undo_e8_preprocessing(&mut output[..written], E8_FILE_SIZE, 0);
     Ok(written)
 }
@@ -130,18 +131,37 @@ pub fn decompress(input: &[u8], output: &mut [u8]) -> Result<usize> {
 /// Zero-fills the output buffer upfront, then decompresses as far
 /// as possible. On errors the damaged region stays zeroed and
 /// `had_errors` is set.
-pub fn decompress_lenient(input: &[u8], output: &mut [u8]) -> LenientResult {
+///
+/// # Errors
+///
+/// Returns [`Error::OutOfMemory`] without memory for the decode tables.
+pub fn decompress_lenient(input: &[u8], output: &mut [u8]) -> Result<LenientResult> {
+    let mut workspace = zeroed_box::<Workspace>()?;
     output.fill(0);
     let mut ctx = DecompressCtx::new(input, output.len());
-    let (written, had_errors) = match ctx.run(output) {
+    let (written, had_errors) = match ctx.run(output, &mut workspace) {
         Ok(n) => (n, false),
         Err(_) => (ctx.out_pos.min(output.len()), true),
     };
     undo_e8_preprocessing(&mut output[..written], E8_FILE_SIZE, 0);
-    LenientResult {
+    Ok(LenientResult {
         bytes_written: written,
         had_errors,
-    }
+    })
+}
+
+/// The large parts of the decoder state, which are on the heap.
+#[derive(FromZeros)]
+struct Workspace {
+    main: LzxDecodeTable,
+    length: LzxDecodeTable,
+    aligned: LzxDecodeTable,
+    /// Previous block's main tree code lengths (for delta encoding).
+    main_lens: [u8; MAIN_TREE_SIZE],
+    /// Previous block's length tree code lengths (for delta encoding).
+    length_lens: [u8; LENGTH_TREE_SIZE],
+    /// Pre-tree lookup buffers retained across the three tree headers.
+    pre_table: SmallHuffmanTable<PRE_TREE_SIZE>,
 }
 
 /// Persistent state across blocks within a single chunk.
@@ -159,12 +179,6 @@ struct DecompressCtx<'a> {
     r0: u32,
     r1: u32,
     r2: u32,
-    /// Previous block's main tree code lengths (for delta encoding).
-    main_lens: [u8; MAIN_TREE_SIZE],
-    /// Previous block's length tree code lengths (for delta encoding).
-    length_lens: [u8; LENGTH_TREE_SIZE],
-    /// Pre-tree lookup buffers retained across the three tree headers.
-    pre_table: SmallHuffmanTable<PRE_TREE_SIZE>,
 }
 
 impl<'a> DecompressCtx<'a> {
@@ -185,36 +199,35 @@ impl<'a> DecompressCtx<'a> {
             r0: 1,
             r1: 1,
             r2: 1,
-            main_lens: [0; MAIN_TREE_SIZE],
-            length_lens: [0; LENGTH_TREE_SIZE],
-            pre_table: SmallHuffmanTable::new(),
         }
     }
 
     /// Run decompression across all blocks in the chunk.
-    fn run(&mut self, output: &mut [u8]) -> Result<usize> {
+    fn run(&mut self, output: &mut [u8], workspace: &mut Workspace) -> Result<usize> {
         while self.out_pos < self.out_len {
-            self.decode_block(output)?;
+            self.decode_block(output, workspace)?;
         }
         Ok(self.out_pos)
     }
 
     /// Decode a single LZX block (verbatim, aligned, or
     /// uncompressed).
-    fn decode_block(&mut self, output: &mut [u8]) -> Result<()> {
+    fn decode_block(&mut self, output: &mut [u8], workspace: &mut Workspace) -> Result<()> {
         let block_type = self.reader.read_bits(3)?;
         let block_size = self.read_block_size()?;
         let block_end = (self.out_pos + block_size as usize).min(self.out_len);
 
         match block_type {
             BLOCK_VERBATIM => {
-                let (main_tbl, len_tbl) = self.read_main_and_length_trees()?;
-                self.decode_compressed(output, block_end, &main_tbl, &len_tbl, None)
+                self.read_main_and_length_trees(workspace)?;
+                self.decode_compressed(output, block_end, &workspace.main, &workspace.length, None)
             }
             BLOCK_ALIGNED => {
-                let aligned_tbl = self.read_aligned_tree()?;
-                let (main_tbl, len_tbl) = self.read_main_and_length_trees()?;
-                self.decode_compressed(output, block_end, &main_tbl, &len_tbl, Some(&aligned_tbl))
+                self.read_aligned_tree(&mut workspace.aligned)?;
+                self.read_main_and_length_trees(workspace)?;
+                let aligned = Some(&workspace.aligned);
+                let (main, length) = (&workspace.main, &workspace.length);
+                self.decode_compressed(output, block_end, main, length, aligned)
             }
             BLOCK_UNCOMPRESSED => self.decode_uncompressed(output, block_end),
             _ => Err(err_invalid_data(
@@ -240,40 +253,31 @@ impl<'a> DecompressCtx<'a> {
 
 impl DecompressCtx<'_> {
     /// Read the aligned offset tree (8 entries, 3-bit code lengths).
-    fn read_aligned_tree(&mut self) -> Result<LzxDecodeTable> {
+    fn read_aligned_tree(&mut self, table: &mut LzxDecodeTable) -> Result<()> {
         let mut lens = [0u8; ALIGNED_TREE_SIZE];
         for len in &mut lens {
             *len = u8::try_from(self.reader.read_bits(ALIGNED_CODE_BITS)?)
                 .expect("aligned-tree code lengths are encoded in three bits");
         }
-        LzxDecodeTable::build(&lens, ALIGNED_TABLE_BITS)
+        table.rebuild(&lens, ALIGNED_TABLE_BITS)
     }
 
     /// Read main tree (496 elements in two halves) and length tree
     /// (249 elements), each preceded by its own pre-tree.
-    fn read_main_and_length_trees(&mut self) -> Result<(LzxDecodeTable, LzxDecodeTable)> {
-        // Copy out to avoid double mutable borrow of self.
-        let mut main_lens = self.main_lens;
-        decode_pretree_delta(&mut self.reader, &mut main_lens[..256], &mut self.pre_table)?;
-        decode_pretree_delta(
-            &mut self.reader,
-            &mut main_lens[256..MAIN_TREE_SIZE],
-            &mut self.pre_table,
-        )?;
-        self.main_lens = main_lens;
+    fn read_main_and_length_trees(&mut self, workspace: &mut Workspace) -> Result<()> {
+        let pre_table = &mut workspace.pre_table;
+        let (literals, matches) = workspace.main_lens.split_at_mut(256);
+        decode_pretree_delta(&mut self.reader, literals, pre_table)?;
+        decode_pretree_delta(&mut self.reader, matches, pre_table)?;
+        decode_pretree_delta(&mut self.reader, &mut workspace.length_lens, pre_table)?;
 
-        let mut length_lens = self.length_lens;
-        decode_pretree_delta(
-            &mut self.reader,
-            &mut length_lens[..LENGTH_TREE_SIZE],
-            &mut self.pre_table,
-        )?;
-        self.length_lens = length_lens;
-
-        let main_tbl = LzxDecodeTable::build(&self.main_lens, MAIN_TABLE_BITS)?;
+        workspace
+            .main
+            .rebuild(&workspace.main_lens, MAIN_TABLE_BITS)?;
         // An encoder writes no length code when no match needs one.
-        let len_tbl = LzxDecodeTable::build_or_empty(&self.length_lens, LENGTH_TABLE_BITS)?;
-        Ok((main_tbl, len_tbl))
+        workspace
+            .length
+            .rebuild_or_empty(&workspace.length_lens, LENGTH_TABLE_BITS)
     }
 }
 
@@ -533,7 +537,10 @@ impl DecompressCtx<'_> {
                     self.r0 = r0;
                     self.r1 = r1;
                     self.r2 = r2;
-                    return Err(err_match_offset_exceeds(a.byte_pos, offset, out_pos));
+                    return Err(err_invalid_data(
+                        a.byte_pos,
+                        "LZX match offset is before the start of the output",
+                    ));
                 }
 
                 // SAFETY: the check above gives `offset <= out_pos`. The
@@ -615,7 +622,10 @@ impl DecompressCtx<'_> {
         let offset = self.decode_offset_slow(position_slot, aligned_tbl, data, a)?;
 
         if offset > self.out_pos {
-            return Err(err_match_offset_exceeds(a.byte_pos, offset, self.out_pos));
+            return Err(err_invalid_data(
+                a.byte_pos,
+                "LZX match offset is before the start of the output",
+            ));
         }
 
         Ok((offset, length))
@@ -773,7 +783,10 @@ fn read_offset_slow(
     a: &mut BitAccum,
 ) -> Result<usize> {
     if position_slot >= NUM_POSITION_SLOTS {
-        return Err(err_position_slot_exceeds(a.byte_pos, position_slot));
+        return Err(err_invalid_data(
+            a.byte_pos,
+            "LZX position slot is above the maximum",
+        ));
     }
 
     let extra = u32::from(FOOTER_BITS[position_slot]);
@@ -834,7 +847,10 @@ fn read_offset_slow(
 
     let raw = base + verbatim_bits + aligned_bits;
     if raw < OFFSET_ADJUSTMENT {
-        return Err(err_offset_below_minimum(a.byte_pos, raw));
+        return Err(err_invalid_data(
+            a.byte_pos,
+            "LZX match offset is below the minimum",
+        ));
     }
     Ok((raw - OFFSET_ADJUSTMENT) as usize)
 }

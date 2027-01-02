@@ -8,7 +8,6 @@
 //! Apple File System Reference, `07-file-system-objects.md` and
 //! `08-file-system-constants.md`.
 
-use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::ops::ControlFlow;
@@ -19,6 +18,8 @@ use crate::error::{ApfsError, Result};
 use crate::io::{Read, Seek};
 use crate::omap::Omap;
 use crate::types::{Oid, Xid};
+use fsmnt_parser_core::memory::{try_push, try_to_vec};
+use fsmnt_parser_core::traverse::{FsId, FsIdSet};
 
 /// Mask selecting the object identifier from `obj_id_and_type`.
 pub const OBJ_ID_MASK: u64 = 0x0FFF_FFFF_FFFF_FFFF;
@@ -197,28 +198,22 @@ pub struct CatalogRecord {
 }
 
 /// Maximum catalog B-tree depth walked before a tree is treated as corrupt.
-const MAX_CATALOG_DEPTH: u32 = MAX_BTREE_DEPTH;
+const MAX_CATALOG_DEPTH: usize = MAX_BTREE_DEPTH as usize;
 
-/// The records that one catalog walk looks for, and the subtrees it finished.
-struct RecordWalk<'a> {
+/// The records that one catalog walk looks for.
+struct RecordFilter<'a> {
     /// Selects the records that go to the visitor.
     keep: &'a dyn Fn(&JKey) -> bool,
     /// Object identifier that limits the walk, when it is set.
     bound: Option<u64>,
-    /// Child nodes that the walk finished. A B-tree node has one parent, so a
-    /// second link to such a node is damage. The walk would otherwise repeat
-    /// the subtree for each link, on each level.
-    finished: BTreeSet<u64>,
 }
 
-impl<'a> RecordWalk<'a> {
-    fn new(keep: &'a dyn Fn(&JKey) -> bool, bound: Option<u64>) -> Self {
-        Self {
-            keep,
-            bound,
-            finished: BTreeSet::new(),
-        }
-    }
+/// A node on the way from the root to the current node of a walk.
+struct WalkStep {
+    oid: u64,
+    node: BtreeNode,
+    /// The next entry of the node.
+    index: u32,
 }
 
 /// Whether the non-leaf subtree rooted at `node`'s entry `index` ends before
@@ -320,18 +315,14 @@ impl Catalog {
         T: Read + Seek,
         F: FnMut(JKey, &[u8], &[u8]) -> Result<()>,
     {
-        let root = self.resolve_node(reader, self.root_oid.0)?;
-        let _ = self.walk(
-            reader,
-            &root,
-            &mut RecordWalk::new(&|header| header.obj_id == obj_id, Some(obj_id)),
-            0,
-            &mut |header, key, value| {
-                visitor(header, key, value)?;
-                Ok(ControlFlow::Continue(()))
-            },
-        )?;
-        Ok(())
+        let filter = RecordFilter {
+            keep: &|header| header.obj_id == obj_id,
+            bound: Some(obj_id),
+        };
+        self.walk(reader, &filter, |header, key, value| {
+            visitor(header, key, value)?;
+            Ok(ControlFlow::Continue(()))
+        })
     }
 
     /// Tests records belonging to `obj_id`, stopping at the first match.
@@ -345,22 +336,19 @@ impl Catalog {
         T: Read + Seek,
         F: FnMut(JKey, &[u8], &[u8]) -> Result<bool>,
     {
-        let root = self.resolve_node(reader, self.root_oid.0)?;
+        let filter = RecordFilter {
+            keep: &|header| header.obj_id == obj_id,
+            bound: Some(obj_id),
+        };
         let mut matched = false;
-        let _ = self.walk(
-            reader,
-            &root,
-            &mut RecordWalk::new(&|header| header.obj_id == obj_id, Some(obj_id)),
-            0,
-            &mut |header, key, value| {
-                matched = predicate(header, key, value)?;
-                Ok(if matched {
-                    ControlFlow::Break(())
-                } else {
-                    ControlFlow::Continue(())
-                })
-            },
-        )?;
+        self.walk(reader, &filter, |header, key, value| {
+            matched = predicate(header, key, value)?;
+            Ok(if matched {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            })
+        })?;
         Ok(matched)
     }
 
@@ -379,6 +367,28 @@ impl Catalog {
         kind: JObjType,
     ) -> Result<Vec<CatalogRecord>> {
         self.collect(reader, &|header| header.kind == kind, None)
+    }
+
+    /// Visits every catalog record of the given record type, without a copy of its
+    /// key and value.
+    pub(crate) fn visit_records_of_kind<T, F>(
+        &self,
+        reader: &mut T,
+        kind: JObjType,
+        mut visitor: F,
+    ) -> Result<()>
+    where
+        T: Read + Seek,
+        F: FnMut(JKey, &[u8], &[u8]) -> Result<()>,
+    {
+        let filter = RecordFilter {
+            keep: &|header| header.kind == kind,
+            bound: None,
+        };
+        self.walk(reader, &filter, |header, key, value| {
+            visitor(header, key, value)?;
+            Ok(ControlFlow::Continue(()))
+        })
     }
 
     /// Looks up the single catalog record identified by `(obj_id, kind)` and
@@ -419,63 +429,68 @@ impl Catalog {
         keep: &dyn Fn(&JKey) -> bool,
         bound: Option<u64>,
     ) -> Result<Vec<CatalogRecord>> {
-        let root = self.resolve_node(reader, self.root_oid.0)?;
         let mut records = Vec::new();
-        let mut search = RecordWalk::new(keep, bound);
-        let _ = self.walk(reader, &root, &mut search, 0, &mut |header, key, value| {
-            records.push(CatalogRecord {
+        let filter = RecordFilter { keep, bound };
+        self.walk(reader, &filter, |header, key, value| {
+            let record = CatalogRecord {
                 key_header: header,
-                key: key.to_vec(),
-                value: value.to_vec(),
-            });
+                key: try_to_vec(key)?,
+                value: try_to_vec(value)?,
+            };
+            try_push(&mut records, record)?;
             Ok(ControlFlow::Continue(()))
         })?;
         Ok(records)
     }
 
-    /// Recursively collects matching records from `node` and its children,
-    /// pruning subtrees that cannot hold the bound of `search` when it is set.
-    fn walk<T, F>(
-        &self,
-        reader: &mut T,
-        node: &BtreeNode,
-        search: &mut RecordWalk<'_>,
-        depth: u32,
-        visitor: &mut F,
-    ) -> Result<ControlFlow<()>>
+    /// Visits the matching records of the tree in order, until the visitor ends
+    /// the walk. Subtrees that cannot hold the bound of `filter` are skipped.
+    fn walk<T, F>(&self, reader: &mut T, filter: &RecordFilter<'_>, mut visitor: F) -> Result<()>
     where
         T: Read + Seek,
         F: FnMut(JKey, &[u8], &[u8]) -> Result<ControlFlow<()>>,
     {
-        if depth >= MAX_CATALOG_DEPTH {
-            return Err(ApfsError::Malformed {
-                structure: "fstree",
-                reason: "catalog B-tree is deeper than the supported limit",
-            });
-        }
-        for index in 0..node.key_count() {
+        // The nodes that the walk finished. A B-tree node has one parent, so a
+        // second link to such a node is damage. The walk would otherwise repeat
+        // the subtree for each link, on each level.
+        let mut finished = FsIdSet::new();
+        let mut path = Vec::new();
+        let root = WalkStep {
+            oid: self.root_oid.0,
+            node: self.resolve_node(reader, self.root_oid.0)?,
+            index: 0,
+        };
+        try_push(&mut path, root)?;
+        while let Some(step) = path.last_mut() {
+            let index = step.index;
+            if index >= step.node.key_count() {
+                finished.insert(FsId(step.oid))?;
+                path.pop();
+                continue;
+            }
+            step.index += 1;
             // The catalog tree has variable-size keys and values, so the
             // fixed-size arguments are unused.
-            let entry = node.entry(index, 0, 0)?;
-            if node.is_leaf() {
+            let entry = step.node.entry(index, 0, 0)?;
+            if step.node.is_leaf() {
                 let header = JKey::parse(entry.key)?;
-                if (search.keep)(&header)
+                if (filter.keep)(&header)
                     && visitor(header, entry.key, entry.value.unwrap_or(&[]))?.is_break()
                 {
-                    return Ok(ControlFlow::Break(()));
+                    return Ok(());
                 }
                 continue;
             }
             // A non-leaf separator is the first key of its subtree. With an
             // object-id bound, separators ascend, so a separator past the
-            // target ends the walk and a subtree ending before the target is
+            // target ends the node and a subtree ending before the target is
             // skipped.
-            if let Some(target) = search.bound {
-                let separator = JKey::parse(entry.key)?.obj_id;
-                if separator > target {
-                    break;
+            if let Some(target) = filter.bound {
+                if JKey::parse(entry.key)?.obj_id > target {
+                    step.index = step.node.key_count();
+                    continue;
                 }
-                if subtree_ends_before(node, index, target)? {
+                if subtree_ends_before(&step.node, index, target)? {
                     continue;
                 }
             }
@@ -483,31 +498,34 @@ impl Catalog {
                 structure: "fstree",
                 reason: "non-leaf catalog entry has no child link",
             })?;
-            if child.len() < 8 {
-                return Err(ApfsError::Malformed {
-                    structure: "fstree",
-                    reason: "catalog child link shorter than an object id",
-                });
-            }
-            let child_oid = u64::from_le_bytes([
-                child[0], child[1], child[2], child[3], child[4], child[5], child[6], child[7],
-            ]);
-            if search.finished.contains(&child_oid) {
+            let oid = child.first_chunk().ok_or(ApfsError::Malformed {
+                structure: "fstree",
+                reason: "catalog child link shorter than an object id",
+            })?;
+            let oid = u64::from_le_bytes(*oid);
+            if finished.contains(FsId(oid)) {
                 return Err(ApfsError::Malformed {
                     structure: "fstree",
                     reason: "catalog node has more than one parent",
                 });
             }
-            let child_node = self.resolve_node(reader, child_oid)?;
-            if self
-                .walk(reader, &child_node, search, depth + 1, visitor)?
-                .is_break()
-            {
-                return Ok(ControlFlow::Break(()));
+            if path.len() >= MAX_CATALOG_DEPTH {
+                return Err(ApfsError::Malformed {
+                    structure: "fstree",
+                    reason: "catalog B-tree is deeper than the supported limit",
+                });
             }
-            search.finished.insert(child_oid);
+            let node = self.resolve_node(reader, oid)?;
+            try_push(
+                &mut path,
+                WalkStep {
+                    oid,
+                    node,
+                    index: 0,
+                },
+            )?;
         }
-        Ok(ControlFlow::Continue(()))
+        Ok(())
     }
 }
 

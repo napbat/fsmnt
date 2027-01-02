@@ -3,8 +3,17 @@
 //! The parser validates superblocks, metadata blocks, and data checksums;
 //! traverses filesystem trees and subvolumes; maps common single- and
 //! multi-device chunk profiles; and reads sparse, inline, and compressed
-//! files. It remains `no_std`-capable: enable `std` when zlib, LZO, or Zstandard
-//! decompression is required.
+//! files. All of this works without `std`.
+//!
+//! # Features
+//!
+//! - `zstd` decodes Zstandard extents with the crate `structured-zstd`. That
+//!   crate has the license Apache-2.0 only, which is not compatible with
+//!   GPL-2.0-only. Without the feature, such an extent gives
+//!   [`BtrfsError::ZstdDisabled`].
+//! - `std` takes the I/O traits from `std::io`.
+//!
+//! # Volumes
 //!
 //! Multi-device opens accept missing members when the active chunk profiles
 //! remain readable. RAID5/6 reads reconstruct unavailable or silently corrupt
@@ -35,7 +44,7 @@ mod tree;
 mod volume;
 
 pub use checksum::ChecksumType;
-pub use error::{BtrfsError, Result};
+pub use error::{BtrfsError, DecompressionFault, Result};
 pub use file::BtrfsFile;
 pub use fsmnt_parser_core::io;
 pub use item::{BtrfsFileType, BtrfsInode, BtrfsTimestamp};
@@ -47,7 +56,7 @@ pub use superblock::{
     ZONED_SUPERBLOCK_LOG_OFFSETS, probe_zoned_superblock,
 };
 pub use volume::{
-    Btrfs, BtrfsDeviceIdentity, BtrfsDirEntry, BtrfsEntry, BtrfsRecord, BtrfsRecovery,
+    Btrfs, BtrfsDeviceIdentity, BtrfsDirEntry, BtrfsEntry, BtrfsMembers, BtrfsRecord, BtrfsRecovery,
 };
 
 #[cfg(test)]

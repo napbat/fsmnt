@@ -5,6 +5,8 @@ mod raw;
 
 use alloc::vec::Vec;
 
+use fsmnt_parser_core::memory::try_to_vec;
+
 #[cfg(any(feature = "fuzzing", test))]
 use self::raw::{DIR_ITEM_HEADER_SIZE, RawDirectoryItemHeader};
 use self::raw::{
@@ -490,7 +492,7 @@ impl FileExtent {
                     return Err(malformed(key));
                 }
             }
-            extent.inline_data = data[FILE_EXTENT_INLINE_HEADER_SIZE..].to_vec();
+            extent.inline_data = try_to_vec(&data[FILE_EXTENT_INLINE_HEADER_SIZE..])?;
             extent.logical_bytes = extent.ram_bytes;
             validate_compressed_extent(&extent)?;
             return Ok(extent);

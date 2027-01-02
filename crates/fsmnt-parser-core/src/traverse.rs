@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use crate::error::ParserError;
 use crate::io::{self, Read, Seek};
 use crate::iter::{FsTryIterator, FsTryIteratorType};
-use crate::memory::{OutOfMemory, try_push};
+use crate::memory::{OutOfMemory, TryMap, try_push};
 
 /// Whether a directory entry is a file, directory, or something else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,35 +46,20 @@ pub enum EntryKind {
 pub struct FsId(pub u64);
 
 /// The identifiers that a traversal met.
-///
-/// The number of comparisons for an identifier does not depend on the order in
-/// which they come, so an image cannot make the set slow. A set of the standard
-/// library stops the program when it has no memory. This one returns an error.
 #[derive(Clone, Debug, Default)]
-pub struct FsIdSet {
-    /// Sorted runs, one for each bit of the length, with the largest run first.
-    ids: Vec<FsId>,
-}
+pub struct FsIdSet(TryMap<FsId, ()>);
 
 impl FsIdSet {
     /// Makes an empty set.
     #[must_use]
     pub const fn new() -> Self {
-        Self { ids: Vec::new() }
+        Self(TryMap::new())
     }
 
     /// Returns whether the set has `id`.
     #[must_use]
     pub fn contains(&self, id: FsId) -> bool {
-        let mut rest = self.ids.as_slice();
-        while let Some(bit) = rest.len().checked_ilog2() {
-            let (run, smaller) = rest.split_at(1 << bit);
-            if run.binary_search(&id).is_ok() {
-                return true;
-            }
-            rest = smaller;
-        }
-        false
+        self.0.contains_key(&id)
     }
 
     /// Adds `id`, and returns whether it is new.
@@ -83,15 +68,7 @@ impl FsIdSet {
     ///
     /// Returns an error if the set cannot grow. It is then as before.
     pub fn insert(&mut self, id: FsId) -> Result<bool, OutOfMemory> {
-        if self.contains(id) {
-            return Ok(false);
-        }
-        try_push(&mut self.ids, id)?;
-        // The new run takes in each run of its size, as a carry does.
-        let length = self.ids.len();
-        let run = 1 << length.trailing_zeros();
-        self.ids[length - run..].sort_unstable();
-        Ok(true)
+        self.0.insert(id, ())
     }
 }
 
@@ -368,7 +345,6 @@ mod tests {
             assert_eq!(set.contains(id), reference.contains(&id));
             assert_eq!(set.insert(id).expect("memory"), reference.insert(id));
         }
-        assert_eq!(set.ids.len(), 101);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! does nothing.
 
 mod basic;
-#[cfg(feature = "std")]
+mod image_file;
+mod memory;
 mod recovery;
-#[cfg(feature = "std")]
 mod translation_trees;

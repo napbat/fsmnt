@@ -3,10 +3,11 @@
 mod directory;
 
 use alloc::vec::Vec;
-use fsmnt_parser_core::io::BlockCache;
+
+use fsmnt_parser_core::memory::{Spare, try_to_vec, try_zeroed};
 
 use crate::inode::QNX6_INODE_SIZE;
-use crate::io::{Read, Seek, SeekFrom, read_growing};
+use crate::io::{ReadAt, read_growing};
 use crate::superblock::{
     QNX6_BOOT_AREA_SIZE, QNX6_DATA_AREA_OFFSET, QNX6_MAX_LEVELS, QNX6_SUPERBLOCK_AREA_SIZE,
     QNX6_SUPERBLOCK_SIZE, QNX6_UNUSED_BLOCK,
@@ -55,12 +56,7 @@ impl DirectoryTombstone {
     fn new(offset: u64, name: DirectoryRecordName<'_>) -> Result<Self> {
         let name = match name {
             DirectoryRecordName::Short(bytes) => {
-                let mut owned = Vec::new();
-                owned
-                    .try_reserve_exact(bytes.len())
-                    .map_err(|_| Qnx6Error::AllocationFailed)?;
-                owned.extend_from_slice(bytes);
-                OwnedDirectoryRecordName::Short(owned)
+                OwnedDirectoryRecordName::Short(try_to_vec(bytes)?)
             }
             DirectoryRecordName::Long {
                 index,
@@ -167,10 +163,40 @@ impl Qnx6DirectoryEntry {
     }
 }
 
+/// The pointer blocks that a request read last, one for each level of a tree.
+#[derive(Default)]
+struct PointerCache {
+    levels: [PointerBlock; QNX6_MAX_LEVELS as usize],
+}
+
+#[derive(Default)]
+struct PointerBlock {
+    /// The offset of the block. `None` if the bytes are not valid.
+    start: Option<u64>,
+    bytes: Vec<u8>,
+}
+
+impl PointerBlock {
+    fn read<R: ReadAt>(&mut self, reader: &R, start: u64, block_size: usize) -> Result<&[u8]> {
+        if self.start != Some(start) {
+            if self.bytes.is_empty() {
+                self.bytes = try_zeroed(block_size)?;
+            }
+            self.start = None;
+            reader.read_exact_at(start, &mut self.bytes)?;
+            self.start = Some(start);
+        }
+        Ok(&self.bytes)
+    }
+}
+
 /// A mounted read-only view of the newest valid QNX6 snapshot.
-pub struct Qnx6<R: Read + Seek> {
+///
+/// It does not change after it is open, so many threads can read it at the same
+/// time. No lock is held during a read of the source.
+pub struct Qnx6<R> {
     reader: R,
-    pointer_cache: Vec<BlockCache>,
+    pointer_caches: Spare<PointerCache>,
     superblock: Qnx6Superblock,
     active_copy: SuperblockCopy,
     alternate: Option<(SuperblockCopy, Qnx6Superblock)>,
@@ -180,7 +206,7 @@ pub struct Qnx6<R: Read + Seek> {
     source_length: u64,
 }
 
-impl<R: Read + Seek> core::fmt::Debug for Qnx6<R> {
+impl<R> core::fmt::Debug for Qnx6<R> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Qnx6")
             .field("superblock", &self.superblock)
@@ -191,7 +217,7 @@ impl<R: Read + Seek> core::fmt::Debug for Qnx6<R> {
     }
 }
 
-impl<R: Read + Seek> Qnx6<R> {
+impl<R: ReadAt> Qnx6<R> {
     /// Open a normal QNX6 Power-Safe volume.
     ///
     /// Both checksummed superblocks are considered. When both are valid,
@@ -203,16 +229,16 @@ impl<R: Read + Seek> Qnx6<R> {
     /// Returns an error when neither copy validates, valid copies disagree
     /// on immutable geometry, or the selected snapshot cannot produce a
     /// directory root inode.
-    pub fn new(mut reader: R) -> Result<Self> {
-        let source_length = reader.seek(SeekFrom::End(0))?;
-        let primary = read_superblock(&mut reader, QNX6_BOOT_AREA_SIZE).ok();
+    pub fn new(reader: R) -> Result<Self> {
+        let source_length = reader.size()?;
+        let primary = read_superblock(&reader, QNX6_BOOT_AREA_SIZE).ok();
         let secondary_offset = match &primary {
             Some(superblock) => superblock.secondary_offset()?,
             None => source_length
                 .checked_sub(QNX6_SUPERBLOCK_AREA_SIZE)
                 .ok_or(Qnx6Error::NoValidSuperblock)?,
         };
-        let mut secondary = read_superblock(&mut reader, secondary_offset).ok();
+        let mut secondary = read_superblock(&reader, secondary_offset).ok();
         if primary.is_none()
             && secondary.as_ref().is_some_and(|superblock| {
                 superblock.secondary_offset().ok() != Some(secondary_offset)
@@ -248,14 +274,9 @@ impl<R: Read + Seek> Qnx6<R> {
             (None, None) => return Err(Qnx6Error::NoValidSuperblock),
         };
 
-        let block_size = usize::try_from(superblock.block_size())
-            .map_err(|_| Qnx6Error::Overflow("pointer block size"))?;
-        let pointer_cache = (0..QNX6_MAX_LEVELS)
-            .map(|_| BlockCache::new(block_size))
-            .collect();
-        let mut filesystem = Self {
+        let filesystem = Self {
             reader,
-            pointer_cache,
+            pointer_caches: Spare::new(),
             superblock,
             active_copy,
             alternate,
@@ -330,11 +351,6 @@ impl<R: Read + Seek> Qnx6<R> {
         &self.reader
     }
 
-    /// Mutably borrow the underlying byte source.
-    pub const fn reader_mut(&mut self) -> &mut R {
-        &mut self.reader
-    }
-
     /// Consume the parser and return its byte source.
     pub fn into_inner(self) -> R {
         self.reader
@@ -346,7 +362,7 @@ impl<R: Read + Seek> Qnx6<R> {
     ///
     /// Returns an error when the active inode tree is unreadable or shorter
     /// than one inode record.
-    pub fn root_inode(&mut self) -> Result<Qnx6Inode> {
+    pub fn root_inode(&self) -> Result<Qnx6Inode> {
         self.inode(QNX6_ROOT_INODE)
     }
 
@@ -356,7 +372,7 @@ impl<R: Read + Seek> Qnx6<R> {
     ///
     /// Returns an error for an out-of-range number, inconsistent inode-tree
     /// length, invalid file-tree depth, block pointer, or I/O failure.
-    pub fn inode(&mut self, number: u32) -> Result<Qnx6Inode> {
+    pub fn inode(&self, number: u32) -> Result<Qnx6Inode> {
         self.inode_from_snapshot(self.active_copy, number)
     }
 
@@ -370,11 +386,11 @@ impl<R: Read + Seek> Qnx6<R> {
     ///
     /// Returns an error when the entry's snapshot is unavailable or its inode
     /// table record, tree geometry, block pointers, or source bytes are invalid.
-    pub fn directory_entry_inode(&mut self, entry: &Qnx6DirectoryEntry) -> Result<Qnx6Inode> {
+    pub fn directory_entry_inode(&self, entry: &Qnx6DirectoryEntry) -> Result<Qnx6Inode> {
         self.inode_from_snapshot(entry.snapshot, entry.inode)
     }
 
-    fn inode_from_snapshot(&mut self, snapshot: SuperblockCopy, number: u32) -> Result<Qnx6Inode> {
+    fn inode_from_snapshot(&self, snapshot: SuperblockCopy, number: u32) -> Result<Qnx6Inode> {
         let superblock = self.superblock_for(snapshot)?;
         if number == 0 || number > superblock.num_inodes() {
             return Err(Qnx6Error::InvalidInodeNumber {
@@ -414,7 +430,7 @@ impl<R: Read + Seek> Qnx6<R> {
     ///
     /// Returns an error for a directory, an object too large for the process,
     /// allocation failure, invalid pointers, or source I/O failure.
-    pub fn read_file(&mut self, inode: &Qnx6Inode) -> Result<Vec<u8>> {
+    pub fn read_file(&self, inode: &Qnx6Inode) -> Result<Vec<u8>> {
         if inode.file_type().is_directory() {
             return Err(Qnx6Error::NotAFile(inode.number()));
         }
@@ -440,7 +456,7 @@ impl<R: Read + Seek> Qnx6<R> {
     /// Returns an error for a directory, invalid tree geometry or pointers,
     /// arithmetic overflow, or source I/O failure.
     pub fn read_file_range(
-        &mut self,
+        &self,
         inode: &Qnx6Inode,
         offset: u64,
         buffer: &mut [u8],
@@ -452,7 +468,7 @@ impl<R: Read + Seek> Qnx6<R> {
     }
 
     fn read_tree_exact(
-        &mut self,
+        &self,
         descriptor: &TreeDescriptor,
         offset: u64,
         buffer: &mut [u8],
@@ -469,7 +485,7 @@ impl<R: Read + Seek> Qnx6<R> {
     }
 
     fn read_tree_range(
-        &mut self,
+        &self,
         descriptor: &TreeDescriptor,
         offset: u64,
         buffer: &mut [u8],
@@ -481,7 +497,22 @@ impl<R: Read + Seek> Qnx6<R> {
         let requested = u64::try_from(buffer.len()).unwrap_or(u64::MAX);
         let total = usize::try_from(available.min(requested))
             .map_err(|_| Qnx6Error::ObjectTooLarge(available))?;
+        let mut cache = self.pointer_caches.take().unwrap_or_default();
+        let result = self.read_blocks(descriptor, offset, &mut buffer[..total], &mut cache);
+        self.pointer_caches.put(cache);
+        result?;
+        Ok(total)
+    }
+
+    fn read_blocks(
+        &self,
+        descriptor: &TreeDescriptor,
+        offset: u64,
+        buffer: &mut [u8],
+        cache: &mut PointerCache,
+    ) -> Result<()> {
         let block_size = u64::from(self.superblock.block_size());
+        let total = buffer.len();
         let mut filled = 0_usize;
         while filled < total {
             let position = offset
@@ -496,26 +527,26 @@ impl<R: Read + Seek> Qnx6<R> {
             let chunk = usize::try_from(remaining_in_block)
                 .unwrap_or(usize::MAX)
                 .min(remaining);
-            if let Some(block) = self.map_tree_block(descriptor, logical_block)? {
+            if let Some(block) = self.map_tree_block(descriptor, logical_block, cache)? {
                 let physical = self
                     .physical_block_offset(block)?
                     .checked_add(within)
                     .ok_or(Qnx6Error::Overflow("physical data offset"))?;
-                self.reader.seek(SeekFrom::Start(physical))?;
                 self.reader
-                    .read_exact(&mut buffer[filled..filled + chunk])?;
+                    .read_exact_at(physical, &mut buffer[filled..filled + chunk])?;
             } else {
                 buffer[filled..filled + chunk].fill(0);
             }
             filled += chunk;
         }
-        Ok(filled)
+        Ok(())
     }
 
     fn map_tree_block(
-        &mut self,
+        &self,
         descriptor: &TreeDescriptor,
         logical_block: u64,
+        cache: &mut PointerCache,
     ) -> Result<Option<u32>> {
         let pointers_per_block = u64::from(self.superblock.block_size() / 4);
         let levels = descriptor.levels();
@@ -545,7 +576,11 @@ impl<R: Read + Seek> Qnx6<R> {
             current_span /= pointers_per_block;
             let index = remainder / current_span;
             remainder %= current_span;
-            block = self.read_indirect_pointer(usize::from(depth), block, index)?;
+            let cached = cache
+                .levels
+                .get_mut(usize::from(depth))
+                .ok_or(Qnx6Error::Overflow("pointer cache depth"))?;
+            block = self.read_indirect_pointer(cached, block, index)?;
         }
         if block == QNX6_UNUSED_BLOCK {
             return Ok(None);
@@ -554,7 +589,12 @@ impl<R: Read + Seek> Qnx6<R> {
         Ok(Some(block))
     }
 
-    fn read_indirect_pointer(&mut self, depth: usize, block: u32, index: u64) -> Result<u32> {
+    fn read_indirect_pointer(
+        &self,
+        cached: &mut PointerBlock,
+        block: u32,
+        index: u64,
+    ) -> Result<u32> {
         let physical = self.physical_block_offset(block)?;
         let pointer_offset = usize::try_from(
             index
@@ -563,11 +603,9 @@ impl<R: Read + Seek> Qnx6<R> {
         )
         .map_err(|_| Qnx6Error::Overflow("indirect pointer offset"))?;
         let order = self.superblock.byte_order();
-        let cached = self
-            .pointer_cache
-            .get_mut(depth)
-            .ok_or(Qnx6Error::Overflow("pointer cache depth"))?;
-        let bytes = cached.read_block(&mut self.reader, physical)?;
+        let block_size = usize::try_from(self.superblock.block_size())
+            .map_err(|_| Qnx6Error::Overflow("pointer block size"))?;
+        let bytes = cached.read(&self.reader, physical, block_size)?;
         Ok(order.read_u32(bytes, pointer_offset))
     }
 
@@ -590,9 +628,8 @@ impl<R: Read + Seek> Qnx6<R> {
 }
 
 /// Read and fully validate one superblock record.
-fn read_superblock<R: Read + Seek>(reader: &mut R, offset: u64) -> Result<Qnx6Superblock> {
-    reader.seek(SeekFrom::Start(offset))?;
+fn read_superblock<R: ReadAt>(reader: &R, offset: u64) -> Result<Qnx6Superblock> {
     let mut bytes = [0_u8; QNX6_SUPERBLOCK_SIZE];
-    reader.read_exact(&mut bytes)?;
+    reader.read_exact_at(offset, &mut bytes)?;
     Qnx6Superblock::from_bytes(&bytes)
 }

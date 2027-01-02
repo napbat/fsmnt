@@ -9,7 +9,8 @@ use crate::item::{
 };
 use crate::tree::{TreeItem, TreeRoot};
 use crate::{BtrfsError, DiskKey, Result};
-use fsmnt_parser_core::io::{Read, Seek};
+use fsmnt_parser_core::io::ReadAt;
+use fsmnt_parser_core::memory::try_push;
 
 use super::Btrfs;
 use super::validation::{malformed_item, validate_checksum_item};
@@ -104,12 +105,11 @@ impl LogOverlay {
         };
 
         committed.retain(|item| !tree.replaces(item.key));
-        committed.extend(
-            tree.items
-                .iter()
-                .filter(|item| item.key >= start && item.key <= end)
-                .cloned(),
-        );
+        for item in &tree.items {
+            if item.key >= start && item.key <= end {
+                try_push(&mut committed, item.try_clone()?)?;
+            }
+        }
         committed.sort_unstable_by_key(|item| item.key);
         if let Some(duplicate) = committed
             .windows(2)
@@ -127,9 +127,9 @@ impl LogOverlay {
         object_id: u64,
         request_start: u64,
         request_end: u64,
-    ) -> Vec<TreeItem> {
+    ) -> Result<Vec<TreeItem>> {
         let Some(tree) = self.tree(tree_id) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
 
         let mut predecessor = None;
@@ -143,15 +143,16 @@ impl LogOverlay {
                 predecessor = Some(item);
             }
             if item.key.offset >= request_start && item.key.offset <= request_end {
-                items.push(item.clone());
+                try_push(&mut items, item.try_clone()?)?;
             }
         }
         if let Some(predecessor) = predecessor
             && items.first().is_none_or(|item| item.key != predecessor.key)
         {
-            items.insert(0, predecessor.clone());
+            items.try_reserve(1)?;
+            items.insert(0, predecessor.try_clone()?);
         }
-        items
+        Ok(items)
     }
 
     pub(super) fn checksum(
@@ -218,25 +219,25 @@ impl LogOverlay {
         for item in raw_items {
             match item.key.item_type {
                 DIR_LOG_ITEM_KEY | DIR_LOG_INDEX_KEY => {
-                    tree.authoritative_ranges.push(parse_range(&item)?);
+                    try_push(&mut tree.authoritative_ranges, parse_range(&item)?)?;
                 }
                 EXTENT_CHECKSUM_KEY => {
                     validate_checksum_item(&item, sector_size, checksum_size)?;
-                    self.checksum_items.push(item);
+                    try_push(&mut self.checksum_items, item)?;
                 }
                 INODE_ITEM_KEY => {
                     BtrfsInode::parse(item.key, &item.data, super_generation)?;
-                    tree.items.push(item);
+                    try_push(&mut tree.items, item)?;
                 }
                 DIR_ITEM_KEY | DIR_INDEX_KEY => {
                     parse_directory_entries(item.key, &item.data)?;
-                    tree.items.push(item);
+                    try_push(&mut tree.items, item)?;
                 }
                 EXTENT_DATA_KEY => {
                     FileExtent::parse(item.key, &item.data, sector_size)?;
-                    tree.items.push(item);
+                    try_push(&mut tree.items, item)?;
                 }
-                _ => tree.items.push(item),
+                _ => try_push(&mut tree.items, item)?,
             }
         }
         tree.items.sort_unstable_by_key(|item| item.key);
@@ -249,7 +250,7 @@ impl LogOverlay {
             return Err(malformed_item(duplicate));
         }
         normalize_ranges(&mut tree.authoritative_ranges);
-        self.trees.push(tree);
+        try_push(&mut self.trees, tree)?;
         Ok(())
     }
 
@@ -272,8 +273,8 @@ impl LogOverlay {
     }
 }
 
-impl<R: Read + Seek> Btrfs<R> {
-    pub(super) fn read_log_overlay(&mut self) -> Result<LogOverlay> {
+impl<R: ReadAt> Btrfs<R> {
+    pub(super) fn read_log_overlay(&self) -> Result<LogOverlay> {
         let Some(logical) = self.superblock().log_root() else {
             return Ok(LogOverlay::default());
         };
@@ -380,19 +381,16 @@ fn parse_range(item: &TreeItem) -> Result<AuthoritativeRange> {
 
 fn normalize_ranges(ranges: &mut Vec<AuthoritativeRange>) {
     ranges.sort_unstable_by_key(|range| (range.object_id, range.item_type, range.start, range.end));
-    let mut output: Vec<AuthoritativeRange> = Vec::with_capacity(ranges.len());
-    for range in ranges.drain(..) {
-        if let Some(previous) = output.last_mut()
-            && previous.object_id == range.object_id
+    // Two ranges of one directory that touch become one.
+    ranges.dedup_by(|range, previous| {
+        let joins = previous.object_id == range.object_id
             && previous.item_type == range.item_type
-            && range.start <= previous.end.saturating_add(1)
-        {
+            && range.start <= previous.end.saturating_add(1);
+        if joins {
             previous.end = previous.end.max(range.end);
-        } else {
-            output.push(range);
         }
-    }
-    *ranges = output;
+        joins
+    });
 }
 
 #[cfg(test)]

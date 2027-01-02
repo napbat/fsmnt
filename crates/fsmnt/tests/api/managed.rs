@@ -62,7 +62,7 @@ fn a_volume_on_a_raid_is_read_from_any_two_of_three_disks() {
 
         let volume = &found.volumes[1];
         assert_eq!((volume.name(), volume.size_bytes()), ("vg/files", 4 << 20));
-        let mut files = volume.open().expect("open the filesystem");
+        let files = volume.open().expect("open the filesystem");
         assert_eq!(files.format(), Some(DetectedBootSector::Ext));
         assert_eq!(files.read("etc/hostname").expect("file"), b"on a raid\n");
         assert!(files.read("numbers").expect("file") == numbers.as_bytes());

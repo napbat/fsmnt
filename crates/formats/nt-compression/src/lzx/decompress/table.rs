@@ -1,8 +1,8 @@
-use alloc::format;
+use zerocopy::FromZeros;
 
 use super::{
-    Error, LEN_BITS, LEN_MASK, MAX_OVERFLOW, MAX_ROOT_SIZE, NUM_POSITION_SLOTS, PackedEntry,
-    Result, canonical_codes, count_per_length, validate_code_space, validate_lengths,
+    Error, LEN_BITS, LEN_MASK, MAX_OVERFLOW, MAX_ROOT_SIZE, PackedEntry, Result, canonical_codes,
+    count_per_length, validate_code_space, validate_lengths,
 };
 
 /// Decode table with flat subtables for overflow codes.
@@ -11,13 +11,15 @@ use super::{
 /// Overflow: flat subtables indexed by remaining bits after root lookup.
 /// Worst-case decode = exactly 2 array lookups (no loops, no tree walk).
 ///
-/// `build` establishes these invariants for the unchecked lookups:
+/// A successful `rebuild` establishes these invariants for the unchecked lookups.
+/// Nothing calls `decode` before that, or after a `rebuild` with an error:
 ///
 /// - `table_bits` is in `1..=11`, so a root index is below
 ///   `MAX_ROOT_SIZE`.
 /// - Each root slot is a leaf with a nonzero code length, or it points to
 ///   `2^subtable_bits_map[slot]` entries that are inside `overflow`, with
 ///   `subtable_bits_map[slot]` in `1..=15`.
+#[derive(FromZeros)]
 pub(super) struct LzxDecodeTable {
     /// Root direct-lookup table.
     direct: [PackedEntry; MAX_ROOT_SIZE],
@@ -34,56 +36,51 @@ pub(super) struct LzxDecodeTable {
 }
 
 impl LzxDecodeTable {
-    /// Build a decode table from code lengths with the given root table width.
+    /// Build the table in place from code lengths, with the given root table width.
     ///
     /// # Errors
     ///
     /// Returns an error if every length is zero, or if the lengths ask for
     /// more codes than the code space holds.
-    pub(super) fn build(lengths: &[u8], table_bits: u32) -> Result<Self> {
+    pub(super) fn rebuild(&mut self, lengths: &[u8], table_bits: u32) -> Result<()> {
         validate_lengths(lengths)?;
-        Self::build_or_empty(lengths, table_bits)
+        self.rebuild_or_empty(lengths, table_bits)
     }
 
-    /// Build a table like [`build`](Self::build), but accept a tree without
+    /// Build the table like [`rebuild`](Self::rebuild), but accept a tree without
     /// codes. [`decode`](Self::decode) then returns a code length of zero.
-    pub(super) fn build_or_empty(lengths: &[u8], table_bits: u32) -> Result<Self> {
+    pub(super) fn rebuild_or_empty(&mut self, lengths: &[u8], table_bits: u32) -> Result<()> {
         debug_assert!((1..=11).contains(&table_bits));
         let counts = count_per_length(lengths);
         validate_code_space(&counts)?;
         let root_size = 1usize << table_bits;
 
-        let mut tbl = Self {
-            direct: [0u16; MAX_ROOT_SIZE],
-            overflow: [0u16; MAX_OVERFLOW],
-            overflow_len: 0,
-            table_bits,
-            subtable_bits_map: [0u8; MAX_ROOT_SIZE],
-        };
+        self.table_bits = table_bits;
+        self.direct[..root_size].fill(0);
+        self.subtable_bits_map[..root_size].fill(0);
+        self.overflow[..usize::from(self.overflow_len)].fill(0);
+        self.overflow_len = 0;
 
         // First pass: determine which root prefixes need subtables
         // and how many extra bits each needs.
-        let mut max_extra_per_prefix = [0u8; MAX_ROOT_SIZE];
         for (_, code, len) in canonical_codes(lengths, &counts) {
             let len_u32 = u32::from(len);
             if len_u32 > table_bits {
                 let prefix = (code >> (len_u32 - table_bits)) as usize;
                 let extra = u8::try_from(len_u32 - table_bits)
                     .expect("LZX code lengths are at most 16 bits");
-                if extra > max_extra_per_prefix[prefix] {
-                    max_extra_per_prefix[prefix] = extra;
-                }
+                let bits = &mut self.subtable_bits_map[prefix];
+                *bits = extra.max(*bits);
             }
         }
 
         // Allocate subtables for each prefix that needs one.
-        // subtable_offset[prefix] = starting index in overflow[].
-        let mut subtable_offset = [0u16; MAX_ROOT_SIZE];
+        // `direct` holds the starting index in overflow[].
         for prefix in 0..root_size {
-            let extra = max_extra_per_prefix[prefix];
+            let extra = self.subtable_bits_map[prefix];
             if extra > 0 {
                 let sub_size = 1usize << extra;
-                let offset = tbl.overflow_len as usize;
+                let offset = self.overflow_len as usize;
                 if offset + sub_size > MAX_OVERFLOW {
                     return Err(Error::InvalidHuffmanTable {
                         reason: "LZX overflow table exceeds capacity",
@@ -91,10 +88,8 @@ impl LzxDecodeTable {
                 }
                 let offset = u16::try_from(offset)
                     .expect("the LZX overflow table is bounded below u16::MAX");
-                subtable_offset[prefix] = offset;
-                tbl.direct[prefix] = offset << LEN_BITS; // code_len=0 → subtable
-                tbl.subtable_bits_map[prefix] = extra;
-                tbl.overflow_len +=
+                self.direct[prefix] = offset << LEN_BITS; // code_len=0 → subtable
+                self.overflow_len +=
                     u16::try_from(sub_size).expect("an LZX subtable has at most 2^16 entries");
             }
         }
@@ -119,13 +114,13 @@ impl LzxDecodeTable {
                 }
                 // Fill entries. For short codes (large pad), this is
                 // the hot path during table build.
-                let dest = &mut tbl.direct[base..base + count];
+                let dest = &mut self.direct[base..base + count];
                 dest.fill(entry);
             } else {
                 // Long code: insert into the flat subtable.
                 let prefix = (code >> (len_u32 - table_bits)) as usize;
-                let sub_bits = u32::from(max_extra_per_prefix[prefix]);
-                let offset = subtable_offset[prefix] as usize;
+                let sub_bits = u32::from(self.subtable_bits_map[prefix]);
+                let offset = usize::from(self.direct[prefix] >> LEN_BITS);
 
                 // Suffix within the subtable, padded to subtable width.
                 let suffix_bits = len_u32 - table_bits;
@@ -135,19 +130,18 @@ impl LzxDecodeTable {
                 let sub_count = 1usize << pad;
                 let entry = (sym << LEN_BITS) | u16::from(len);
 
-                let dest = &mut tbl.overflow[offset + sub_base..offset + sub_base + sub_count];
+                let dest = &mut self.overflow[offset + sub_base..offset + sub_base + sub_count];
                 dest.fill(entry);
             }
         }
 
         // Fill unused root entries with a valid entry (avoids
         // undefined behavior on malformed but parseable streams).
-        for ((slot, sub_bits), &extra) in tbl.direct[..root_size]
+        for (slot, sub_bits) in self.direct[..root_size]
             .iter_mut()
-            .zip(&mut tbl.subtable_bits_map[..root_size])
-            .zip(&max_extra_per_prefix[..root_size])
+            .zip(&mut self.subtable_bits_map[..root_size])
         {
-            if *slot == 0 && extra == 0 {
+            if *slot == 0 && *sub_bits == 0 {
                 match first_direct_entry {
                     Some(fill) => *slot = fill,
                     // No code fits in the root table. The slot
@@ -160,7 +154,7 @@ impl LzxDecodeTable {
             }
         }
 
-        Ok(tbl)
+        Ok(())
     }
 
     /// Decode one symbol from the top bits of `next_bits`.
@@ -176,7 +170,7 @@ impl LzxDecodeTable {
     pub(super) fn decode(&self, next_bits: u32) -> (u16, u32) {
         let index = (next_bits >> (32 - self.table_bits)) as usize;
         // SAFETY: a `u32` shifted right by `32 - table_bits` is less than
-        // `1 << table_bits`. `build` gets a `table_bits` of at most 11, so
+        // `1 << table_bits`. `rebuild` gets a `table_bits` of at most 11, so
         // the index is below 2048, which is `MAX_ROOT_SIZE`, the length of
         // `direct`.
         let entry = unsafe { *self.direct.get_unchecked(index) };
@@ -194,7 +188,7 @@ impl LzxDecodeTable {
     #[inline]
     #[expect(
         unsafe_code,
-        reason = "`build` bounds each subtable, so the second lookup skips its checks"
+        reason = "`rebuild` bounds each subtable, so the second lookup skips its checks"
     )]
     fn decode_subtable(
         &self,
@@ -209,52 +203,11 @@ impl LzxDecodeTable {
         // Extract the next `sub_bits` after the root bits.
         let sub_index = ((next_bits << self.table_bits) >> (32 - sub_bits)) as usize;
         // SAFETY: this path runs only for a root slot with a code length of
-        // zero. `build` gives each such slot a `sub_bits` of at least one,
-        // so `sub_index < 1 << sub_bits`. `build` also checks that
+        // zero. `rebuild` gives each such slot a `sub_bits` of at least one,
+        // so `sub_index < 1 << sub_bits`. `rebuild` also checks that
         // `sub_offset + (1 << sub_bits)` is at most `MAX_OVERFLOW`, the
         // length of `overflow`. An unused slot reads entry 0 or 1.
         let sub_entry = unsafe { *self.overflow.get_unchecked(sub_offset + sub_index) };
         (sub_entry >> LEN_BITS, u32::from(sub_entry & LEN_MASK))
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Cold error constructors
-// ---------------------------------------------------------------------------
-
-#[cold]
-#[inline(never)]
-pub(super) fn err_match_offset_exceeds(
-    offset: usize,
-    match_offset: usize,
-    out_pos: usize,
-) -> Error {
-    Error::InvalidData {
-        offset,
-        reason: format!(
-            "LZX match offset {match_offset} exceeds \
-             output position {out_pos}",
-        ),
-    }
-}
-
-#[cold]
-#[inline(never)]
-pub(super) fn err_position_slot_exceeds(offset: usize, slot: usize) -> Error {
-    Error::InvalidData {
-        offset,
-        reason: format!(
-            "LZX position slot {slot} exceeds maximum {}",
-            NUM_POSITION_SLOTS - 1,
-        ),
-    }
-}
-
-#[cold]
-#[inline(never)]
-pub(super) fn err_offset_below_minimum(offset: usize, raw: u32) -> Error {
-    Error::InvalidData {
-        offset,
-        reason: format!("LZX computed offset {raw} below minimum"),
     }
 }

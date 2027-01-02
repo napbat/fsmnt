@@ -1,6 +1,6 @@
 //! Data-checksum lookup across legacy and extent-tree-v2 checksum roots.
 
-use fsmnt_parser_core::io::{Read, Seek};
+use fsmnt_parser_core::io::ReadAt;
 
 use super::Btrfs;
 use super::validation::{committed_checksum, validate_checksum_items};
@@ -9,8 +9,8 @@ use crate::superblock::EXTENT_TREE_V2_INCOMPAT;
 use crate::tree::TreeRoot;
 use crate::{BtrfsError, DiskKey, Result};
 
-impl<R: Read + Seek> Btrfs<R> {
-    pub(crate) fn verify_data_checksums(&mut self, mut logical: u64, data: &[u8]) -> Result<()> {
+impl<R: ReadAt> Btrfs<R> {
+    pub(crate) fn verify_data_checksums(&self, mut logical: u64, data: &[u8]) -> Result<()> {
         if data.is_empty() {
             return Ok(());
         }
@@ -49,7 +49,7 @@ impl<R: Read + Seek> Btrfs<R> {
     }
 
     fn verify_data_checksums_in_root(
-        &mut self,
+        &self,
         checksum_root: TreeRoot,
         logical: u64,
         data: &[u8],
@@ -81,6 +81,7 @@ impl<R: Read + Seek> Btrfs<R> {
         let checksum_items = if let Some(predecessor) = predecessor {
             let mut items = self.collect_items_raw(checksum_root, predecessor.key, end_key)?;
             if items.first().is_none_or(|item| item.key != predecessor.key) {
+                items.try_reserve(1)?;
                 items.insert(0, predecessor);
             }
             items

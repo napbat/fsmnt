@@ -1,9 +1,9 @@
 //! End-to-end checks for experimental Btrfs address-translation trees.
 
-use std::fs::File;
-
 use fs_btrfs::Btrfs;
 use fsmnt_testkit::fixture_path;
+
+use crate::image_file::ImageFile;
 
 const RAID_STRIPE_TREE_FIXTURE: &str = "testdata/btrfs-raid-stripe-tree.img";
 const REMAP_TREE_FIXTURE: &str = "testdata/btrfs-remap-tree.img";
@@ -23,12 +23,9 @@ fn real_raid_stripe_tree_translates_data_stripes() {
         return;
     }
 
-    let mut volume =
-        Btrfs::new(File::open(path).expect("RAID stripe-tree fixture")).expect("superblock");
+    let volume =
+        Btrfs::new(ImageFile::open(path).expect("RAID stripe-tree fixture")).expect("superblock");
     assert!(volume.superblock().has_raid_stripe_tree());
-    volume
-        .initialize()
-        .expect("load the real populated RAID stripe tree");
 
     let marker = volume
         .resolve_path([b"marker.txt".as_slice()])
@@ -65,12 +62,10 @@ fn real_forward_remap_reads_target_after_source_is_poisoned() {
         return;
     }
 
-    let mut volume = Btrfs::new(File::open(path).expect("remap-tree fixture")).expect("superblock");
+    let volume =
+        Btrfs::new(ImageFile::open(path).expect("remap-tree fixture")).expect("superblock");
     assert!(volume.superblock().has_remap_tree());
     assert!(volume.superblock().remap_root().is_some());
-    volume
-        .initialize()
-        .expect("load the real forward remap and v2 block groups");
 
     let marker = volume
         .resolve_path([b"marker.txt".as_slice()])

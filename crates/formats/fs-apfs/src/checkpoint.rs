@@ -8,10 +8,10 @@
 //!
 //! Apple File System Reference, `04-container.md`.
 
-use alloc::collections::BTreeSet;
-use alloc::vec;
 use alloc::vec::Vec;
 
+use fsmnt_parser_core::memory::{try_push, try_to_vec, try_zeroed};
+use fsmnt_parser_core::traverse::{FsId, FsIdSet};
 use zerocopy::{FromBytes, I64, Immutable, KnownLayout, LittleEndian as LE, U32, U64, Unaligned};
 
 use crate::btree::BtreeNode;
@@ -135,7 +135,8 @@ impl CheckpointMapPhys {
             });
         }
 
-        let mut mappings = Vec::with_capacity(count);
+        let mut mappings = Vec::new();
+        mappings.try_reserve_exact(count)?;
         for i in 0..count {
             let start = CHECKPOINT_MAP_HEADER_SIZE + i * CHECKPOINT_MAPPING_SIZE;
             let raw = RawCheckpointMapping::ref_from_bytes(
@@ -193,7 +194,7 @@ pub fn read_block<R: Read + Seek>(reader: &mut R, block_size: u32, addr: u64) ->
             reason: "block address overflows the device",
         })?;
     reader.seek(SeekFrom::Start(offset))?;
-    let mut buf = vec![0u8; block_size as usize];
+    let mut buf = try_zeroed(block_size as usize)?;
     reader.read_exact(&mut buf)?;
     Ok(buf)
 }
@@ -336,9 +337,10 @@ fn read_descriptor_tree<R: Read + Seek>(
     root_addr: u64,
 ) -> Result<DescriptorArea> {
     let mut fragments = Vec::new();
-    let mut pending = vec![root_addr];
+    let mut pending = try_to_vec(&[root_addr])?;
     // A node has one parent, so each address enters the queue one time.
-    let mut queued = BTreeSet::from([root_addr]);
+    let mut queued = FsIdSet::new();
+    queued.insert(FsId(root_addr))?;
     let mut visited = 0usize;
     while let Some(addr) = pending.pop() {
         advance_descriptor_visit(&mut visited)?;
@@ -350,7 +352,7 @@ fn read_descriptor_tree<R: Read + Seek>(
         if node.is_leaf() {
             for i in 0..node.key_count() {
                 let entry = node.entry(i, DESC_TREE_KEY_SIZE, PRANGE_SIZE)?;
-                fragments.push(parse_desc_fragment(&entry)?);
+                try_push(&mut fragments, parse_desc_fragment(&entry)?)?;
             }
         } else {
             for i in 0..node.key_count() {
@@ -367,17 +369,17 @@ fn read_descriptor_tree<R: Read + Seek>(
                         reason: "non-leaf child pointer is not an object id",
                     })?;
                 let child = u64::from_le_bytes(oid);
-                if !queued.insert(child) {
+                if !queued.insert(FsId(child))? {
                     return Err(ApfsError::Malformed {
                         structure: "checkpoint descriptor tree",
                         reason: "node has more than one parent",
                     });
                 }
-                pending.push(child);
+                try_push(&mut pending, child)?;
             }
         }
     }
-    fragments.sort_by_key(|fragment| fragment.start_index);
+    fragments.sort_unstable_by_key(|fragment| fragment.start_index);
     let overlap = fragments.windows(2).any(|pair| {
         pair[0]
             .start_index
@@ -455,12 +457,14 @@ pub fn latest_checkpoint<R: Read + Seek>(
         if header.object_kind() != ObjectType::NxSuperblock {
             continue;
         }
-        if let Ok(superblock) = NxSuperblock::parse(&block) {
-            candidates.push(superblock);
+        match NxSuperblock::parse(&block) {
+            Ok(superblock) => try_push(&mut candidates, superblock)?,
+            Err(ApfsError::OutOfMemory) => return Err(ApfsError::OutOfMemory),
+            Err(_) => {}
         }
     }
     // Newest transaction first.
-    candidates.sort_by_key(|sb| core::cmp::Reverse(sb.xid.0));
+    candidates.sort_unstable_by_key(|sb| core::cmp::Reverse(sb.xid.0));
 
     for superblock in candidates {
         if let Some(mappings) =
@@ -516,7 +520,9 @@ fn gather_mappings<R: Read + Seek>(
             // The superblock itself shares the checkpoint's ring range.
             ObjectType::NxSuperblock => {}
             ObjectType::CheckpointMap => {
-                mappings.extend(CheckpointMapPhys::parse(&block)?.mappings);
+                let map = CheckpointMapPhys::parse(&block)?;
+                mappings.try_reserve(map.mappings.len())?;
+                mappings.extend(map.mappings);
             }
             _ => return Ok(None),
         }

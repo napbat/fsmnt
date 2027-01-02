@@ -1,6 +1,7 @@
 use alloc::vec::Vec;
 use core::fmt;
 
+use fsmnt_parser_core::memory::{Spare, try_to_vec, try_zeroed};
 use secrecy::ExposeSecret;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -10,7 +11,7 @@ use crate::crypto::cbc::{AesCbcDecryptor, AesCbcDiffuserDecryptor};
 use crate::crypto::xts::AesXtsDecryptor;
 use zerocopy::FromBytes;
 
-use crate::io::{self, ErrorKind, Read, Seek, SeekFrom, seek_target};
+use crate::io::{self, ErrorKind, ReadAt};
 use crate::keys::bek::BekFile;
 use crate::keys::protector::unwrap_aes_ccm;
 use crate::keys::recovery::parse_recovery_password;
@@ -44,48 +45,40 @@ impl<R: fmt::Debug> core::error::Error for UnlockError<R> {
     }
 }
 
-/// Unlocked `BitLocker` volume — implements `Read + Seek` over decrypted data.
+/// Unlocked `BitLocker` volume: a [`ReadAt`] over the decrypted data.
 ///
-/// Sector-aligned decryption with a single-sector plaintext cache.
-/// The buffer is zeroized on eviction and on drop.
+/// Many threads can read it at the same time. A read of whole sectors goes to
+/// the buffer of the caller, and the volume decrypts it there. Only the rest of
+/// a sector at the two ends of a read goes through a small block of plaintext,
+/// which the volume keeps for the next request and zeroizes on drop.
 pub struct UnlockedVolume<R> {
     pub(crate) reader: R,
     pub(crate) metadata: BitLockerMetadata,
     pub(crate) decryptor: Decryptor,
     pub(crate) sector_size: u16,
-    /// Logical cursor position in decrypted view (0 = start of volume data).
-    position: u64,
-    /// Lazily grown multi-sector read buffer. Holds up to
-    /// [`MAX_CHUNK_SECTORS`] sectors of decrypted data and retains capacity
-    /// after sequential read-ahead expands it.
-    buf: Zeroizing<Vec<u8>>,
-    /// First logical sector number currently in `buf`, or `None` if empty.
-    buf_start_sector: Option<u64>,
-    /// Number of valid sectors currently in `buf` (may be < `chunk_sectors`
-    /// near the end of the volume).
-    buf_valid_sectors: usize,
-    /// Current adaptive chunk size (number of sectors per fill).
-    /// Grows on sequential access, resets on random seeks.
-    chunk_sectors: usize,
+    blocks: Spare<PlainBlock>,
 }
+
+/// Decrypted sectors for the reads that do not cover a whole sector.
+struct PlainBlock {
+    /// The offset of the first byte. `None` if the bytes are not valid.
+    start: Option<u64>,
+    /// As long as the sectors that were read.
+    bytes: Zeroizing<Vec<u8>>,
+}
+
+/// Size of a [`PlainBlock`] in sectors, 4 KiB for the usual sector.
+///
+/// A parser reads the small records of one block one after the other.
+const BLOCK_SECTORS: u64 = 8;
 
 impl<R> fmt::Debug for UnlockedVolume<R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("UnlockedVolume")
             .field("sector_size", &self.sector_size)
-            .field("position", &self.position)
             .finish_non_exhaustive()
     }
 }
-
-/// Minimum sectors per fill (8 sectors × 512 = 4 KiB).
-/// Small enough that random-access MFT lookups don't waste time
-/// decrypting sectors that will be discarded.
-const MIN_CHUNK_SECTORS: usize = 8;
-
-/// Maximum sectors per fill (256 sectors × 512 = 128 KiB).
-/// Large enough to saturate USB/SATA throughput on sequential reads.
-const MAX_CHUNK_SECTORS: usize = 256;
 
 impl<R> UnlockedVolume<R> {
     /// Returns the validated metadata associated with the unlocked view.
@@ -94,7 +87,7 @@ impl<R> UnlockedVolume<R> {
         &self.metadata
     }
 
-    /// Returns the logical sector size used for decryption and seeking.
+    /// Returns the logical sector size used for decryption.
     #[must_use]
     pub fn sector_size(&self) -> u16 {
         self.sector_size
@@ -111,188 +104,131 @@ impl<R> UnlockedVolume<R> {
     /// not a multiple of the sector size cannot be read.
     fn volume_size(&self) -> u64 {
         let ss = u64::from(self.sector_size);
-        let sectors = self
-            .metadata
+        self.metadata
             .total_sectors()
-            .max(self.metadata.encrypted_volume_size() / ss);
-        sectors * ss
+            .max(self.metadata.encrypted_volume_size() / ss)
+            .saturating_mul(ss)
     }
 }
 
-impl<R: Read + Seek> UnlockedVolume<R> {
-    /// Fill the internal buffer starting at `start_sector`.
+impl<R: ReadAt> UnlockedVolume<R> {
+    /// Reads and decrypts whole sectors into `buffer`.
     ///
-    /// Reads up to `self.chunk_sectors` sectors from disk in one call, then
-    /// decrypts each sector in-place.  Handles boot-sector relocation and
-    /// the encrypted/plaintext boundary.
-    fn fill_buf(&mut self, start_sector: u64) -> io::Result<()> {
+    /// The first sectors of the volume are at another place of the disk.
+    fn read_sectors(&self, mut sector: u64, mut buffer: &mut [u8]) -> io::Result<()> {
         let ss = u64::from(self.sector_size);
-        let ss_usize = usize::from(self.sector_size);
-        let volume_size = self.volume_size();
-        let encrypted_size = self.metadata.encrypted_volume_size();
-        let nb_backup = u64::from(self.metadata.nb_backup_sectors());
-        let backup_addr = self.metadata.boot_sectors_backup_offset();
-
-        // How many sectors can we read from start_sector?
-        let remaining_sectors = (volume_size.saturating_sub(start_sector * ss)) / ss;
-        let target = self.chunk_sectors;
-        let count = target.min(usize::try_from(remaining_sectors).unwrap_or(usize::MAX));
-        if count == 0 {
-            self.buf_start_sector = None;
-            self.buf_valid_sectors = 0;
-            return Ok(());
-        }
-        let required_bytes = count.checked_mul(ss_usize).ok_or(ErrorKind::InvalidData)?;
-        if self.buf.len() < required_bytes {
-            self.buf.resize(required_bytes, 0);
-        }
-
-        // Check if any sectors in this chunk are in the backup region.
-        // If so, we must read them individually (they're at a different
-        // disk offset).  Otherwise we can do one big sequential read.
-        let first_is_backup = start_sector < nb_backup;
-        let count_u64 = u64::try_from(count).unwrap_or(u64::MAX);
-        let all_contiguous = !first_is_backup || start_sector + count_u64 <= nb_backup;
-
-        if all_contiguous {
-            // Fast path: one seek + one read for the whole chunk.
-            let disk_offset = if first_is_backup {
-                backup_addr + start_sector * ss
+        let moved = u64::from(self.metadata.nb_backup_sectors());
+        while !buffer.is_empty() {
+            let (disk_offset, limit) = if sector < moved {
+                let offset = self
+                    .metadata
+                    .boot_sectors_backup_offset()
+                    .checked_add(sector * ss);
+                (offset, (moved - sector) * ss)
             } else {
-                start_sector * ss
+                (sector.checked_mul(ss), u64::MAX)
             };
-            self.reader.seek(SeekFrom::Start(disk_offset))?;
-            self.reader.read_exact(&mut self.buf[..required_bytes])?;
-        } else {
-            // Slow path: per-sector reads (only for backup region boundary).
-            for i in 0..count {
-                let sector = start_sector + u64::try_from(i).unwrap_or(u64::MAX);
-                let disk_offset = if sector < nb_backup {
-                    backup_addr + sector * ss
-                } else {
-                    sector * ss
-                };
-                let buf_off = i * ss_usize;
-                self.reader.seek(SeekFrom::Start(disk_offset))?;
-                self.reader
-                    .read_exact(&mut self.buf[buf_off..buf_off + ss_usize])?;
-            }
+            let disk_offset = disk_offset.ok_or(ErrorKind::InvalidData)?;
+            let length =
+                usize::try_from(limit).map_or(buffer.len(), |limit| limit.min(buffer.len()));
+            let (part, rest) = buffer.split_at_mut(length);
+            self.reader.read_exact_at(disk_offset, part)?;
+            self.decrypt(disk_offset, part);
+            sector += length as u64 / ss;
+            buffer = rest;
         }
-
-        // Decrypt each sector in-place.
-        for i in 0..count {
-            let sector = start_sector + u64::try_from(i).unwrap_or(u64::MAX);
-            let buf_off = i * ss_usize;
-            let data = &mut self.buf[buf_off..buf_off + ss_usize];
-
-            // Compute the disk offset for the tweak.
-            let decrypt_offset = if sector < nb_backup {
-                backup_addr + sector * ss
-            } else {
-                sector * ss
-            };
-
-            if decrypt_offset < encrypted_size {
-                let tweak_sector = decrypt_offset / ss;
-                self.decryptor.decrypt_sector_in_place(tweak_sector, data);
-            }
-            // else: plaintext — already in the buffer, nothing to do.
-        }
-
-        self.buf_start_sector = Some(start_sector);
-        self.buf_valid_sectors = count;
         Ok(())
     }
 
-    /// Ensure the sector containing `self.position` is in the buffer.
-    ///
-    /// Implements adaptive read-ahead: when sequential access is detected
-    /// (the requested sector is exactly at the end of the current buffer),
-    /// the chunk size doubles (up to [`MAX_CHUNK_SECTORS`]).  On random
-    /// seeks the chunk size resets to [`MIN_CHUNK_SECTORS`].
-    fn ensure_buffered(&mut self) -> io::Result<()> {
+    /// Decrypts the sectors that lie at `disk_offset`, if they are encrypted.
+    fn decrypt(&self, disk_offset: u64, sectors: &mut [u8]) {
         let ss = u64::from(self.sector_size);
-        let sector = self.position / ss;
-
-        if let Some(start) = self.buf_start_sector {
-            let end = start + u64::try_from(self.buf_valid_sectors).unwrap_or(u64::MAX);
-            if sector >= start && sector < end {
-                return Ok(()); // already buffered
+        let encrypted_size = self.metadata.encrypted_volume_size();
+        let data = sectors.chunks_exact_mut(usize::from(self.sector_size));
+        for (number, data) in (disk_offset / ss..).zip(data) {
+            if number * ss < encrypted_size {
+                self.decryptor.decrypt_sector_in_place(number, data);
             }
+        }
+    }
 
-            // Adaptive: if the next read is exactly contiguous, we're
-            // in a sequential pattern → grow the chunk size.
-            if sector == end {
-                self.chunk_sectors = (self.chunk_sectors * 2).min(MAX_CHUNK_SECTORS);
+    /// Copies bytes of one [`PlainBlock`] from `offset`, and returns their number.
+    fn read_through_block(
+        &self,
+        block: &mut PlainBlock,
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> io::Result<usize> {
+        let ss = u64::from(self.sector_size);
+        let start = offset - offset % (BLOCK_SECTORS * ss);
+        if block.start != Some(start) {
+            block.start = None;
+            let length = (BLOCK_SECTORS * ss).min(self.volume_size() - start);
+            let length = usize::try_from(length).map_err(|_| ErrorKind::InvalidData)?;
+            if block.bytes.capacity() < length {
+                block.bytes = Zeroizing::new(try_zeroed(length)?);
+            }
+            block.bytes.resize(length, 0);
+            self.read_sectors(start / ss, &mut block.bytes)?;
+            block.start = Some(start);
+        }
+        let skip = usize::try_from(offset - start).map_err(|_| ErrorKind::InvalidData)?;
+        let bytes = &block.bytes[skip..];
+        let count = bytes.len().min(buffer.len());
+        buffer[..count].copy_from_slice(&bytes[..count]);
+        Ok(count)
+    }
+
+    fn read_parts(
+        &self,
+        block: &mut PlainBlock,
+        mut offset: u64,
+        mut buffer: &mut [u8],
+    ) -> io::Result<()> {
+        let ss = u64::from(self.sector_size);
+        let sector_length = usize::from(self.sector_size);
+        while !buffer.is_empty() {
+            let whole = buffer.len() - buffer.len() % sector_length;
+            let count = if offset.is_multiple_of(ss) && whole != 0 {
+                self.read_sectors(offset / ss, &mut buffer[..whole])?;
+                whole
             } else {
-                // Random seek — reset to minimum.
-                self.chunk_sectors = MIN_CHUNK_SECTORS;
-            }
+                // Up to the next sector, so the rest can go to the buffer.
+                let rest = sector_length - usize::try_from(offset % ss).unwrap_or(0);
+                let length = rest.min(buffer.len());
+                self.read_through_block(block, offset, &mut buffer[..length])?
+            };
+            offset += count as u64;
+            buffer = &mut buffer[count..];
         }
-
-        self.fill_buf(sector)
+        Ok(())
     }
 }
 
-impl<R: Read + Seek> Read for UnlockedVolume<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
+impl<R: ReadAt> ReadAt for UnlockedVolume<R> {
+    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
+        let available = self.volume_size().saturating_sub(offset);
+        let length =
+            usize::try_from(available).map_or(buffer.len(), |length| length.min(buffer.len()));
+        if length == 0 {
             return Ok(0);
         }
+        let mut block = self.blocks.take().unwrap_or_else(|| PlainBlock {
+            start: None,
+            bytes: Zeroizing::new(Vec::new()),
+        });
+        let result = self.read_parts(&mut block, offset, &mut buffer[..length]);
+        self.blocks.put(block);
+        result?;
+        Ok(length)
+    }
 
-        let volume_size = self.volume_size();
-        if self.position >= volume_size {
-            return Ok(0);
-        }
-
-        let ss = u64::from(self.sector_size);
-        let mut filled = 0;
-
-        while filled < buf.len() && self.position < volume_size {
-            self.ensure_buffered()?;
-
-            let start = self.buf_start_sector.unwrap_or(0);
-            let buf_byte_start = start * ss;
-            let valid_sectors =
-                u64::try_from(self.buf_valid_sectors).map_err(|_| ErrorKind::InvalidData)?;
-            let buf_byte_end = buf_byte_start + (valid_sectors * ss);
-
-            // These differences are bounded by the buffer size (MAX_CHUNK_SECTORS
-            // × sector_size), which fits in usize on any supported platform.
-            let pos_in_buf = usize::try_from(self.position - buf_byte_start)
-                .map_err(|_| ErrorKind::InvalidData)?;
-            let remaining_in_buf = usize::try_from(buf_byte_end - self.position)
-                .map_err(|_| ErrorKind::InvalidData)?;
-            let remaining_in_output = buf.len() - filled;
-            let volume_remaining = volume_size - self.position;
-            let volume_cap = usize::try_from(volume_remaining).unwrap_or(usize::MAX);
-
-            let to_copy = remaining_in_buf.min(remaining_in_output).min(volume_cap);
-
-            buf[filled..filled + to_copy]
-                .copy_from_slice(&self.buf[pos_in_buf..pos_in_buf + to_copy]);
-            filled += to_copy;
-            self.position += u64::try_from(to_copy).map_err(|_| ErrorKind::InvalidData)?;
-        }
-
-        Ok(filled)
+    fn size(&self) -> io::Result<u64> {
+        Ok(self.volume_size())
     }
 }
 
-impl<R: Read + Seek> Seek for UnlockedVolume<R> {
-    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        let target =
-            seek_target(pos, self.position, self.volume_size()).ok_or(ErrorKind::InvalidInput)?;
-
-        // Don't invalidate the buffer here — `ensure_buffered` handles
-        // cache misses and uses the old buffer position to detect whether
-        // the access is sequential (for adaptive chunk sizing).
-        self.position = target;
-        Ok(target)
-    }
-}
-
-impl<R: Read + Seek> BitLockerVolume<R> {
+impl<R: ReadAt> BitLockerVolume<R> {
     /// Unlock the volume with the given credentials.
     ///
     /// On success, returns `UnlockedVolume` with a sector decryptor.
@@ -323,11 +259,7 @@ impl<R: Read + Seek> BitLockerVolume<R> {
                             metadata,
                             decryptor,
                             sector_size,
-                            position: 0,
-                            buf: Zeroizing::new(Vec::new()),
-                            buf_start_sector: None,
-                            buf_valid_sectors: 0,
-                            chunk_sectors: MIN_CHUNK_SECTORS,
+                            blocks: Spare::new(),
                         })
                     }
                     Err(source) => {
@@ -354,7 +286,7 @@ impl<R: Read + Seek> BitLockerVolume<R> {
 fn derive_fvek(metadata: &BitLockerMetadata, method: &UnlockMethod) -> Result<Zeroizing<Vec<u8>>> {
     match method {
         UnlockMethod::Fvek(secret_bytes) => {
-            Ok(Zeroizing::new(secret_bytes.expose_secret().to_vec()))
+            Ok(Zeroizing::new(try_to_vec(secret_bytes.expose_secret())?))
         }
         UnlockMethod::Vmk(secret_bytes) => {
             let vmk_key = secret_bytes.expose_secret();
@@ -420,7 +352,7 @@ fn extract_clear_key_vmk(metadata: &BitLockerMetadata) -> Result<Zeroizing<Vec<u
         } else {
             nested
         };
-        let wrapped = build_ccm_payload(&aes_ccm);
+        let wrapped = build_ccm_payload(&aes_ccm)?;
 
         // Try SHA-256 hashed key first
         let hash = Sha256::digest(kek);
@@ -490,7 +422,7 @@ fn recover_vmk_from_bek(
             },
         })?;
 
-        let wrapped = build_ccm_payload(&aes_ccm);
+        let wrapped = build_ccm_payload(&aes_ccm)?;
 
         // BEK key is hashed with SHA-256 to derive the KEK
         let hash = Sha256::digest(key);
@@ -555,7 +487,7 @@ fn unwrap_vmk_with_hash(
             },
         })?;
 
-        let wrapped = build_ccm_payload(&aes_ccm);
+        let wrapped = build_ccm_payload(&aes_ccm)?;
 
         let decrypted = unwrap_aes_ccm(&*stretched, aes_ccm.nonce(), &wrapped)
             .map_err(|_| BitLockerError::AuthenticationFailed)?;
@@ -580,7 +512,9 @@ fn strip_datum_key_header(decrypted: &Zeroizing<Vec<u8>>) -> Result<Zeroizing<Ve
             detail: "decrypted key blob too short for datum_key_t header",
         });
     }
-    Ok(Zeroizing::new(decrypted[DATUM_KEY_HEADER_SIZE..].to_vec()))
+    Ok(Zeroizing::new(try_to_vec(
+        &decrypted[DATUM_KEY_HEADER_SIZE..],
+    )?))
 }
 
 /// Build the CCM crate's expected `ciphertext || mac` payload from a parsed
@@ -590,11 +524,12 @@ fn strip_datum_key_header(decrypted: &Zeroizing<Vec<u8>>) -> Result<Zeroizing<Ve
 /// `ccm` crate's `decrypt` expects `ciphertext || tag`.  The nonce is passed
 /// separately; this function concatenates the remaining two pieces in the
 /// order the crate needs.
-fn build_ccm_payload(aes_ccm: &AesCcmDatum<'_>) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(aes_ccm.encrypted_data().len() + aes_ccm.mac().len());
+fn build_ccm_payload(aes_ccm: &AesCcmDatum<'_>) -> Result<Vec<u8>> {
+    let mut payload = Vec::new();
+    payload.try_reserve_exact(aes_ccm.encrypted_data().len() + aes_ccm.mac().len())?;
     payload.extend_from_slice(aes_ccm.encrypted_data());
     payload.extend_from_slice(aes_ccm.mac());
-    payload
+    Ok(payload)
 }
 
 /// Unwrap FVEK using the VMK key.
@@ -620,7 +555,7 @@ fn unwrap_fvek_with_vmk(
             },
         })?;
 
-        let wrapped = build_ccm_payload(&aes_ccm);
+        let wrapped = build_ccm_payload(&aes_ccm)?;
 
         let kek_len = if vmk_key.len() >= 32 { 32 } else { 16 };
         let kek = &vmk_key[..kek_len.min(vmk_key.len())];
@@ -663,9 +598,9 @@ fn build_decryptor(method: EncryptionMethod, fvek: &[u8]) -> Result<Decryptor> {
                     detail: "AES-128-CBC FVEK too short (need 16 bytes)",
                 });
             }
-            Ok(Decryptor::Cbc(AesCbcDecryptor::new(
-                key_data[..16].to_vec(),
-            )?))
+            Ok(Decryptor::Cbc(AesCbcDecryptor::new(try_to_vec(
+                &key_data[..16],
+            )?)?))
         }
         EncryptionMethod::Aes256Cbc => {
             if key_data.len() < 32 {
@@ -673,9 +608,9 @@ fn build_decryptor(method: EncryptionMethod, fvek: &[u8]) -> Result<Decryptor> {
                     detail: "AES-256-CBC FVEK too short (need 32 bytes)",
                 });
             }
-            Ok(Decryptor::Cbc(AesCbcDecryptor::new(
-                key_data[..32].to_vec(),
-            )?))
+            Ok(Decryptor::Cbc(AesCbcDecryptor::new(try_to_vec(
+                &key_data[..32],
+            )?)?))
         }
         EncryptionMethod::Aes128CbcDiffuser => {
             if key_data.len() < 64 {
@@ -685,8 +620,8 @@ fn build_decryptor(method: EncryptionMethod, fvek: &[u8]) -> Result<Decryptor> {
             }
             // AES-128-CBC+Elephant: 16B CBC key, 16B unused, 32B tweak key.
             // Verified against dislocker decrypt_cbc_with_diffuser().
-            let cbc_key = key_data[..16].to_vec();
-            let tweak_key = key_data[32..64].to_vec();
+            let cbc_key = try_to_vec(&key_data[..16])?;
+            let tweak_key = try_to_vec(&key_data[32..64])?;
             Ok(Decryptor::CbcDiffuser(AesCbcDiffuserDecryptor::new(
                 cbc_key, tweak_key,
             )?))
@@ -697,8 +632,8 @@ fn build_decryptor(method: EncryptionMethod, fvek: &[u8]) -> Result<Decryptor> {
                     detail: "AES-256-CBC+Elephant FVEK too short (need 64 bytes)",
                 });
             }
-            let cbc_key = key_data[..32].to_vec();
-            let tweak_key = key_data[32..64].to_vec();
+            let cbc_key = try_to_vec(&key_data[..32])?;
+            let tweak_key = try_to_vec(&key_data[32..64])?;
             Ok(Decryptor::CbcDiffuser(AesCbcDiffuserDecryptor::new(
                 cbc_key, tweak_key,
             )?))
@@ -709,9 +644,9 @@ fn build_decryptor(method: EncryptionMethod, fvek: &[u8]) -> Result<Decryptor> {
                     detail: "AES-128-XTS FVEK too short (need 32 bytes)",
                 });
             }
-            Ok(Decryptor::Xts(AesXtsDecryptor::new(
-                key_data[..32].to_vec(),
-            )?))
+            Ok(Decryptor::Xts(AesXtsDecryptor::new(try_to_vec(
+                &key_data[..32],
+            )?)?))
         }
         EncryptionMethod::Aes256Xts => {
             if key_data.len() < 64 {
@@ -719,9 +654,9 @@ fn build_decryptor(method: EncryptionMethod, fvek: &[u8]) -> Result<Decryptor> {
                     detail: "AES-256-XTS FVEK too short (need 64 bytes)",
                 });
             }
-            Ok(Decryptor::Xts(AesXtsDecryptor::new(
-                key_data[..64].to_vec(),
-            )?))
+            Ok(Decryptor::Xts(AesXtsDecryptor::new(try_to_vec(
+                &key_data[..64],
+            )?)?))
         }
     }
 }

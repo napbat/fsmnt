@@ -8,7 +8,6 @@
 //! exercised against the same media.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 
 use crate::support::image_file;
 use fsmnt::ImageFormat;
@@ -234,7 +233,6 @@ impl TargetFilesystem for MarkerFilesystem {
             .filter(|name| !name.contains('/'))
             .map(|name| FsEntry {
                 name: name.to_string(),
-                path: PathBuf::from(name),
                 flags: FsEntryFlags::empty(),
                 file_id: None,
                 metadata: FsMetadata::default(),
@@ -270,7 +268,7 @@ fn an_image_fstab_mounts_the_sibling_partition_it_names() {
     assert_eq!(opened.declared_size_bytes, u64::from(ROOT_SECTORS) * 512);
     assert_eq!(opened.layout_origin, Some(LayoutOrigin::Table));
 
-    let mut filesystem = opened.filesystem;
+    let filesystem = opened.filesystem;
     assert_eq!(
         filesystem.read("/boot/boot.txt").expect("child volume"),
         b"boot",
@@ -303,7 +301,7 @@ fn a_nofail_entry_no_partition_carries_is_skipped() {
     )
     .expect("compose despite the unresolvable nofail entry");
 
-    let mut filesystem = opened.filesystem;
+    let filesystem = opened.filesystem;
     assert_eq!(
         filesystem.read("/boot/boot.txt").expect("child volume"),
         b"boot",
@@ -329,10 +327,13 @@ fn a_required_entry_no_partition_carries_is_an_error() {
     };
     let FstabError::Mount {
         mount_point,
-        source: FstabMountError::UuidNotFound(uuid),
+        source,
     } = error
     else {
         panic!("{error:?}");
+    };
+    let FstabMountError::UuidNotFound(uuid) = *source else {
+        panic!("{source:?}");
     };
     assert_eq!((&*mount_point, &*uuid), ("/spare", "absent-uuid"));
 }

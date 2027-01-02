@@ -103,7 +103,7 @@ fn apply_delta(reader: &BitReader<'_>, old: u8, delta: u16) -> Result<u8> {
         .and_then(|complement| u8::try_from((u32::from(old) + complement) % NUM_CODE_LENGTHS).ok())
         .ok_or_else(|| Error::InvalidData {
             offset: reader.position(),
-            reason: alloc::string::String::from("LZX pre-tree run symbol in place of a delta"),
+            reason: "LZX pre-tree run symbol in place of a delta",
         })
 }
 

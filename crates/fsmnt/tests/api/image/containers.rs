@@ -1,6 +1,6 @@
 //! Public-API coverage for decoded disk-image containers.
 
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Write;
 
 use crate::support::EmptyFilesystem;
 use flate2::Compression;

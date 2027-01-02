@@ -166,44 +166,15 @@ impl<T: AsRef<[u8]> + Send + Sync> ReadAt for Cursor<T> {
     }
 }
 
-/// The system keeps no position for these reads. The length is the one that the
-/// metadata tells, so it is zero for a device on most systems.
-///
-/// Windows runs the requests of one handle one after the other, if the program
-/// opened it without `FILE_FLAG_OVERLAPPED`.
+/// The position of the cursor has no meaning here.
 #[cfg(feature = "std")]
-impl ReadAt for std::fs::File {
+impl<T: AsRef<[u8]> + Send + Sync> ReadAt for std::io::Cursor<T> {
     fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<usize> {
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::FileExt::read_at(self, buffer, offset)
-        }
-        #[cfg(windows)]
-        {
-            std::os::windows::fs::FileExt::seek_read(self, buffer, offset)
-        }
+        self.get_ref().as_ref().read_at(offset, buffer)
     }
 
     fn size(&self) -> Result<u64> {
-        Ok(self.metadata()?.len())
-    }
-}
-
-#[cfg(feature = "std")]
-impl WriteAt for std::fs::File {
-    fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::FileExt::write_at(self, data, offset)
-        }
-        #[cfg(windows)]
-        {
-            std::os::windows::fs::FileExt::seek_write(self, data, offset)
-        }
-    }
-
-    fn flush(&self) -> Result<()> {
-        self.sync_data()
+        self.get_ref().as_ref().size()
     }
 }
 

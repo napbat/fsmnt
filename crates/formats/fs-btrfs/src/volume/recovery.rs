@@ -4,7 +4,8 @@ use alloc::vec::Vec;
 
 use crate::item::{CHUNK_TREE_OBJECT_ID, ROOT_TREE_OBJECT_ID};
 use crate::tree::TreeRoot;
-use crate::{BtrfsRootBackup, BtrfsSuperblock};
+use crate::{BtrfsRootBackup, BtrfsSuperblock, Result};
+use fsmnt_parser_core::memory::{try_push, try_to_vec};
 
 /// Details of a historical root set selected during initialization recovery.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -66,10 +67,13 @@ impl BootstrapCandidate {
     }
 }
 
-pub(super) fn bootstrap_candidates(superblock: &BtrfsSuperblock) -> Vec<BootstrapCandidate> {
+pub(super) fn bootstrap_candidates(
+    superblock: &BtrfsSuperblock,
+) -> Result<Vec<BootstrapCandidate>> {
     let live = BootstrapCandidate::live(superblock);
-    let mut candidates = alloc::vec![live];
-    let mut backups = superblock.root_backups().to_vec();
+    let mut candidates = Vec::new();
+    try_push(&mut candidates, live)?;
+    let mut backups = try_to_vec(superblock.root_backups())?;
     backups.sort_unstable_by(|left, right| {
         right
             .root_tree()
@@ -79,16 +83,16 @@ pub(super) fn bootstrap_candidates(superblock: &BtrfsSuperblock) -> Vec<Bootstra
     });
 
     for backup in backups {
-        append_backup_candidates(&mut candidates, live.chunk_tree, backup);
+        append_backup_candidates(&mut candidates, live.chunk_tree, backup)?;
     }
-    candidates
+    Ok(candidates)
 }
 
 fn append_backup_candidates(
     candidates: &mut Vec<BootstrapCandidate>,
     live_chunk_tree: TreeRoot,
     backup: BtrfsRootBackup,
-) {
+) -> Result<()> {
     let root = backup.root_tree();
     let root_tree = TreeRoot {
         tree_id: ROOT_TREE_OBJECT_ID,
@@ -111,7 +115,7 @@ fn append_backup_candidates(
             replay_log: false,
             recovery: Some(recovery),
         },
-    );
+    )?;
 
     let chunk = backup.chunk_tree();
     let backup_chunk_tree = TreeRoot {
@@ -134,16 +138,21 @@ fn append_backup_candidates(
                     ..recovery
                 }),
             },
-        );
+        )?;
     }
+    Ok(())
 }
 
-fn append_unique(candidates: &mut Vec<BootstrapCandidate>, candidate: BootstrapCandidate) {
+fn append_unique(
+    candidates: &mut Vec<BootstrapCandidate>,
+    candidate: BootstrapCandidate,
+) -> Result<()> {
     if !candidates.iter().any(|existing| {
         existing.root_tree == candidate.root_tree && existing.chunk_tree == candidate.chunk_tree
     }) {
-        candidates.push(candidate);
+        try_push(candidates, candidate)?;
     }
+    Ok(())
 }
 
 fn live_chunk_tree(superblock: &BtrfsSuperblock) -> TreeRoot {

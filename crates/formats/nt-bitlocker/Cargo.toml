@@ -24,6 +24,9 @@ xts-mode = { workspace = true }
 zerocopy = { workspace = true, features = ["derive"] }
 zeroize = { workspace = true }
 
+[dev-dependencies]
+fsmnt-testkit = { workspace = true }
+
 [features]
 default = []
 std = [

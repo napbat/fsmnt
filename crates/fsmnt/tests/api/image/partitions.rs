@@ -10,8 +10,6 @@
 //! offsets are eight times wrong when it is read as 512-byte ones, and an
 //! image cut short of the partitions its table describes.
 
-use std::io::Read;
-
 use crate::support::image_file;
 use fsmnt::ImageFormat;
 use fsmnt::device::{DetectedBootSector, GptPartitionEntry, ReadAt};
@@ -254,7 +252,7 @@ fn logical_qnx6_partitions_are_listed_and_opened_by_ordinal() {
         assert_eq!(partition.detected, Some(DetectedBootSector::Qnx6));
 
         let registry = fsmnt::drivers::default_registry();
-        let mut opened = open_image_with_options(
+        let opened = open_image_with_options(
             &path,
             &registry,
             ImageOpenOptions::new().with_partition(ordinal),

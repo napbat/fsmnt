@@ -38,7 +38,7 @@ fn a_disk_leads_to_its_files_and_to_its_bytes() {
         partition.layout().offset + partition.layout().size_bytes
     );
 
-    let mut volume = partition.open().expect("open");
+    let volume = partition.open().expect("open");
     assert_eq!(volume.format(), Some(DetectedBootSector::Fat16));
     assert!(volume.read(THREE_CLUSTER_FILE_PATH).expect("file") == content);
     let tree = volume.tree().expect("tree");
@@ -55,13 +55,13 @@ fn a_disk_leads_to_its_files_and_to_its_bytes() {
 fn a_volume_opens_from_any_source() {
     let (image, content) = three_cluster_fat16_image();
     let registry = drivers::default_registry();
-    let mut volume = Volume::from_reader(Cursor::new(image), &registry).expect("open");
+    let volume = Volume::from_reader(Cursor::new(image), &registry).expect("open");
     assert!(volume.read(THREE_CLUSTER_FILE_PATH).expect("file") == content);
     assert!(Volume::from_reader(Cursor::new(vec![0; 4096]), &registry).is_err());
 
     let directory = tempfile::tempdir().expect("temp dir");
     std::fs::write(directory.path().join("name"), b"text").expect("file");
-    let mut volume = Volume::new(DirFilesystem::new(directory.path()));
+    let volume = Volume::new(DirFilesystem::new(directory.path()));
     assert_eq!(volume.format(), None);
     assert_eq!(volume.read("name").expect("file"), b"text");
 }
@@ -89,7 +89,7 @@ fn one_filesystem_can_be_in_several_images() {
     ) else {
         return;
     };
-    let mut volume = Volume::from_members(&[first.clone(), second]).expect("both members");
+    let volume = Volume::from_members(&[first.clone(), second]).expect("both members");
     assert_eq!(volume.format(), Some(DetectedBootSector::Btrfs));
     let tree = volume.tree().expect("tree");
     let mut files = 0;

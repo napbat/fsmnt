@@ -66,7 +66,7 @@ impl TryFrom<u32> for WindowSize {
             21 => Ok(Self::MB2),
             _ => Err(crate::Error::InvalidData {
                 offset: 0,
-                reason: alloc::format!("CAB LZX window size exponent {bits} out of range 15..=21"),
+                reason: "CAB LZX window size exponent is not in 15..=21",
             }),
         }
     }

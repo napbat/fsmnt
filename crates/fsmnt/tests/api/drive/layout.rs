@@ -11,7 +11,7 @@
 //! exist only for images: a table ordinal, an ordinal counted over what a
 //! scan finds, and a bare byte offset.
 
-use std::io::{Cursor, Read};
+use std::io::Cursor;
 use std::path::PathBuf;
 
 use crate::support::{EmptyFilesystem, image_file};

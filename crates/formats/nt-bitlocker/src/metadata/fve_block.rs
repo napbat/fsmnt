@@ -1,5 +1,7 @@
 use alloc::vec::Vec;
 
+use fsmnt_parser_core::memory::try_to_vec;
+
 use zerocopy::FromBytes;
 
 use super::layout::{FveBlockHeader, FveDatasetHeader, FveValidation};
@@ -141,7 +143,7 @@ impl FveBlock {
         let datum_start = BLOCK_HEADER_SIZE + DATASET_HEADER_SIZE;
         let datum_end = (BLOCK_HEADER_SIZE + dataset_size).min(total_block_size);
         let datum_data = if datum_start < datum_end {
-            buf[datum_start..datum_end].to_vec()
+            try_to_vec(&buf[datum_start..datum_end])?
         } else {
             Vec::new()
         };

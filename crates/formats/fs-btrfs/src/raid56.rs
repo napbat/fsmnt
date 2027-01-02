@@ -3,8 +3,8 @@
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
-use crate::file::zeroed_buffer;
 use crate::{BtrfsError, Result};
+use fsmnt_parser_core::memory::try_zeroed;
 
 /// Reconstruct one data-stripe segment.
 ///
@@ -37,14 +37,16 @@ struct RecoveryState {
     p: Vec<u8>,
     q: Option<Vec<u8>>,
     scratch: Vec<u8>,
-    missing_data: Vec<usize>,
+    /// The first two data stripes that are missing, in order.
+    missing_data: [usize; 2],
+    missing_data_count: usize,
     p_available: bool,
     q_available: bool,
 }
 
 impl RecoveryState {
     fn new(data_stripes: usize, parity_stripes: usize, length: usize) -> Result<Self> {
-        let zeroed = || zeroed_buffer(length, length as u64);
+        let zeroed = || try_zeroed(length);
         Ok(Self {
             data_stripes,
             parity_stripes,
@@ -53,7 +55,8 @@ impl RecoveryState {
             p: zeroed()?,
             q: (parity_stripes == 2).then(zeroed).transpose()?,
             scratch: zeroed()?,
-            missing_data: Vec::with_capacity(parity_stripes),
+            missing_data: [0; 2],
+            missing_data_count: 0,
             p_available: false,
             q_available: false,
         })
@@ -125,25 +128,28 @@ impl RecoveryState {
 
     fn record_missing(&mut self, stripe: usize) {
         match stripe.cmp(&self.data_stripes) {
-            Ordering::Less => self.missing_data.push(stripe),
+            Ordering::Less => {
+                if let Some(slot) = self.missing_data.get_mut(self.missing_data_count) {
+                    *slot = stripe;
+                }
+                self.missing_data_count += 1;
+            }
             Ordering::Equal => self.p_available = false,
             Ordering::Greater => self.q_available = false,
         }
     }
 
     fn reconstruct(&mut self, target_data: usize, output: &mut [u8]) -> Result<()> {
-        self.missing_data.sort_unstable();
-        self.missing_data.dedup();
         let missing_parity = usize::from(!self.p_available)
             + usize::from(self.parity_stripes == 2 && !self.q_available);
-        let failures = self.missing_data.len().saturating_add(missing_parity);
-        if failures > self.parity_stripes || !self.missing_data.contains(&target_data) {
+        let failures = self.missing_data_count + missing_parity;
+        if failures > self.parity_stripes {
             return Err(self.error(failures));
         }
-        match self.missing_data.as_slice() {
-            [missing] => self.recover_one(*missing, failures, output),
-            [first, second] if self.p_available && self.q_available => {
-                self.recover_two(*first, *second, target_data, failures, output)
+        match (self.missing_data_count, self.missing_data) {
+            (1, [missing, _]) => self.recover_one(missing, failures, output),
+            (2, [first, second]) if self.p_available && self.q_available => {
+                self.recover_two(first, second, target_data, failures, output)
             }
             _ => Err(self.error(failures)),
         }

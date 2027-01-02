@@ -1,9 +1,13 @@
 //! The block decoder that CAB LZX and LZXD share.
 
+use alloc::boxed::Box;
+
+use zerocopy::FromZeros;
+
 use crate::Result;
 use crate::bitstream::BitReader;
 use crate::e8::undo_e8_preprocessing;
-use crate::error::{err_invalid_data, err_output_too_small};
+use crate::error::{err_invalid_data, err_output_too_small, zeroed_box};
 use crate::huffman::{HuffmanTable, SmallHuffmanTable};
 use crate::pretree::{PRE_TREE_SIZE, decode_pretree_delta};
 
@@ -50,6 +54,13 @@ pub(crate) trait Variant {
     ) -> Result<()>;
 }
 
+/// Code lengths, which the next block changes with deltas.
+#[derive(FromZeros)]
+struct CodeLengths {
+    main: [u8; 256 + MAX_POSITION_SLOTS * LEN_HEADER_COUNT],
+    length: [u8; LENGTH_TREE_SIZE],
+}
+
 /// Decoder state that persists across the blocks of a stream.
 pub(crate) struct BlockDecoder<V> {
     variant: V,
@@ -59,12 +70,9 @@ pub(crate) struct BlockDecoder<V> {
     e8_file_size: Option<i32>,
     /// Repeat offset queue (R0, R1, R2).
     repeat_offsets: [u32; 3],
-    /// Main tree code lengths (carried across blocks).
-    main_lens: [u8; 256 + MAX_POSITION_SLOTS * LEN_HEADER_COUNT],
+    lens: Box<CodeLengths>,
     /// Main tree size for the window of the stream.
     main_tree_size: usize,
-    /// Length tree code lengths (carried across blocks).
-    length_lens: [u8; LENGTH_TREE_SIZE],
     // Lookup buffers retained and rebuilt across blocks.
     pre_table: SmallHuffmanTable<PRE_TREE_SIZE>,
     main_table: HuffmanTable,
@@ -73,20 +81,19 @@ pub(crate) struct BlockDecoder<V> {
 }
 
 impl<V: Variant> BlockDecoder<V> {
-    pub fn new(variant: V, position_slots: usize) -> Self {
-        Self {
+    pub fn new(variant: V, position_slots: usize) -> Result<Self> {
+        Ok(Self {
             variant,
             out_pos: 0,
             e8_file_size: None,
             repeat_offsets: [1; 3],
-            main_lens: [0; 256 + MAX_POSITION_SLOTS * LEN_HEADER_COUNT],
+            lens: zeroed_box()?,
             main_tree_size: 256 + position_slots * LEN_HEADER_COUNT,
-            length_lens: [0; LENGTH_TREE_SIZE],
             pre_table: SmallHuffmanTable::default(),
             main_table: HuffmanTable::default(),
             length_table: HuffmanTable::default(),
             aligned_table: HuffmanTable::default(),
-        }
+        })
     }
 
     /// Parse the stream header (E8 translation flag + optional file size).
@@ -157,15 +164,15 @@ impl<V: Variant> BlockDecoder<V> {
     }
 
     fn read_main_and_length_trees(&mut self, reader: &mut BitReader<'_>) -> Result<()> {
-        let main_lens = &mut self.main_lens[..self.main_tree_size];
+        let main_lens = &mut self.lens.main[..self.main_tree_size];
         let (literals, matches) = main_lens.split_at_mut(256);
         decode_pretree_delta(reader, literals, &mut self.pre_table)?;
         decode_pretree_delta(reader, matches, &mut self.pre_table)?;
-        decode_pretree_delta(reader, &mut self.length_lens, &mut self.pre_table)?;
+        decode_pretree_delta(reader, &mut self.lens.length, &mut self.pre_table)?;
 
         self.main_table.rebuild(main_lens, 11)?;
         // An encoder writes no length code when no match needs one.
-        self.length_table.rebuild_or_empty(&self.length_lens, 9)
+        self.length_table.rebuild_or_empty(&self.lens.length, 9)
     }
 
     fn decode_compressed(
