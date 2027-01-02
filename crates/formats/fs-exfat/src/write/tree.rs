@@ -2,9 +2,11 @@
 
 use alloc::vec::Vec;
 
+use fsmnt_parser_core::memory::try_path_names;
+
 use super::ExFatWriter;
 use super::directory::{Directory, Located, Place};
-use super::file::ExFatHandle;
+use super::file::{ExFatHandle, Node, SetPlace};
 use super::set::{DataPlace, EntrySet, NewName};
 use super::stream::Stream;
 use crate::dir_entry::ExFatFileAttributes;
@@ -40,19 +42,9 @@ impl Default for ExFatAttributeChange {
     }
 }
 
-/// Splits a path into names. `..` goes up, and stays at the root.
-pub(super) fn components(path: &str) -> Vec<&str> {
-    let mut names = Vec::new();
-    for name in path.split(['/', '\\']) {
-        match name {
-            "" | "." => {}
-            ".." => {
-                names.pop();
-            }
-            name => names.push(name),
-        }
-    }
-    names
+/// Splits a path into names.
+pub(super) fn components(path: &str) -> Result<Vec<&str>> {
+    Ok(try_path_names(path, &['/', '\\'])?)
 }
 
 impl ExFatWriter {
@@ -70,11 +62,15 @@ impl ExFatWriter {
     ) -> Result<ExFatHandle> {
         let (mut directory, name) = self.new_name(fs, path)?;
         let mut set = EntrySet::new(&name, ExFatFileAttributes::ARCHIVE, time)?;
-        let mut place = self.find_place(fs, &directory, set.slot_count(), &[])?;
+        let mut place = self.find_place(fs, &directory, set.slots().len(), &[])?;
+        // The file must not exist already when an allocation fails.
+        let node = Node::new(SetPlace::Removed, false, (0, 0), Stream::empty());
+        let node = self.files.prepare(node)?;
         self.change(fs, |volume, fs| {
             volume.reserve(fs, &mut directory, &mut place)?;
-            let slots = volume.store(fs, place, &mut set)?;
-            volume.open_set(slots, &set)
+            let slots = volume.store(fs, &place, &mut set)?;
+            node.set_place(SetPlace::At(slots));
+            volume.open_node(node)
         })
     }
 
@@ -91,7 +87,7 @@ impl ExFatWriter {
     ) -> Result<()> {
         let (mut directory, name) = self.new_name(fs, path)?;
         let mut set = EntrySet::new(&name, ExFatFileAttributes::DIRECTORY, time)?;
-        let place = self.find_place(fs, &directory, set.slot_count(), &[])?;
+        let place = self.find_place(fs, &directory, set.slots().len(), &[])?;
         self.change(fs, |volume, fs| {
             // An extension of the parent is useless without the new cluster.
             if volume.clusters_for(&place)? >= volume.space.bitmap.free_count() {
@@ -123,16 +119,12 @@ impl ExFatWriter {
         set: &mut EntrySet,
     ) -> Result<()> {
         self.reserve(fs, directory, &mut place)?;
-        self.store(fs, place, set).map(|_| ())
+        self.store(fs, &place, set).map(|_| ())
     }
 
     /// Checks that `path` is a new name, and finds its directory.
-    fn new_name<T: Read + Write + Seek>(
-        &mut self,
-        fs: &mut T,
-        path: &str,
-    ) -> Result<(Directory, NewName)> {
-        let components = components(path);
+    fn new_name<T: Read + Seek>(&self, fs: &mut T, path: &str) -> Result<(Directory, NewName)> {
+        let components = components(path)?;
         // The root directory exists always.
         let (name, parent) = components.split_last().ok_or(ExFatError::AlreadyExists)?;
         let directory = self.directory(fs, parent, None)?;
@@ -161,7 +153,7 @@ impl ExFatWriter {
         if entry.set.is_directory() {
             return Err(ExFatError::IsADirectory);
         }
-        self.remove(fs, entry)
+        self.remove(fs, &entry)
     }
 
     /// Removes an empty directory.
@@ -181,12 +173,12 @@ impl ExFatWriter {
             return Err(ExFatError::NotADirectory);
         }
         self.check_empty(fs, &entry)?;
-        self.remove(fs, entry)
+        self.remove(fs, &entry)
     }
 
     /// Finds the entry set of a path. The root directory has none.
-    fn find<T: Read + Write + Seek>(&mut self, fs: &mut T, path: &str) -> Result<Option<Located>> {
-        let components = components(path);
+    fn find<T: Read + Seek>(&self, fs: &mut T, path: &str) -> Result<Option<Located>> {
+        let components = components(path)?;
         let Some((name, parent)) = components.split_last() else {
             return Ok(None);
         };
@@ -195,7 +187,7 @@ impl ExFatWriter {
         entry.ok_or(ExFatError::NotFound).map(Some)
     }
 
-    fn check_empty<T: Read + Write + Seek>(&mut self, fs: &mut T, entry: &Located) -> Result<()> {
+    fn check_empty<T: Read + Seek>(&self, fs: &mut T, entry: &Located) -> Result<()> {
         let stream = self.stream_of(&entry.set)?;
         if self.is_empty(fs, &stream)? {
             Ok(())
@@ -204,11 +196,11 @@ impl ExFatWriter {
         }
     }
 
-    fn remove<T: Read + Write + Seek>(&mut self, fs: &mut T, mut entry: Located) -> Result<()> {
-        self.check_clusters(fs, &entry)?;
+    fn remove<T: Read + Write + Seek>(&mut self, fs: &mut T, entry: &Located) -> Result<()> {
+        self.check_clusters(fs, entry)?;
         self.change(fs, |volume, fs| {
-            Self::erase(fs, &mut entry)?;
-            volume.release(fs, &entry)
+            Self::erase(fs, entry)?;
+            volume.release(fs, entry)
         })
     }
 
@@ -262,7 +254,7 @@ impl ExFatWriter {
         to: &str,
         replace: bool,
     ) -> Result<()> {
-        let (from, to) = (components(from), components(to));
+        let (from, to) = (components(from)?, components(to)?);
         let (from_name, from_parent) = from.split_last().ok_or(ExFatError::InvalidName)?;
         let (name, to_parent) = to.split_last().ok_or(ExFatError::InvalidName)?;
 
@@ -283,7 +275,7 @@ impl ExFatWriter {
             return Ok(());
         }
         let Some(target) = target else {
-            return self.move_to_name(fs, source, None, target_directory, name);
+            return self.move_to_name(fs, &source, None, target_directory, name);
         };
         if !replace {
             return Err(ExFatError::AlreadyExists);
@@ -297,9 +289,9 @@ impl ExFatWriter {
         self.check_clusters(fs, &target)?;
         let has_vendor = |entry: &Located| !entry.set.vendor_entries().is_empty();
         if target.same_case && !has_vendor(&source) && !has_vendor(&target) {
-            self.move_over(fs, source, target)
+            self.move_over(fs, &source, &target)
         } else {
-            self.move_to_name(fs, source, Some(target), target_directory, name)
+            self.move_to_name(fs, &source, Some(&target), target_directory, name)
         }
     }
 
@@ -308,18 +300,18 @@ impl ExFatWriter {
     fn move_over<T: Read + Write + Seek>(
         &mut self,
         fs: &mut T,
-        mut source: Located,
-        target: Located,
+        source: &Located,
+        target: &Located,
     ) -> Result<()> {
-        let mut set = source.set.clone();
-        set.take_name(&target.set);
+        let mut set = source.set.try_clone()?;
+        set.take_name(&target.set)?;
         self.change(fs, |volume, fs| {
-            let moved = Self::erase(fs, &mut source)
+            let moved = Self::erase(fs, source)
                 .and_then(|()| Self::write_head(fs, &target.slots, &mut set));
             if let Err(error) = moved {
-                return Err(volume.undo_move(fs, [source, target], error));
+                return Err(volume.undo_move(fs, &[source, target], error));
             }
-            volume.release(fs, &target)?;
+            volume.release(fs, target)?;
             volume.move_node(source.slots[0], target.slots);
             Ok(())
         })
@@ -330,34 +322,28 @@ impl ExFatWriter {
     fn move_to_name<T: Read + Write + Seek>(
         &mut self,
         fs: &mut T,
-        mut source: Located,
-        mut target: Option<Located>,
+        source: &Located,
+        target: Option<&Located>,
         mut directory: Directory,
         name: &str,
     ) -> Result<()> {
-        let mut set = source.set.clone();
+        let mut set = source.set.try_clone()?;
         set.rename(&self.parse_name(name)?)?;
-        let leaving: Vec<_> = [Some(&source), target.as_ref()]
-            .into_iter()
-            .flatten()
-            .collect();
-        let mut place = self.find_place(fs, &directory, set.slot_count(), &leaving)?;
+        let both = [source, target.unwrap_or(source)];
+        let leaving = &both[..=usize::from(target.is_some())];
+        let mut place = self.find_place(fs, &directory, set.slots().len(), leaving)?;
         self.change(fs, |volume, fs| {
             volume.reserve(fs, &mut directory, &mut place)?;
-            let moved = [Some(&mut source), target.as_mut()]
-                .into_iter()
-                .flatten()
+            let moved = leaving
+                .iter()
                 .try_for_each(|entry| Self::erase(fs, entry))
-                .and_then(|()| volume.store(fs, place, &mut set));
+                .and_then(|()| volume.store(fs, &place, &mut set));
             let slots = match moved {
                 Ok(slots) => slots,
-                Err(error) => {
-                    let entries = [Some(source), target].into_iter().flatten();
-                    return Err(volume.undo_move(fs, entries, error));
-                }
+                Err(error) => return Err(volume.undo_move(fs, leaving, error)),
             };
             // The new entry set can have the slots of the old target.
-            if let Some(target) = &target {
+            if let Some(target) = target {
                 volume.release(fs, target)?;
             }
             volume.move_node(source.slots[0], slots);
@@ -370,12 +356,12 @@ impl ExFatWriter {
     fn undo_move<T: Write + Seek>(
         &self,
         fs: &mut T,
-        entries: impl IntoIterator<Item = Located>,
+        entries: &[&Located],
         error: ExFatError,
     ) -> ExFatError {
-        for mut entry in entries {
+        for entry in entries {
             // The source fails already, so a second error tells nothing new.
-            let _ = self.restore(fs, &mut entry);
+            let _ = self.restore(fs, entry);
         }
         error
     }

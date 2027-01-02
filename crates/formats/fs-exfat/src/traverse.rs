@@ -8,6 +8,7 @@
 use alloc::vec::Vec;
 
 use fsmnt_parser_core::iter::{FsTryIterator, FsTryIteratorType};
+use fsmnt_parser_core::memory::OutOfMemory;
 use fsmnt_parser_core::traverse::{EntryKind, FsDirEntry, FsDirectory, FsId};
 
 use crate::entry_set::{ExFatDirItem, ExFatEntrySet};
@@ -104,7 +105,10 @@ impl<'e, R: Read + Seek> FsTryIterator<R> for ExFatDirectoryIter<'e> {
         loop {
             match self.inner.next(r) {
                 Some(Ok(ExFatDirItem::FileEntry(entry_set))) => {
-                    let mut name_utf16le = Vec::with_capacity(entry_set.name().len() * 2);
+                    let mut name_utf16le = Vec::new();
+                    name_utf16le
+                        .try_reserve_exact(entry_set.name().len() * 2)
+                        .map_err(OutOfMemory::from)?;
                     for character in entry_set.name() {
                         name_utf16le.extend_from_slice(&character.to_le_bytes());
                     }
@@ -345,7 +349,7 @@ mod tests {
         use crate::dir_entry::*;
         use crate::entry_set::compute_set_checksum;
         use crate::upcase::compute_name_hash;
-        use fsmnt_parser_core::traverse::{EntryKind, walk_dir};
+        use fsmnt_parser_core::traverse::{EntryKind, FsIdSet, walk_dir};
 
         let mut image = make_image();
 
@@ -401,7 +405,7 @@ mod tests {
         let exfat = ExFat::new(&mut cursor).unwrap();
 
         let mut root = ExFatDirectory::root(&exfat);
-        let mut seen = alloc::collections::BTreeSet::new();
+        let mut seen = FsIdSet::new();
         let mut names: Vec<(String, EntryKind)> = Vec::new();
 
         walk_dir(
@@ -409,7 +413,7 @@ mod tests {
             &mut root,
             &mut seen,
             &mut |entry: ExFatTraversalEntry<'_>| {
-                let name = entry.inner().name_string();
+                let name = entry.inner().name_string().expect("memory");
                 let kind = if entry.inner().is_directory() {
                     EntryKind::Directory
                 } else {

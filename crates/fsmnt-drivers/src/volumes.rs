@@ -1,10 +1,15 @@
 //! Finds the volumes that a volume manager puts together from several disks.
 
-use std::error::Error;
-use std::fmt;
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::error::Error;
+use core::fmt;
 
-use fsmnt_device::{DeviceReader, ManagedVolume};
-use tracing::{debug, warn};
+use fsmnt_device::ManagedVolume;
+use fsmnt_parser_core::io::ReadAt;
+use fsmnt_parser_core::memory::{OutOfMemory, Shared};
+use tracing::debug;
 
 /// The software that made a [`FoundVolume`].
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -39,9 +44,10 @@ pub enum SourceKind {
 }
 
 /// Bytes that can be a part of a volume.
+#[derive(Clone, Copy)]
 pub struct VolumeSource<'r> {
     /// The bytes.
-    pub reader: &'r mut dyn DeviceReader,
+    pub reader: &'r dyn ReadAt,
     /// Their length.
     pub length: u64,
     /// The logical sector size of the disk.
@@ -68,6 +74,38 @@ pub struct FoundVolume {
     pub volume: ManagedVolume,
 }
 
+/// Why a volume cannot be read: the error of the parser of its volume manager.
+///
+/// The parser error is its [`source`](Error::source), for a downcast.
+#[derive(Clone)]
+pub struct VolumeError(Shared<Box<dyn Error + Send + Sync>>);
+
+impl VolumeError {
+    #[cfg(any(feature = "ldm", feature = "lvm", feature = "md"))]
+    fn try_new(error: impl Error + Send + Sync + 'static) -> Result<Self, OutOfMemory> {
+        let error: Box<dyn Error + Send + Sync> = fsmnt_parser_core::memory::try_box(error)?;
+        Shared::try_new(error).map(Self)
+    }
+}
+
+impl fmt::Debug for VolumeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&**self.0, f)
+    }
+}
+
+impl fmt::Display for VolumeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&**self.0, f)
+    }
+}
+
+impl Error for VolumeError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&**self.0)
+    }
+}
+
 /// A volume that exists, but that cannot be read.
 #[derive(Clone, Debug)]
 pub struct UnreadableVolume {
@@ -75,8 +113,8 @@ pub struct UnreadableVolume {
     pub manager: VolumeManager,
     /// The name, or the group if the whole group cannot be read.
     pub name: String,
-    /// The reason, for a person.
-    pub reason: String,
+    /// The error of the parser.
+    pub reason: VolumeError,
 }
 
 /// The result of [`find_volumes`].
@@ -91,186 +129,36 @@ pub struct FoundVolumes {
 /// Looks for the metadata of each volume manager on `sources`.
 ///
 /// A source without metadata is normal. Damaged metadata gives an entry in
-/// [`FoundVolumes::unreadable`] and does not hide the other volumes.
-#[must_use]
-pub fn find_volumes(sources: &mut [VolumeSource<'_>]) -> FoundVolumes {
+/// [`FoundVolumes::unreadable`] and does not hide the other volumes. The cargo
+/// features `md`, `lvm` and `ldm` select the volume managers.
+///
+/// # Errors
+///
+/// Returns an error if an allocation fails.
+pub fn find_volumes(sources: &[VolumeSource<'_>]) -> Result<FoundVolumes, OutOfMemory> {
     let mut found = FoundVolumes::default();
-    find::<Md>(sources, &mut found);
-    find::<Lvm>(sources, &mut found);
-    find::<Ldm>(sources, &mut found);
+    for find in MANAGERS {
+        find(sources, &mut found)?;
+    }
     debug!(
         volumes = found.volumes.len(),
         unreadable = found.unreadable.len(),
         "looked for volume managers"
     );
-    found
+    Ok(found)
 }
 
-/// The common shape of the parsers.
-trait Manager {
-    const KIND: VolumeManager;
-    /// Whether the metadata describes a whole disk, also one with a partition
-    /// table.
-    const WHOLE_DISKS: bool = false;
-    type Member;
+/// Looks for the volumes of one manager.
+type Find = fn(&[VolumeSource<'_>], &mut FoundVolumes) -> Result<(), OutOfMemory>;
 
-    fn read(source: &mut VolumeSource<'_>) -> Result<Option<Self::Member>, Box<dyn Error>>;
-    fn is_same_group(left: &Self::Member, right: &Self::Member) -> bool;
-    fn volumes(members: &[Self::Member]) -> Result<Vec<ManagedVolume>, Box<dyn Error>>;
-    /// The names of the volumes without a map, and the reasons.
-    fn unsupported(_members: &[Self::Member]) -> Vec<(String, String)> {
-        Vec::new()
-    }
-}
+const MANAGERS: &[Find] = &[
+    #[cfg(feature = "md")]
+    managers::find::<managers::Md>,
+    #[cfg(feature = "lvm")]
+    managers::find::<managers::Lvm>,
+    #[cfg(feature = "ldm")]
+    managers::find::<managers::Ldm>,
+];
 
-fn find<M: Manager>(sources: &mut [VolumeSource<'_>], found: &mut FoundVolumes) {
-    let mut unreadable = |name: String, reason: String| {
-        warn!(manager = %M::KIND, %name, %reason, "cannot read a volume");
-        found.unreadable.push(UnreadableVolume {
-            manager: M::KIND,
-            name,
-            reason,
-        });
-    };
-    let mut groups: Vec<Vec<(usize, M::Member)>> = Vec::new();
-    for (index, source) in sources.iter_mut().enumerate() {
-        if source.kind == SourceKind::PartitionedDisk && !M::WHOLE_DISKS {
-            continue;
-        }
-        match M::read(source) {
-            Ok(None) => {}
-            Ok(Some(member)) => {
-                // A member can join groups that did not know each other.
-                let (joined, others): (Vec<_>, Vec<_>) = groups.into_iter().partition(|group| {
-                    group
-                        .iter()
-                        .any(|(_, known)| M::is_same_group(known, &member))
-                });
-                groups = others;
-                let mut group: Vec<_> = joined.into_iter().flatten().collect();
-                group.push((index, member));
-                groups.push(group);
-            }
-            Err(error) => unreadable(format!("source {index}"), error.to_string()),
-        }
-    }
-    for group in groups {
-        let (indexes, members): (Vec<usize>, Vec<M::Member>) = group.into_iter().unzip();
-        for (name, reason) in M::unsupported(&members) {
-            unreadable(name, reason);
-        }
-        match M::volumes(&members) {
-            Ok(volumes) => found
-                .volumes
-                .extend(volumes.into_iter().map(|volume| FoundVolume {
-                    manager: M::KIND,
-                    volume: ManagedVolume {
-                        map: volume.map.with_members(|member| indexes[member]),
-                        ..volume
-                    },
-                })),
-            Err(error) => unreadable(format!("group on sources {indexes:?}"), error.to_string()),
-        }
-    }
-}
-
-struct Lvm;
-
-impl Manager for Lvm {
-    const KIND: VolumeManager = VolumeManager::LinuxLvm;
-    type Member = linux_lvm::Member;
-
-    fn read(source: &mut VolumeSource<'_>) -> Result<Option<Self::Member>, Box<dyn Error>> {
-        let member =
-            linux_lvm::Member::read(&mut source.reader, source.length, source.sector_size)?;
-        Ok(member.filter(linux_lvm::Member::in_use))
-    }
-
-    /// A physical volume without metadata text does not know its group, but the
-    /// other ones list it.
-    fn is_same_group(left: &Self::Member, right: &Self::Member) -> bool {
-        (left.group() == right.group() && left.group() != linux_lvm::NO_GROUP)
-            || left.lists(right)
-            || right.lists(left)
-    }
-
-    fn volumes(members: &[Self::Member]) -> Result<Vec<ManagedVolume>, Box<dyn Error>> {
-        Ok(linux_lvm::volumes(members)?)
-    }
-
-    fn unsupported(members: &[Self::Member]) -> Vec<(String, String)> {
-        // `volumes` reports an error of the whole group.
-        linux_lvm::unsupported_volumes(members)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|volume| (volume.name, volume.reason.to_string()))
-            .collect()
-    }
-}
-
-struct Md;
-
-impl Manager for Md {
-    const KIND: VolumeManager = VolumeManager::LinuxMd;
-    type Member = linux_md::Member;
-
-    fn read(source: &mut VolumeSource<'_>) -> Result<Option<Self::Member>, Box<dyn Error>> {
-        Ok(linux_md::Member::read(
-            &mut source.reader,
-            source.length,
-            source.sector_size,
-        )?)
-    }
-
-    fn is_same_group(left: &Self::Member, right: &Self::Member) -> bool {
-        left.group() == right.group()
-    }
-
-    fn volumes(members: &[Self::Member]) -> Result<Vec<ManagedVolume>, Box<dyn Error>> {
-        for member in members {
-            let name = member.name();
-            if member.has_bad_blocks() {
-                warn!(%name, "a disk of the RAID lists bad blocks; they are read as they are");
-            }
-            if member.has_journal() {
-                warn!(%name, "the RAID has a journal, which is not replayed; the last writes can be missing");
-            }
-            if member.synced().is_some() {
-                warn!(%name, "the RAID was not in sync; data that comes from the parity can be old");
-            }
-        }
-        Ok(linux_md::volumes(members)?)
-    }
-}
-
-struct Ldm;
-
-impl Manager for Ldm {
-    const KIND: VolumeManager = VolumeManager::WindowsLdm;
-    const WHOLE_DISKS: bool = true;
-    type Member = nt_ldm::Member;
-
-    fn read(source: &mut VolumeSource<'_>) -> Result<Option<Self::Member>, Box<dyn Error>> {
-        Ok(nt_ldm::Member::read(
-            &mut source.reader,
-            source.length,
-            source.sector_size,
-        )?)
-    }
-
-    fn is_same_group(left: &Self::Member, right: &Self::Member) -> bool {
-        left.group() == right.group()
-    }
-
-    fn volumes(members: &[Self::Member]) -> Result<Vec<ManagedVolume>, Box<dyn Error>> {
-        Ok(nt_ldm::volumes(members)?)
-    }
-
-    fn unsupported(members: &[Self::Member]) -> Vec<(String, String)> {
-        nt_ldm::unsupported_volumes(members)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|volume| (volume.name, volume.error.to_string()))
-            .collect()
-    }
-}
+#[cfg(any(feature = "ldm", feature = "lvm", feature = "md"))]
+mod managers;

@@ -9,26 +9,80 @@
 //! `decmpfs`-compressed files and `FileVault`-encrypted volumes surface as
 //! typed errors rather than as empty or garbage data.
 
-use std::io::{Read, Seek};
-use std::path::Path;
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
 
 use chrono::{DateTime, Utc};
 use fs_apfs::{
     Apfs, ApfsError, ApfsSuperblock, ApfsTimestamp, DataStream, DirEntry, DirEntryType,
     ExtendedFields, File, FileType, Inode, Volume, VolumeRole, Xattr,
 };
-use fsmnt_device::{DetectedBootSector, DeviceReader};
+use fsmnt_device::DetectedBootSector;
 use fsmnt_driver_api::{
-    FilesystemDriver, FilesystemOpenOptions, FilesystemRoot, reject_unsupported_recovery,
+    FilesystemDriver, FilesystemOpenOptions, FilesystemRoot, OpenError, reject_unsupported_recovery,
 };
-use fsmnt_vfs::{
-    FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, OpenedDirectory, OpenedFile,
-    OpenedTarget, TargetFilesystem,
-};
+use fsmnt_parser_core::io::{ReadAt, ReadCursor};
+use fsmnt_parser_core::memory::OutOfMemory;
+use fsmnt_vfs::{FsEntry, FsError, FsMetadata, FsResult, TargetFilesystem};
 use tracing::debug;
 
-use crate::adapter::{CachedTarget, TargetCache, found, found_and};
+use crate::adapter::{AtPath, Format, FormatError, FormatFilesystem, NodeKind, link_flags};
 use crate::identity;
+
+/// The name of the driver.
+const NAME: &str = "apfs";
+
+/// Why a container does not give the volume that the caller asked for.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ApfsVolumeError {
+    /// The container is empty.
+    #[error("APFS container has no volumes")]
+    Empty,
+    /// No volume has this index.
+    #[error("APFS volume index {index} out of range (container has {volumes})")]
+    Index {
+        /// The index that the caller asked for.
+        index: usize,
+        /// The number of volumes.
+        volumes: usize,
+    },
+    /// No volume has this role.
+    #[error("no APFS volume with role {0:?}")]
+    Role(VolumeRole),
+    /// APFS has no role with this name.
+    #[error("unknown APFS volume role {0:?}")]
+    UnknownRole(String),
+    /// No volume has this name.
+    #[error("no APFS volume named {0:?}")]
+    Name(String),
+    /// The volume with this name is encrypted. The error is the value of an
+    /// [`FsError::KeyRequired`].
+    #[error(
+        "APFS volume '{0}' is FileVault-encrypted; a key is required and key-based unlock is not \
+         supported"
+    )]
+    Encrypted(String),
+}
+
+impl From<ApfsVolumeError> for FsError {
+    fn from(error: ApfsVolumeError) -> Self {
+        Self::format(error)
+    }
+}
+
+impl FormatError for ApfsError {
+    fn at(self, path: &str) -> FsError {
+        match self {
+            Self::NotFound { .. } => FsError::with_path(FsError::NotFound, path),
+            Self::Io(error) => FsError::Io(error),
+            Self::OutOfMemory => FsError::OutOfMemory,
+            error => FsError::format(error),
+        }
+    }
+}
 
 /// The extended attribute that marks a `decmpfs`-compressed file.
 const DECMPFS_XATTR: &str = "com.apple.decmpfs";
@@ -75,19 +129,14 @@ fn requested_volume(root: &FilesystemRoot) -> FsResult<VolumeSelector> {
         FilesystemRoot::Name(name) => Ok(VolumeSelector::Name(name.clone())),
         FilesystemRoot::Role(role) => parse_volume_role(role)
             .map(VolumeSelector::Role)
-            .ok_or_else(|| FsError::Filesystem(format!("unknown APFS volume role {role:?}"))),
-        FilesystemRoot::TopLevel | FilesystemRoot::Path(_) | FilesystemRoot::Id(_) => Err(
-            FsError::Filesystem(format!("APFS does not support root selector {root:?}")),
-        ),
-    }
-}
-
-/// Map an [`ApfsError`] onto the closest [`FsError`] variant.
-fn map_apfs_error(error: ApfsError, path: &str) -> FsError {
-    match error {
-        ApfsError::NotFound { .. } => FsError::NotFound(path.to_string()),
-        ApfsError::Io(io_err) => FsError::Io(io_err),
-        other => FsError::Filesystem(format!("{other}")),
+            .ok_or_else(|| ApfsVolumeError::UnknownRole(role.clone()).into()),
+        FilesystemRoot::TopLevel | FilesystemRoot::Path(_) | FilesystemRoot::Id(_) => {
+            Err(OpenError::UnsupportedRoot {
+                driver: NAME,
+                root: root.clone(),
+            }
+            .into())
+        }
     }
 }
 
@@ -106,11 +155,12 @@ fn ts_to_utc(ts: ApfsTimestamp) -> Option<DateTime<Utc>> {
 ///
 /// Returns an error if the container has no volumes or the selector
 /// matches none of them.
-fn select_volume_index(volumes: &[ApfsSuperblock], selector: &VolumeSelector) -> FsResult<usize> {
+fn select_volume_index(
+    volumes: &[ApfsSuperblock],
+    selector: &VolumeSelector,
+) -> Result<usize, ApfsVolumeError> {
     if volumes.is_empty() {
-        return Err(FsError::Filesystem(
-            "APFS container has no volumes".to_string(),
-        ));
+        return Err(ApfsVolumeError::Empty);
     }
     match selector {
         VolumeSelector::Auto => Ok(volumes
@@ -122,20 +172,20 @@ fn select_volume_index(volumes: &[ApfsSuperblock], selector: &VolumeSelector) ->
             if *index < volumes.len() {
                 Ok(*index)
             } else {
-                Err(FsError::Filesystem(format!(
-                    "APFS volume index {index} out of range (container has {})",
-                    volumes.len()
-                )))
+                Err(ApfsVolumeError::Index {
+                    index: *index,
+                    volumes: volumes.len(),
+                })
             }
         }
         VolumeSelector::Role(role) => volumes
             .iter()
             .position(|v| v.role == *role)
-            .ok_or_else(|| FsError::Filesystem(format!("no APFS volume with role {role:?}"))),
+            .ok_or(ApfsVolumeError::Role(*role)),
         VolumeSelector::Name(name) => volumes
             .iter()
             .position(|v| &v.name == name)
-            .ok_or_else(|| FsError::Filesystem(format!("no APFS volume named {name:?}"))),
+            .ok_or_else(|| ApfsVolumeError::Name(name.clone())),
     }
 }
 
@@ -151,7 +201,7 @@ struct StreamSizes {
     allocated: Option<u64>,
 }
 
-fn stream_sizes(inode: &Inode) -> FsResult<StreamSizes> {
+fn stream_sizes(inode: &Inode) -> Result<StreamSizes, ApfsError> {
     // The content of a directory is in the catalog of the volume.
     if inode.is_directory() {
         return Ok(StreamSizes {
@@ -159,8 +209,7 @@ fn stream_sizes(inode: &Inode) -> FsResult<StreamSizes> {
             allocated: Some(0),
         });
     }
-    let fields =
-        ExtendedFields::parse(&inode.xfields).map_err(|e| map_apfs_error(e, "<xfields>"))?;
+    let fields = ExtendedFields::parse(&inode.xfields)?;
     let is_compressed = inode.bsd_flags & BSD_COMPRESSED != 0;
     let Some(bytes) = fields.dstream() else {
         return Ok(StreamSizes {
@@ -168,7 +217,7 @@ fn stream_sizes(inode: &Inode) -> FsResult<StreamSizes> {
             allocated: (!is_compressed).then_some(0),
         });
     };
-    let stream = DataStream::parse(bytes).map_err(|e| map_apfs_error(e, "<dstream>"))?;
+    let stream = DataStream::parse(bytes)?;
     // APFS counts the holes as allocated.
     let holes = fields.sparse_byte_count().unwrap_or(0);
     Ok(StreamSizes {
@@ -193,26 +242,25 @@ fn metadata_of(inode: &Inode, sizes: &StreamSizes) -> FsMetadata {
     }
 }
 
-/// The object that a path names, with its inode once a caller needs it.
-struct ApfsNode {
+/// The object that a path names.
+#[derive(Debug)]
+pub struct ApfsNode {
     obj_id: u64,
-    inode: Option<Inode>,
+    inode: Inode,
 }
 
-/// One volume of a raw APFS container exposed as a [`TargetFilesystem`].
-pub struct ApfsFilesystem<R: Read + Seek + Send> {
+/// The APFS part of an [`ApfsFilesystem`].
+pub struct ApfsFormat<R> {
     reader: R,
     volume: Volume,
     volume_uuid: [u8; 16],
     block_size: u32,
     total_size: u64,
-    /// Most recently resolved path and its incrementally populated state.
-    resolved: TargetCache<ApfsNode, File>,
 }
 
-impl<R: Read + Seek + Send> std::fmt::Debug for ApfsFilesystem<R> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ApfsFilesystem")
+impl<R> fmt::Debug for ApfsFormat<R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApfsFormat")
             .field("volume_uuid", &self.volume_uuid)
             .field("block_size", &self.block_size)
             .field("total_size", &self.total_size)
@@ -220,7 +268,10 @@ impl<R: Read + Seek + Send> std::fmt::Debug for ApfsFilesystem<R> {
     }
 }
 
-impl<R: Read + Seek + Send> ApfsFilesystem<R> {
+/// One volume of a raw APFS container exposed as a [`TargetFilesystem`].
+pub type ApfsFilesystem<R> = FormatFilesystem<ApfsFormat<R>>;
+
+impl<R: ReadAt> FormatFilesystem<ApfsFormat<R>> {
     /// Open an APFS container and its automatically selected volume.
     ///
     /// # Errors
@@ -237,19 +288,15 @@ impl<R: Read + Seek + Send> ApfsFilesystem<R> {
     ///
     /// Returns an error when the container cannot be mounted, the selector
     /// matches no volume, or the selected volume is `FileVault`-encrypted.
-    pub fn open(mut reader: R, selector: &VolumeSelector) -> FsResult<Self> {
-        let apfs = Apfs::new(&mut reader).map_err(|e| map_apfs_error(e, "<container>"))?;
-        let volumes = apfs
-            .volumes(&mut reader)
-            .map_err(|e| map_apfs_error(e, "<volumes>"))?;
+    pub fn open(reader: R, selector: &VolumeSelector) -> FsResult<Self> {
+        let mut cursor = ReadCursor::new(&reader);
+        let apfs = Apfs::new(&mut cursor).at("/")?;
+        let volumes = apfs.volumes(&mut cursor).at("/")?;
         let index = select_volume_index(&volumes, selector)?;
         let superblock = &volumes[index];
         if superblock.is_encrypted() {
-            return Err(FsError::Filesystem(format!(
-                "APFS volume '{}' is FileVault-encrypted; a key is required \
-                 and key-based unlock is not supported",
-                superblock.name
-            )));
+            let error = ApfsVolumeError::Encrypted(superblock.name.clone());
+            return Err(FsError::key_required(error));
         }
         let block_size = apfs.block_size();
         let total_size = apfs.block_count().saturating_mul(u64::from(block_size));
@@ -263,86 +310,21 @@ impl<R: Read + Seek + Send> ApfsFilesystem<R> {
             size_bytes = total_size,
             "opened an APFS volume from its container"
         );
-        let volume =
-            Volume::open(&apfs, &mut reader, index).map_err(|e| map_apfs_error(e, "<volume>"))?;
-        Ok(Self {
+        let volume = Volume::open(&apfs, &mut cursor, index).at("/")?;
+        Self::from_format(ApfsFormat {
             reader,
             volume,
             volume_uuid,
             block_size,
             total_size,
-            resolved: TargetCache::new("APFS"),
         })
     }
+}
 
-    /// Resolve a path to its APFS object identifier.
-    fn navigate(&mut self, path: &str) -> FsResult<u64> {
-        if let Some(cached) = self.resolved.get(path) {
-            return Ok(cached.node.obj_id);
-        }
-        let obj_id = self
-            .volume
-            .resolve_path(&mut self.reader, path)
-            .map_err(|e| map_apfs_error(e, path))?;
-        let node = ApfsNode {
-            obj_id,
-            inode: None,
-        };
-        self.resolved.insert(path, CachedTarget::new(node));
-        Ok(obj_id)
-    }
-
-    /// Resolve a path to its inode, which is read once for the active path.
-    fn inode_at(&mut self, path: &str) -> FsResult<&Inode> {
-        let obj_id = self.navigate(path)?;
-        match &mut self.resolved.active(path)?.node.inode {
-            Some(inode) => Ok(inode),
-            slot @ None => {
-                let inode = self
-                    .volume
-                    .inode(&mut self.reader, obj_id)
-                    .map_err(|e| map_apfs_error(e, path))?
-                    .ok_or_else(|| FsError::NotFound(path.to_string()))?;
-                Ok(slot.insert(inode))
-            }
-        }
-    }
-
-    /// Opens and caches the regular file at `path`.
-    ///
-    /// A mount backend normally issues many positioned reads for one open
-    /// file. Retaining only the most recent handle avoids repeating path,
-    /// inode, xattr, and extent-tree walks while keeping cache memory bounded.
-    fn cache_file(&mut self, path: &str) -> FsResult<()> {
-        if self.resolved.has_file(path) {
-            return Ok(());
-        }
-        let obj_id = self.navigate(path)?;
-        let inode = self.inode_at(path)?;
-        let (file_type, private_id, size) = (
-            inode.file_type(),
-            inode.private_id,
-            stream_sizes(inode)?.size,
-        );
-        if file_type != FileType::Regular {
-            return Err(FsError::NotAFile(path.to_string()));
-        }
-        if Xattr::contains_name(
-            self.volume.catalog(),
-            &mut self.reader,
-            obj_id,
-            DECMPFS_XATTR,
-        )
-        .map_err(|e| map_apfs_error(e, path))?
-        {
-            return Err(FsError::Filesystem(format!(
-                "'{path}' uses decmpfs transparent compression, which is not supported"
-            )));
-        }
-        let file = File::open(self.volume.catalog(), &mut self.reader, private_id, size)
-            .map_err(|e| map_apfs_error(e, path))?;
-        self.resolved.active(path)?.file = Some(file);
-        Ok(())
+impl<R: ReadAt> ApfsFormat<R> {
+    /// The position of one request in the source.
+    fn cursor(&self) -> ReadCursor<'_, R> {
+        ReadCursor::new(&self.reader)
     }
 
     /// Convert an APFS [`DirEntry`] to an [`FsEntry`].
@@ -350,13 +332,8 @@ impl<R: Read + Seek + Send> ApfsFilesystem<R> {
     /// The child inode is looked up best-effort: on failure the entry still
     /// appears, classified by the directory record's own type byte, so one
     /// unreadable inode never aborts a listing.
-    fn entry_to_fs_entry(&mut self, parent: &Path, entry: DirEntry) -> FsEntry {
-        let mut flags = FsEntryFlags::empty();
-        if entry.file_type == DirEntryType::Symlink {
-            flags |= FsEntryFlags::REPARSE_POINT;
-        }
-
-        let metadata = match self.volume.inode(&mut self.reader, entry.file_id) {
+    fn entry_to_fs_entry(&self, entry: DirEntry) -> FsResult<FsEntry> {
+        let metadata = match self.volume.inode(&mut self.cursor(), entry.file_id) {
             Ok(Some(inode)) => metadata_of(
                 &inode,
                 &stream_sizes(&inode).unwrap_or(StreamSizes {
@@ -364,118 +341,107 @@ impl<R: Read + Seek + Send> ApfsFilesystem<R> {
                     allocated: None,
                 }),
             ),
-            _ => FsMetadata {
+            // This is no damage of the inode.
+            Err(ApfsError::OutOfMemory) => return Err(FsError::OutOfMemory),
+            Ok(None) | Err(_) => FsMetadata {
                 is_dir: entry.file_type == DirEntryType::Directory,
                 ..FsMetadata::default()
             },
         };
 
-        let name = entry.name;
-        FsEntry {
-            path: parent.join(&name),
-            name,
-            flags,
+        Ok(FsEntry {
+            name: entry.name,
+            flags: link_flags(entry.file_type == DirEntryType::Symlink),
             file_id: Some(entry.file_id),
             metadata,
-        }
-    }
-
-    fn read_object_directory(&mut self, path: &str, obj_id: u64) -> FsResult<Vec<FsEntry>> {
-        let raw = self
-            .volume
-            .read_dir(&mut self.reader, obj_id)
-            .map_err(|e| map_apfs_error(e, path))?;
-        let parent = Path::new(path);
-        Ok(raw
-            .into_iter()
-            .map(|entry| self.entry_to_fs_entry(parent, entry))
-            .collect())
+        })
     }
 }
 
-impl<R: Read + Seek + Send> TargetFilesystem for ApfsFilesystem<R> {
-    fn open(&mut self, path: &str) -> FsResult<OpenedTarget> {
-        let metadata = self.metadata(path)?;
-        if !metadata.is_dir {
-            self.cache_file(path)?;
-        }
-        self.resolved.open(path, metadata)
+impl<R: ReadAt> Format for ApfsFormat<R> {
+    type Node = ApfsNode;
+    type Stream = File;
+    type Error = ApfsError;
+
+    fn resolve(&self, path: &str) -> FsResult<ApfsNode> {
+        let mut reader = self.cursor();
+        let obj_id = self.volume.resolve_path(&mut reader, path).at(path)?;
+        let inode = self
+            .volume
+            .inode(&mut reader, obj_id)
+            .at(path)?
+            .ok_or_else(|| FsError::with_path(FsError::NotFound, path))?;
+        Ok(ApfsNode { obj_id, inode })
     }
 
-    fn read_open_file(
-        &mut self,
-        file: &mut OpenedFile,
-        offset: u64,
-        buffer: &mut [u8],
-    ) -> FsResult<usize> {
-        self.resolved
-            .opened_file(file)?
-            .read_at(&mut self.reader, self.block_size, offset, buffer)
-            .map_err(|e| map_apfs_error(e, file.path()))
-    }
-
-    fn load_open_directory(&mut self, directory: &mut OpenedDirectory) -> FsResult<Vec<FsEntry>> {
-        let obj_id = self.resolved.directory_context(directory)?.node.obj_id;
-        self.read_object_directory(directory.path(), obj_id)
-    }
-
-    fn read(&mut self, path: &str) -> FsResult<Vec<u8>> {
-        self.cache_file(path)?;
-        self.resolved
-            .file(path)?
-            .read_all(&mut self.reader, self.block_size)
-            .map_err(|e| map_apfs_error(e, path))
-    }
-
-    fn read_at(&mut self, path: &str, offset: u64, buffer: &mut [u8]) -> FsResult<usize> {
-        self.cache_file(path)?;
-        self.resolved
-            .file(path)?
-            .read_at(&mut self.reader, self.block_size, offset, buffer)
-            .map_err(|e| map_apfs_error(e, path))
-    }
-
-    fn try_exists(&mut self, path: &str) -> FsResult<bool> {
-        found(self.navigate(path))
-    }
-
-    fn try_is_dir(&mut self, path: &str) -> FsResult<bool> {
-        found_and(self.inode_at(path), Inode::is_directory)
-    }
-
-    fn try_is_file(&mut self, path: &str) -> FsResult<bool> {
-        found_and(self.inode_at(path), |inode| {
-            inode.file_type() == FileType::Regular
+    fn kind(&self, node: &ApfsNode, _path: &str) -> FsResult<NodeKind> {
+        Ok(if node.inode.is_directory() {
+            NodeKind::Directory
+        } else if node.inode.file_type() == FileType::Regular {
+            NodeKind::File
+        } else {
+            NodeKind::Other
         })
     }
 
-    fn metadata(&mut self, path: &str) -> FsResult<FsMetadata> {
-        if let Some(metadata) = self.resolved.metadata(path) {
-            return Ok(metadata);
-        }
-        let inode = self.inode_at(path)?;
-        let metadata = metadata_of(inode, &stream_sizes(inode)?);
-        self.resolved.active(path)?.metadata = Some(metadata.clone());
-        Ok(metadata)
+    fn metadata(&self, node: &ApfsNode, path: &str) -> FsResult<FsMetadata> {
+        let sizes = stream_sizes(&node.inode).at(path)?;
+        Ok(metadata_of(&node.inode, &sizes))
     }
 
-    fn read_dir(&mut self, path: &str) -> FsResult<Vec<FsEntry>> {
-        if !self.inode_at(path)?.is_directory() {
-            return Err(FsError::NotADirectory(path.to_string()));
+    fn list(&self, node: &ApfsNode, path: &str) -> FsResult<Vec<FsEntry>> {
+        if !node.inode.is_directory() {
+            return Err(FsError::with_path(FsError::NotADirectory, path));
         }
-        let obj_id = self.navigate(path)?;
-        self.read_object_directory(path, obj_id)
+        let raw = self.volume.read_dir(&mut self.cursor(), node.obj_id);
+        let raw = raw.at(path)?;
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(raw.len())
+            .map_err(OutOfMemory::from)?;
+        for entry in raw {
+            entries.push(self.entry_to_fs_entry(entry)?);
+        }
+        Ok(entries)
     }
 
-    fn read_link(&mut self, path: &str) -> FsResult<Vec<u8>> {
-        if self.inode_at(path)?.file_type() != FileType::Symlink {
-            return Err(FsError::InvalidPath(path.to_string()));
+    fn open_stream(&self, node: &ApfsNode, path: &str) -> FsResult<File> {
+        if node.inode.file_type() != FileType::Regular {
+            return Err(FsError::with_path(FsError::NotAFile, path));
         }
-        let obj_id = self.navigate(path)?;
+        let mut reader = self.cursor();
+        let size = stream_sizes(&node.inode).at(path)?.size;
+        let catalog = self.volume.catalog();
+        if Xattr::contains_name(catalog, &mut reader, node.obj_id, DECMPFS_XATTR).at(path)? {
+            return Err(FsError::Unsupported(
+                "read a file that APFS compressed (decmpfs)",
+            ));
+        }
+        File::open(catalog, &mut reader, node.inode.private_id, size).at(path)
+    }
+
+    fn length(_node: &ApfsNode, stream: &File) -> u64 {
+        stream.size()
+    }
+
+    fn read_at(
+        &self,
+        _node: &ApfsNode,
+        stream: &File,
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> Result<usize, ApfsError> {
+        stream.read_at(&mut self.cursor(), self.block_size, offset, buffer)
+    }
+
+    fn read_link(&self, node: &ApfsNode, path: &str) -> FsResult<Vec<u8>> {
+        if node.inode.file_type() != FileType::Symlink {
+            return Err(FsError::with_path(FsError::InvalidPath, path));
+        }
         self.volume
-            .read_symlink(&mut self.reader, obj_id)
+            .read_symlink(&mut self.cursor(), node.obj_id)
             .map(String::into_bytes)
-            .map_err(|e| map_apfs_error(e, path))
+            .at(path)
     }
 
     fn total_size(&self) -> Option<u64> {
@@ -483,7 +449,7 @@ impl<R: Read + Seek + Send> TargetFilesystem for ApfsFilesystem<R> {
     }
 
     fn volume_uuid(&self) -> Option<String> {
-        Some(identity::uuid(&self.volume_uuid))
+        identity::uuid(&self.volume_uuid).ok()
     }
 }
 
@@ -497,7 +463,7 @@ pub struct ApfsDriver;
 
 impl FilesystemDriver for ApfsDriver {
     fn name(&self) -> &'static str {
-        "apfs"
+        NAME
     }
 
     fn supports(&self, detected: DetectedBootSector) -> bool {
@@ -506,28 +472,28 @@ impl FilesystemDriver for ApfsDriver {
 
     fn open(
         &self,
-        reader: Box<dyn DeviceReader>,
+        reader: Box<dyn ReadAt>,
         _detected: DetectedBootSector,
     ) -> FsResult<Box<dyn TargetFilesystem>> {
-        Ok(Box::new(ApfsFilesystem::new(reader)?))
+        ApfsFilesystem::new(reader)?.boxed()
     }
 
     fn open_with_options(
         &self,
-        reader: Box<dyn DeviceReader>,
+        reader: Box<dyn ReadAt>,
         _detected: DetectedBootSector,
         options: &FilesystemOpenOptions,
     ) -> FsResult<Box<dyn TargetFilesystem>> {
         reject_unsupported_recovery(self.name(), options)?;
-        Ok(Box::new(ApfsFilesystem::open(
-            reader,
-            &requested_volume(options.root())?,
-        )?))
+        ApfsFilesystem::open(reader, &requested_volume(options.root())?)?.boxed()
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "all"))]
 mod tests {
+    use alloc::string::ToString;
+    use alloc::vec;
+
     use super::*;
 
     /// `ApfsSuperblock` has no public constructor, so the selector tests
@@ -638,7 +604,13 @@ mod tests {
             select_volume_index(&volumes, &VolumeSelector::Index(0)).expect("selection"),
             0
         );
-        assert!(select_volume_index(&volumes, &VolumeSelector::Index(5)).is_err());
+        assert_eq!(
+            select_volume_index(&volumes, &VolumeSelector::Index(5)),
+            Err(ApfsVolumeError::Index {
+                index: 5,
+                volumes: 1
+            })
+        );
     }
 
     #[test]
@@ -665,23 +637,24 @@ mod tests {
 
     #[test]
     fn empty_container_is_rejected() {
-        assert!(select_volume_index(&[], &VolumeSelector::Auto).is_err());
+        assert_eq!(
+            select_volume_index(&[], &VolumeSelector::Auto),
+            Err(ApfsVolumeError::Empty)
+        );
     }
 
     #[test]
     fn error_mapping_preserves_not_found() {
+        let missing = ApfsError::NotFound {
+            what: "path component",
+        };
+        assert!(matches!(missing.at("/missing"), FsError::NotFound(p) if p == "/missing"));
+        let FsError::Format(error) = ApfsError::Unsupported("snapshots").at("/x") else {
+            panic!("the error of the parser must stay");
+        };
         assert!(matches!(
-            map_apfs_error(
-                ApfsError::NotFound {
-                    what: "path component",
-                },
-                "/missing",
-            ),
-            FsError::NotFound(p) if p == "/missing"
-        ));
-        assert!(matches!(
-            map_apfs_error(ApfsError::Unsupported("snapshots"), "/x"),
-            FsError::Filesystem(_)
+            error.downcast_ref(),
+            Some(ApfsError::Unsupported("snapshots"))
         ));
     }
 

@@ -2,10 +2,9 @@
 
 use std::collections::BTreeSet;
 use std::fs::File;
-use std::io::SeekFrom;
 use std::path::Path;
 
-use fsmnt_device::{DetectedBootSector, DeviceMember, DeviceSet, SourceMemberId};
+use fsmnt_device::{DetectedBootSector, DeviceMember, DeviceSet, SeekSource, SourceMemberId};
 use fsmnt_driver_api::{FilesystemDriver, FilesystemOpenOptions, FilesystemRoot};
 use fsmnt_drivers::{BtrfsDriver, BtrfsFilesystem};
 use fsmnt_testkit::{Cursor, fixture_path, read_optional_fixture};
@@ -38,7 +37,7 @@ fn device_member(id: &str, path: &Path) -> DeviceMember {
     let length = file.metadata().expect("fixture metadata").len();
     DeviceMember::new(
         SourceMemberId::Synthetic(id.to_owned()),
-        Box::new(file),
+        Box::new(SeekSource::new(file).expect("the length of the fixture")),
         length,
         4096,
     )
@@ -47,7 +46,7 @@ fn device_member(id: &str, path: &Path) -> DeviceMember {
 
 #[test]
 fn adapter_reads_and_stats_real_files() {
-    let Some(mut filesystem) = filesystem() else {
+    let Some(filesystem) = filesystem() else {
         return;
     };
 
@@ -78,7 +77,7 @@ fn adapter_reads_and_stats_real_files() {
 
 #[test]
 fn adapter_lists_nested_entries_and_marks_symlinks() {
-    let Some(mut filesystem) = filesystem() else {
+    let Some(filesystem) = filesystem() else {
         return;
     };
     let entries = filesystem.read_dir("").expect("root listing");
@@ -105,7 +104,7 @@ fn adapter_lists_nested_entries_and_marks_symlinks() {
 
 #[test]
 fn generic_root_options_select_default_top_level_and_nested_views() {
-    let Some(mut default) = selected_filesystem(FilesystemRoot::Default) else {
+    let Some(default) = selected_filesystem(FilesystemRoot::Default) else {
         return;
     };
     assert_eq!(
@@ -115,7 +114,7 @@ fn generic_root_options_select_default_top_level_and_nested_views() {
         b"selected default root\n"
     );
 
-    let mut top_level =
+    let top_level =
         selected_filesystem(FilesystemRoot::TopLevel).expect("fixture remains available");
     let names: Vec<String> = top_level
         .read_dir("")
@@ -127,14 +126,14 @@ fn generic_root_options_select_default_top_level_and_nested_views() {
     assert!(names.contains(&"home".to_string()));
     assert!(names.contains(&"root-snapshot".to_string()));
 
-    let mut home = selected_filesystem(FilesystemRoot::Path("home".to_string()))
+    let home = selected_filesystem(FilesystemRoot::Path("home".to_string()))
         .expect("fixture remains available");
     assert_eq!(
         home.read("home-marker.txt").expect("home marker"),
         b"selected home subvolume\n"
     );
 
-    let mut nested = selected_filesystem(FilesystemRoot::Path("root/var/lib/nested".to_string()))
+    let nested = selected_filesystem(FilesystemRoot::Path("root/var/lib/nested".to_string()))
         .expect("fixture remains available");
     assert_eq!(
         nested
@@ -161,7 +160,7 @@ fn driver_opens_real_multi_device_set_and_reads_raid0_data() {
     devices
         .push(device_member("first", &first))
         .expect("distinct member identities");
-    let mut filesystem = BtrfsDriver
+    let filesystem = BtrfsDriver
         .open_devices(devices, DetectedBootSector::Btrfs)
         .expect("open Btrfs device set");
 
@@ -174,7 +173,7 @@ fn driver_opens_real_multi_device_set_and_reads_raid0_data() {
 }
 
 #[test]
-fn driver_discovers_real_multi_device_identities_and_restores_position() {
+fn driver_discovers_real_multi_device_identities() {
     let first = fixture_path(
         env!("CARGO_MANIFEST_DIR"),
         "../formats/fs-btrfs/testdata/btrfs-multi-1.img",
@@ -182,31 +181,20 @@ fn driver_discovers_real_multi_device_identities_and_restores_position() {
     if !first.exists() {
         return;
     }
-    let mut member = device_member("first", &first);
-    member
-        .reader_mut()
-        .seek(SeekFrom::Start(123))
-        .expect("position member");
+    let member = device_member("first", &first);
     let discovery = BtrfsDriver
-        .discover_members(&mut member, DetectedBootSector::Btrfs)
+        .discover_members(&member, DetectedBootSector::Btrfs)
         .expect("inspect Btrfs member")
         .expect("Btrfs has filesystem-owned member metadata");
 
     assert_eq!(discovery.required_members().len(), 2);
     assert!(discovery.requires(discovery.member()));
-    assert_eq!(
-        member
-            .reader_mut()
-            .stream_position()
-            .expect("member position"),
-        123
-    );
 }
 
 /// The path, the file number, the size and the allocated size of each file.
 type Files = BTreeSet<(String, Option<u64>, u64, Option<u64>)>;
 
-fn files_of_listings(filesystem: &mut dyn TargetFilesystem) -> Files {
+fn files_of_listings(filesystem: &dyn TargetFilesystem) -> Files {
     let mut files = Files::new();
     let mut waiting = vec![String::new()];
     while let Some(directory) = waiting.pop() {
@@ -235,9 +223,8 @@ fn the_tree_has_the_same_files_as_the_listings() {
         let Some(bytes) = read_optional_fixture(env!("CARGO_MANIFEST_DIR"), &fixture) else {
             continue;
         };
-        let mut source = Cursor::new(bytes);
-        let mut filesystem = BtrfsFilesystem::new(&mut source).expect("open");
-        let expected = files_of_listings(&mut filesystem);
+        let filesystem = BtrfsFilesystem::new(bytes).expect("open");
+        let expected = files_of_listings(&filesystem);
         let tree = filesystem.tree().expect("a tree");
         let files: Files = tree
             .entries()

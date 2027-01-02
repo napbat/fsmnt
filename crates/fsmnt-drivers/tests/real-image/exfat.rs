@@ -2,6 +2,8 @@
 
 use chrono::{TimeZone, Utc};
 use fsmnt_device::DetectedBootSector;
+use fsmnt_driver_api::{Clock, FilesystemOpenOptions};
+use fsmnt_drivers::{DamagedBootSector, default_registry};
 use fsmnt_testkit::exfat::EmptyExFat;
 use fsmnt_vfs::{FsError, MetadataChange};
 
@@ -86,7 +88,7 @@ fn a_directory_handle_survives_a_rename() {
     let mut fs = open_writable(&image, KIND);
     writer(fs.as_mut()).create_directory("old").expect("create");
     writer(fs.as_mut()).create_file("old/file").expect("create");
-    let mut directory = fs
+    let directory = fs
         .open("old")
         .and_then(fsmnt_vfs::OpenedTarget::into_directory)
         .expect("open a directory");
@@ -94,7 +96,7 @@ fn a_directory_handle_survives_a_rename() {
         .rename("old", "new", false)
         .expect("rename");
     let entries = fs
-        .load_open_directory(&mut directory)
+        .load_open_directory(&directory)
         .expect("list the open directory");
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].name, "file");
@@ -106,4 +108,35 @@ fn a_drive_letter_in_a_new_name_is_an_error() {
     let mut fs = open_writable(&image, KIND);
     let result = writer(fs.as_mut()).create_file("a:b");
     assert!(matches!(result, Err(FsError::InvalidPath(_))));
+}
+
+#[test]
+fn a_new_file_has_the_time_of_the_given_clock() {
+    let clock = Clock::new(|| Utc.with_ymd_and_hms(2021, 2, 3, 4, 5, 6).unwrap());
+    let image = SharedImage::new(layouts()[0].build());
+    let options = FilesystemOpenOptions::new().with_clock(clock);
+    let mut fs = default_registry()
+        .open_writable(Box::new(image), KIND, &options)
+        .expect("open the volume for writes");
+    writer(fs.as_mut()).create_file("file").expect("create");
+    let metadata = fs.metadata("file").expect("read the metadata");
+    assert_eq!(metadata.created, Some(clock.now()));
+}
+
+#[test]
+fn a_volume_with_a_damaged_boot_sector_does_not_open_for_writes() {
+    let mut image = layouts()[0].build();
+    // The boot region has 12 sectors, and its copy follows.
+    image.copy_within(..12 * 512, 12 * 512);
+    image[..512].fill(0);
+    let result = default_registry().open_writable(
+        Box::new(SharedImage::new(image)),
+        KIND,
+        &FilesystemOpenOptions::new(),
+    );
+    let Err(FsError::Format(error)) = result else {
+        panic!("a damaged volume must not open for writes");
+    };
+    let damaged = error.downcast::<DamagedBootSector>().expect("the type");
+    assert_eq!(damaged.backup_offset, 12 * 512);
 }

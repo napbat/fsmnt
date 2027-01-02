@@ -1,3 +1,4 @@
+use fsmnt_parser_core::memory::OutOfMemory;
 use thiserror::Error;
 
 use crate::io;
@@ -218,9 +219,19 @@ pub enum ExFatError {
         reason: &'static str,
     },
 
+    /// The system has no memory for an allocation.
+    #[error("out of memory")]
+    OutOfMemory,
+
     /// An I/O error occurred.
     #[error("I/O error: {0:?}")]
     Io(io::Error),
+}
+
+impl From<OutOfMemory> for ExFatError {
+    fn from(_: OutOfMemory) -> Self {
+        Self::OutOfMemory
+    }
 }
 
 impl From<fse::ErrorKind> for ExFatError {
@@ -260,6 +271,7 @@ impl From<ExFatError> for io::Error {
     fn from(error: ExFatError) -> Self {
         match error {
             ExFatError::Io(e) => e,
+            ExFatError::OutOfMemory => OutOfMemory.into(),
             #[cfg(feature = "std")]
             other => std::io::Error::other(other),
             #[cfg(not(feature = "std"))]
@@ -296,13 +308,7 @@ mod tests {
     fn into_io_error_wraps_non_io_variant() {
         let exfat_err = ExFatError::InvalidNumberOfFats { actual: 3 };
         let converted: io::Error = exfat_err.into();
-        // The `no_std` I/O error has no variant for other errors.
-        let expected = if cfg!(feature = "std") {
-            io::ErrorKind::Other
-        } else {
-            io::ErrorKind::InvalidData
-        };
-        assert_eq!(fse::io_error_kind(&converted), expected);
+        assert_eq!(fse::io_error_kind(&converted), io::ErrorKind::Other);
     }
 
     #[test]

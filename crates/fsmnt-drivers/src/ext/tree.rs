@@ -1,15 +1,22 @@
 //! All files of an ext volume from one pass over its inode tables and one over
 //! its directories.
 
-use std::collections::BTreeMap;
+use alloc::vec::Vec;
 
-use fs_ext::io::{Read, Seek, SeekFrom};
-use fs_ext::{ChecksumState, DirectoryBlocks, DirectoryScan, Ext, ExtInode, ScannedEntry};
+use fs_ext::{
+    ChecksumState, DirectoryBlocks, DirectoryScan, Ext, ExtError, ExtInode, ScannedEntry,
+};
+use fsmnt_parser_core::io::{Read, ReadAt, ReadCursor, Seek};
+use fsmnt_parser_core::memory::{
+    OutOfMemory, TryMap, try_collect, try_format, try_push, try_to_vec,
+};
 use fsmnt_vfs::{FsEntryFlags, FsError, FsResult, FsTree, FsTreeBuilder, Progress, TreeMetadata};
 use tracing::debug;
 
-use super::{EXT4_ROOT_INO, Overlay, dir, map_ext_error, metadata_of, salvage};
-use crate::adapter::with_planned_reads;
+use super::{EXT4_ROOT_INO, Overlay, dir, metadata_of, salvage};
+use crate::adapter::{
+    AtPath, FormatError, add_to_tree, link_flags, tree_metadata, with_planned_reads,
+};
 
 /// The identifier of the root. Each directory has its inode number.
 const ROOT: u64 = EXT4_ROOT_INO as u64;
@@ -46,8 +53,7 @@ impl Node {
     fn new(ext: &Ext, inode: &ExtInode<'_>, has_salvage: bool) -> Self {
         let number = inode.inode_number();
         let metadata = metadata_of(inode);
-        let mut flags = FsEntryFlags::empty();
-        flags.set(FsEntryFlags::REPARSE_POINT, inode.is_symlink());
+        let mut flags = link_flags(inode.is_symlink());
         let is_system = inode.is_ea_inode() || ext.system_inode_name(number).is_some();
         flags.set(FsEntryFlags::SYSTEM_FILE, is_system);
         let nameless = if inode.checksum_state() == ChecksumState::Invalid {
@@ -61,14 +67,7 @@ impl Node {
         };
         Self {
             number,
-            metadata: TreeMetadata {
-                file_id: Some(u64::from(number)),
-                is_dir: metadata.is_dir,
-                size: metadata.size,
-                allocated: metadata.allocated,
-                modified: metadata.modified,
-                flags,
-            },
+            metadata: tree_metadata(u64::from(number), &metadata, flags),
             is_named: false,
             is_listed: false,
             nameless,
@@ -83,7 +82,7 @@ struct Nodes {
     scanned: Vec<Node>,
     /// The ones that the scan left out, because they do not look used. But a
     /// directory has a name for them.
-    late: BTreeMap<u32, Node>,
+    late: TryMap<u32, Node>,
 }
 
 impl Nodes {
@@ -146,19 +145,20 @@ struct TreeScan<'e> {
 /// Returns an error if `progress` cancels, or if the root directory cannot be
 /// read and there is no salvage directory. Other damage counts in
 /// [`FsTree::unreadable`].
-pub(super) fn read<R: Read + Seek + Send>(
+pub(super) fn read<R: ReadAt>(
     ext: &Ext,
     overlay: &Overlay,
-    source: &mut R,
+    source: &R,
     has_salvage: bool,
     progress: &mut dyn Progress,
 ) -> FsResult<FsTree> {
     // Some devices do not tell their length.
-    let length = match source.seek(SeekFrom::End(0)) {
+    let length = match source.size() {
+        Ok(u64::MAX) => ext.size(),
         Ok(length) if length > 0 => length,
         _ => ext.size(),
     };
-    let inodes = ext.inode_scan(length);
+    let inodes = ext.inode_scan(length).at("/")?;
     let table_bytes = inodes.inode_count() * u64::from(ext.inode_size());
     // Most directories have one block.
     let directory_bytes =
@@ -174,23 +174,30 @@ pub(super) fn read<R: Read + Seek + Send>(
         has_salvage,
     };
     let mut directories = ext.directory_scan(length);
-    let unreadable = with_planned_reads(source, inodes.ranges(), |reader| {
+    let unreadable = with_planned_reads(source, inodes.ranges(), |reader| -> FsResult<u64> {
+        let mut memory = Ok(());
         let mut step = Step {
             progress,
             before: 0,
             share: table_bytes,
             total,
         };
-        inodes.for_each(&mut overlay.reader(reader), &mut step, |inode| {
+        let unreadable = inodes.for_each(&mut overlay.reader(reader), &mut step, |inode| {
             let mut node = Node::new(ext, &inode, has_salvage);
+            if memory.is_err() {
+                return;
+            }
             if node.metadata.is_dir && node.nameless != Nameless::Ignored {
                 node.is_listed = true;
-                directories.add(inode);
+                memory = directories.add(inode);
             }
-            scan.nodes.scanned.push(node);
-        })
-    })
-    .map_err(|error| map_ext_error(error, "/"))?;
+            if memory.is_ok() {
+                memory = try_push(&mut scan.nodes.scanned, node).map_err(ExtError::from);
+            }
+        });
+        memory.at("/")?;
+        unreadable.at("/")
+    })?;
     scan.builder.add_unreadable(unreadable);
     // The tables are not always in the order of the groups.
     scan.nodes.scanned.sort_unstable_by_key(|node| node.number);
@@ -199,7 +206,7 @@ pub(super) fn read<R: Read + Seek + Send>(
         .get_mut(EXT4_ROOT_INO)
         .is_none_or(|root| !root.is_listed)
     {
-        scan.waiting.push(EXT4_ROOT_INO);
+        try_push(&mut scan.waiting, EXT4_ROOT_INO)?;
     }
     debug!(
         inodes = inodes.inode_count(),
@@ -210,9 +217,14 @@ pub(super) fn read<R: Read + Seek + Send>(
 
     let mut share = directory_bytes;
     loop {
-        scan.prepare(&mut directories, &mut overlay.reader(source))?;
-        let blocks = directories.locate(&mut overlay.reader(source));
-        let ranges: Vec<_> = blocks.ranges().collect();
+        scan.prepare(
+            &mut directories,
+            &mut overlay.reader(&mut ReadCursor::new(source)),
+        )?;
+        let blocks = directories
+            .locate(&mut overlay.reader(&mut ReadCursor::new(source)))
+            .at("/")?;
+        let ranges = try_collect(blocks.ranges())?;
         let damaged = with_planned_reads(source, ranges, |reader| {
             let mut step = Step {
                 progress,
@@ -223,7 +235,7 @@ pub(super) fn read<R: Read + Seek + Send>(
             scan.read_names(blocks, &mut overlay.reader(reader), &mut step)
         })?;
         scan.add_damaged(&damaged)?;
-        scan.add_unknown(&mut overlay.reader(source));
+        scan.add_unknown(&mut overlay.reader(&mut ReadCursor::new(source)))?;
         if scan.waiting.is_empty() {
             break;
         }
@@ -231,7 +243,7 @@ pub(super) fn read<R: Read + Seek + Send>(
         share = 0;
         directories = ext.directory_scan(length);
     }
-    Ok(scan.finish())
+    scan.finish()
 }
 
 impl<'e> TreeScan<'e> {
@@ -241,12 +253,15 @@ impl<'e> TreeScan<'e> {
         directories: &mut DirectoryScan<'e>,
         reader: &mut T,
     ) -> FsResult<()> {
-        for number in std::mem::take(&mut self.waiting) {
+        for number in core::mem::take(&mut self.waiting) {
             match self.ext.inode(reader, number) {
-                Ok(inode) if inode.is_directory() => directories.add(inode),
+                Ok(inode) if inode.is_directory() => directories.add(inode).at("/")?,
                 Ok(_) => self.add_damaged(&[number])?,
-                Err(error) if number == EXT4_ROOT_INO && !self.has_salvage => {
-                    return Err(map_ext_error(error, "/"));
+                Err(error)
+                    if matches!(error, ExtError::OutOfMemory)
+                        || number == EXT4_ROOT_INO && !self.has_salvage =>
+                {
+                    return Err(error.at("/"));
                 }
                 Err(_) => self.builder.add_unreadable(1),
             }
@@ -260,52 +275,66 @@ impl<'e> TreeScan<'e> {
         reader: &mut T,
         progress: &mut dyn Progress,
     ) -> FsResult<Vec<u32>> {
-        blocks
-            .for_each(reader, progress, |entry| self.add_entry(entry))
-            .map_err(|error| map_ext_error(error, "/"))
+        let mut memory = Ok(());
+        let damaged = blocks.for_each(reader, progress, |entry| {
+            if memory.is_ok() {
+                memory = self.add_entry(entry);
+            }
+        });
+        memory?;
+        damaged.at("/")
     }
 
-    fn add_entry(&mut self, entry: ScannedEntry<'_>) {
+    fn add_entry(&mut self, entry: ScannedEntry<'_>) -> Result<(), OutOfMemory> {
         // The salvage directory takes the place of a file with its name.
         if self.has_salvage
             && entry.directory == EXT4_ROOT_INO
             && entry.name == salvage::SALVAGE_DIR.as_bytes()
         {
-            return;
+            return Ok(());
         }
         let Some(node) = self.nodes.get_mut(entry.inode_number) else {
-            self.unknown.push(UnknownEntry {
+            let unknown = UnknownEntry {
                 directory: entry.directory,
-                name: entry.name.to_vec(),
+                name: try_to_vec(entry.name)?,
                 number: entry.inode_number,
                 file_type: entry.file_type,
-            });
-            return;
+            };
+            return try_push(&mut self.unknown, unknown);
         };
         let mut metadata = node.metadata;
         if metadata.is_dir {
             if !node.is_listed {
                 node.is_listed = true;
-                self.waiting.push(node.number);
+                try_push(&mut self.waiting, node.number)?;
             }
         } else {
             metadata.flags.set(FsEntryFlags::HARD_LINK, node.is_named);
         }
         node.is_named = true;
-        self.builder.add(
-            u64::from(entry.inode_number),
-            u64::from(entry.directory),
-            &String::from_utf8_lossy(entry.name),
-            metadata,
-        );
+        let number = u64::from(entry.inode_number);
+        self.add(number, entry.directory, entry.name, metadata)
+    }
+
+    fn add(
+        &mut self,
+        id: u64,
+        directory: u32,
+        name: &[u8],
+        metadata: TreeMetadata,
+    ) -> Result<(), OutOfMemory> {
+        let parent = u64::from(directory);
+        add_to_tree(&mut self.builder, id, parent, name, metadata)
     }
 
     /// Counts directories whose content is not complete.
     fn add_damaged(&mut self, directories: &[u32]) -> FsResult<()> {
         if directories.contains(&EXT4_ROOT_INO) && !self.has_salvage {
-            return Err(FsError::Filesystem(
-                "the root directory is damaged".to_string(),
-            ));
+            let error = ExtError::InvalidInode {
+                inode: EXT4_ROOT_INO,
+                reason: "the root directory is damaged",
+            };
+            return Err(error.at("/"));
         }
         for _ in directories {
             self.builder.add_unreadable(1);
@@ -315,8 +344,8 @@ impl<'e> TreeScan<'e> {
 
     /// Adds the names whose inodes the scan left out, with a read for each
     /// inode.
-    fn add_unknown<T: Read + Seek>(&mut self, reader: &mut T) {
-        let mut unknown = std::mem::take(&mut self.unknown);
+    fn add_unknown<T: Read + Seek>(&mut self, reader: &mut T) -> FsResult<()> {
+        let mut unknown = core::mem::take(&mut self.unknown);
         unknown.sort_unstable_by_key(|entry| entry.number);
         let mut unreadable = None;
         for entry in unknown {
@@ -325,8 +354,9 @@ impl<'e> TreeScan<'e> {
                 match self.ext.inode(reader, number) {
                     Ok(inode) => {
                         let node = Node::new(self.ext, &inode, self.has_salvage);
-                        self.nodes.late.insert(number, node);
+                        self.nodes.late.insert(number, node)?;
                     }
+                    Err(ExtError::OutOfMemory) => return Err(FsError::OutOfMemory),
                     Err(_) => unreadable = Some(number),
                 }
             }
@@ -336,33 +366,26 @@ impl<'e> TreeScan<'e> {
                     name: &entry.name,
                     inode_number: number,
                     file_type: entry.file_type,
-                });
+                })?;
                 continue;
             }
             // The entry itself tells at least the kind.
             let is_dir = entry.file_type == dir::EXT4_FT_DIR;
-            let mut flags = FsEntryFlags::empty();
-            flags.set(
-                FsEntryFlags::REPARSE_POINT,
-                entry.file_type == dir::EXT4_FT_SYMLINK,
-            );
-            self.builder.add(
-                u64::from(number),
-                u64::from(entry.directory),
-                &String::from_utf8_lossy(&entry.name),
-                TreeMetadata {
-                    file_id: Some(u64::from(number)),
-                    is_dir,
-                    flags,
-                    ..TreeMetadata::default()
-                },
-            );
+            let flags = link_flags(entry.file_type == dir::EXT4_FT_SYMLINK);
+            let metadata = TreeMetadata {
+                file_id: Some(u64::from(number)),
+                is_dir,
+                flags,
+                ..TreeMetadata::default()
+            };
+            self.add(u64::from(number), entry.directory, &entry.name, metadata)?;
             self.builder.add_unreadable(u64::from(is_dir));
         }
+        Ok(())
     }
 
     /// Adds the inodes that no directory has a name for.
-    fn finish(mut self) -> FsTree {
+    fn finish(mut self) -> FsResult<FsTree> {
         if self.has_salvage {
             self.builder.add(
                 SALVAGE,
@@ -385,10 +408,10 @@ impl<'e> TreeScan<'e> {
                         .ext
                         .system_inode_name(node.number)
                         .unwrap_or("attribute value");
-                    (ROOT, format!("<{name} {}>", node.number))
+                    (ROOT, try_format(format_args!("<{name} {}>", node.number))?)
                 }
-                Nameless::Salvaged => (SALVAGE, salvage::inode_name(node.number)),
-                Nameless::Orphan => (NOWHERE, salvage::inode_name(node.number)),
+                Nameless::Salvaged => (SALVAGE, salvage::inode_name(node.number)?),
+                Nameless::Orphan => (NOWHERE, salvage::inode_name(node.number)?),
             };
             self.builder
                 .add(u64::from(node.number), parent, &name, node.metadata);

@@ -91,7 +91,7 @@ impl Checker {
             let ExFatDirItem::FileEntry(entry) = item.expect("read an entry set") else {
                 continue;
             };
-            let child = format!("{path}/{}", entry.name_string());
+            let child = format!("{path}/{}", entry.name_string().expect("memory"));
             assert!(entry.checksum_valid(), "{child}");
             let hash = upcase.name_hash_for_name(entry.name());
             assert_eq!(entry.name_hash(), hash, "{child}");

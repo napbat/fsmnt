@@ -1,10 +1,14 @@
 //! All files of a Btrfs volume from one pass over the tree of each subvolume.
 
-use fs_btrfs::io::{Read, Seek};
+use alloc::vec::Vec;
+
 use fs_btrfs::{Btrfs, BtrfsDirEntry, BtrfsEntry, BtrfsInode, BtrfsRecord};
+use fsmnt_parser_core::io::ReadAt;
+use fsmnt_parser_core::memory::{OutOfMemory, try_format, try_push};
 use fsmnt_vfs::{FsEntryFlags, FsError, FsResult, FsTree, FsTreeBuilder, Progress, TreeMetadata};
 
-use super::{map_btrfs_error, metadata_of};
+use super::metadata_of;
+use crate::adapter::{AtPath, add_to_tree, link_flags, tree_metadata};
 
 /// The parent of an entry that no directory has. Nothing has this identifier.
 const NOWHERE: u64 = u64::MAX;
@@ -36,21 +40,10 @@ struct Inode {
 impl Inode {
     fn new(object_id: u64, inode: &BtrfsInode, sector_size: u32) -> Self {
         let metadata = metadata_of(inode, sector_size);
-        let mut flags = FsEntryFlags::empty();
-        flags.set(
-            FsEntryFlags::REPARSE_POINT,
-            inode.file_type().is_symbolic_link(),
-        );
+        let flags = link_flags(inode.file_type().is_symbolic_link());
         Self {
             object_id,
-            metadata: TreeMetadata {
-                file_id: Some(object_id),
-                is_dir: metadata.is_dir,
-                size: metadata.size,
-                allocated: metadata.allocated,
-                modified: metadata.modified,
-                flags,
-            },
+            metadata: tree_metadata(object_id, &metadata, flags),
             has_links: inode.link_count() > 0,
             is_named: false,
         }
@@ -88,40 +81,50 @@ struct TreeScan {
 ///
 /// Returns an error if `progress` cancels, or if the first subvolume cannot be
 /// read. Other damage counts in [`FsTree::unreadable`].
-pub(super) fn read<R: Read + Seek>(
-    volume: &mut Btrfs<R>,
+pub(super) fn read<R: ReadAt>(
+    volume: &Btrfs<R>,
     root: BtrfsEntry,
     progress: &mut dyn Progress,
 ) -> FsResult<FsTree> {
     let mut scan = TreeScan {
         builder: FsTreeBuilder::new(root.object_id()),
-        subvolumes: vec![(root, None)],
+        subvolumes: Vec::new(),
         blocks: 0,
     };
+    try_push(&mut scan.subvolumes, (root, None))?;
     let mut index = 0;
     while let Some((root, place)) = scan.subvolumes.get_mut(index) {
         let (root, place) = (*root, place.take());
         match scan.read_subvolume(volume, index, root, place, progress) {
-            Err(error) if index == 0 || matches!(error, FsError::Cancelled) => return Err(error),
+            Err(error)
+                if index == 0 || matches!(error, FsError::Cancelled | FsError::OutOfMemory) =>
+            {
+                return Err(error);
+            }
             Err(_) => scan.builder.add_unreadable(1),
             Ok(()) => {}
         }
         index += 1;
     }
-    Ok(scan.builder.finish())
+    scan.builder.finish()
 }
 
 impl TreeScan {
-    fn add(&mut self, id: u64, parent: u64, name: &[u8], metadata: TreeMetadata) {
-        self.builder
-            .add(id, parent, &String::from_utf8_lossy(name), metadata);
+    fn add(
+        &mut self,
+        id: u64,
+        parent: u64,
+        name: &[u8],
+        metadata: TreeMetadata,
+    ) -> Result<(), OutOfMemory> {
+        add_to_tree(&mut self.builder, id, parent, name, metadata)
     }
 
     /// Adds the files of the subvolume with this index, and finds the
     /// subvolumes below it.
-    fn read_subvolume<R: Read + Seek>(
+    fn read_subvolume<R: ReadAt>(
         &mut self,
-        volume: &mut Btrfs<R>,
+        volume: &Btrfs<R>,
         index: usize,
         root: BtrfsEntry,
         place: Option<Place>,
@@ -130,6 +133,7 @@ impl TreeScan {
         let sector_size = volume.superblock().sector_size();
         let mut inodes = Vec::new();
         let mut names = Vec::new();
+        let mut is_short = false;
         let before = self.blocks;
         let result = volume.scan_subvolume(
             root.tree_id(),
@@ -137,13 +141,21 @@ impl TreeScan {
                 self.blocks = before + done;
                 progress.report(self.blocks, 0)
             },
-            |record| match record {
-                BtrfsRecord::Inode { object_id, inode } => {
-                    inodes.push(Inode::new(object_id, &inode, sector_size));
-                }
-                BtrfsRecord::Name { directory, entry } => names.push((directory, entry)),
+            |record| {
+                let added = match record {
+                    BtrfsRecord::Inode { object_id, inode } => {
+                        try_push(&mut inodes, Inode::new(object_id, &inode, sector_size))
+                    }
+                    BtrfsRecord::Name { directory, entry } => {
+                        try_push(&mut names, (directory, entry))
+                    }
+                };
+                is_short |= added.is_err();
             },
         );
+        if is_short {
+            return Err(FsError::OutOfMemory);
+        }
         // The inodes of a tree log come after the other ones.
         inodes.sort_unstable_by_key(|inode| inode.object_id);
         let mut inodes = Inodes(inodes);
@@ -156,9 +168,9 @@ impl TreeScan {
             metadata = inode.metadata;
         }
         if let (Some((parent, name)), Some(id)) = (place, identifier(index, root.object_id())) {
-            self.add(id, parent, &name, metadata);
+            self.add(id, parent, &name, metadata)?;
         }
-        let unreadable = result.map_err(|error| map_btrfs_error(error, "/"))?;
+        let unreadable = result.at("/")?;
         self.builder.add_unreadable(unreadable);
 
         for (parent, entry) in names {
@@ -167,26 +179,32 @@ impl TreeScan {
                 continue;
             };
             if entry.entry().tree_id() == root.tree_id() {
-                self.add_file(index, &mut inodes, parent_id, &entry);
+                self.add_file(index, &mut inodes, parent_id, &entry)?;
             } else {
                 let belongs_here = volume
                     .is_subvolume_in(entry.entry().tree_id(), root.tree_id(), parent)
                     .unwrap_or(true);
-                self.add_subvolume(belongs_here, parent_id, entry);
+                self.add_subvolume(belongs_here, parent_id, entry)?;
             }
         }
         // A log deletes names, but not the inodes that lose their last one.
         if !volume.has_tree_log(root.tree_id()).unwrap_or(false) {
-            self.add_nameless(index, &inodes);
+            self.add_nameless(index, &inodes)?;
         }
         Ok(())
     }
 
-    fn add_file(&mut self, index: usize, inodes: &mut Inodes, parent: u64, entry: &BtrfsDirEntry) {
+    fn add_file(
+        &mut self,
+        index: usize,
+        inodes: &mut Inodes,
+        parent: u64,
+        entry: &BtrfsDirEntry,
+    ) -> Result<(), OutOfMemory> {
         let target = entry.entry();
         let Some(id) = identifier(index, target.object_id()) else {
             self.builder.add_unreadable(1);
-            return;
+            return Ok(());
         };
         let metadata = if let Some(inode) = inodes.get_mut(target.object_id()) {
             let mut metadata = inode.metadata;
@@ -202,10 +220,15 @@ impl TreeScan {
                 ..directory(target.object_id())
             }
         };
-        self.add(id, parent, entry.name(), metadata);
+        self.add(id, parent, entry.name(), metadata)
     }
 
-    fn add_subvolume(&mut self, belongs_here: bool, parent: u64, entry: BtrfsDirEntry) {
+    fn add_subvolume(
+        &mut self,
+        belongs_here: bool,
+        parent: u64,
+        entry: BtrfsDirEntry,
+    ) -> Result<(), OutOfMemory> {
         let target = entry.entry();
         // Only damage leads to the same subvolume at two places.
         let is_new = self
@@ -213,28 +236,29 @@ impl TreeScan {
             .iter()
             .all(|(known, _)| known.tree_id() != target.tree_id());
         if belongs_here && is_new {
-            self.subvolumes
-                .push((target, Some((parent, entry.into_name()))));
+            let place = Some((parent, entry.into_name()));
+            try_push(&mut self.subvolumes, (target, place))
         } else {
             let metadata = TreeMetadata {
                 allocated: Some(0),
                 ..directory(EMPTY_SUBVOLUME)
             };
-            self.add(EMPTY, parent, entry.name(), metadata);
+            self.add(EMPTY, parent, entry.name(), metadata)
         }
     }
 
     /// Adds the files that no directory has a name for.
-    fn add_nameless(&mut self, index: usize, inodes: &Inodes) {
+    fn add_nameless(&mut self, index: usize, inodes: &Inodes) -> Result<(), OutOfMemory> {
         for inode in &inodes.0 {
             if let Some(id) = identifier(index, inode.object_id)
                 && inode.has_links
                 && !inode.is_named
             {
-                let name = format!("inode-{}", inode.object_id);
-                self.add(id, NOWHERE, name.as_bytes(), inode.metadata);
+                let name = try_format(format_args!("inode-{}", inode.object_id))?;
+                self.add(id, NOWHERE, name.as_bytes(), inode.metadata)?;
             }
         }
+        Ok(())
     }
 }
 

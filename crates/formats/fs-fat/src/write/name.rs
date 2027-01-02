@@ -2,11 +2,12 @@
 
 use alloc::vec::Vec;
 
+use fsmnt_parser_core::memory::{OutOfMemory, try_collect, try_push};
 use zerocopy::{FromZeros, IntoBytes};
 
 use crate::dir_entry::{
-    DIR_ENTRY_SIZE, FatAttributes, LFN_LAST_ENTRY, LFN_PART_LEN, LfnEntryData, NT_LOWER_BASE,
-    NT_LOWER_EXTENSION, SFN_SIZE, sfn_checksum,
+    DIR_ENTRY_SIZE, DirFileEntryData, FatAttributes, LFN_LAST_ENTRY, LFN_PART_LEN, LfnEntryData,
+    NT_LOWER_BASE, NT_LOWER_EXTENSION, SFN_SIZE, sfn_checksum,
 };
 use crate::error::{FatError, Result};
 
@@ -61,7 +62,11 @@ impl NewName {
         }
         let needs_long = !exact || mixed;
         Ok(Self {
-            long: needs_long.then(|| name.encode_utf16().collect()),
+            long: if needs_long {
+                Some(try_collect(name.encode_utf16())?)
+            } else {
+                None
+            },
             case: if needs_long { 0 } else { case },
             short,
             exact,
@@ -81,21 +86,22 @@ impl NewName {
             .map_or(0, |units| units.len().div_ceil(LFN_PART_LEN))
     }
 
-    /// Returns the slots of the long name in their order on the disk.
-    pub(super) fn long_slots(&self, short: &[u8; SFN_SIZE]) -> Vec<u8> {
-        let Some(units) = &self.long else {
-            return Vec::new();
-        };
+    /// Returns the slots of the long name in their order on the disk, and then
+    /// `entry`, which has the short name `short`.
+    pub(super) fn slots(
+        &self,
+        short: &[u8; SFN_SIZE],
+        entry: &DirFileEntryData,
+    ) -> Result<Vec<u8>> {
+        let units = self.long.as_deref().unwrap_or_default();
         let checksum = sfn_checksum(short);
         let count = units.len().div_ceil(LFN_PART_LEN);
-        let mut slots = Vec::with_capacity((count + 1) * DIR_ENTRY_SIZE);
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact((count + 1) * DIR_ENTRY_SIZE)
+            .map_err(OutOfMemory::from)?;
         let mut flag = LFN_LAST_ENTRY;
-        for (number, part) in (1_u8..)
-            .zip(units.chunks(LFN_PART_LEN))
-            .collect::<Vec<_>>()
-            .iter()
-            .rev()
-        {
+        for (index, part) in units.chunks(LFN_PART_LEN).enumerate().rev() {
             // The name ends with 0. The rest of the last part has 0xFFFF.
             let mut bytes = [0xFF; LFN_PART_LEN * 2];
             let padded = part.iter().copied().chain([0]);
@@ -103,7 +109,7 @@ impl NewName {
                 *stored = unit.to_le_bytes();
             }
             let mut slot = LfnEntryData::new_zeroed();
-            slot.sequence = number | flag;
+            slot.sequence = u8::try_from(index + 1).map_err(|_| FatError::InvalidName)? | flag;
             slot.attributes = FatAttributes::LFN.bits();
             slot.checksum = checksum;
             slot.name1.copy_from_slice(&bytes[..10]);
@@ -112,7 +118,8 @@ impl NewName {
             slots.extend_from_slice(slot.as_bytes());
             flag = 0;
         }
-        slots
+        slots.extend_from_slice(entry.as_bytes());
+        Ok(slots)
     }
 
     /// Returns the short name with `~number` at the end of its base.
@@ -213,15 +220,15 @@ impl<'n> ShortNames<'n> {
     }
 
     /// Notes the short name of an entry.
-    pub(super) fn add(&mut self, short: &[u8; SFN_SIZE]) {
+    pub(super) fn add(&mut self, short: &[u8; SFN_SIZE]) -> Result<()> {
         self.plain |= *short == self.name.short;
         let (base, extension) = short.split_at(BASE);
         if extension != &self.name.short[BASE..] {
-            return;
+            return Ok(());
         }
         let base = trim_end(base);
         let Some(mark) = base.iter().rposition(|&b| b == b'~') else {
-            return;
+            return Ok(());
         };
         let digits = &base[mark + 1..];
         if digits.is_empty()
@@ -229,12 +236,12 @@ impl<'n> ShortNames<'n> {
             || !digits.iter().all(u8::is_ascii_digit)
             || base[..mark] != *self.name.kept_base(digits.len())
         {
-            return;
+            return Ok(());
         }
         let number = digits
             .iter()
             .fold(0, |number, digit| number * 10 + u32::from(digit - b'0'));
-        self.numbers.push(number);
+        Ok(try_push(&mut self.numbers, number)?)
     }
 
     /// Returns a short name that no entry has.

@@ -2,6 +2,8 @@
 
 use alloc::vec::Vec;
 
+use fsmnt_parser_core::memory::{try_push, try_to_vec};
+
 use super::write_at;
 use crate::error::{ExFatError, Result};
 use crate::exfat::ExFat;
@@ -34,7 +36,7 @@ impl Bitmap {
             reason: "its allocation bitmap is too small",
         };
         let loaded = exfat.bitmap().ok_or(ExFatError::MetadataNotLoaded)?;
-        let bits = loaded.bits().to_vec();
+        let bits = try_to_vec(loaded.bits())?;
         let size = |size: u32| usize::try_from(size).map_err(|_| ExFatError::DiskFull);
         let cluster_size = size(exfat.cluster_size())?;
         if bits.len() < size(exfat.cluster_count().div_ceil(8))? {
@@ -46,7 +48,7 @@ impl Bitmap {
             let Some(cluster) = chain.next(fs).transpose()? else {
                 return Err(too_small);
             };
-            places.push(exfat.cluster_offset(cluster)?);
+            try_push(&mut places, exfat.cluster_offset(cluster)?)?;
         }
         Ok(Self {
             bits,

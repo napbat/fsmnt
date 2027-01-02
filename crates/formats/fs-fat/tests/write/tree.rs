@@ -16,7 +16,7 @@ fn names(fs: &mut Cursor<Vec<u8>>, path: &str) -> Vec<(String, String)> {
         let entry = entry.expect("read an entry");
         if !entry.is_dot_or_dotdot() {
             let short = String::from_utf8_lossy(entry.short_name()).into_owned();
-            names.push((entry.name(), short));
+            names.push((entry.name().expect("memory"), short));
         }
     }
     names
@@ -242,7 +242,7 @@ fn rename_moves_replaces_and_changes_the_case() {
 fn a_directory_goes_only_when_it_is_empty() {
     let mut fs = Cursor::new(FAT32.build());
     let mut volume = FatWriter::new(&mut fs).expect("open for writes");
-    let free = volume.free_clusters(&mut fs).expect("count");
+    let free = volume.free_clusters();
     volume
         .create_directory(&mut fs, "sub", TIME)
         .expect("create a directory");
@@ -263,7 +263,7 @@ fn a_directory_goes_only_when_it_is_empty() {
     volume
         .remove_directory(&mut fs, "sub")
         .expect("remove the directory");
-    assert_eq!(volume.free_clusters(&mut fs).expect("count"), free);
+    assert_eq!(volume.free_clusters(), free);
 }
 
 #[test]

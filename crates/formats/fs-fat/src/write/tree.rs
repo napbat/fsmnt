@@ -2,10 +2,11 @@
 
 use alloc::vec::Vec;
 
+use fsmnt_parser_core::memory::try_path_names;
 use zerocopy::{FromZeros, IntoBytes};
 
 use super::directory::{Located, Place};
-use super::file::FatHandle;
+use super::file::{EntryPlace, FatHandle, Node};
 use super::name::NewName;
 use super::slots::Directory;
 use super::{FatWriter, write_at, write_zeros};
@@ -42,19 +43,9 @@ impl Default for FatAttributeChange {
     }
 }
 
-/// Splits a path into names. `..` goes up, and stays at the root.
-pub(super) fn components(path: &str) -> Vec<&str> {
-    let mut names = Vec::new();
-    for name in path.split(['/', '\\']) {
-        match name {
-            "" | "." => {}
-            ".." => {
-                names.pop();
-            }
-            name => names.push(name),
-        }
-    }
-    names
+/// Splits a path into names.
+pub(super) fn components(path: &str) -> Result<Vec<&str>> {
+    Ok(try_path_names(path, &['/', '\\'])?)
 }
 
 /// A move to check and to run.
@@ -81,9 +72,14 @@ impl FatWriter {
     ) -> Result<FatHandle> {
         let (_, name, place) = self.prepare_new(fs, path)?;
         let data = new_entry(FatAttributes::ARCHIVE, time);
+        // The file must not exist already when an allocation fails.
+        let node = self
+            .files
+            .prepare(Node::new(EntryPlace::Removed, false, 0, None))?;
         self.change(fs, |volume, fs| {
-            let offset = volume.add_entry(fs, place, &name, data.clone())?;
-            volume.open_entry(offset, &data)
+            let offset = volume.add_entry(fs, place, &name, data)?;
+            node.set_place(EntryPlace::At(offset));
+            volume.open_node(node)
         })
     }
 
@@ -120,12 +116,12 @@ impl FatWriter {
     }
 
     /// Checks that `path` is a new name, and finds its place.
-    fn prepare_new<T: Read + Write + Seek>(
-        &mut self,
+    fn prepare_new<T: Read + Seek>(
+        &self,
         fs: &mut T,
         path: &str,
     ) -> Result<(Directory, NewName, Place)> {
-        let components = components(path);
+        let components = components(path)?;
         // The root directory exists always.
         let (name, parent) = components.split_last().ok_or(FatError::AlreadyExists)?;
         let directory = self.directory(fs, parent, None)?;
@@ -210,8 +206,8 @@ impl FatWriter {
     }
 
     /// Finds the entry of a path. The root directory has none.
-    fn find<T: Read + Write + Seek>(&mut self, fs: &mut T, path: &str) -> Result<Option<Located>> {
-        let components = components(path);
+    fn find<T: Read + Seek>(&self, fs: &mut T, path: &str) -> Result<Option<Located>> {
+        let components = components(path)?;
         let Some((name, parent)) = components.split_last() else {
             return Ok(None);
         };
@@ -220,7 +216,7 @@ impl FatWriter {
         entry.ok_or(FatError::NotFound).map(Some)
     }
 
-    fn check_empty<T: Read + Write + Seek>(&mut self, fs: &mut T, entry: &Located) -> Result<()> {
+    fn check_empty<T: Read + Seek>(&self, fs: &mut T, entry: &Located) -> Result<()> {
         match self.first_cluster(&entry.data)? {
             Some(cluster) if !self.is_empty(fs, Directory::Chain(cluster))? => {
                 Err(FatError::DirectoryNotEmpty)
@@ -292,7 +288,7 @@ impl FatWriter {
         to: &str,
         replace: bool,
     ) -> Result<()> {
-        let (from, to) = (components(from), components(to));
+        let (from, to) = (components(from)?, components(to)?);
         let (from_name, from_parent) = from.split_last().ok_or(FatError::InvalidName)?;
         let (name, to_parent) = to.split_last().ok_or(FatError::InvalidName)?;
 
@@ -364,11 +360,10 @@ impl FatWriter {
         }
 
         let name = NewName::parse(name)?;
-        let leaving: Vec<_> = [Some(&source), target.as_ref()]
-            .into_iter()
-            .flatten()
-            .collect();
-        let mut place = self.find_place(fs, target_directory, &name, &leaving)?;
+        let both = [Some(&source), target.as_ref()];
+        let both = both.map(|entry| entry.unwrap_or(&source));
+        let leaving = &both[..=usize::from(target.is_some())];
+        let mut place = self.find_place(fs, target_directory, &name, leaving)?;
         self.change(fs, |volume, fs| {
             volume.reserve(fs, &mut place)?;
             let moved = leaving
@@ -378,7 +373,7 @@ impl FatWriter {
                 .and_then(|()| volume.store(fs, &place, &name, source.data.clone()));
             let offset = match moved {
                 Ok(offset) => offset,
-                Err(error) => return Err(volume.undo_move(fs, &leaving, parents, error)),
+                Err(error) => return Err(volume.undo_move(fs, leaving, parents, error)),
             };
             // The new entry can have the slot of the old target.
             if let Some(target) = &target {

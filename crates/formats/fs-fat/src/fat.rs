@@ -1,7 +1,7 @@
 use alloc::string::String;
 use core::fmt;
 
-use crate::dir_entry::FatDirEntries;
+use crate::dir_entry::{FatDirEntries, FatDirEntry};
 use crate::error::{FatError, Result};
 use crate::file::FatFile;
 use crate::io::{Read, Seek, SeekFrom};
@@ -9,7 +9,8 @@ use crate::io::{Read, Seek, SeekFrom};
 use fsmnt_parser_core::boot_sector::{
     BOOT_SECTOR_SIZE, BOOT_SIGNATURE, DosBpb, Fat16BootSector, Fat32BootSector,
 };
-use fsmnt_parser_core::io::BlockCache;
+use fsmnt_parser_core::io::{BlockCache, ClusterChains};
+use fsmnt_parser_core::memory::{try_lossy_string, try_zeroed};
 use zerocopy::FromBytes;
 
 /// A type of FAT filesystem.
@@ -176,20 +177,20 @@ impl FatFileGeometry {
             cluster_count: fat.total_clusters,
         }
     }
+}
 
-    pub(crate) const fn cluster_size(&self) -> u32 {
+impl ClusterChains for FatFileGeometry {
+    type Error = FatError;
+
+    fn cluster_size(&self) -> u32 {
         self.cluster_size
     }
 
-    pub(crate) const fn sector_size(&self) -> u16 {
-        self.sector_size
+    fn table_block(&self) -> usize {
+        usize::from(self.sector_size)
     }
 
-    pub(crate) const fn cluster_count(&self) -> u32 {
-        self.cluster_count
-    }
-
-    pub(crate) fn cluster_offset(&self, cluster: u32) -> Result<u64> {
+    fn cluster_offset(&self, cluster: u32) -> Result<u64> {
         if cluster < 2 || cluster > self.cluster_count.saturating_add(1) {
             return Err(FatError::InvalidCluster { cluster });
         }
@@ -197,7 +198,7 @@ impl FatFileGeometry {
         Ok(u64::from(self.data_start_sector) * u64::from(self.sector_size) + relative)
     }
 
-    pub(crate) fn next_cluster_cached<T>(
+    fn next_cluster<T>(
         &self,
         fs: &mut T,
         cluster: u32,
@@ -213,9 +214,20 @@ impl FatFileGeometry {
         let (offset, length) = self.kind.entry_position(cluster);
         let start = u64::from(self.table_start_sector) * u64::from(self.sector_size);
         let mut bytes = [0_u8; 4];
+        cache.reserve()?;
         cache.read_exact_at(fs, start + offset, &mut bytes[..length])?;
         self.kind
             .link(cluster, self.kind.entry_value(cluster, bytes))
+    }
+
+    fn check_index(&self, index: u32) -> Result<()> {
+        if index < self.cluster_count {
+            Ok(())
+        } else {
+            Err(FatError::ClusterChainLoop {
+                max_clusters: self.cluster_count,
+            })
+        }
     }
 }
 
@@ -616,7 +628,7 @@ impl Fat {
     where
         T: Read + Seek,
     {
-        self.file_geometry().next_cluster_cached(fs, cluster, cache)
+        self.file_geometry().next_cluster(fs, cluster, cache)
     }
 
     /// Returns the number of free clusters. It reads the whole table.
@@ -638,7 +650,7 @@ impl Fat {
         let mut entries_left = entries;
         let mut reserved = 2;
         let mut free = 0;
-        let mut block = alloc::vec![0; usize::from(BLOCK)];
+        let mut block = try_zeroed(usize::from(BLOCK))?;
 
         fs.seek(SeekFrom::Start(self.table_offset()))?;
         while left > 0 {
@@ -719,8 +731,7 @@ impl Fat {
                     .map_or(0, |i| i + 1);
 
                 // Convert to string (volume labels are ASCII in FAT)
-                let label = String::from_utf8_lossy(&name[..end]).into_owned();
-                return Ok(Some(label));
+                return Ok(Some(try_lossy_string(&name[..end])?));
             }
         }
 
@@ -729,9 +740,7 @@ impl Fat {
 
     /// Opens a file or directory at the given path.
     ///
-    /// The path can use either `/` or `\` as separators. The path is resolved
-    /// starting from the root directory. The `.` and `..` entries are handled
-    /// appropriately.
+    /// It follows the rules of [`find`](Self::find).
     ///
     /// # Example
     ///
@@ -743,92 +752,69 @@ impl Fat {
     ///
     /// # Errors
     ///
-    /// Returns an error if:
-    /// - The path is not found
-    /// - A component in the path is not a directory (except for the last component)
-    /// - An I/O error occurs
+    /// See [`find`](Self::find).
     pub fn open<T>(&self, fs: &mut T, path: &str) -> Result<FatFile<'_>>
     where
         T: Read + Seek,
     {
-        // Create an iterator over path components, handling both / and \ separators
-        // Use peekable to check if we're on the last component without collecting
-        let mut components = path
-            .split(['/', '\\'])
-            .filter(|s| !s.is_empty() && *s != ".")
-            .peekable();
+        Ok(match self.find(fs, path)? {
+            None => self.root_directory(),
+            Some(entry) => FatFile::new(
+                self,
+                Some(entry.first_cluster()),
+                entry.is_directory(),
+                entry.file_size(),
+            ),
+        })
+    }
 
-        // Start from root directory
-        let mut current_file = self.root_directory();
-
-        // If path is empty or just "/", return root directory
-        if components.peek().is_none() {
-            return Ok(current_file);
-        }
-
-        // Traverse the path
-        while let Some(component) = components.next() {
-            let is_last = components.peek().is_none();
-
-            // Current must be a directory to continue traversal
-            if !current_file.is_directory() {
-                return Err(FatError::NotADirectory);
+    /// Finds the entry of a path. The root directory has none.
+    ///
+    /// The path can use either `/` or `\` as separators, and starts at the root
+    /// directory. `.` means nothing, and `..` is the directory that the entry of
+    /// this name states.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FatError::NotFound`] if the path does not exist,
+    /// [`FatError::NotADirectory`] if a file is in the middle of it, and another
+    /// error if a directory cannot be read.
+    pub fn find<T>(&self, fs: &mut T, path: &str) -> Result<Option<FatDirEntry>>
+    where
+        T: Read + Seek,
+    {
+        let mut found: Option<FatDirEntry> = None;
+        for name in path.split(['/', '\\']) {
+            if name.is_empty() || name == "." {
+                continue;
             }
-
-            // Get directory entries
-            let mut entries = current_file.dir_entries()?;
-
-            // Handle ".." specially - we need to track parent directories
-            // For simplicity, we'll just search for the ".." entry in the directory
-            // which points to the parent cluster
-            if component == ".." {
-                // Find the ".." entry
-                match entries.find_by_name(fs, "..") {
-                    Some(Ok(entry)) => {
-                        let cluster = entry.first_cluster();
-                        // Cluster 0 means root directory
-                        if cluster == 0 {
-                            current_file = self.root_directory();
-                        } else {
-                            current_file = FatFile::new(self, Some(cluster), true, 0);
-                        }
-                        continue;
-                    }
-                    Some(Err(e)) => return Err(e),
-                    None => {
-                        // No ".." entry, we're at root
-                        current_file = self.root_directory();
-                        continue;
-                    }
-                }
-            }
-
-            // Find the entry by name
-            match entries.find_by_name(fs, component) {
-                Some(Ok(entry)) => {
-                    let cluster = entry.first_cluster();
-                    let is_dir = entry.is_directory();
-                    let size = entry.file_size();
-
-                    // If not last component, it must be a directory
-                    if !is_last && !is_dir {
-                        return Err(FatError::NotADirectory);
-                    }
-
-                    // Create the file/directory
-                    if cluster == 0 && is_dir {
-                        // Root directory reference
-                        current_file = self.root_directory();
-                    } else {
-                        current_file = FatFile::new(self, Some(cluster), is_dir, size);
-                    }
-                }
-                Some(Err(e)) => return Err(e),
+            let mut entries = match &found {
+                Some(directory) => self.dir_entries_of(directory)?,
+                None => self.root_dir_entries(),
+            };
+            found = match entries.find_by_name(fs, name).transpose()? {
+                // The cluster 0 stands for the root directory.
+                Some(entry) if entry.is_directory() && entry.first_cluster() == 0 => None,
+                Some(entry) => Some(entry),
+                // The root directory has no entry `..`.
+                None if name == ".." => None,
                 None => return Err(FatError::NotFound),
-            }
+            };
         }
+        Ok(found)
+    }
 
-        Ok(current_file)
+    /// Returns an iterator over the entries of the directory with this entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the entry is not a directory.
+    pub fn dir_entries_of(&self, directory: &FatDirEntry) -> Result<FatDirEntries<'_>> {
+        match directory.first_cluster() {
+            _ if !directory.is_directory() => Err(FatError::NotADirectory),
+            0 => Ok(self.root_dir_entries()),
+            cluster => Ok(FatDirEntries::new_cluster_chain(self, cluster)),
+        }
     }
 }
 

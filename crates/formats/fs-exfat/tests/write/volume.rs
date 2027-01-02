@@ -13,7 +13,7 @@ fn bytes_that_nobody_wrote_are_zeros() {
         let mut fs = Cursor::new(layout.build());
         let mut volume = ExFatWriter::new(&mut fs).expect("open for writes");
         // Old data in the free clusters must not appear.
-        let free = volume.free_clusters(&mut fs).expect("count");
+        let free = volume.free_clusters();
         let space = usize::try_from(free * layout.cluster_size()).expect("small");
         let old = volume.create_file(&mut fs, "old", TIME).expect("create");
         volume
@@ -59,7 +59,7 @@ fn a_file_gets_a_chain_when_it_is_no_longer_contiguous() {
         let size = usize::try_from(layout.cluster_size()).expect("small");
         let mut fs = Cursor::new(layout.build());
         let mut volume = ExFatWriter::new(&mut fs).expect("open for writes");
-        let free = volume.free_clusters(&mut fs).expect("count");
+        let free = volume.free_clusters();
         let one = volume.create_file(&mut fs, "one", TIME).expect("create");
         let two = volume.create_file(&mut fs, "two", TIME).expect("create");
         let data = pattern(1, 9 * size);
@@ -89,7 +89,7 @@ fn a_file_gets_a_chain_when_it_is_no_longer_contiguous() {
         assert_eq!(entry(&mut fs, "one").first_cluster(), 0);
         volume.remove_file(&mut fs, "two").expect("remove");
         drop(two);
-        assert_eq!(volume.free_clusters(&mut fs).expect("count"), free);
+        assert_eq!(volume.free_clusters(), free);
     }
 }
 
@@ -98,7 +98,7 @@ fn a_full_volume_keeps_what_fits() {
     for layout in LAYOUTS {
         let mut fs = Cursor::new(layout.build());
         let mut volume = ExFatWriter::new(&mut fs).expect("open for writes");
-        let free = volume.free_clusters(&mut fs).expect("count");
+        let free = volume.free_clusters();
         let space = usize::try_from(free * layout.cluster_size()).expect("small");
         let data = pattern(3, space + 1);
 
@@ -107,7 +107,7 @@ fn a_full_volume_keeps_what_fits() {
         assert!(matches!(result, Err(ExFatError::DiskFull)));
         let result = volume.set_size(&mut fs, &big, u64::MAX, TIME);
         assert!(matches!(result, Err(ExFatError::DiskFull)));
-        assert_eq!(volume.free_clusters(&mut fs).expect("count"), free);
+        assert_eq!(volume.free_clusters(), free);
 
         let count = volume
             .write(&mut fs, &big, 0, &data, TIME)
@@ -138,7 +138,7 @@ fn a_full_volume_keeps_what_fits() {
 fn a_handle_outlives_the_name() {
     let mut fs = Cursor::new(SMALL.build());
     let mut volume = ExFatWriter::new(&mut fs).expect("open for writes");
-    let free = volume.free_clusters(&mut fs).expect("count");
+    let free = volume.free_clusters();
     let file = volume.create_file(&mut fs, "file", TIME).expect("create");
     volume
         .create_directory(&mut fs, "sub", TIME)
@@ -198,9 +198,9 @@ fn a_handle_outlives_the_name() {
         .expect("remove");
     volume.remove_directory(&mut fs, "sub").expect("remove");
     // The handle of the directory still holds its clusters.
-    assert!(volume.free_clusters(&mut fs).expect("count") < free);
+    assert!(volume.free_clusters() < free);
     drop(directory);
-    assert_eq!(volume.free_clusters(&mut fs).expect("count"), free);
+    assert_eq!(volume.free_clusters(), free);
 }
 
 #[test]
@@ -221,7 +221,7 @@ fn the_marks_follow_the_changes() {
 
     volume.finish(&mut fs).expect("finish");
     assert_eq!(fs.get_ref()[FLAGS], 0);
-    let free = volume.free_clusters(&mut fs).expect("count");
+    let free = volume.free_clusters();
     let percent = (MEDIUM.clusters - free) * 100 / MEDIUM.clusters;
     assert_eq!(u32::from(fs.get_ref()[112]), percent);
     let again = ExFatWriter::new(&mut fs).expect("open the clean volume");

@@ -33,7 +33,7 @@ fn run_fuzz_fat_root_dir_artifact(file_name: &str) {
 
     let mut entries = fat.root_dir_entries();
     while let Some(entry) = entries.try_next(&mut cursor).unwrap_or(None) {
-        let _ = entry.name();
+        let _ = entry.name().expect("memory");
         let _ = entry.attributes();
         let _ = entry.is_directory();
         let _ = entry.is_volume_id();
@@ -68,7 +68,7 @@ fn run_fuzz_fat_open_artifact(file_name: &str) {
         && let Ok(mut entries) = file.dir_entries()
     {
         while let Some(entry) = entries.try_next(&mut cursor).unwrap_or(None) {
-            let _ = entry.name();
+            let _ = entry.name().expect("memory");
         }
     }
 }

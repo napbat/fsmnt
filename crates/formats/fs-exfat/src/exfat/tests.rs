@@ -395,7 +395,7 @@ fn open_file_in_root_directory() {
     exfat.load_metadata(&mut cursor).unwrap();
 
     let es = exfat.open(&mut cursor, "README.TXT").unwrap();
-    assert_eq!(es.name_string(), "README.TXT");
+    assert_eq!(es.name_string().expect("memory"), "README.TXT");
     assert_eq!(es.first_cluster(), 10);
 }
 
@@ -463,7 +463,7 @@ fn open_multi_component_path() {
     exfat.load_metadata(&mut cursor).unwrap();
 
     let es = exfat.open(&mut cursor, "DOCS/README.TXT").unwrap();
-    assert_eq!(es.name_string(), "README.TXT");
+    assert_eq!(es.name_string().expect("memory"), "README.TXT");
     assert_eq!(es.first_cluster(), 10);
 }
 

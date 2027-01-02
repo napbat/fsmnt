@@ -1,4 +1,4 @@
-//! A reader that overlays in-memory byte patches on another reader.
+//! A source that overlays in-memory byte patches on another source.
 //!
 //! Damaged media often keeps a *copy* of the structure a parser insists on
 //! reading from a fixed place: FAT32 and exFAT carry a backup boot region,
@@ -9,9 +9,13 @@
 //! other byte still comes from the source. Nothing is ever written back;
 //! the patches live only in this process.
 
-use std::io::{self, Read, Seek, SeekFrom};
+use alloc::vec::Vec;
+use core::fmt;
 
-/// One byte range served from memory instead of the underlying reader.
+use fsmnt_parser_core::io::{self, ReadAt};
+use fsmnt_parser_core::memory::OutOfMemory;
+
+/// One byte range served from memory instead of the underlying source.
 struct Patch {
     /// Absolute byte offset the patch starts at.
     offset: u64,
@@ -19,212 +23,123 @@ struct Patch {
     bytes: Vec<u8>,
 }
 
-impl Patch {
-    fn end(&self) -> u64 {
-        self.offset + self.bytes.len() as u64
-    }
-}
-
-/// `Read + Seek` adapter that substitutes in-memory patches for chosen
-/// byte ranges of `inner`.
+/// A [`ReadAt`] that substitutes in-memory patches for chosen byte ranges of
+/// another one.
 ///
 /// Reads never straddle a patch boundary: a read stops where the next patch
-/// begins (or where the current one ends), so callers that use `read_exact`
-/// see one seamless byte stream. Patches must not overlap; the last one
-/// added wins if they do, but that is a caller bug rather than a feature.
+/// begins (or where the current one ends), so callers that use
+/// [`read_exact_at`](ReadAt::read_exact_at) see one seamless byte stream.
+/// Patches must not overlap; the last one added wins if they do, but that is a
+/// caller bug rather than a feature.
 pub struct PatchedReader<R> {
     inner: R,
     /// Kept sorted by offset.
     patches: Vec<Patch>,
-    /// Logical read position.
-    position: u64,
-    /// Where `inner` currently is, to skip redundant seeks. `None` until
-    /// the first read.
-    inner_position: Option<u64>,
 }
 
-impl<R> std::fmt::Debug for PatchedReader<R> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<R> fmt::Debug for PatchedReader<R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PatchedReader")
-            .field("position", &self.position)
+            .field("patches", &self.patches.len())
             .finish_non_exhaustive()
     }
 }
 
-impl<R: Read + Seek> PatchedReader<R> {
+impl<R> PatchedReader<R> {
     /// Wrap `inner` with no patches yet.
     #[must_use]
-    pub fn new(inner: R) -> Self {
+    pub const fn new(inner: R) -> Self {
         Self {
             inner,
             patches: Vec::new(),
-            position: 0,
-            inner_position: None,
         }
     }
 
     /// Present `bytes` at `offset` instead of whatever `inner` holds there.
-    #[must_use]
-    pub fn with_patch(mut self, offset: u64, bytes: Vec<u8>) -> Self {
-        self.add_patch(offset, bytes);
-        self
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an allocation fails.
+    pub fn with_patch(mut self, offset: u64, bytes: Vec<u8>) -> Result<Self, OutOfMemory> {
+        self.add_patch(offset, bytes)?;
+        Ok(self)
     }
 
     /// Present `bytes` at `offset` instead of whatever `inner` holds there.
-    pub fn add_patch(&mut self, offset: u64, bytes: Vec<u8>) {
-        if bytes.is_empty() {
-            return;
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an allocation fails.
+    pub fn add_patch(&mut self, offset: u64, bytes: Vec<u8>) -> Result<(), OutOfMemory> {
+        if !bytes.is_empty() {
+            let at = self.patches.partition_point(|patch| patch.offset < offset);
+            self.patches.try_reserve(1)?;
+            self.patches.insert(at, Patch { offset, bytes });
         }
-        let at = self.patches.partition_point(|patch| patch.offset < offset);
-        self.patches.insert(at, Patch { offset, bytes });
+        Ok(())
     }
 
-    /// Give back the underlying reader; the patches are dropped.
+    /// Give back the underlying source; the patches are dropped.
     pub fn into_inner(self) -> R {
         self.inner
     }
+}
 
-    /// The patch covering `position`, if any, together with the byte offset
-    /// into it.
-    fn patch_at(&self, position: u64) -> Option<(&Patch, usize)> {
-        // The last patch starting at or before `position` is the only one
+impl<R: ReadAt> ReadAt for PatchedReader<R> {
+    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
+        // The last patch that starts at or before the offset is the only one
         // that can cover it, since patches do not overlap.
-        let idx = self
-            .patches
-            .partition_point(|patch| patch.offset <= position)
-            .checked_sub(1)?;
-        let patch = &self.patches[idx];
-        if position >= patch.end() {
-            return None;
+        let after = self.patches.partition_point(|patch| patch.offset <= offset);
+        if let Some(patch) = after.checked_sub(1).map(|index| &self.patches[index])
+            && let Ok(within) = usize::try_from(offset - patch.offset)
+            && let Some(rest) = patch.bytes.get(within..).filter(|rest| !rest.is_empty())
+        {
+            let count = rest.len().min(buffer.len());
+            buffer[..count].copy_from_slice(&rest[..count]);
+            return Ok(count);
         }
-        let into = usize::try_from(position - patch.offset).ok()?;
-        Some((patch, into))
+        // The bytes of the next patch must not come from the source.
+        let limit = self.patches.get(after).map_or(buffer.len(), |next| {
+            usize::try_from(next.offset - offset).map_or(buffer.len(), |gap| gap.min(buffer.len()))
+        });
+        self.inner.read_at(offset, &mut buffer[..limit])
     }
 
-    /// Start of the first patch that begins after `position`.
-    fn next_patch_start(&self, position: u64) -> Option<u64> {
-        let idx = self
-            .patches
-            .partition_point(|patch| patch.offset <= position);
-        self.patches.get(idx).map(|patch| patch.offset)
-    }
-}
-
-impl<R: Read + Seek> Read for PatchedReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        if let Some((patch, into)) = self.patch_at(self.position) {
-            let available = &patch.bytes[into..];
-            let n = available.len().min(buf.len());
-            buf[..n].copy_from_slice(&available[..n]);
-            self.position += n as u64;
-            return Ok(n);
-        }
-
-        // Plain region: read from `inner`, but never past the start of the
-        // next patch so its bytes are the patch's, not the source's.
-        let limit = self
-            .next_patch_start(self.position)
-            .map_or(buf.len(), |start| {
-                usize::try_from(start - self.position).map_or(buf.len(), |gap| gap.min(buf.len()))
-            });
-        if self.inner_position != Some(self.position) {
-            self.inner.seek(SeekFrom::Start(self.position))?;
-            self.inner_position = Some(self.position);
-        }
-        let n = self.inner.read(&mut buf[..limit])?;
-        self.position += n as u64;
-        self.inner_position = Some(self.position);
-        Ok(n)
-    }
-}
-
-impl<R: Read + Seek> Seek for PatchedReader<R> {
-    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        let new = match pos {
-            SeekFrom::Start(offset) => offset,
-            SeekFrom::Current(delta) => self
-                .position
-                .checked_add_signed(delta)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "seek before start"))?,
-            SeekFrom::End(delta) => {
-                // The end is the source's end (patches only replace bytes
-                // that exist, they do not extend the media).
-                let end = self.inner.seek(SeekFrom::End(0))?;
-                self.inner_position = Some(end);
-                end.checked_add_signed(delta).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "seek before start")
-                })?
-            }
-        };
-        self.position = new;
-        Ok(new)
+    /// Patches only replace bytes that exist, so the end is the one of the
+    /// source.
+    fn size(&self) -> io::Result<u64> {
+        self.inner.size()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
 
-    fn source() -> Cursor<Vec<u8>> {
-        Cursor::new((0..64u8).collect())
+    fn patched(patches: &[(u64, &[u8])]) -> PatchedReader<Vec<u8>> {
+        let mut reader = PatchedReader::new((0..64).collect());
+        for &(offset, bytes) in patches {
+            reader.add_patch(offset, bytes.to_vec()).expect("memory");
+        }
+        reader
+    }
+
+    fn read<const LENGTH: usize>(reader: &PatchedReader<Vec<u8>>, offset: u64) -> [u8; LENGTH] {
+        let mut bytes = [0; LENGTH];
+        reader.read_exact_at(offset, &mut bytes).expect("read");
+        bytes
     }
 
     #[test]
-    fn unpatched_reads_pass_through() {
-        let mut reader = PatchedReader::new(source());
-        let mut buf = [0u8; 8];
-        reader.read_exact(&mut buf).unwrap();
-        assert_eq!(buf, [0, 1, 2, 3, 4, 5, 6, 7]);
-    }
-
-    #[test]
-    fn patch_replaces_its_range_and_nothing_else() {
-        let mut reader = PatchedReader::new(source()).with_patch(4, vec![0xAA; 4]);
-        let mut buf = [0u8; 12];
-        reader.read_exact(&mut buf).unwrap();
-        assert_eq!(
-            buf,
-            [0, 1, 2, 3, 0xAA, 0xAA, 0xAA, 0xAA, 8, 9, 10, 11],
-            "bytes outside the patch must come from the source"
-        );
-    }
-
-    #[test]
-    fn seeking_into_a_patch_and_out_again() {
-        let mut reader = PatchedReader::new(source()).with_patch(16, vec![0xBB; 3]);
-        reader.seek(SeekFrom::Start(17)).unwrap();
-        let mut buf = [0u8; 4];
-        reader.read_exact(&mut buf).unwrap();
-        assert_eq!(buf, [0xBB, 0xBB, 19, 20]);
-        assert_eq!(reader.seek(SeekFrom::Current(-2)).unwrap(), 19);
-        assert_eq!(reader.seek(SeekFrom::End(-1)).unwrap(), 63);
-        let mut last = [0u8; 1];
-        reader.read_exact(&mut last).unwrap();
-        assert_eq!(last, [63]);
-    }
-
-    #[test]
-    fn multiple_patches_are_ordered_regardless_of_insertion() {
-        let mut reader = PatchedReader::new(source())
-            .with_patch(40, vec![2; 2])
-            .with_patch(8, vec![1; 2]);
-        let mut all = Vec::new();
-        reader.read_to_end(&mut all).unwrap();
-        assert_eq!(all.len(), 64);
-        assert_eq!(&all[8..10], &[1, 1]);
-        assert_eq!(&all[40..42], &[2, 2]);
-        assert_eq!(all[10], 10);
-        assert_eq!(all[39], 39);
-    }
-
-    #[test]
-    fn empty_patches_are_ignored_and_into_inner_returns_the_source() {
-        let reader = PatchedReader::new(source()).with_patch(0, Vec::new());
-        assert!(reader.patches.is_empty());
-        assert_eq!(reader.into_inner().into_inner().len(), 64);
+    fn patches_replace_their_ranges_and_nothing_else() {
+        // The order of the patches does not matter.
+        let reader = patched(&[(40, &[2; 2]), (4, &[1; 4]), (60, &[])]);
+        assert_eq!(read(&reader, 0), [0, 1, 2, 3, 1, 1, 1, 1, 8, 9, 10, 11]);
+        assert_eq!(read(&reader, 6), [1, 1, 8]);
+        assert_eq!(read(&reader, 39), [39, 2, 2, 42]);
+        assert_eq!(read(&reader, 60), [60, 61, 62, 63]);
+        assert_eq!(reader.size().expect("size"), 64);
+        assert_eq!(reader.read_at(64, &mut [0; 4]).expect("the end"), 0);
+        assert_eq!(reader.into_inner().len(), 64);
     }
 }

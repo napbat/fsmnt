@@ -1,6 +1,6 @@
 use crate::error::{ExFatError, Result};
-use alloc::vec;
 use alloc::vec::Vec;
+use fsmnt_parser_core::memory::OutOfMemory;
 
 /// Computes the up-case table checksum over raw (compressed) bytes.
 ///
@@ -26,7 +26,12 @@ pub fn compute_upcase_checksum(data: &[u8]) -> u32 {
 /// - Value equal to current index -> identity mapping (stored as 0)
 /// - Other value -> non-identity mapping (store the value)
 fn decompress_upcase_table(compressed: &[u8]) -> Result<Vec<u16>> {
-    let mut table = vec![0u16; 65_536];
+    const ENTRIES: usize = 65_536;
+    let mut table = Vec::new();
+    table
+        .try_reserve_exact(ENTRIES)
+        .map_err(OutOfMemory::from)?;
+    table.resize(ENTRIES, 0_u16);
     let mut index: usize = 0;
     let mut i = 0;
     let mut skip = false;

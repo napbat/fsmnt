@@ -12,9 +12,18 @@ use fsmnt_device::{
     DetectedBootSector, FS_DETECT_PROBE_SIZE, PartitionReader, detect_boot_sector_at,
     ext_backup_superblock_at,
 };
-use fsmnt_driver_api::FilesystemOpenOptions;
-use fsmnt_drivers::{ExtFilesystem, default_registry};
-use fsmnt_vfs::TargetFilesystem;
+use fsmnt_driver_api::{FilesystemOpenOptions, MissingFscryptKey, OpenError};
+use fsmnt_drivers::{ExtFilesystem, ExtOpenError, default_registry};
+use fsmnt_vfs::{FsError, FsResult, TargetFilesystem};
+
+/// The typed error of a volume that does not open.
+fn open_error<E: std::error::Error + 'static, T>(result: FsResult<T>) -> Box<E> {
+    match result {
+        Err(FsError::Format(error)) => error.downcast().expect("the type of the error"),
+        Err(error) => panic!("unexpected error: {error}"),
+        Ok(_) => panic!("the volume must not open"),
+    }
+}
 
 /// Load a fixture image from a sibling vendored crate, or `None` if the
 /// fixture has not been generated.
@@ -34,7 +43,7 @@ fn fixture(crate_name: &str, file: &str) -> Option<Vec<u8>> {
 
 /// Detect the filesystem type at the start of `image`.
 fn detect(image: &[u8]) -> DetectedBootSector {
-    detect_boot_sector_at(&mut Cursor::new(image), 0).expect("detect image")
+    detect_boot_sector_at(&Cursor::new(image), 0).expect("detect image")
 }
 
 /// Open `image` through the registry exactly as the mount path does.
@@ -53,7 +62,7 @@ fn exfat_image_detects_and_reads_through_registry() {
         return;
     };
 
-    let (detected, mut fs) = open(image);
+    let (detected, fs) = open(image);
     assert_eq!(detected, DetectedBootSector::ExFat);
 
     // The root must list and every entry must be statable by path.
@@ -94,7 +103,7 @@ fn ext_image_detects_and_reads_through_registry() {
         return;
     };
 
-    let (detected, mut fs) = open(image);
+    let (detected, fs) = open(image);
     assert_eq!(detected, DetectedBootSector::Ext);
 
     assert!(fs.try_is_dir("/").expect("root should stat"));
@@ -109,7 +118,7 @@ fn ext_no_key_names_are_traversable_through_registry() {
         return;
     };
 
-    let (detected, mut fs) = open(image);
+    let (detected, fs) = open(image);
     assert_eq!(detected, DetectedBootSector::Ext);
 
     let root = fs.read_dir("/").expect("root should list without keys");
@@ -161,8 +170,8 @@ fn ext_no_key_names_are_traversable_through_registry() {
         .read(&nested_path)
         .expect_err("no-key traversal exposes metadata, not encrypted file contents");
     assert!(
-        error.to_string().contains("master key") && error.to_string().contains("--fscrypt-key"),
-        "the content read should identify the missing key and its remedy: {error}"
+        matches!(&error, FsError::KeyRequired(error) if error.is::<MissingFscryptKey>()),
+        "the content read should identify the missing key: {error}"
     );
 }
 
@@ -186,13 +195,14 @@ fn ext_open_fails_when_root_directory_is_unusable() {
     let detected = detect(&image);
     assert_eq!(detected, DetectedBootSector::Ext);
 
-    let Err(err) = default_registry().open(Box::new(Cursor::new(image)), detected) else {
-        panic!("a volume whose root directory is unusable must not open");
-    };
-    let message = err.to_string();
+    let result = default_registry().open(Box::new(Cursor::new(image)), detected);
+    let error = open_error::<ExtOpenError, _>(result);
     assert!(
-        message.contains("root") && message.contains("usable filesystem"),
-        "error should point at the root directory check: {message}",
+        matches!(
+            *error,
+            ExtOpenError::RootNotADirectory | ExtOpenError::RootUnreadable(_)
+        ),
+        "error should point at the root directory check: {error}",
     );
 }
 
@@ -208,27 +218,25 @@ fn ext_backup_superblock_is_not_a_filesystem_start() {
         eprintln!("skipping: fs-ext/testdata/ext4-meta-bg.img not generated");
         return;
     };
-    let mut cursor = Cursor::new(image);
+    let cursor = Cursor::new(image);
 
     // The primary is a filesystem start; the backup is not, and the probe
     // can say which group the copy belongs to.
     assert_eq!(
-        detect_boot_sector_at(&mut cursor, 0).expect("detect primary"),
+        detect_boot_sector_at(&cursor, 0).expect("detect primary"),
         DetectedBootSector::Ext
     );
     assert_eq!(
-        detect_boot_sector_at(&mut cursor, META_BG_BACKUP_SUPERBLOCK_OFFSET)
-            .expect("detect backup"),
+        detect_boot_sector_at(&cursor, META_BG_BACKUP_SUPERBLOCK_OFFSET).expect("detect backup"),
         DetectedBootSector::Unknown,
         "an ext backup superblock must not classify as a filesystem start",
     );
     assert_eq!(
-        ext_backup_superblock_at(&mut cursor, 0).expect("probe primary"),
+        ext_backup_superblock_at(&cursor, 0).expect("probe primary"),
         None
     );
     assert_eq!(
-        ext_backup_superblock_at(&mut cursor, META_BG_BACKUP_SUPERBLOCK_OFFSET)
-            .expect("probe backup"),
+        ext_backup_superblock_at(&cursor, META_BG_BACKUP_SUPERBLOCK_OFFSET).expect("probe backup"),
         Some(1)
     );
 
@@ -262,14 +270,14 @@ fn ext_open_without_replay_presents_on_disk_state() {
     );
 
     // … while declining replay still opens, serves the root, and says so.
-    let mut raw =
+    let raw =
         ExtFilesystem::new_without_replay(Cursor::new(image.clone())).expect("open without replay");
     assert_eq!(raw.overlay_kind(), "unreplayed");
     assert!(raw.try_is_dir("/").expect("root should stat"));
 
     // The same choice reaches the driver through the registry's options.
     let options = FilesystemOpenOptions::new().with_journal_replay(false);
-    let mut through_registry = default_registry()
+    let through_registry = default_registry()
         .open_with_options(
             Box::new(Cursor::new(image)),
             DetectedBootSector::Ext,
@@ -297,7 +305,7 @@ fn exfat_opens_through_backup_boot_region_when_sector_zero_is_damaged() {
         "backup boot region must classify a volume with a dead sector 0"
     );
 
-    let mut fs = default_registry()
+    let fs = default_registry()
         .open(Box::new(Cursor::new(image)), detected)
         .expect("exFAT must open through its backup boot region");
     let entries = fs.read_dir("/").expect("root should list");
@@ -318,13 +326,14 @@ fn registry_rejects_type_with_no_driver() {
     let detected = detect(&image);
     assert_eq!(detected, DetectedBootSector::Unknown);
 
-    let Err(err) = default_registry().open(Box::new(Cursor::new(image)), detected) else {
-        panic!("Unknown must not resolve to a driver");
-    };
-    assert!(
-        err.to_string().contains("no filesystem driver"),
-        "unexpected error: {err}",
-    );
+    let result = default_registry().open(Box::new(Cursor::new(image)), detected);
+    assert!(matches!(
+        *open_error(result),
+        OpenError::NoDriver {
+            detected: DetectedBootSector::Unknown,
+            ..
+        }
+    ));
 }
 
 /// Bytes the primary metadata of `ext4-multigroup.img` occupies: 1 KiB
@@ -360,7 +369,7 @@ fn ext_opens_from_a_backup_superblock_when_the_primary_is_wiped() {
     // Group 1 keeps a copy of both the superblock and the descriptor
     // table, which is enough to locate every inode again.
     let options = FilesystemOpenOptions::new().with_ext_backup_superblock(Some(1));
-    let mut fs = default_registry()
+    let fs = default_registry()
         .open_with_options(
             Box::new(Cursor::new(damaged.clone())),
             DetectedBootSector::Ext,
@@ -380,17 +389,15 @@ fn ext_opens_from_a_backup_superblock_when_the_primary_is_wiped() {
 
     // sparse_super keeps copies in groups 1, 3, 5 and 7 only.
     let options = FilesystemOpenOptions::new().with_ext_backup_superblock(Some(2));
-    let Err(error) = default_registry().open_with_options(
+    let result = default_registry().open_with_options(
         Box::new(Cursor::new(damaged)),
         DetectedBootSector::Ext,
         &options,
-    ) else {
-        panic!("group 2 holds no backup superblock, so the open must fail");
-    };
-    assert!(
-        error.to_string().contains("no ext backup superblock"),
-        "the failure should name the missing copy: {error}",
     );
+    assert!(matches!(
+        *open_error(result),
+        ExtOpenError::NoBackup { group: 2 }
+    ));
 }
 
 #[test]
@@ -403,7 +410,7 @@ fn ext_meta_bg_opens_from_its_backup_superblock() {
     // META_BG scatters the descriptor blocks, so only the superblock copy
     // is patched in; the descriptors are read from where they already are.
     let options = FilesystemOpenOptions::new().with_ext_backup_superblock(Some(1));
-    let mut fs = default_registry()
+    let fs = default_registry()
         .open_with_options(
             Box::new(Cursor::new(image)),
             DetectedBootSector::Ext,
@@ -437,21 +444,17 @@ fn ext_salvage_recovers_files_when_the_root_directory_is_gone() {
     let mut damaged = image;
     damaged[EXT4_ROOT_DIRECTORY_BLOCK].fill(0);
 
-    let Err(error) = default_registry().open(
+    let result = default_registry().open(
         Box::new(Cursor::new(damaged.clone())),
         DetectedBootSector::Ext,
-    ) else {
-        panic!("a volume whose root cannot be listed must not open by default");
-    };
-    assert!(
-        error
-            .to_string()
-            .contains("root directory cannot be listed"),
-        "unexpected error: {error}",
     );
+    assert!(matches!(
+        *open_error(result),
+        ExtOpenError::RootNotListable(_)
+    ));
 
     let options = FilesystemOpenOptions::new().with_salvage(true);
-    let mut fs = default_registry()
+    let fs = default_registry()
         .open_with_options(
             Box::new(Cursor::new(damaged)),
             DetectedBootSector::Ext,
@@ -523,16 +526,13 @@ fn ext_replay_failure_points_at_the_no_replay_view() {
     let mut damaged = image;
     damaged[EXT4_JOURNAL_SUPERBLOCK].fill(0xFF);
 
-    let Err(error) = ExtFilesystem::new(Cursor::new(damaged.clone())) else {
-        panic!("replay cannot succeed without a journal");
-    };
-    let message = error.to_string();
+    let error = open_error::<ExtOpenError, _>(ExtFilesystem::new(Cursor::new(damaged.clone())));
     assert!(
-        message.contains("--no-journal-replay"),
-        "a replay failure should name the view that still works: {message}",
+        matches!(*error, ExtOpenError::Replay { .. }),
+        "a replay failure should name its step: {error}",
     );
 
-    let mut raw = ExtFilesystem::new_without_replay(Cursor::new(damaged))
+    let raw = ExtFilesystem::new_without_replay(Cursor::new(damaged))
         .expect("the on-disk view is unaffected by the broken journal");
     assert!(raw.try_is_dir("/").expect("root should stat"));
 }

@@ -1,13 +1,13 @@
 //! The clusters of one file.
 
 use super::table::Table;
-use super::{read_at, write_at, write_zeros};
+use super::{write_at, write_zeros};
 use crate::error::{FatError, Result};
 use crate::fat::Fat;
 use crate::io::{Read, Seek, Write};
 
 /// A list of clusters that can grow and shrink.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Chain {
     first: Option<u32>,
     /// The length and the last cluster, after the first walk over the chain.
@@ -37,6 +37,15 @@ impl Chain {
         fs: &mut T,
     ) -> Result<u32> {
         Ok(self.extent(table, fs)?.map_or(0, |(count, _)| count))
+    }
+
+    /// Returns the number of clusters without a walk over the chain. It is `None`
+    /// if nobody counted them yet.
+    pub(super) fn known_len(&self) -> Option<u32> {
+        match self.first {
+            Some(_) => self.extent.map(|(count, _)| count),
+            None => Some(0),
+        }
     }
 
     fn extent<T: Read + Write + Seek>(
@@ -157,24 +166,6 @@ impl Chain {
             length -= piece;
         }
         Ok(())
-    }
-
-    /// Fills `data` from `offset`.
-    pub(super) fn read<T: Read + Write + Seek>(
-        &mut self,
-        volume: (&Fat, &mut Table),
-        fs: &mut T,
-        offset: u64,
-        data: &mut [u8],
-    ) -> Result<()> {
-        let length = u64::try_from(data.len()).map_err(|_| FatError::FileTooLarge)?;
-        let mut rest = data;
-        self.for_each_piece(volume, fs, offset, length, |fs, position, piece| {
-            let piece = usize::try_from(piece).map_err(|_| FatError::FileTooLarge)?;
-            let (now, later) = core::mem::take(&mut rest).split_at_mut(piece);
-            rest = later;
-            read_at(fs, position, now)
-        })
     }
 
     /// Stores `data` at `offset`.

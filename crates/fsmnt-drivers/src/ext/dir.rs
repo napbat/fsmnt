@@ -1,20 +1,19 @@
 //! Directory listing for the ext adapter.
 //!
-//! Split out of [`super`] so each file stays well under the crate's
-//! 1000-line ceiling; [`list`] is the body of
-//! [`ExtFilesystem::read_dir`](super::ExtFilesystem::read_dir).
+//! [`list`] is the body of [`Format::list`](crate::adapter::Format::list).
 
-use std::path::Path;
+use alloc::vec::Vec;
 
-use fs_ext::io::{Read, Seek};
 use fs_ext::{Ext, ExtError};
+use fsmnt_parser_core::io::{Read, Seek};
 use fsmnt_parser_core::iter::FsTryIterator;
+use fsmnt_parser_core::memory::{OutOfMemory, try_push, try_to_vec};
 use fsmnt_parser_core::traverse::{EntryKind, FsDirectory};
-use fsmnt_vfs::{FsEntry, FsEntryFlags, FsMetadata, FsResult};
+use fsmnt_vfs::{FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult};
 use tracing::debug;
 
-use super::{Reader, map_ext_error, metadata_of};
-use crate::adapter::string_from_bytes;
+use super::{Reader, metadata_of};
+use crate::adapter::{AtPath, FormatError, link_flags, string_from_bytes};
 
 /// Directory-entry `file_type` byte for a directory (`EXT4_FT_DIR`).
 ///
@@ -35,28 +34,26 @@ fn describe<R: Read + Seek>(
     reader: &mut Reader<'_, R>,
     inum: u32,
     file_type: u8,
-) -> (FsMetadata, FsEntryFlags) {
-    let Ok(inode) = ext.inode(reader, inum) else {
-        let mut flags = FsEntryFlags::empty();
-        if file_type == EXT4_FT_SYMLINK {
-            flags |= FsEntryFlags::REPARSE_POINT;
-        }
+) -> FsResult<(FsMetadata, FsEntryFlags)> {
+    let inode = match ext.inode(reader, inum) {
+        Ok(inode) => Some(inode),
+        // This says nothing about the inode.
+        Err(ExtError::OutOfMemory) => return Err(FsError::OutOfMemory),
+        Err(_) => None,
+    };
+    let Some(inode) = inode else {
         let metadata = FsMetadata {
             is_dir: file_type == EXT4_FT_DIR,
             is_symlink: file_type == EXT4_FT_SYMLINK,
             ..FsMetadata::default()
         };
-        return (metadata, flags);
+        return Ok((metadata, link_flags(file_type == EXT4_FT_SYMLINK)));
     };
 
-    let mut flags = FsEntryFlags::empty();
-    if inode.is_symlink() {
-        flags |= FsEntryFlags::REPARSE_POINT;
-    }
-    (metadata_of(&inode), flags)
+    Ok((metadata_of(&inode), link_flags(inode.is_symlink())))
 }
 
-/// List the directory at `inum`, reporting entry paths under `path`.
+/// List the directory at `inum`. `path` is only for an error.
 ///
 /// Runs in two passes. The first is purely structural and uses
 /// `raw_entries`, so iterator errors can only come from dirent parsing and
@@ -73,20 +70,17 @@ pub(super) fn list<R: Read + Seek>(
     inum: u32,
     path: &str,
 ) -> FsResult<Vec<FsEntry>> {
-    // Entries inherit the caller's path verbatim, matching the NTFS
-    // adapter: read_dir("C:\\Windows") reports "C:\\Windows\\foo".
-    let parent_path = Path::new(path);
-
     let raw = names(ext, reader, inum, path)?;
 
-    let mut entries = Vec::with_capacity(raw.len());
+    let mut entries = Vec::new();
+    entries
+        .try_reserve_exact(raw.len())
+        .map_err(OutOfMemory::from)?;
     for (name_bytes, entry_inum, file_type) in raw {
-        let name = string_from_bytes(name_bytes);
-        let (metadata, flags) = describe(ext, reader, entry_inum, file_type);
+        let (metadata, flags) = describe(ext, reader, entry_inum, file_type)?;
 
         entries.push(FsEntry {
-            path: parent_path.join(&name),
-            name,
+            name: string_from_bytes(name_bytes)?,
             flags,
             file_id: Some(u64::from(entry_inum)),
             metadata,
@@ -114,9 +108,12 @@ fn names<R: Read + Seek>(
     inum: u32,
     path: &str,
 ) -> FsResult<Vec<(Vec<u8>, u32, u8)>> {
-    let encrypted = ext
-        .inode(reader, inum)
-        .is_ok_and(|inode| inode.is_encrypted());
+    let encrypted = match ext.inode(reader, inum) {
+        Ok(inode) => inode.is_encrypted(),
+        // Without this, the listing would have the encrypted names.
+        Err(ExtError::OutOfMemory) => return Err(FsError::OutOfMemory),
+        Err(_) => false,
+    };
     if encrypted {
         match decrypted_names(ext, reader, inum) {
             Ok(entries) => return Ok(entries),
@@ -128,7 +125,7 @@ fn names<R: Read + Seek>(
                     "listing an encrypted directory in the kernel's no-key form"
                 );
             }
-            Err(e) => return Err(map_ext_error(e, path)),
+            Err(e) => return Err(e.at(path)),
         }
     }
     structural_names(ext, reader, inum, path, encrypted)
@@ -145,20 +142,18 @@ fn structural_names<R: Read + Seek>(
 ) -> FsResult<Vec<(Vec<u8>, u32, u8)>> {
     let mut raw = Vec::new();
     let mut dir = ext.directory_at(inum);
-    let mut iter = dir
-        .raw_entries(reader)
-        .map_err(|e| map_ext_error(e, path))?;
-    while let Some(entry) = iter.try_next(reader).map_err(|e| map_ext_error(e, path))? {
+    let mut iter = dir.raw_entries(reader).at(path)?;
+    while let Some(entry) = iter.try_next(reader).at(path)? {
         let name_bytes = entry.name_bytes();
         if name_bytes == b"." || name_bytes == b".." {
             continue;
         }
         let name = if encrypted {
-            entry.name_nokey_encoded()
+            entry.name_nokey_encoded()?
         } else {
-            name_bytes.to_vec()
+            try_to_vec(name_bytes)?
         };
-        raw.push((name, entry.inode_number(), entry.file_type()));
+        try_push(&mut raw, (name, entry.inode_number(), entry.file_type()))?;
     }
     Ok(raw)
 }
@@ -183,7 +178,11 @@ fn decrypted_names<R: Read + Seek>(
         if name == b"." || name == b".." {
             continue;
         }
-        named.push((name.to_vec(), entry.inode_number(), file_type(entry.kind())));
+        let name = try_to_vec(name)?;
+        try_push(
+            &mut named,
+            (name, entry.inode_number(), file_type(entry.kind())),
+        )?;
     }
     Ok(named)
 }

@@ -15,11 +15,14 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use fsmnt_parser_core::memory::try_string;
+
 #[cfg(test)]
 use crate::dir_entry::FileNameEntry;
 use crate::dir_entry::{
     ExFatFileAttributes, FileDirectoryEntry, StreamExtensionEntry, VolumeLabelEntry,
 };
+use crate::error::Result;
 use crate::time::ExFatTimestamp;
 
 /// Computes the entry set checksum over raw entry set bytes.
@@ -144,9 +147,12 @@ impl ExFatEntrySet {
 
     /// Returns the file name as a Rust `String`, replacing invalid
     /// UTF-16 sequences with the Unicode replacement character.
-    #[must_use]
-    pub fn name_string(&self) -> String {
-        String::from_utf16_lossy(&self.name_chars)
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the allocation fails.
+    pub fn name_string(&self) -> Result<String> {
+        lossy_string(self.name_chars.iter().copied())
     }
 
     // --------------------------------------------------------
@@ -290,15 +296,18 @@ fn assemble_file_name(entries: &[FileNameEntry], name_length: u8) -> Vec<u16> {
 ///
 /// The label is stored as UTF-16LE with up to 11 characters
 /// (22 bytes). The `character_count` field limits extraction.
-pub(crate) fn decode_volume_label(entry: &VolumeLabelEntry) -> String {
-    let count = usize::from(entry.character_count.min(11));
-    let mut chars = Vec::with_capacity(count);
-    for i in 0..count {
-        let lo = entry.volume_label[i * 2];
-        let hi = entry.volume_label[i * 2 + 1];
-        chars.push(u16::from_le_bytes([lo, hi]));
-    }
-    String::from_utf16_lossy(&chars)
+pub(crate) fn decode_volume_label(entry: &VolumeLabelEntry) -> Result<String> {
+    let (units, _) = entry.volume_label.as_chunks::<2>();
+    let units = units.iter().take(usize::from(entry.character_count));
+    lossy_string(units.map(|unit| u16::from_le_bytes(*unit)))
+}
+
+/// Decodes UTF-16. U+FFFD replaces a broken surrogate pair.
+fn lossy_string(units: impl Iterator<Item = u16>) -> Result<String> {
+    let chars = char::decode_utf16(units);
+    Ok(try_string(
+        chars.map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER)),
+    )?)
 }
 
 #[cfg(test)]
@@ -540,6 +549,6 @@ mod tests {
             reserved: [0; 8],
         };
 
-        assert_eq!(decode_volume_label(&entry), "TEST");
+        assert_eq!(decode_volume_label(&entry).expect("memory"), "TEST");
     }
 }

@@ -97,7 +97,7 @@ fn a_directory_handle_survives_a_rename() {
     let mut fs = open_writable(&image, DetectedBootSector::Fat12);
     writer(fs.as_mut()).create_directory("old").expect("create");
     writer(fs.as_mut()).create_file("old/file").expect("create");
-    let mut directory = fs
+    let directory = fs
         .open("old")
         .and_then(fsmnt_vfs::OpenedTarget::into_directory)
         .expect("open a directory");
@@ -105,7 +105,7 @@ fn a_directory_handle_survives_a_rename() {
         .rename("old", "new", false)
         .expect("rename");
     let entries = fs
-        .load_open_directory(&mut directory)
+        .load_open_directory(&directory)
         .expect("list the open directory");
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].name, "file");

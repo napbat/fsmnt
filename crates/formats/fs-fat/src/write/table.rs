@@ -1,7 +1,8 @@
 //! The allocation of clusters.
 
-use alloc::vec;
 use alloc::vec::Vec;
+
+use fsmnt_parser_core::memory::try_zeroed;
 
 use super::{read_at, write_at};
 use crate::error::{FatError, Result};
@@ -32,8 +33,8 @@ pub(super) struct Table {
 }
 
 impl Table {
-    pub(super) fn new(fat: &Fat, free: u32) -> Self {
-        Self {
+    pub(super) fn new(fat: &Fat, free: u32) -> Result<Self> {
+        Ok(Self {
             kind: fat.fat_type(),
             clusters: fat.total_clusters(),
             start: fat.table_offset(),
@@ -43,12 +44,12 @@ impl Table {
             } else {
                 fat.fat_count()
             },
-            block: vec![0; usize::from(fat.sector_size())],
+            block: try_zeroed(usize::from(fat.sector_size()))?,
             block_start: None,
             block_changed: false,
             free,
             next: 2,
-        }
+        })
     }
 
     pub(super) const fn free_count(&self) -> u32 {

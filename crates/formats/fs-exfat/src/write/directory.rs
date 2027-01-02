@@ -2,8 +2,10 @@
 
 use alloc::vec::Vec;
 
+use fsmnt_parser_core::memory::{OutOfMemory, try_push};
+
 use super::set::{DataPlace, EntrySet, SlotBytes};
-use super::slots::{Item, MAX_SLOTS, SlotWalk};
+use super::slots::{Item, MAX_SLOTS, Offsets, SlotWalk};
 use super::stream::Stream;
 use super::{ExFatWriter, read_at, write_at};
 use crate::dir_entry::DIR_ENTRY_SIZE;
@@ -20,10 +22,10 @@ const IN_USE: u8 = 0x80;
 const REMOVED_FILE: u8 = 0x05;
 
 /// A directory, and where its own entry set is.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Directory {
     /// The slots of the entry set, or `None` for the root directory.
-    slots: Option<Vec<u64>>,
+    slots: Option<Offsets>,
     pub(super) stream: Stream,
 }
 
@@ -32,7 +34,7 @@ pub(super) struct Directory {
 pub(super) struct Located {
     /// The offsets in the volume of the slots. The first one identifies the
     /// object, because an empty file has no cluster.
-    pub(super) slots: Vec<u64>,
+    pub(super) slots: Offsets,
     pub(super) set: EntrySet,
     /// Whether the name has the requested upper and lower case too.
     pub(super) same_case: bool,
@@ -42,7 +44,7 @@ pub(super) struct Located {
 #[derive(Debug)]
 pub(super) struct Place {
     /// The offsets of the free slots. They can be fewer than the set needs.
-    slots: Vec<u64>,
+    slots: Offsets,
     /// How many slots the set needs.
     needed: usize,
     /// A slot before the set that stays free. It was the end of the directory.
@@ -56,7 +58,7 @@ impl ExFatWriter {
     pub(super) fn root_directory(&self) -> Directory {
         Directory {
             slots: None,
-            stream: self.root.clone(),
+            stream: self.root,
         }
     }
 
@@ -94,8 +96,8 @@ impl ExFatWriter {
     ///
     /// The path must not go through the directory with the first cluster
     /// `moving`, because that directory would move into itself.
-    pub(super) fn directory<T: Read + Write + Seek>(
-        &mut self,
+    pub(super) fn directory<T: Read + Seek>(
+        &self,
         fs: &mut T,
         components: &[&str],
         moving: Option<u32>,
@@ -121,8 +123,8 @@ impl ExFatWriter {
     }
 
     /// Finds an entry set by its name.
-    pub(super) fn lookup<T: Read + Write + Seek>(
-        &mut self,
+    pub(super) fn lookup<T: Read + Seek>(
+        &self,
         fs: &mut T,
         directory: &Directory,
         name: &str,
@@ -132,8 +134,8 @@ impl ExFatWriter {
             .upcase_table()
             .ok_or(ExFatError::MetadataNotLoaded)?;
         let hash = upcase.name_hash_for_str(name);
-        let mut walk = SlotWalk::new(&directory.stream);
-        while let Some(item) = walk.next(&mut self.space, fs)? {
+        let mut walk = SlotWalk::new(&self.exfat, &directory.stream);
+        while let Some(item) = walk.next(&self.exfat, fs)? {
             let (slots, set) = match item {
                 Item::Unused(..) => break,
                 Item::Set(slots, set) if set.name_hash() == hash => (slots, set),
@@ -159,13 +161,9 @@ impl ExFatWriter {
     }
 
     /// Whether a directory has no files and no directories.
-    pub(super) fn is_empty<T: Read + Write + Seek>(
-        &mut self,
-        fs: &mut T,
-        directory: &Stream,
-    ) -> Result<bool> {
-        let mut walk = SlotWalk::new(directory);
-        while let Some(item) = walk.next(&mut self.space, fs)? {
+    pub(super) fn is_empty<T: Read + Seek>(&self, fs: &mut T, directory: &Stream) -> Result<bool> {
+        let mut walk = SlotWalk::new(&self.exfat, directory);
+        while let Some(item) = walk.next(&self.exfat, fs)? {
             match item {
                 Item::Unused(..) => break,
                 Item::Set(..) => return Ok(false),
@@ -179,15 +177,15 @@ impl ExFatWriter {
     ///
     /// The entry sets in `leaving` are about to go, so their slots count as
     /// free.
-    pub(super) fn find_place<T: Read + Write + Seek>(
-        &mut self,
+    pub(super) fn find_place<T: Read + Seek>(
+        &self,
         fs: &mut T,
         directory: &Directory,
         needed: usize,
         leaving: &[&Located],
     ) -> Result<Place> {
         let mut place = Place {
-            slots: Vec::with_capacity(needed),
+            slots: Offsets::default(),
             needed,
             gap: None,
             stale: Vec::new(),
@@ -195,13 +193,13 @@ impl ExFatWriter {
         // The first two entries must be in one sector.
         let sector = u64::from(self.exfat.bytes_per_sector());
         let starts_well = |offset: u64| offset % sector != sector - SLOT;
-        let mut walk = SlotWalk::new(&directory.stream);
-        while let Some(item) = walk.next(&mut self.space, fs)? {
+        let mut walk = SlotWalk::new(&self.exfat, &directory.stream);
+        while let Some(item) = walk.next(&self.exfat, fs)? {
             match item {
                 Item::Unused(offset, kind) => {
                     // The slot after the set is the new end.
                     if kind != 0 {
-                        place.stale.push(offset);
+                        try_push(&mut place.stale, offset)?;
                     }
                     if place.slots.len() == needed {
                         break;
@@ -209,21 +207,21 @@ impl ExFatWriter {
                     if place.slots.is_empty() && !starts_well(offset) {
                         place.gap = Some(offset);
                     } else {
-                        place.slots.push(offset);
+                        place.slots.push(offset)?;
                     }
                     continue;
                 }
                 Item::Free(offset) => {
                     if !place.slots.is_empty() || starts_well(offset) {
-                        place.slots.push(offset);
+                        place.slots.push(offset)?;
                     }
                 }
                 Item::Set(slots, _) if leaving.iter().any(|entry| entry.slots[0] == slots[0]) => {
-                    for offset in slots {
+                    for &offset in slots.iter() {
                         if place.slots.len() < needed
                             && (!place.slots.is_empty() || starts_well(offset))
                         {
-                            place.slots.push(offset);
+                            place.slots.push(offset)?;
                         }
                     }
                 }
@@ -269,8 +267,7 @@ impl ExFatWriter {
                 start,
                 missing * SLOT,
                 |_, offset, length| {
-                    slots.extend((0..length / SLOT).map(|index| offset + index * SLOT));
-                    Ok(())
+                    (0..length / SLOT).try_for_each(|index| slots.push(offset + index * SLOT))
                 },
             );
             let stored = added.and_then(|()| self.store_directory(fs, directory));
@@ -299,7 +296,7 @@ impl ExFatWriter {
     ) -> Result<()> {
         let stream = &directory.stream;
         let Some(slots) = &directory.slots else {
-            self.root = stream.clone();
+            self.root = *stream;
             return Ok(());
         };
         self.space.flush(fs)?;
@@ -311,7 +308,7 @@ impl ExFatWriter {
             valid: size,
         };
         Self::edit_set(fs, slots, |set| set.set_data(data))?;
-        self.update_directory_node(slots[0], stream);
+        self.update_directory_node(slots[0], *stream);
         Ok(())
     }
 
@@ -320,12 +317,12 @@ impl ExFatWriter {
     pub(super) fn store<T: Read + Write + Seek>(
         &mut self,
         fs: &mut T,
-        place: Place,
+        place: &Place,
         set: &mut EntrySet,
-    ) -> Result<Vec<u64>> {
+    ) -> Result<Offsets> {
         // The bitmap must have the clusters before an entry set uses them.
         self.space.flush(fs)?;
-        self.write_slots(fs, &place.slots, &set.slots())?;
+        self.write_slots(fs, &place.slots, set.sealed())?;
         Ok(place.slots)
     }
 
@@ -351,7 +348,7 @@ impl ExFatWriter {
     }
 
     /// Removes an entry set from its directory. The clusters stay allocated.
-    pub(super) fn erase<T: Write + Seek>(fs: &mut T, entry: &mut Located) -> Result<()> {
+    pub(super) fn erase<T: Write + Seek>(fs: &mut T, entry: &Located) -> Result<()> {
         // The file entry goes first, because nothing uses the others without it.
         for (&offset, slot) in entry.slots.iter().zip(entry.set.slots()) {
             write_at(fs, offset, &[slot[0] & !IN_USE])?;
@@ -360,8 +357,8 @@ impl ExFatWriter {
     }
 
     /// Writes an erased entry set again, after a later step failed.
-    pub(super) fn restore<T: Write + Seek>(&self, fs: &mut T, entry: &mut Located) -> Result<()> {
-        self.write_slots(fs, &entry.slots, &entry.set.slots())
+    pub(super) fn restore<T: Write + Seek>(&self, fs: &mut T, entry: &Located) -> Result<()> {
+        self.write_slots(fs, &entry.slots, entry.set.slots())
     }
 
     /// Changes the file entry and the stream entry of a set.
@@ -370,13 +367,16 @@ impl ExFatWriter {
         offsets: &[u64],
         edit: impl FnOnce(&mut EntrySet),
     ) -> Result<()> {
-        let mut slots = Vec::with_capacity(offsets.len());
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(offsets.len())
+            .map_err(OutOfMemory::from)?;
         for &offset in offsets {
             let mut slot = [0; DIR_ENTRY_SIZE];
             read_at(fs, offset, &mut slot)?;
             slots.push(slot);
         }
-        let mut set = EntrySet::from_slots(&slots, offsets[0])?;
+        let mut set = EntrySet::from_slots(slots, offsets[0])?;
         edit(&mut set);
         Self::write_head(fs, offsets, &mut set)
     }
@@ -388,7 +388,7 @@ impl ExFatWriter {
         offsets: &[u64],
         set: &mut EntrySet,
     ) -> Result<()> {
-        let slots = set.slots();
+        let slots = set.sealed();
         if let [file, stream, ..] = offsets
             && file + SLOT != *stream
         {

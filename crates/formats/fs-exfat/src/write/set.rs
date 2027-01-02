@@ -2,7 +2,8 @@
 
 use alloc::vec::Vec;
 
-use zerocopy::{FromZeros, IntoBytes, transmute};
+use fsmnt_parser_core::memory::{OutOfMemory, try_collect, try_to_vec};
+use zerocopy::{FromZeros, transmute, transmute_mut, transmute_ref};
 
 use crate::dir_entry::{
     DIR_ENTRY_SIZE, ENTRY_TYPE_FILE, ENTRY_TYPE_NAME, ENTRY_TYPE_STREAM, ENTRY_TYPE_VENDOR_ALLOC,
@@ -39,10 +40,10 @@ impl NewName {
         if name.is_empty() || name.ends_with([' ', '.']) || name.contains(forbidden) {
             return Err(ExFatError::InvalidName);
         }
-        let units: Vec<u16> = name.encode_utf16().collect();
-        if units.len() > usize::from(u8::MAX) {
+        if name.encode_utf16().count() > usize::from(u8::MAX) {
             return Err(ExFatError::InvalidName);
         }
+        let units = try_collect(name.encode_utf16())?;
         Ok(Self {
             hash: upcase.name_hash_for_name(&units),
             units,
@@ -61,12 +62,11 @@ pub(super) struct DataPlace {
     pub(super) valid: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(super) struct EntrySet {
-    file: FileDirectoryEntry,
-    stream: StreamExtensionEntry,
-    /// The name entries, and the entries of a vendor after them.
-    rest: Vec<SlotBytes>,
+    /// The file entry, the stream entry, the name entries, and the entries of a
+    /// vendor after them. There are at least two.
+    slots: Vec<SlotBytes>,
 }
 
 impl EntrySet {
@@ -83,9 +83,7 @@ impl EntrySet {
         stream.entry_type = ENTRY_TYPE_STREAM;
         stream.general_flags = FLAG_ALLOCATION_POSSIBLE;
         let mut set = Self {
-            file,
-            stream,
-            rest: Vec::new(),
+            slots: try_to_vec(&[transmute!(file), transmute!(stream)])?,
         };
         set.set_created(time);
         set.set_modified(time);
@@ -95,16 +93,15 @@ impl EntrySet {
     }
 
     /// Takes an entry set from its slots, and checks their types.
-    pub(super) fn from_slots(slots: &[SlotBytes], offset: u64) -> Result<Self> {
+    pub(super) fn from_slots(slots: Vec<SlotBytes>, offset: u64) -> Result<Self> {
         let invalid = |reason| ExFatError::InvalidEntrySet {
             reason,
             byte_offset: offset,
         };
-        let [file, stream, rest @ ..] = slots else {
+        let [_, stream, rest @ ..] = slots.as_slice() else {
             return Err(invalid("it has no stream entry"));
         };
-        let file: FileDirectoryEntry = transmute!(*file);
-        let stream: StreamExtensionEntry = transmute!(*stream);
+        let stream: &StreamExtensionEntry = transmute_ref!(stream);
         if stream.entry_type != ENTRY_TYPE_STREAM {
             return Err(invalid("the second entry is not a stream entry"));
         }
@@ -121,54 +118,77 @@ impl EntrySet {
         {
             return Err(invalid("it has an unknown entry"));
         }
+        Ok(Self { slots })
+    }
+
+    pub(super) fn try_clone(&self) -> Result<Self> {
         Ok(Self {
-            file,
-            stream,
-            rest: rest.to_vec(),
+            slots: try_to_vec(&self.slots)?,
         })
+    }
+
+    fn file(&self) -> &FileDirectoryEntry {
+        transmute_ref!(&self.slots[0])
+    }
+
+    fn file_mut(&mut self) -> &mut FileDirectoryEntry {
+        transmute_mut!(&mut self.slots[0])
+    }
+
+    fn stream(&self) -> &StreamExtensionEntry {
+        transmute_ref!(&self.slots[1])
+    }
+
+    fn stream_mut(&mut self) -> &mut StreamExtensionEntry {
+        transmute_mut!(&mut self.slots[1])
     }
 
     /// Gives the object another name, and keeps the entries of a vendor.
     pub(super) fn rename(&mut self, name: &NewName) -> Result<()> {
-        let mut rest = Vec::new();
+        let vendor = self.vendor_entries();
+        let count = 2 + name.units.len().div_ceil(NAME_PART) + vendor.len();
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(count).map_err(OutOfMemory::from)?;
+        slots.extend_from_slice(&self.slots[..2]);
         for part in name.units.chunks(NAME_PART) {
             let mut entry = FileNameEntry::new_zeroed();
             entry.entry_type = ENTRY_TYPE_NAME;
             for (stored, unit) in entry.file_name.as_chunks_mut::<2>().0.iter_mut().zip(part) {
                 *stored = unit.to_le_bytes();
             }
-            rest.push(transmute!(entry));
+            slots.push(transmute!(entry));
         }
-        rest.extend_from_slice(self.vendor_entries());
-        let secondary = rest.len() + 1;
+        slots.extend_from_slice(vendor);
+        let secondary = slots.len() - 1;
         if secondary > MAX_SECONDARY {
             return Err(ExFatError::InvalidName);
         }
-        self.file.secondary_count = u8::try_from(secondary).map_err(|_| ExFatError::InvalidName)?;
-        self.stream.name_length =
-            u8::try_from(name.units.len()).map_err(|_| ExFatError::InvalidName)?;
-        self.stream.name_hash = name.hash.into();
-        self.rest = rest;
+        let secondary = u8::try_from(secondary).map_err(|_| ExFatError::InvalidName)?;
+        let name_length = u8::try_from(name.units.len()).map_err(|_| ExFatError::InvalidName)?;
+        self.slots = slots;
+        self.file_mut().secondary_count = secondary;
+        let stream = self.stream_mut();
+        stream.name_length = name_length;
+        stream.name_hash = name.hash.into();
         Ok(())
     }
 
-    /// Takes the name of `other`, which has no entries of a vendor.
-    pub(super) fn take_name(&mut self, other: &Self) {
-        self.file.secondary_count = other.file.secondary_count;
-        self.stream.name_length = other.stream.name_length;
-        self.stream.name_hash = other.stream.name_hash;
-        self.rest.clone_from(&other.rest);
-    }
-
-    /// The number of slots.
-    pub(super) fn slot_count(&self) -> usize {
-        self.rest.len() + 2
+    /// Takes the name of `other`. Both have no entries of a vendor.
+    pub(super) fn take_name(&mut self, other: &Self) -> Result<()> {
+        let mut slots = try_to_vec(&other.slots)?;
+        slots[..2].copy_from_slice(&self.slots[..2]);
+        self.slots = slots;
+        self.file_mut().secondary_count = other.file().secondary_count;
+        let stream = self.stream_mut();
+        stream.name_length = other.stream().name_length;
+        stream.name_hash = other.stream().name_hash;
+        Ok(())
     }
 
     /// The entries of a vendor, which are after the name.
     pub(super) fn vendor_entries(&self) -> &[SlotBytes] {
-        let names = usize::from(self.stream.name_length).div_ceil(NAME_PART);
-        self.rest.get(names..).unwrap_or_default()
+        let names = usize::from(self.stream().name_length).div_ceil(NAME_PART);
+        self.slots.get(2 + names..).unwrap_or_default()
     }
 
     /// The data of a vendor: the first cluster and the bytes, and whether they
@@ -185,55 +205,57 @@ impl EntrySet {
     }
 
     fn checksum(&self) -> u16 {
-        let file = self.file.as_bytes().iter().enumerate();
-        file.filter(|(index, _)| !matches!(index, 2 | 3))
-            .map(|(_, byte)| byte)
-            .chain(self.stream.as_bytes())
-            .chain(self.rest.iter().flatten())
-            .fold(0, |checksum, &byte| update_set_checksum(checksum, byte))
+        let bytes = self.slots.as_flattened().iter().enumerate();
+        bytes
+            .filter(|(index, _)| !matches!(index, 2 | 3))
+            .fold(0, |checksum, (_, &byte)| {
+                update_set_checksum(checksum, byte)
+            })
     }
 
     pub(super) fn is_valid(&self) -> bool {
-        self.checksum() == self.file.set_checksum.get()
+        self.checksum() == self.file().set_checksum.get()
     }
 
-    /// Returns the slots for the disk, with their checksum.
-    pub(super) fn slots(&mut self) -> Vec<SlotBytes> {
-        self.file.set_checksum = self.checksum().into();
-        let mut slots = Vec::with_capacity(self.slot_count());
-        slots.push(transmute!(self.file.clone()));
-        slots.push(transmute!(self.stream.clone()));
-        slots.extend_from_slice(&self.rest);
-        slots
+    /// The slots as the disk had them, or as [`sealed`](Self::sealed) made them.
+    pub(super) fn slots(&self) -> &[SlotBytes] {
+        &self.slots
+    }
+
+    /// Stores the checksum, and returns the slots for the disk.
+    pub(super) fn sealed(&mut self) -> &[SlotBytes] {
+        self.file_mut().set_checksum = self.checksum().into();
+        &self.slots
     }
 
     pub(super) fn name_hash(&self) -> u16 {
-        self.stream.name_hash.get()
+        self.stream().name_hash.get()
     }
 
     pub(super) fn name(&self) -> impl Iterator<Item = u16> + '_ {
-        self.rest
+        self.slots[2..]
             .iter()
             .flat_map(|slot| slot[2..].as_chunks::<2>().0)
             .map(|unit| u16::from_le_bytes(*unit))
-            .take(usize::from(self.stream.name_length))
+            .take(usize::from(self.stream().name_length))
     }
 
     pub(super) fn is_directory(&self) -> bool {
-        let attributes = ExFatFileAttributes::from_bits_retain(self.file.file_attributes.get());
+        let attributes = ExFatFileAttributes::from_bits_retain(self.file().file_attributes.get());
         attributes.contains(ExFatFileAttributes::DIRECTORY)
     }
 
     pub(super) fn data(&self) -> DataPlace {
-        DataPlace::of(&self.stream)
+        DataPlace::of(self.stream())
     }
 
     pub(super) fn set_data(&mut self, data: DataPlace) {
-        self.stream.first_cluster = data.first.unwrap_or(0).into();
-        self.stream.data_length = data.size.into();
-        self.stream.valid_data_length = data.valid.into();
+        let stream = self.stream_mut();
+        stream.first_cluster = data.first.unwrap_or(0).into();
+        stream.data_length = data.size.into();
+        stream.valid_data_length = data.valid.into();
         // An object without clusters must not have the second flag.
-        self.stream.general_flags = if data.contiguous && data.first.is_some() {
+        stream.general_flags = if data.contiguous && data.first.is_some() {
             FLAG_ALLOCATION_POSSIBLE | FLAG_NO_FAT_CHAIN
         } else {
             FLAG_ALLOCATION_POSSIBLE
@@ -245,28 +267,32 @@ impl EntrySet {
         set: ExFatFileAttributes,
         clear: ExFatFileAttributes,
     ) {
-        let attributes = self.file.file_attributes.get();
-        self.file.file_attributes = (attributes & !clear.bits() | set.bits()).into();
+        let file = self.file_mut();
+        let attributes = file.file_attributes.get();
+        file.file_attributes = (attributes & !clear.bits() | set.bits()).into();
     }
 
     pub(super) fn set_created(&mut self, time: ExFatTimestamp) {
-        self.file.create_date = time.raw_date().into();
-        self.file.create_time = time.raw_time().into();
-        self.file.create_time_cs = time.ten_ms_increment();
-        self.file.create_tz = time.utc_offset_raw();
+        let file = self.file_mut();
+        file.create_date = time.raw_date().into();
+        file.create_time = time.raw_time().into();
+        file.create_time_cs = time.ten_ms_increment();
+        file.create_tz = time.utc_offset_raw();
     }
 
     pub(super) fn set_modified(&mut self, time: ExFatTimestamp) {
-        self.file.modify_date = time.raw_date().into();
-        self.file.modify_time = time.raw_time().into();
-        self.file.modify_time_cs = time.ten_ms_increment();
-        self.file.modify_tz = time.utc_offset_raw();
+        let file = self.file_mut();
+        file.modify_date = time.raw_date().into();
+        file.modify_time = time.raw_time().into();
+        file.modify_time_cs = time.ten_ms_increment();
+        file.modify_tz = time.utc_offset_raw();
     }
 
     pub(super) fn set_accessed(&mut self, time: ExFatTimestamp) {
-        self.file.access_date = time.raw_date().into();
-        self.file.access_time = time.raw_time().into();
-        self.file.access_tz = time.utc_offset_raw();
+        let file = self.file_mut();
+        file.access_date = time.raw_date().into();
+        file.access_time = time.raw_time().into();
+        file.access_tz = time.utc_offset_raw();
     }
 }
 

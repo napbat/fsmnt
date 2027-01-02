@@ -1,11 +1,13 @@
 //! Shared assertions for adapter contract tests.
 
+use alloc::vec;
+
 use fsmnt_vfs::TargetFilesystem;
 
 /// Opens `path` two times and reads `(offset, content)` of `later` through the
 /// second handle, then `earlier` through the first.
 pub(crate) fn assert_open_handles_are_independent(
-    filesystem: &mut dyn TargetFilesystem,
+    filesystem: &dyn TargetFilesystem,
     path: &str,
     later: (u64, &[u8]),
     earlier: (u64, &[u8]),

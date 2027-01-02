@@ -147,7 +147,14 @@ pub fn extract(
                 continue;
             }
         };
-        for entry in filter_entries(&entries) {
+        let visible = match filter_entries(&entries) {
+            Ok(visible) => visible,
+            Err(error) => {
+                copy.fail(&directory.path, error);
+                continue;
+            }
+        };
+        for entry in visible {
             let path = if directory.path.is_empty() {
                 entry.name.clone()
             } else {

@@ -1,16 +1,18 @@
 //! Deleted files, from the records of the Master File Table that no file uses.
 
-use std::collections::HashMap;
-use std::io::{Read, Seek};
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use fs_ntfs::{
-    ClusterStatus, DeletedFileScanConfig, KnownNtfsFileRecordNumber, Ntfs, NtfsDeletedFile,
-    NtfsDeletedFileScanner, NtfsFile, NtfsFileFlags,
+    ClusterStatus, DeletedFileScanConfig, KnownNtfsFileRecordNumber, Ntfs, NtfsAttributeValueOwned,
+    NtfsDeletedFile, NtfsDeletedFileScanner, NtfsFile, NtfsFileFlags,
 };
-use fsmnt_vfs::{DeletedContent, DeletedFile, FsError, FsResult, OpenedFile, Progress};
+use fsmnt_parser_core::io::{Read, ReadAt, ReadCursor, Seek};
+use fsmnt_parser_core::memory::{OutOfMemory, TryMap, try_collect, try_push, try_to_string};
+use fsmnt_vfs::{DeletedContent, DeletedFile, FsError, FsResult, Progress};
 
-use super::{NtfsNode, failed_to, ntfs_time_to_datetime};
-use crate::adapter::{CachedTarget, with_read_ahead};
+use super::{NtfsNode, ntfs_time_to_datetime, readable};
+use crate::adapter::{AtPath, with_read_ahead};
 
 /// The records between two reports of the progress.
 const REPORT_INTERVAL: u64 = 4096;
@@ -25,29 +27,31 @@ fn id((record, sequence): Reference) -> u64 {
 }
 
 /// Find the deleted files. The progress is the number of file records.
-pub(super) fn find<R: Read + Seek + Send>(
+pub(super) fn find(
     ntfs: &Ntfs,
-    reader: &mut R,
+    source: &dyn ReadAt,
     progress: &mut dyn Progress,
 ) -> FsResult<Vec<DeletedFile>> {
+    let mut reader = ReadCursor::new(source);
     let records = ntfs
-        .mft_entries(reader)
-        .map_err(failed_to("find the Master File Table"))?
+        .mft_entries(&mut reader)
+        .at("/")?
         .total_records()
         .max(1);
     let length = records * u64::from(ntfs.file_record_size());
     let mut found = Vec::new();
-    with_read_ahead(reader, length, |reader| -> FsResult<()> {
+    with_read_ahead(source, length, |reader| -> FsResult<()> {
         let config = DeletedFileScanConfig {
             check_clusters: false,
             ..DeletedFileScanConfig::default()
         };
-        let mut scanner = NtfsDeletedFileScanner::with_config(ntfs, reader, config)
-            .map_err(failed_to("find the deleted files"))?;
+        let mut scanner = NtfsDeletedFileScanner::with_config(ntfs, reader, config).at("/")?;
         let mut reported = None;
         while let Some(file) = scanner.next(ntfs, reader) {
             // A damaged record, or one that was never used, describes no file.
-            let Ok(file) = file else { continue };
+            let Some(file) = readable(file).at("/")? else {
+                continue;
+            };
             let step = file.record_number / REPORT_INTERVAL;
             if reported != Some(step) {
                 reported = Some(step);
@@ -56,70 +60,69 @@ pub(super) fn find<R: Read + Seek + Send>(
                 }
             }
             if file.name.is_some() {
-                found.push(file);
+                try_push(&mut found, file)?;
             }
         }
         Ok(())
     })?;
-    check_clusters(ntfs, reader, &mut found)?;
+    check_clusters(ntfs, source, &mut found)?;
     progress.report(records, records);
 
     let mut directories = Directories {
         ntfs,
-        paths: HashMap::new(),
+        paths: TryMap::new(),
     };
-    Ok(found
-        .into_iter()
-        .map(|file| describe(&file, &mut directories, reader))
-        .collect())
+    let mut files = Vec::new();
+    files
+        .try_reserve_exact(found.len())
+        .map_err(OutOfMemory::from)?;
+    for file in found {
+        files.push(describe(&file, &mut directories, &mut reader)?);
+    }
+    Ok(files)
 }
 
 /// Look up the clusters of all files, in the order of the disk.
-fn check_clusters<R: Read + Seek + Send>(
-    ntfs: &Ntfs,
-    reader: &mut R,
-    files: &mut [NtfsDeletedFile],
-) -> FsResult<()> {
-    let mut runs: Vec<_> = files
+fn check_clusters(ntfs: &Ntfs, source: &dyn ReadAt, files: &mut [NtfsDeletedFile]) -> FsResult<()> {
+    let runs = files
         .iter_mut()
         .flat_map(|file| &mut file.data_runs)
-        .filter(|run| run.status == ClusterStatus::Unknown)
-        .collect();
+        .filter(|run| run.status == ClusterStatus::Unknown);
+    let mut runs = try_collect(runs)?;
     runs.sort_unstable_by_key(|run| run.cluster_offset);
-    let mut bitmap = ntfs
-        .cluster_bitmap(reader)
-        .map_err(failed_to("find the cluster bitmap"))?;
+    let mut bitmap = ntfs.cluster_bitmap(&mut ReadCursor::new(source)).at("/")?;
     let length = bitmap.total_clusters().div_ceil(8);
-    with_read_ahead(reader, length, |reader| {
+    with_read_ahead(source, length, |reader| {
         for run in runs {
-            if let Ok(range) = bitmap.range_status(reader, run.cluster_offset, run.cluster_count) {
+            let status = bitmap.range_status(reader, run.cluster_offset, run.cluster_count);
+            if let Some(range) = readable(status).at("/")? {
                 run.status = range.into();
             }
         }
-    });
-    Ok(())
+        Ok(())
+    })
 }
 
 fn describe<R: Read + Seek>(
     file: &NtfsDeletedFile,
     directories: &mut Directories<'_>,
     reader: &mut R,
-) -> DeletedFile {
+) -> FsResult<DeletedFile> {
     let parent = file.parent_record_number.zip(file.parent_sequence_number);
     let (directory, is_orphan) = match parent {
-        Some(parent) => directories.path(parent, reader),
+        Some(parent) => directories.path(parent, reader)?,
         None => (String::new(), true),
     };
     let name = file.name.as_deref().unwrap_or_default();
-    DeletedFile {
+    Ok(DeletedFile {
         id: id((file.record_number, file.sequence_number)),
-        path: join(&directory, name),
+        path: join(&directory, name)?,
         is_orphan,
         is_dir: file.is_directory,
         size: file.logical_size,
         modified: file.modified.and_then(ntfs_time_to_datetime),
         content: content(file),
-    }
+    })
 }
 
 fn content(file: &NtfsDeletedFile) -> DeletedContent {
@@ -146,11 +149,15 @@ fn content(file: &NtfsDeletedFile) -> DeletedContent {
 struct Directories<'n> {
     ntfs: &'n Ntfs,
     /// Each path, and whether a directory above it is missing.
-    paths: HashMap<Reference, (String, bool)>,
+    paths: TryMap<Reference, (String, bool)>,
 }
 
 impl Directories<'_> {
-    fn path<R: Read + Seek>(&mut self, directory: Reference, reader: &mut R) -> (String, bool) {
+    fn path<R: Read + Seek>(
+        &mut self,
+        directory: Reference,
+        reader: &mut R,
+    ) -> FsResult<(String, bool)> {
         let root = KnownNtfsFileRecordNumber::RootDirectory.as_u64();
         // The directories without a known path, from the lowest one up.
         let mut unknown = Vec::new();
@@ -162,25 +169,26 @@ impl Directories<'_> {
             if reference.0 == root {
                 break (String::new(), false);
             }
-            if let Some(known) = self.paths.get(&reference) {
-                break known.clone();
+            if let Some((path, is_orphan)) = self.paths.get(&reference) {
+                break (try_to_string(path)?, *is_orphan);
             }
             // Damaged directories can hold each other.
             if unknown.len() == MAX_DEPTH {
                 break (String::new(), true);
             }
-            let found = self.name_and_parent(reference, reader);
+            let found = self.name_and_parent(reference, reader)?;
             next = found.as_ref().map(|(_, parent)| *parent);
-            unknown.push((reference, found.map(|(name, _)| name)));
+            try_push(&mut unknown, (reference, found.map(|(name, _)| name)))?;
         };
         while let Some((reference, name)) = unknown.pop() {
             match name {
-                Some(name) => path = join(&path, &name),
+                Some(name) => path = join(&path, &name)?,
                 None => is_orphan = true,
             }
-            self.paths.insert(reference, (path.clone(), is_orphan));
+            self.paths
+                .insert(reference, (try_to_string(&path)?, is_orphan))?;
         }
-        (path, is_orphan)
+        Ok((path, is_orphan))
     }
 
     /// Read a directory, if its record still describes the same one.
@@ -188,17 +196,24 @@ impl Directories<'_> {
         &self,
         reference: Reference,
         reader: &mut R,
-    ) -> Option<(String, Reference)> {
-        let file = self.ntfs.file(reader, reference.0).ok()?;
+    ) -> FsResult<Option<(String, Reference)>> {
+        let Some(file) = readable(self.ntfs.file(reader, reference.0)).at("/")? else {
+            return Ok(None);
+        };
         if !file.is_directory() || !is_same(&file, reference.1) {
-            return None;
+            return Ok(None);
         }
-        let names = file.name_pair(reader, None)?.ok()?;
+        let Some(names) = file.name_pair(reader, None) else {
+            return Ok(None);
+        };
+        let Some(names) = readable(names).at("/")? else {
+            return Ok(None);
+        };
         let parent = names.primary.parent_directory_reference();
-        Some((
-            names.primary.name().to_string_lossy(),
+        Ok(Some((
+            names.primary.try_name().at("/")?,
             (parent.file_record_number(), parent.sequence_number()),
-        ))
+        )))
     }
 }
 
@@ -212,12 +227,12 @@ fn is_same(file: &NtfsFile<'_>, sequence: u16) -> bool {
     }
 }
 
-fn join(directory: &str, name: &str) -> String {
-    if directory.is_empty() {
-        name.to_owned()
-    } else {
-        format!("{directory}/{name}")
-    }
+fn join(directory: &str, name: &str) -> Result<String, OutOfMemory> {
+    let separator = if directory.is_empty() { "" } else { "/" };
+    let mut path = String::new();
+    path.try_reserve_exact(directory.len() + separator.len() + name.len())?;
+    path.extend([directory, separator, name]);
+    Ok(path)
 }
 
 /// Open the content of a deleted file that [`find`] found.
@@ -225,32 +240,23 @@ pub(super) fn open<R: Read + Seek>(
     ntfs: &Ntfs,
     reader: &mut R,
     deleted: &DeletedFile,
-) -> FsResult<OpenedFile> {
+) -> FsResult<(NtfsNode, NtfsAttributeValueOwned)> {
     if deleted.is_dir {
-        return Err(FsError::NotAFile(deleted.path.clone()));
+        return Err(FsError::with_path(FsError::NotAFile, &deleted.path));
     }
     let record = deleted.id & ((1 << 48) - 1);
-    let file = ntfs
-        .file(reader, record)
-        .map_err(failed_to("read the deleted file"))?;
+    let file = ntfs.file(reader, record).at(&deleted.path)?;
     let is_same = id((record, file.sequence_number())) == deleted.id;
     if !is_same || file.flags().contains(NtfsFileFlags::IN_USE) {
-        return Err(FsError::NotFound(deleted.path.clone()));
+        return Err(FsError::with_path(FsError::NotFound, &deleted.path));
     }
     let data = file
         .data(reader, "")
-        .ok_or_else(|| FsError::NotAFile(deleted.path.clone()))?
-        .map_err(failed_to("find the content of the deleted file"))?;
+        .ok_or_else(|| FsError::with_path(FsError::NotAFile, &deleted.path))?
+        .at(&deleted.path)?;
     let data = data
         .to_attribute()
         .and_then(|attribute| attribute.value(reader)?.into_owned(reader))
-        .map_err(failed_to("open the content of the deleted file"))?;
-    let mut metadata = deleted.metadata();
-    metadata.size = data.len();
-    let mut target = CachedTarget::new(NtfsNode {
-        record_number: record,
-        is_directory: Some(false),
-    });
-    target.file = Some(data);
-    Ok(OpenedFile::new(deleted.path.as_str(), metadata, target))
+        .at(&deleted.path)?;
+    Ok((NtfsNode(record), data))
 }

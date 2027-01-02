@@ -1,60 +1,12 @@
 //! Random changes to a volume through its driver, compared with a model in memory.
 
 use std::collections::BTreeMap;
-use std::io::{self, Cursor, ErrorKind, Read, Seek, SeekFrom, Write};
-use std::sync::{Arc, Mutex};
 
 use fsmnt_device::DetectedBootSector;
 use fsmnt_driver_api::FilesystemOpenOptions;
 use fsmnt_drivers::default_registry;
+pub(crate) use fsmnt_testkit::SharedImage;
 use fsmnt_vfs::{FsError, FsResult, OpenedFile, TargetFilesystem, WritableFilesystem};
-
-/// An image in memory that the test can open again.
-#[derive(Clone)]
-pub(crate) struct SharedImage {
-    bytes: Arc<Mutex<Vec<u8>>>,
-    position: u64,
-}
-
-impl SharedImage {
-    pub(crate) fn new(image: Vec<u8>) -> Self {
-        Self {
-            bytes: Arc::new(Mutex::new(image)),
-            position: 0,
-        }
-    }
-
-    fn with<R>(&mut self, access: impl FnOnce(&mut Cursor<&mut [u8]>) -> R) -> R {
-        let mut bytes = self.bytes.lock().expect("no test thread failed");
-        let mut cursor = Cursor::new(bytes.as_mut_slice());
-        cursor.set_position(self.position);
-        let result = access(&mut cursor);
-        self.position = cursor.position();
-        result
-    }
-}
-
-impl Read for SharedImage {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.with(|cursor| cursor.read(buffer))
-    }
-}
-
-impl Write for SharedImage {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.with(|cursor| cursor.write(data))
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Seek for SharedImage {
-    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
-        self.with(|cursor| cursor.seek(position))
-    }
-}
 
 pub(crate) fn open_writable(
     image: &SharedImage,
@@ -166,7 +118,7 @@ impl Model {
 fn is_done(result: FsResult<()>) -> bool {
     match result {
         Ok(()) => true,
-        Err(FsError::Io(error)) if error.kind() == ErrorKind::StorageFull => false,
+        Err(FsError::NoSpace) => false,
         Err(error) => panic!("{error}"),
     }
 }

@@ -170,7 +170,7 @@ fn rename_moves_replaces_and_changes_the_case() {
 fn a_directory_goes_only_when_it_is_empty() {
     let mut fs = Cursor::new(SMALL.build());
     let mut volume = ExFatWriter::new(&mut fs).expect("open for writes");
-    let free = volume.free_clusters(&mut fs).expect("count");
+    let free = volume.free_clusters();
     volume
         .create_directory(&mut fs, "sub", TIME)
         .expect("create a directory");
@@ -191,7 +191,7 @@ fn a_directory_goes_only_when_it_is_empty() {
     volume
         .remove_directory(&mut fs, "sub")
         .expect("remove the directory");
-    assert_eq!(volume.free_clusters(&mut fs).expect("count"), free);
+    assert_eq!(volume.free_clusters(), free);
 }
 
 #[test]
@@ -232,7 +232,7 @@ fn attributes_and_times_change_alone() {
 fn vendor_entries_move_and_go_with_their_file() {
     let mut fs = Cursor::new(MEDIUM.build());
     let mut volume = ExFatWriter::new(&mut fs).expect("open for writes");
-    let free = volume.free_clusters(&mut fs).expect("count");
+    let free = volume.free_clusters();
     volume
         .create_file(&mut fs, "file", TIME)
         .expect("create a file");
@@ -279,7 +279,7 @@ fn vendor_entries_move_and_go_with_their_file() {
     volume
         .remove_file(&mut fs, "a longer name for the file")
         .expect("remove");
-    assert_eq!(volume.free_clusters(&mut fs).expect("count"), free);
+    assert_eq!(volume.free_clusters(), free);
 }
 
 /// The FAT does not describe a contiguous directory, so the reader must take

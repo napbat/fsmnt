@@ -3,6 +3,7 @@ use alloc::vec::Vec;
 
 use bitflags::bitflags;
 use fsmnt_parser_core::io::BlockCache;
+use fsmnt_parser_core::memory::{try_resize, try_string, try_to_vec};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, LittleEndian, U16, U32, Unaligned};
 
 use crate::error::{FatError, Result};
@@ -216,10 +217,11 @@ impl FatDirEntry {
     }
 
     /// Creates a new `FatDirEntry` with both short and long names.
-    pub(crate) fn with_lfn(data: DirFileEntryData, lfn: &[u16], lfn_len: usize) -> Self {
-        let copy_len = lfn_len.min(LFN_MAX_LEN);
-        let lfn_buffer = lfn[..copy_len].to_vec();
-        Self { data, lfn_buffer }
+    pub(crate) fn with_lfn(data: DirFileEntryData, lfn: &[u16]) -> Result<Self> {
+        Ok(Self {
+            data,
+            lfn_buffer: try_to_vec(lfn)?,
+        })
     }
 
     /// Returns a reference to the underlying short name entry data.
@@ -308,31 +310,41 @@ impl FatDirEntry {
     /// let entry: FatDirEntry = ...;
     /// println!("Short name: {}", entry.short_name_string());
     /// ```
-    #[must_use]
-    pub fn short_name_string(&self) -> String {
-        self.data.short_name_chars().collect()
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the allocation fails.
+    pub fn short_name_string(&self) -> Result<String> {
+        Ok(try_string(self.data.short_name_chars())?)
     }
 
     /// Returns the long file name as a String, if present.
     ///
     /// If no long file name is present, returns `None`.
     /// The long file name is stored as UTF-16 and is converted to a Rust String.
-    #[must_use]
-    pub fn long_name_string(&self) -> Option<String> {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the allocation fails.
+    pub fn long_name_string(&self) -> Result<Option<String>> {
         if !self.has_long_name() {
-            return None;
+            return Ok(None);
         }
-
-        Some(String::from_utf16_lossy(self.long_name_utf16()))
+        Ok(Some(try_string(utf16_chars(self.long_name_utf16()))?))
     }
 
     /// Returns the best available name as a String.
     ///
     /// Returns the long file name if present, otherwise returns the formatted short name.
-    #[must_use]
-    pub fn name(&self) -> String {
-        self.long_name_string()
-            .unwrap_or_else(|| self.short_name_string())
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the allocation fails.
+    pub fn name(&self) -> Result<String> {
+        match self.long_name_string()? {
+            Some(name) => Ok(name),
+            None => self.short_name_string(),
+        }
     }
 
     /// Returns the creation time of this entry.
@@ -639,12 +651,15 @@ impl<'n> FatDirEntries<'n> {
                         return Some(Err(self.malformed_at_current_entry()));
                     };
 
-                    self.long_name.push(&lfn_entry);
+                    if let Err(error) = self.long_name.push(&lfn_entry) {
+                        self.finished = true;
+                        return Some(Err(error));
+                    }
                     continue;
                 }
 
                 let long_name = self.long_name.finish(&entry.name);
-                return Some(Ok(FatDirEntry::with_lfn(entry, long_name, long_name.len())));
+                return Some(FatDirEntry::with_lfn(entry, long_name));
             }
 
             // Need to read more data
@@ -703,7 +718,7 @@ impl<'n> FatDirEntries<'n> {
                 let to_read = remaining_len.min(cluster_len);
 
                 // Resize buffer to the required size
-                self.buffer.resize(to_read, 0);
+                try_resize(&mut self.buffer, to_read)?;
 
                 self.base_offset = *start_offset;
                 fs.seek(SeekFrom::Start(*start_offset))?;
@@ -733,7 +748,7 @@ impl<'n> FatDirEntries<'n> {
                     usize::try_from(self.fat.cluster_size()).map_err(|_| FatError::BpbOverflow)?;
 
                 // Resize buffer to the cluster size
-                self.buffer.resize(cluster_size, 0);
+                try_resize(&mut self.buffer, cluster_size)?;
 
                 self.base_offset = cluster_offset;
                 fs.seek(SeekFrom::Start(cluster_offset))?;

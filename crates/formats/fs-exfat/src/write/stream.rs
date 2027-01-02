@@ -2,9 +2,11 @@
 
 use alloc::vec::Vec;
 
+use fsmnt_parser_core::memory::OutOfMemory;
+
 use super::bitmap::Bitmap;
 use super::table::Table;
-use super::{read_at, write_at, write_zeros};
+use super::{write_at, write_zeros};
 use crate::error::{ExFatError, Result};
 use crate::exfat::ExFat;
 use crate::io::{Read, Seek, Write};
@@ -63,7 +65,7 @@ impl Space {
 ///
 /// It is contiguous as long as possible. The FAT does not describe a contiguous
 /// stream, and its entry set has a flag for that.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Stream {
     first: Option<u32>,
     count: u32,
@@ -208,7 +210,7 @@ impl Stream {
         if count > space.bitmap.free_count() {
             return Err(ExFatError::DiskFull);
         }
-        let old = self.clone();
+        let old = *self;
         let mut runs = Vec::new();
         let result = self.add_runs(space, fs, count, clear, &mut runs);
         if result.is_err() {
@@ -238,6 +240,8 @@ impl Stream {
                 Some(index) => Some(self.cluster_at(space, fs, index)?),
                 None => None,
             };
+            // `runs` must name each cluster that is taken.
+            runs.try_reserve(1).map_err(OutOfMemory::from)?;
             let (start, length) = space.bitmap.take_run(fs, last, left)?;
             runs.push((start, length));
             // The bitmap must know the clusters before a chain leads to them.
@@ -293,7 +297,7 @@ impl Stream {
             return Ok(());
         };
         let mut next = Some(self.cluster_at(space, fs, keep)?);
-        let old = self.clone();
+        let old = *self;
         self.count = keep;
         self.cursor = None;
         if keep == 0 {
@@ -349,24 +353,6 @@ impl Stream {
             length -= piece;
         }
         Ok(())
-    }
-
-    /// Fills `data` from `offset`.
-    pub(super) fn read<T: Read + Write + Seek>(
-        &mut self,
-        space: &mut Space,
-        fs: &mut T,
-        offset: u64,
-        data: &mut [u8],
-    ) -> Result<()> {
-        let length = u64::try_from(data.len()).map_err(|_| ExFatError::FileTooLarge)?;
-        let mut rest = data;
-        self.for_each_piece(space, fs, offset, length, |fs, position, piece| {
-            let piece = usize::try_from(piece).map_err(|_| ExFatError::FileTooLarge)?;
-            let (now, later) = core::mem::take(&mut rest).split_at_mut(piece);
-            rest = later;
-            read_at(fs, position, now)
-        })
     }
 
     /// Stores `data` at `offset`.

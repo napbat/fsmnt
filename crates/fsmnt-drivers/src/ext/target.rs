@@ -1,12 +1,10 @@
-//! Path-derived state for the ext adapter.
-
-use fs_ext::ExtFileKind;
+//! What a path of an ext volume leads to.
 
 use super::EXT4_ROOT_INO;
 
 /// What a path names inside the mounted volume.
-#[derive(Clone, Copy)]
-pub(super) enum Target {
+#[derive(Clone, Copy, Debug)]
+pub enum Target {
     /// The mount root, which salvage mode treats specially.
     Root,
     /// An inode reached through the directory tree, or directly by number
@@ -27,10 +25,4 @@ impl Target {
             Self::SalvageRoot => None,
         }
     }
-}
-
-/// What a path names, with the inode's kind once a caller needs it.
-pub(super) struct ExtNode {
-    pub(super) target: Target,
-    pub(super) kind: Option<ExtFileKind>,
 }

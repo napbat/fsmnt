@@ -9,14 +9,68 @@
 //! `with_*` methods, then register it (see
 //! [`registry_with_bitlocker`](crate::registry_with_bitlocker)).
 
-use nt_bitlocker::{BitLockerVolume, Credential, UnlockMethod};
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
 
-use fsmnt_device::{DetectedBootSector, DeviceReader};
+use nt_bitlocker::{BitLockerError, BitLockerVolume, Credential, KeyProtectorInfo, UnlockMethod};
+
+use fsmnt_device::DetectedBootSector;
 use fsmnt_driver_api::FilesystemDriver;
+use fsmnt_parser_core::io::ReadAt;
+use fsmnt_parser_core::memory::{OutOfMemory, try_collect, try_push, try_to_string, try_to_vec};
 use fsmnt_vfs::{FsError, FsResult, TargetFilesystem};
 use tracing::debug;
 
+use crate::adapter::{AtPath, FormatError};
 use crate::ntfs::NtfsFilesystem;
+
+/// The volume stays locked, because no credential of the driver opens it.
+///
+/// It is the value of an [`FsError::KeyRequired`].
+#[derive(Debug)]
+pub struct BitLockerLocked {
+    /// The protectors that the volume has: the kinds of its keys, and their
+    /// identifiers.
+    pub protectors: Vec<KeyProtectorInfo>,
+    /// Why the last credential did not work.
+    pub reason: BitLockerError,
+}
+
+impl fmt::Display for BitLockerLocked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "BitLocker volume is locked ({}). Available protectors: [",
+            self.reason
+        )?;
+        for (index, protector) in self.protectors.iter().enumerate() {
+            let separator = if index == 0 { "" } else { ", " };
+            write!(f, "{separator}{:?}", protector.protector_type())?;
+        }
+        if self.protectors.is_empty() {
+            f.write_str("none found")?;
+        }
+        f.write_str("]")
+    }
+}
+
+impl core::error::Error for BitLockerLocked {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        Some(&self.reason)
+    }
+}
+
+impl FormatError for BitLockerError {
+    fn at(self, _path: &str) -> FsError {
+        match self {
+            Self::Io(error) => FsError::Io(error),
+            Self::OutOfMemory => FsError::OutOfMemory,
+            error => FsError::format(error),
+        }
+    }
+}
 
 /// The name of an unlock method's protector, for diagnostics.
 ///
@@ -93,19 +147,18 @@ impl BitLockerDriver {
     }
 
     /// The unlock methods to try, in priority order.
-    fn unlock_methods(&self) -> Vec<UnlockMethod> {
-        let mut methods = vec![UnlockMethod::Credential(Credential::ClearKey)];
+    fn unlock_methods(&self) -> Result<Vec<UnlockMethod>, OutOfMemory> {
+        let mut methods = Vec::new();
+        try_push(&mut methods, UnlockMethod::Credential(Credential::ClearKey))?;
         if let Some(password) = &self.recovery_password {
-            methods.push(UnlockMethod::Credential(Credential::RecoveryPassword(
-                password.clone().into(),
-            )));
+            let password = Credential::RecoveryPassword(try_to_string(password)?.into());
+            try_push(&mut methods, UnlockMethod::Credential(password))?;
         }
         if let Some(data) = &self.bek_file {
-            methods.push(UnlockMethod::Credential(Credential::BekFile(
-                data.clone().into(),
-            )));
+            let file = Credential::BekFile(try_to_vec(data)?.into());
+            try_push(&mut methods, UnlockMethod::Credential(file))?;
         }
-        methods
+        Ok(methods)
     }
 }
 
@@ -120,88 +173,81 @@ impl FilesystemDriver for BitLockerDriver {
 
     fn open(
         &self,
-        reader: Box<dyn DeviceReader>,
+        reader: Box<dyn ReadAt>,
         _detected: DetectedBootSector,
     ) -> FsResult<Box<dyn TargetFilesystem>> {
-        let volume = BitLockerVolume::open(reader)
-            .map_err(|e| FsError::Filesystem(format!("failed to parse BitLocker metadata: {e}")))?;
-
-        // Captured before the unlock attempts consume the volume, so the
-        // failure path can still report what the volume offers.
-        let protectors: Vec<String> = volume
-            .metadata()
-            .key_protectors()
-            .iter()
-            .map(|p| format!("{:?}", p.protector_type()))
-            .collect();
+        let mut volume = BitLockerVolume::open(reader).at("/")?;
+        // The clear key is always tried, so an attempt replaces this value.
+        let mut reason = BitLockerError::AuthenticationFailed;
 
         debug!(
-            protectors = ?protectors,
+            protectors = ?volume.metadata().key_protectors(),
             "parsed the BitLocker metadata; trying the configured credentials in order"
         );
-
-        // Each failed attempt hands the volume back for the next one.
-        let mut current_volume = volume;
-        let mut last_error = String::new();
-
-        for method in &self.unlock_methods() {
-            match current_volume.unlock(method) {
+        for method in &self.unlock_methods()? {
+            match volume.unlock(method) {
                 Ok(unlocked) => {
                     debug!(
                         protector = protector_name(method),
                         "unlocked the BitLocker volume; opening the NTFS filesystem inside"
                     );
-                    return Ok(Box::new(NtfsFilesystem::new(unlocked)?));
+                    return NtfsFilesystem::new(unlocked)?.boxed();
                 }
-                Err(unlock_err) => {
-                    last_error = unlock_err.source.to_string();
+                // Each failed attempt hands the volume back for the next one.
+                Err(error) => {
                     debug!(
                         protector = protector_name(method),
                         "this protector did not unlock the volume"
                     );
-                    current_volume = unlock_err.volume;
+                    // These say nothing about the key.
+                    match error.source {
+                        BitLockerError::Io(error) => return Err(FsError::Io(error)),
+                        BitLockerError::OutOfMemory => return Err(FsError::OutOfMemory),
+                        source => reason = source,
+                    }
+                    volume = error.volume;
                 }
             }
         }
-
-        let protector_list = if protectors.is_empty() {
-            "none found".to_string()
-        } else {
-            protectors.join(", ")
-        };
-        Err(FsError::Filesystem(format!(
-            "BitLocker volume is locked ({last_error}). \
-             Available protectors: [{protector_list}]"
-        )))
+        Err(match reason {
+            // No key can help here.
+            BitLockerError::UnsupportedEncryptionMethod { .. }
+            | BitLockerError::SectorLayoutError { .. } => FsError::format(reason),
+            reason => FsError::key_required(BitLockerLocked {
+                protectors: try_collect(volume.metadata().key_protectors().iter().cloned())?,
+                reason,
+            }),
+        })
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "all"))]
 mod tests {
     use super::*;
-    use std::io::Cursor;
+    use alloc::vec;
+    use fsmnt_parser_core::io::Cursor;
 
     #[test]
     fn a_bare_driver_carries_no_credentials_and_only_tries_the_clear_key() {
         let driver = BitLockerDriver::new();
         assert!(!driver.has_credentials());
-        assert_eq!(driver.unlock_methods().len(), 1);
+        assert_eq!(driver.unlock_methods().expect("memory").len(), 1);
     }
 
     #[test]
     fn builders_append_methods_after_the_clear_key() {
         let driver = BitLockerDriver::new().with_recovery_password("1-2-3");
         assert!(driver.has_credentials());
-        assert_eq!(driver.unlock_methods().len(), 2);
+        assert_eq!(driver.unlock_methods().expect("memory").len(), 2);
 
         let driver = BitLockerDriver::new().with_bek_file(vec![0u8; 32]);
         assert!(driver.has_credentials());
-        assert_eq!(driver.unlock_methods().len(), 2);
+        assert_eq!(driver.unlock_methods().expect("memory").len(), 2);
 
         let driver = BitLockerDriver::new()
             .with_recovery_password("1-2-3")
             .with_bek_file(vec![0u8; 32]);
-        assert_eq!(driver.unlock_methods().len(), 3);
+        assert_eq!(driver.unlock_methods().expect("memory").len(), 3);
     }
 
     #[test]
@@ -210,7 +256,7 @@ mod tests {
             .with_recovery_password("first")
             .with_recovery_password("second");
         assert_eq!(driver.recovery_password.as_deref(), Some("second"));
-        assert_eq!(driver.unlock_methods().len(), 2);
+        assert_eq!(driver.unlock_methods().expect("memory").len(), 2);
     }
 
     #[test]
@@ -219,7 +265,7 @@ mod tests {
             .with_recovery_password("1-2-3")
             .with_bek_file(vec![0u8; 32]);
         assert!(matches!(
-            driver.unlock_methods().first(),
+            driver.unlock_methods().expect("memory").first(),
             Some(UnlockMethod::Credential(Credential::ClearKey))
         ));
     }
@@ -227,12 +273,24 @@ mod tests {
     #[test]
     fn opening_a_non_bitlocker_image_reports_a_metadata_failure() {
         let reader = Box::new(Cursor::new(vec![0u8; 8192]));
-        let Err(err) = BitLockerDriver::new().open(reader, DetectedBootSector::BitLocker) else {
+        let Err(FsError::Format(error)) =
+            BitLockerDriver::new().open(reader, DetectedBootSector::BitLocker)
+        else {
             panic!("an all-zero image must not parse as a BitLocker volume");
         };
-        assert!(
-            matches!(&err, FsError::Filesystem(msg) if msg.contains("BitLocker metadata")),
-            "expected a metadata parse error, got {err:?}"
+        assert!(error.is::<BitLockerError>(), "{error:?}");
+    }
+
+    #[test]
+    fn a_locked_volume_names_its_protectors() {
+        let locked = BitLockerLocked {
+            protectors: Vec::new(),
+            reason: BitLockerError::AuthenticationFailed,
+        };
+        assert_eq!(
+            alloc::format!("{locked}"),
+            "BitLocker volume is locked (Authentication failed (wrong credential)). \
+             Available protectors: [none found]"
         );
     }
 }

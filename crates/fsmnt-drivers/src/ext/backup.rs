@@ -11,10 +11,14 @@
 //! those bytes at the primary locations. Every other byte still comes from
 //! the source, and nothing is written back.
 
-use fs_ext::io::{Read, Seek, SeekFrom};
+use alloc::vec::Vec;
+
+use fsmnt_parser_core::io::ReadAt;
+use fsmnt_parser_core::memory::{OutOfMemory, try_push};
 use fsmnt_vfs::{FsError, FsResult};
 use tracing::debug;
 
+use super::ExtOpenError;
 use crate::adapter::read_available;
 use crate::patched::PatchedReader;
 
@@ -175,18 +179,23 @@ fn read_u32(buf: &[u8], offset: usize) -> u32 {
 /// `hint` — the primary superblock's own geometry, when it still parses —
 /// is tried first, which is the common "descriptors damaged, superblock
 /// intact" case.
-fn candidate_offsets(group: u32, hint: Option<Geometry>, limit: u64) -> Vec<u64> {
+fn candidate_offsets(
+    group: u32,
+    hint: Option<Geometry>,
+    limit: u64,
+) -> Result<Vec<u64>, OutOfMemory> {
     let mut offsets = Vec::new();
-    let mut push = |offset: Option<u64>| {
+    let mut push = |offset: Option<u64>| -> Result<(), OutOfMemory> {
         if let Some(offset) = offset
             && offset >= SUPERBLOCK_OFFSET
             && offset < limit
             && !offsets.contains(&offset)
         {
-            offsets.push(offset);
+            try_push(&mut offsets, offset)?;
         }
+        Ok(())
     };
-    push(hint.and_then(|geometry| geometry.group_start(group)));
+    push(hint.and_then(|geometry| geometry.group_start(group)))?;
     let mut generated: Vec<u64> = Vec::new();
     for block_size in BLOCK_SIZES {
         let first_data_block = u64::from(u8::from(block_size == 1024));
@@ -197,16 +206,16 @@ fn candidate_offsets(group: u32, hint: Option<Geometry>, limit: u64) -> Vec<u64>
                 .and_then(|blocks| blocks.checked_add(first_data_block))
                 .and_then(|blocks| blocks.checked_mul(u64::from(block_size)));
             if let Some(start) = start {
-                generated.push(start);
+                try_push(&mut generated, start)?;
             }
             blocks_per_group /= 2;
         }
     }
     generated.sort_unstable();
     for offset in generated {
-        push(Some(offset));
+        push(Some(offset))?;
     }
-    offsets
+    Ok(offsets)
 }
 
 /// Read the superblock copy at `offset` if it really is `group`'s backup.
@@ -215,8 +224,8 @@ fn candidate_offsets(group: u32, hint: Option<Geometry>, limit: u64) -> Vec<u64>
 /// geometry has to place group `group` exactly where the copy was found.
 /// That self-consistency check is what lets the search try many candidate
 /// offsets without ever accepting a stale or coincidental superblock.
-fn read_backup_at<R: Read + Seek>(
-    reader: &mut R,
+fn read_backup_at<R: ReadAt>(
+    reader: &R,
     offset: u64,
     group: u32,
 ) -> FsResult<Option<(Geometry, Vec<u8>)>> {
@@ -250,48 +259,40 @@ fn read_backup_at<R: Read + Seek>(
 /// Returns an error when `group` is 0 (that is the primary), when the
 /// source cannot be read, or when no self-consistent backup superblock for
 /// `group` can be found.
-pub(super) fn patch_from_backup<R: Read + Seek>(
-    mut reader: R,
-    group: u32,
-) -> FsResult<PatchedReader<R>> {
+pub(super) fn patch_from_backup<R: ReadAt>(reader: R, group: u32) -> FsResult<PatchedReader<R>> {
     if group == 0 {
-        return Err(FsError::Filesystem(
-            "block group 0 holds the primary superblock, not a backup copy; omit the backup \
-             superblock selector to open from the primary"
-                .to_string(),
-        ));
+        return Err(ExtOpenError::PrimaryIsNoBackup.into());
     }
-    let limit = reader.seek(SeekFrom::End(0)).map_err(FsError::from)?;
+    let limit = reader.size()?;
     // The primary is a hint, not a requirement: on a medium that begins
     // inside the filesystem the bytes at 1024 are absent, and the whole
     // point of opening through a backup is that the primary may be gone.
-    let hint = read_available(&mut reader, SUPERBLOCK_OFFSET, SUPERBLOCK_LEN)
-        .ok()
-        .and_then(|buffer| Geometry::parse(&buffer));
+    let hint = match read_available(&reader, SUPERBLOCK_OFFSET, SUPERBLOCK_LEN) {
+        Ok(buffer) => Geometry::parse(&buffer),
+        Err(FsError::OutOfMemory) => return Err(FsError::OutOfMemory),
+        Err(_) => None,
+    };
 
     let mut found = None;
-    for offset in candidate_offsets(group, hint, limit) {
+    for offset in candidate_offsets(group, hint, limit)? {
         // A candidate that cannot be read is simply not where the copy is:
         // on a medium that begins inside the filesystem the low candidates
         // are absent, and on damaged media one bad sector must not end the
         // search for a copy that lies further on.
-        match read_backup_at(&mut reader, offset, group) {
+        match read_backup_at(&reader, offset, group) {
             Ok(Some(backup)) => {
                 found = Some((offset, backup));
                 break;
             }
             Ok(None) => {}
+            Err(FsError::OutOfMemory) => return Err(FsError::OutOfMemory),
             Err(error) => {
                 debug!(offset, group, %error, "a candidate backup superblock offset could not be read");
             }
         }
     }
     let Some((offset, (geometry, superblock))) = found else {
-        return Err(FsError::Filesystem(format!(
-            "no ext backup superblock for block group {group} was found; with sparse_super only \
-             groups 1, 3, 5, 7, 9, 25, 27, 49, 81, … keep one, and a copy that is itself damaged \
-             or past the end of a truncated image cannot be used"
-        )));
+        return Err(ExtOpenError::NoBackup { group }.into());
     };
 
     debug!(
@@ -302,7 +303,7 @@ pub(super) fn patch_from_backup<R: Read + Seek>(
         meta_bg = geometry.is_meta_bg(),
         "found the ext backup superblock; presenting it where the primary belongs"
     );
-    let mut patched = PatchedReader::new(reader).with_patch(SUPERBLOCK_OFFSET, superblock);
+    let mut patched = PatchedReader::new(reader).with_patch(SUPERBLOCK_OFFSET, superblock)?;
     if !geometry.is_meta_bg() {
         patch_group_descriptors(&mut patched, offset, geometry)?;
     }
@@ -315,7 +316,7 @@ pub(super) fn patch_from_backup<R: Read + Seek>(
 /// A short read is kept rather than rejected: on a truncated image the
 /// descriptors that did survive still locate the inode tables in the
 /// groups they cover, which is exactly what salvage needs.
-fn patch_group_descriptors<R: Read + Seek>(
+fn patch_group_descriptors<R: ReadAt>(
     patched: &mut PatchedReader<R>,
     backup_offset: u64,
     geometry: Geometry,
@@ -334,14 +335,25 @@ fn patch_group_descriptors<R: Read + Seek>(
     // superblock, and the descriptor run never overlaps it.
     let descriptors = read_available(patched, source, len)?;
     if !descriptors.is_empty() {
-        patched.add_patch(target, descriptors);
+        patched.add_patch(target, descriptors)?;
     }
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "all"))]
 mod tests {
+    use alloc::vec;
+
     use super::*;
+
+    /// Opens from a copy that is not there.
+    fn open_error(image: Vec<u8>, group: u32) -> ExtOpenError {
+        match patch_from_backup(image, group) {
+            Err(FsError::Format(error)) => *error.downcast().expect("an ExtOpenError"),
+            Err(error) => panic!("unexpected error: {error}"),
+            Ok(_) => panic!("group {group} has no backup"),
+        }
+    }
 
     /// A minimal superblock image: `groups` groups of `blocks_per_group`
     /// blocks, with a backup copy at the start of every group.
@@ -401,14 +413,11 @@ mod tests {
         // this only resolves because the search confirms geometry from the
         // copy it finds rather than assuming the default.
         let image = synthetic(1024, 1024, 8);
-        let mut reader = std::io::Cursor::new(image);
+        let reader = image;
         let offset = candidate_offsets(1, None, u64::MAX)
+            .expect("memory")
             .into_iter()
-            .find(|offset| {
-                read_backup_at(&mut reader, *offset, 1)
-                    .expect("read")
-                    .is_some()
-            })
+            .find(|offset| read_backup_at(&reader, *offset, 1).expect("read").is_some())
             .expect("group 1 backup is findable");
         assert_eq!(offset, 1025 * 1024);
     }
@@ -418,36 +427,28 @@ mod tests {
         // Group 9 is past the end of an 8-group filesystem, so no copy of
         // it exists anywhere in the image.
         let image = synthetic(1024, 1024, 8);
-        let Err(error) = patch_from_backup(std::io::Cursor::new(image), 9) else {
-            panic!("group 9 does not exist in an 8-group filesystem");
-        };
-        assert!(
-            error.to_string().contains("no ext backup superblock"),
-            "unexpected error: {error}"
-        );
+        assert!(matches!(
+            open_error(image, 9),
+            ExtOpenError::NoBackup { group: 9 }
+        ));
     }
 
     #[test]
     fn group_zero_is_refused() {
-        let Err(error) = patch_from_backup(std::io::Cursor::new(vec![0_u8; 8192]), 0) else {
-            panic!("group 0 is the primary, not a backup");
-        };
-        assert!(
-            error.to_string().contains("primary superblock"),
-            "unexpected error: {error}"
-        );
+        assert!(matches!(
+            open_error(vec![0_u8; 8192], 0),
+            ExtOpenError::PrimaryIsNoBackup
+        ));
     }
 
     #[test]
     fn the_backup_is_served_at_the_primary_offset() {
         let image = synthetic(4096, 32768, 2);
-        let mut patched =
-            patch_from_backup(std::io::Cursor::new(image), 1).expect("group 1 backup opens");
+        let patched = patch_from_backup(image, 1).expect("group 1 backup opens");
         let mut buffer = [0_u8; SUPERBLOCK_LEN];
         patched
-            .seek(SeekFrom::Start(SUPERBLOCK_OFFSET))
-            .expect("seek");
-        patched.read_exact(&mut buffer).expect("read superblock");
+            .read_exact_at(SUPERBLOCK_OFFSET, &mut buffer)
+            .expect("read superblock");
         assert_eq!(
             u16::from_le_bytes([buffer[SB_BLOCK_GROUP_NR], buffer[SB_BLOCK_GROUP_NR + 1]]),
             1,
@@ -457,7 +458,7 @@ mod tests {
 
     #[test]
     fn candidates_cover_the_default_layouts_and_stay_inside_the_source() {
-        let unbounded = candidate_offsets(1, None, u64::MAX);
+        let unbounded = candidate_offsets(1, None, u64::MAX).expect("memory");
         // The mkfs defaults for 1 KiB, 2 KiB and 4 KiB blocks: one bitmap
         // block per group, so 8 × block_size blocks per group.
         for expected in [8_389_632_u64, 33_554_432, 134_217_728] {
@@ -466,7 +467,7 @@ mod tests {
                 "default layout offset {expected} must be probed",
             );
         }
-        let bounded = candidate_offsets(1, None, 1_000_000);
+        let bounded = candidate_offsets(1, None, 1_000_000).expect("memory");
         assert!(
             bounded.iter().all(|offset| *offset < 1_000_000),
             "a candidate past the end of the source is a wasted read",

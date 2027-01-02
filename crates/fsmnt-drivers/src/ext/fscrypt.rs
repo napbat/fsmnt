@@ -14,21 +14,24 @@
 //! wording the notices belong to [`crate::fscrypt`], which any other
 //! fscrypt-capable adapter (f2fs, UBIFS) shares.
 
-use std::collections::VecDeque;
+use alloc::collections::VecDeque;
+use alloc::string::String;
+use alloc::vec::Vec;
 
-use fs_ext::io::{Read, Seek};
 use fs_ext::{Ext, ExtError, FscryptKeyDescriptor, FscryptMasterKey, FscryptPolicy};
-use fsmnt_driver_api::FscryptKeySpec;
+use fsmnt_driver_api::{FscryptKeyRef, FscryptKeySpec};
+use fsmnt_parser_core::io::{Read, ReadAt, ReadCursor, Seek};
 use fsmnt_parser_core::iter::FsTryIterator;
-use fsmnt_vfs::{FsError, FsResult};
+use fsmnt_parser_core::memory::{OutOfMemory, try_lossy_string, try_push, try_to_string};
+use fsmnt_vfs::FsResult;
 use tracing::debug;
 
 use crate::fscrypt::{
-    CENSUS_MAX_DEPTH, CENSUS_MAX_DIRECTORIES, KeyCensus, child_path, hex, key_reference,
+    CENSUS_MAX_DEPTH, CENSUS_MAX_DIRECTORIES, KeyCensus, child_path, key_reference,
 };
 
 use super::dir::EXT4_FT_DIR;
-use super::{EXT4_ROOT_INO, Reader};
+use super::{EXT4_ROOT_INO, ExtOpenError, Reader};
 
 /// Register each supplied master key with the opened filesystem.
 ///
@@ -43,24 +46,25 @@ use super::{EXT4_ROOT_INO, Reader};
 pub(super) fn register_keys(ext: &mut Ext, specs: &[FscryptKeySpec]) -> FsResult<()> {
     for (index, spec) in specs.iter().enumerate() {
         let position = index + 1;
+        let rejected = |source| ExtOpenError::FscryptKey { position, source };
         // `from_bytes` reports in linux-fscrypt's own error type; routing it
         // through `ExtError` keeps one wording for every key failure.
         let key = FscryptMasterKey::from_bytes(spec.key())
-            .map_err(|error| key_error(position, &ExtError::from(error)))?;
+            .map_err(|error| rejected(ExtError::from(error)))?;
         if let Some(descriptor) = spec.descriptor() {
             ext.add_fscrypt_v1_key(FscryptKeyDescriptor(descriptor), key)
-                .map_err(|error| key_error(position, &error))?;
+                .map_err(rejected)?;
             debug!(
                 key = position,
-                descriptor = %hex(&descriptor),
+                descriptor = %FscryptKeyRef::Descriptor(descriptor),
                 key_bytes = spec.key().len(),
                 "registered a v1 fscrypt master key"
             );
         } else {
-            let identifier = ext.add_fscrypt_v2_key(key);
+            let identifier = ext.add_fscrypt_v2_key(key).map_err(rejected)?;
             debug!(
                 key = position,
-                identifier = %hex(&identifier.0),
+                identifier = %FscryptKeyRef::Identifier(identifier.0),
                 key_bytes = spec.key().len(),
                 "registered a v2 fscrypt master key"
             );
@@ -69,32 +73,26 @@ pub(super) fn register_keys(ext: &mut Ext, specs: &[FscryptKeySpec]) -> FsResult
     Ok(())
 }
 
-/// Name the key by position and say what was wrong with it.
-///
-/// `ExtError::InvalidFscryptPolicy` renders with an inode number, which is
-/// zero here because no inode was involved — the reason alone is the part
-/// that helps.
-fn key_error(position: usize, error: &ExtError) -> FsError {
-    let detail = match error {
-        ExtError::InvalidFscryptPolicy { reason, .. } => (*reason).to_string(),
-        other => other.to_string(),
-    };
-    FsError::Filesystem(format!("fscrypt key #{position}: {detail}"))
-}
-
 /// Everything the mount should say about this volume's encryption.
 ///
-/// Never fails: a census that cannot read a directory says less, it does
-/// not stop the volume from being mounted. Returns an empty list for a
+/// A census that cannot read a directory says less, it does not stop the
+/// volume from being mounted. Returns an empty list for a
 /// filesystem that was not formatted for fscrypt, and for one that was but
 /// carries no encrypted directory the walk could reach.
-pub(super) fn notices<R: Read + Seek>(ext: &Ext, reader: &mut Reader<'_, R>) -> Vec<String> {
+///
+/// # Errors
+///
+/// Returns an error if an allocation fails.
+pub(super) fn notices<S: ReadAt>(
+    ext: &Ext,
+    reader: &mut Reader<'_, ReadCursor<'_, S>>,
+) -> Result<Vec<String>, OutOfMemory> {
     if !ext.has_fscrypt() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let census = walk(ext, reader);
+    let census = walk(ext, reader)?;
     if census.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let registered = ext.fscrypt_v1_descriptors().count() + ext.fscrypt_v2_identifiers().count();
     census.into_notices(registered)
@@ -107,10 +105,11 @@ pub(super) fn notices<R: Read + Seek>(ext: &Ext, reader: &mut Reader<'_, R>) -> 
 /// then *not* descended into: fscrypt policies are inherited, so everything
 /// below it answers to the same key, and without that key its children's
 /// names are ciphertext anyway.
-fn walk<R: Read + Seek>(ext: &Ext, reader: &mut Reader<'_, R>) -> KeyCensus {
+fn walk<R: Read + Seek>(ext: &Ext, reader: &mut Reader<'_, R>) -> Result<KeyCensus, OutOfMemory> {
     let mut census = KeyCensus::default();
-    let mut queue: VecDeque<(u32, String, usize)> =
-        VecDeque::from([(EXT4_ROOT_INO, "/".to_string(), 0)]);
+    let mut queue: VecDeque<(u32, String, usize)> = VecDeque::new();
+    queue.try_reserve(1)?;
+    queue.push_back((EXT4_ROOT_INO, try_to_string("/")?, 0));
     let mut visited = 0usize;
 
     while let Some((inum, path, depth)) = queue.pop_front() {
@@ -126,6 +125,7 @@ fn walk<R: Read + Seek>(ext: &Ext, reader: &mut Reader<'_, R>) -> KeyCensus {
         let inode = match ext.inode(reader, inum) {
             Ok(inode) => inode,
             Err(error) => {
+                check_memory(&error)?;
                 debug!(inode = inum, %path, %error, "fscrypt census skipped an unreadable inode");
                 continue;
             }
@@ -136,30 +136,40 @@ fn walk<R: Read + Seek>(ext: &Ext, reader: &mut Reader<'_, R>) -> KeyCensus {
         let policy = match inode.fscrypt_policy(reader) {
             Ok(policy) => policy,
             Err(error) => {
+                check_memory(&error)?;
                 debug!(inode = inum, %path, %error, "fscrypt census could not read a policy");
                 continue;
             }
         };
         if let Some(policy) = policy {
-            let (_, key_ref) = key_reference(&policy);
-            debug!(inode = inum, %path, %key_ref, "fscrypt census found a policy");
+            let key = key_reference(&policy);
+            debug!(inode = inum, %path, ?key, "fscrypt census found a policy");
             census.record(
                 &policy,
                 inode.is_casefolded(),
                 key_registered(ext, &policy),
                 path,
-            );
+            )?;
             // Inherited below here: descending finds the same key.
             continue;
         }
         if depth == CENSUS_MAX_DEPTH {
             continue;
         }
-        for (name, child) in child_directories(ext, reader, inum, &path) {
-            queue.push_back((child, child_path(&path, &name), depth + 1));
+        for (name, child) in child_directories(ext, reader, inum, &path)? {
+            queue.try_reserve(1)?;
+            queue.push_back((child, child_path(&path, &name)?, depth + 1));
         }
     }
-    census
+    Ok(census)
+}
+
+/// The census goes on after damage, but not without memory.
+fn check_memory(error: &ExtError) -> Result<(), OutOfMemory> {
+    match error {
+        ExtError::OutOfMemory => Err(OutOfMemory),
+        _ => Ok(()),
+    }
 }
 
 /// The child directories of `inum`, as `(name, inode)`.
@@ -171,7 +181,7 @@ fn child_directories<R: Read + Seek>(
     reader: &mut Reader<'_, R>,
     inum: u32,
     path: &str,
-) -> Vec<(String, u32)> {
+) -> Result<Vec<(String, u32)>, OutOfMemory> {
     /// The type byte every entry carries on a filesystem without the
     /// FILETYPE feature (ext2, and ext3 as originally formatted).
     const EXT4_FT_UNKNOWN: u8 = 0;
@@ -182,8 +192,9 @@ fn child_directories<R: Read + Seek>(
         let mut iter = match dir.raw_entries(reader) {
             Ok(iter) => iter,
             Err(error) => {
+                check_memory(&error)?;
                 debug!(inode = inum, %path, %error, "fscrypt census could not list a directory");
-                return Vec::new();
+                return Ok(Vec::new());
             }
         };
         loop {
@@ -193,14 +204,12 @@ fn child_directories<R: Read + Seek>(
                     if name == b"." || name == b".." {
                         continue;
                     }
-                    raw.push((
-                        String::from_utf8_lossy(name).into_owned(),
-                        entry.inode_number(),
-                        entry.file_type(),
-                    ));
+                    let name = try_lossy_string(name)?;
+                    try_push(&mut raw, (name, entry.inode_number(), entry.file_type()))?;
                 }
                 Ok(None) => break,
                 Err(error) => {
+                    check_memory(&error)?;
                     debug!(inode = inum, %path, %error, "fscrypt census stopped mid-listing");
                     break;
                 }
@@ -208,19 +217,27 @@ fn child_directories<R: Read + Seek>(
         }
     }
 
-    raw.into_iter()
-        .filter_map(|(name, child, file_type)| match file_type {
-            EXT4_FT_DIR => Some((name, child)),
+    let mut directories = Vec::new();
+    for (name, child, file_type) in raw {
+        let is_directory = match file_type {
+            EXT4_FT_DIR => true,
             // Without FILETYPE the byte is always zero, so the child inode
             // is the only way to know. One read per entry, and only on the
             // filesystems that have no other answer.
-            EXT4_FT_UNKNOWN => ext
-                .inode(reader, child)
-                .is_ok_and(|inode| inode.is_directory())
-                .then_some((name, child)),
-            _ => None,
-        })
-        .collect()
+            EXT4_FT_UNKNOWN => match ext.inode(reader, child) {
+                Ok(inode) => inode.is_directory(),
+                Err(error) => {
+                    check_memory(&error)?;
+                    false
+                }
+            },
+            _ => false,
+        };
+        if is_directory {
+            try_push(&mut directories, (name, child))?;
+        }
+    }
+    Ok(directories)
 }
 
 /// Whether one of the registered keys covers this policy.
@@ -236,28 +253,4 @@ fn key_registered(ext: &Ext, policy: &FscryptPolicy) -> bool {
             .any(|registered| registered.0 == identifier.0);
     }
     false
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_key_that_cannot_be_registered_is_named_by_position() {
-        let error = key_error(
-            2,
-            &ExtError::InvalidFscryptPolicy {
-                inode: 0,
-                reason: "v1 master keys must be at least 64 bytes for AES-256-XTS",
-            },
-        );
-        let message = error.to_string();
-        assert!(message.contains("fscrypt key #2"), "{message}");
-        assert!(
-            message.contains("v1 master keys must be at least 64 bytes"),
-            "{message}"
-        );
-        // The inode-0 framing of the parser error is noise here.
-        assert!(!message.contains("inode 0"), "{message}");
-    }
 }

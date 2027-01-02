@@ -44,14 +44,14 @@ fn a_full_volume_keeps_what_fits() {
     for layout in [FAT12, FAT16, FAT32] {
         let mut fs = Cursor::new(layout.build());
         let mut volume = FatWriter::new(&mut fs).expect("open for writes");
-        let free = volume.free_clusters(&mut fs).expect("count");
+        let free = volume.free_clusters();
         let space = usize::try_from(free * volume.fat().cluster_size()).expect("small");
         let data = pattern(3, space + 1);
 
         let big = volume.create_file(&mut fs, "BIG", TIME).expect("create");
         let result = volume.set_size(&mut fs, &big, data.len() as u64, TIME);
         assert!(matches!(result, Err(FatError::DiskFull)));
-        assert_eq!(volume.free_clusters(&mut fs).expect("count"), free);
+        assert_eq!(volume.free_clusters(), free);
 
         let count = volume
             .write(&mut fs, &big, 0, &data, TIME)
@@ -92,7 +92,7 @@ fn a_file_has_less_than_4_gib() {
 fn a_handle_outlives_the_name() {
     let mut fs = Cursor::new(FAT32.build());
     let mut volume = FatWriter::new(&mut fs).expect("open for writes");
-    let free = volume.free_clusters(&mut fs).expect("count");
+    let free = volume.free_clusters();
     let file = volume.create_file(&mut fs, "file", TIME).expect("create");
     volume
         .create_directory(&mut fs, "sub", TIME)
@@ -141,7 +141,7 @@ fn a_handle_outlives_the_name() {
         .remove_file(&mut fs, "sub/a long new name")
         .expect("remove");
     volume.remove_directory(&mut fs, "sub").expect("remove");
-    assert_eq!(volume.free_clusters(&mut fs).expect("count"), free);
+    assert_eq!(volume.free_clusters(), free);
 }
 
 #[test]

@@ -4,6 +4,7 @@ use crate::error::{ExFatError, Result};
 use crate::io::{Read, Seek};
 
 use fsmnt_parser_core::boot_sector::{BOOT_SECTOR_SIZE, BOOT_SIGNATURE, ExFatBootSector};
+use fsmnt_parser_core::memory::try_zeroed;
 use zerocopy::FromBytes;
 
 bitflags! {
@@ -201,13 +202,13 @@ where
 
     // Read sectors 0 through 10.
     fs.seek(crate::io::SeekFrom::Start(base_offset))?;
-    let mut data = alloc::vec![0u8; data_len];
+    let mut data = try_zeroed(data_len)?;
     fs.read_exact(&mut data)?;
 
     let expected = compute_boot_checksum(&data, bps);
 
     // Read sector 11 (the checksum sector).
-    let mut checksum_sector = alloc::vec![0u8; bps];
+    let mut checksum_sector = try_zeroed(bps)?;
     fs.read_exact(&mut checksum_sector)?;
 
     // The spec requires the entire sector to be filled with

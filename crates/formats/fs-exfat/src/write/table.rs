@@ -1,11 +1,13 @@
 //! The FAT, which links the clusters of a file that is not contiguous.
 
-use alloc::vec;
 use alloc::vec::Vec;
+
+use fsmnt_parser_core::memory::try_zeroed;
 
 use super::{read_at, write_at};
 use crate::error::{ExFatError, Result};
 use crate::exfat::ExFat;
+use crate::fat::sector_size;
 use crate::io::{Read, Seek, Write};
 
 /// The entry of the last cluster of a chain.
@@ -30,12 +32,10 @@ pub(super) struct Table {
 
 impl Table {
     pub(super) fn new(exfat: &ExFat) -> Result<Self> {
-        let sector_size =
-            usize::try_from(exfat.bytes_per_sector()).map_err(|_| ExFatError::DiskFull)?;
         Ok(Self {
             start: exfat.fat_offset(),
             clusters: exfat.cluster_count(),
-            block: vec![0; sector_size],
+            block: try_zeroed(sector_size(exfat))?,
             block_start: None,
             block_changed: false,
         })

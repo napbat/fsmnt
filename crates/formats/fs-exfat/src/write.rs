@@ -24,7 +24,7 @@
 //! One write changes the file entry and the stream entry together, because
 //! their checksum covers both. So they are never in two sectors.
 
-use alloc::vec::Vec;
+use fsmnt_parser_core::open_files::OpenFiles;
 
 use crate::error::{ExFatError, Result};
 use crate::exfat::ExFat;
@@ -62,7 +62,7 @@ pub struct ExFatWriter {
     root: Stream,
     marks: Marks,
     /// The open files and directories.
-    nodes: Vec<Node>,
+    files: OpenFiles<Node>,
 }
 
 impl ExFatWriter {
@@ -91,7 +91,7 @@ impl ExFatWriter {
             exfat,
             space,
             root,
-            nodes: Vec::new(),
+            files: OpenFiles::new()?,
         })
     }
 
@@ -112,16 +112,17 @@ impl ExFatWriter {
 
     /// Returns the number of free clusters.
     ///
-    /// It first frees the clusters of removed files that no handle uses.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the bitmap cannot be changed.
-    pub fn free_clusters<T: Read + Write + Seek>(&mut self, fs: &mut T) -> Result<u32> {
-        if self.nodes.iter().any(Node::is_leftover) {
-            self.change(fs, |_, _| Ok(()))?;
-        }
-        Ok(self.space.bitmap.free_count())
+    /// This includes the clusters of removed files that no handle uses. The next
+    /// change frees them.
+    #[must_use]
+    pub fn free_clusters(&self) -> u32 {
+        let mut free = self.space.bitmap.free_count();
+        self.files.for_each(|node, is_open| {
+            if !is_open {
+                free += node.removed_clusters();
+            }
+        });
+        free
     }
 
     /// Writes the share of clusters in use and flushes the source.
@@ -146,7 +147,7 @@ impl ExFatWriter {
     ///
     /// Returns an error if a write fails.
     pub fn finish<T: Read + Write + Seek>(&mut self, fs: &mut T) -> Result<()> {
-        self.free_removed(fs, |_| true);
+        self.free_removed(fs, true);
         self.flush(fs)?;
         self.marks.clear(fs)?;
         fs.flush()?;
@@ -160,7 +161,7 @@ impl ExFatWriter {
         operation: impl FnOnce(&mut Self, &mut T) -> Result<R>,
     ) -> Result<R> {
         self.marks.set(fs)?;
-        self.free_removed(fs, Node::is_leftover);
+        self.free_removed(fs, false);
         let result = operation(self, fs);
         let result = match self.space.flush(fs) {
             Ok(()) => result,
@@ -173,16 +174,19 @@ impl ExFatWriter {
         result
     }
 
-    /// Frees the clusters of the removed files that `select` accepts.
-    fn free_removed<T: Read + Write + Seek>(&mut self, fs: &mut T, select: impl Fn(&Node) -> bool) {
+    /// Frees the clusters of the removed files without a handle, or of all
+    /// removed files. The handles of a file without clusters are invalid.
+    fn free_removed<T: Read + Write + Seek>(&mut self, fs: &mut T, all: bool) {
         let (space, marks) = (&mut self.space, &mut self.marks);
-        self.nodes.retain_mut(|node| {
-            let free = node.is_removed() && select(node);
-            if free && node.stream.cut(space, fs, 0).is_err() {
+        self.files.retain(|node, is_open| {
+            if !node.is_removed() || is_open && !all {
+                return true;
+            }
+            if node.close().cut(space, fs, 0).is_err() {
                 // The rest of the clusters is lost until a checker frees them.
                 marks.keep_dirty();
             }
-            !free
+            false
         });
     }
 }

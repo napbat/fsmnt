@@ -1,7 +1,10 @@
 //! The symbolic links and junctions of Windows, and the links of WSL.
 
+use alloc::vec::Vec;
+
 use fs_ntfs::NtfsError;
 use fs_ntfs::structured_values::{NtfsReparsePoint, NtfsReparseTag};
+use fsmnt_parser_core::memory::{OutOfMemory, try_to_vec};
 
 /// The start of an absolute path in the form of the Windows kernel.
 const KERNEL_PREFIX: &str = r"\??\";
@@ -21,42 +24,47 @@ pub(super) fn is_link(tag: u32) -> bool {
 /// A relative target of Windows gets `/` as its separator, like each path of a
 /// filesystem here. An absolute one names a drive, so it stays as it is.
 pub(super) fn target(point: &NtfsReparsePoint) -> Result<Option<Vec<u8>>, NtfsError> {
-    let target = match point.tag_type() {
+    let (mut target, is_relative) = match point.tag_type() {
         NtfsReparseTag::SymbolicLink => {
             let link = point.as_symbolic_link()?;
-            let target = shown(&link.print_name()?, &link.substitute_name()?);
-            if link.is_relative() {
-                target.replace('\\', "/")
-            } else {
-                target
-            }
+            let target = shown(&link.print_name()?, &link.substitute_name()?)?;
+            (target, link.is_relative())
         }
         NtfsReparseTag::MountPoint => {
             let link = point.as_mount_point()?;
-            shown(&link.print_name()?, &link.substitute_name()?)
+            (shown(&link.print_name()?, &link.substitute_name()?)?, false)
         }
         NtfsReparseTag::LxSymlink => {
-            return Ok(Some(point.as_lx_symlink()?.target_path_bytes().to_vec()));
+            let target = try_to_vec(point.as_lx_symlink()?.target_path_bytes())?;
+            return Ok(Some(target));
         }
         _ => return Ok(None),
     };
-    Ok(Some(target.into_bytes()))
+    if is_relative {
+        for byte in target.iter_mut().filter(|byte| **byte == b'\\') {
+            *byte = b'/';
+        }
+    }
+    Ok(Some(target))
 }
 
 /// The print name is for people, and a program can leave it out.
-fn shown(print_name: &str, substitute_name: &str) -> String {
-    if print_name.is_empty() {
+fn shown(print_name: &str, substitute_name: &str) -> Result<Vec<u8>, OutOfMemory> {
+    let name = if print_name.is_empty() {
         substitute_name
             .strip_prefix(KERNEL_PREFIX)
             .unwrap_or(substitute_name)
-            .to_owned()
     } else {
-        print_name.to_owned()
-    }
+        print_name
+    };
+    try_to_vec(name.as_bytes())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "all"))]
 mod tests {
+    use alloc::vec;
+    use alloc::vec::Vec;
+
     use fs_ntfs::structured_values::{NtfsReparsePoint, reparse_tags};
     use fs_ntfs::types::NtfsPosition;
 

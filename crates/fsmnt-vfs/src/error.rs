@@ -250,6 +250,7 @@ fn io_kind(error: &IoError) -> FsErrorKind {
 fn io_kind(error: &IoError) -> FsErrorKind {
     match error {
         IoError::InvalidSeek => FsErrorKind::InvalidArgument,
+        IoError::OutOfMemory => FsErrorKind::OutOfMemory,
         _ => FsErrorKind::Device,
     }
 }

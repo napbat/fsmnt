@@ -7,11 +7,10 @@
 //! created by real tools, not just hand-crafted byte arrays.
 
 use fsmnt_testkit::Cursor;
-use std::collections::BTreeSet;
 
 use fs_exfat::{ExFat, ExFatDirectory, ExFatTraversalEntry};
 use fsmnt_parser_core::FsReadSeek;
-use fsmnt_parser_core::traverse::{EntryKind, walk_dir};
+use fsmnt_parser_core::traverse::{EntryKind, FsIdSet, walk_dir};
 
 fn load_test_image() -> Option<Cursor<Vec<u8>>> {
     let path = "testdata/testfs1";
@@ -82,7 +81,7 @@ fn list_root_directory() {
     while let Some(item) = iter.next(&mut cursor) {
         match item.unwrap() {
             fs_exfat::ExFatDirItem::FileEntry(es) => {
-                names.push(es.name_string());
+                names.push(es.name_string().expect("memory"));
             }
             fs_exfat::ExFatDirItem::VolumeLabel(label) => {
                 assert_eq!(label, "TESTEXFAT");
@@ -126,7 +125,7 @@ fn open_file_in_root() {
     exfat.load_metadata(&mut cursor).unwrap();
 
     let es = exfat.open(&mut cursor, "hello.txt").unwrap();
-    assert_eq!(es.name_string(), "hello.txt");
+    assert_eq!(es.name_string().expect("memory"), "hello.txt");
     assert_eq!(es.data_length(), 13); // "Hello, exFAT!"
     assert!(!es.is_directory());
 }
@@ -138,7 +137,7 @@ fn open_nested_path() {
     exfat.load_metadata(&mut cursor).unwrap();
 
     let es = exfat.open(&mut cursor, "docs/README.TXT").unwrap();
-    assert_eq!(es.name_string(), "README.TXT");
+    assert_eq!(es.name_string().expect("memory"), "README.TXT");
     assert!(!es.is_directory());
 }
 
@@ -151,7 +150,7 @@ fn open_deeply_nested_path() {
     let es = exfat
         .open(&mut cursor, "projects/rust/src/main.rs")
         .unwrap();
-    assert_eq!(es.name_string(), "main.rs");
+    assert_eq!(es.name_string().expect("memory"), "main.rs");
 }
 
 #[test]
@@ -297,7 +296,7 @@ fn walk_dir_real_image() {
     let exfat = ExFat::new(&mut cursor).unwrap();
 
     let mut root = ExFatDirectory::root(&exfat);
-    let mut seen = BTreeSet::new();
+    let mut seen = FsIdSet::new();
     let mut entries: Vec<(String, EntryKind)> = Vec::new();
 
     walk_dir(
@@ -305,7 +304,7 @@ fn walk_dir_real_image() {
         &mut root,
         &mut seen,
         &mut |entry: ExFatTraversalEntry<'_>| {
-            let name = entry.inner().name_string();
+            let name = entry.inner().name_string().expect("memory");
             let kind = if entry.inner().is_directory() {
                 EntryKind::Directory
             } else {
@@ -389,7 +388,7 @@ fn mixed_case_filename() {
     let es = exfat
         .open(&mut cursor, "edge-cases/mixed-case.txt")
         .unwrap();
-    assert_eq!(es.name_string(), "MiXeD-CaSe.TxT");
+    assert_eq!(es.name_string().expect("memory"), "MiXeD-CaSe.TxT");
 }
 
 #[test]
@@ -398,7 +397,7 @@ fn empty_directory() {
     let exfat = ExFat::new(&mut cursor).unwrap();
 
     let mut root = ExFatDirectory::root(&exfat);
-    let mut seen = BTreeSet::new();
+    let mut seen = FsIdSet::new();
     let mut found_empty_dir = false;
 
     walk_dir(
@@ -406,7 +405,9 @@ fn empty_directory() {
         &mut root,
         &mut seen,
         &mut |entry: ExFatTraversalEntry<'_>| {
-            if entry.inner().name_string() == "empty-dir" && entry.inner().is_directory() {
+            if entry.inner().name_string().expect("memory") == "empty-dir"
+                && entry.inner().is_directory()
+            {
                 found_empty_dir = true;
             }
         },
