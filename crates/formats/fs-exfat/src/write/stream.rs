@@ -265,8 +265,7 @@ impl Stream {
                 last = Some(start + length - 1);
                 left -= length;
             }
-            // The bitmap must know the clusters before a chain leads to them.
-            space.bitmap.flush(fs)
+            Ok(())
         };
         let result = take();
         if let Err(error) = result {
@@ -285,7 +284,11 @@ impl Stream {
         new: &NewClusters,
     ) -> Result<()> {
         let old = *self;
-        let result = self.link(space, fs, new);
+        // The bitmap must know the clusters before a chain leads to them.
+        let result = space
+            .bitmap
+            .flush(fs)
+            .and_then(|()| self.link(space, fs, new));
         if result.is_err() {
             *self = old;
             // Report the first error. If the chain cannot end at its old end,

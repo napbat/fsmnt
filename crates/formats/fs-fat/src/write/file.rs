@@ -406,7 +406,7 @@ impl FatWriter {
         else {
             return Ok((end, None));
         };
-        self.metadata.lock().change(fs, |metadata, fs| {
+        self.metadata.lock().prepare(fs, |metadata, fs| {
             let count = missing.min(metadata.table.free_count());
             let space = u64::from(old_count + count) * u64::from(cluster_size);
             let end = u32::try_from(space).map_or(end, |space| space.min(end));
@@ -417,6 +417,16 @@ impl FatWriter {
                 0 => None,
                 count => Some(metadata.table.allocate(fs, count)?),
             };
+            // The write of the data follows the chain on the source.
+            if new.is_some_and(|new| !new.is_contiguous())
+                && let Err(error) = metadata.table.flush(fs)
+            {
+                if let Some(new) = new {
+                    // Report the first error.
+                    let _ = metadata.table.free_chain(fs, new.first);
+                }
+                return Err(error);
+            }
             Ok((end, new))
         })
     }
@@ -485,9 +495,15 @@ impl FatWriter {
         if in_chain == length {
             return Ok(());
         }
-        let first = layout.new.map_or(0, |new| new.first);
-        let chain = ChainStart { first, version: 0 };
+        let Some(new) = layout.new else {
+            return Err(FatError::InvalidCluster { cluster: 0 });
+        };
+        let first = new.first;
         let range = (offset + in_chain - layout.chain_bytes, length - in_chain);
+        if new.is_contiguous() {
+            return access(fs, self.fat.cluster_offset(first)? + range.0, range.1);
+        }
+        let chain = ChainStart { first, version: 0 };
         let done = visit_chain(&geometry, fs, chain, &Spare::new(), range, access)?;
         if done < range.1 {
             return Err(FatError::InvalidCluster { cluster: first });

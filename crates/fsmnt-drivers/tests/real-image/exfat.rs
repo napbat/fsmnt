@@ -50,7 +50,7 @@ fn random_changes_match_the_model() {
 #[test]
 fn attributes_and_times_survive() {
     let image = SharedImage::new(layouts()[3].build());
-    let mut fs = open_writable(&image, KIND);
+    let fs = open_writable(&image, KIND);
     let time = Utc.with_ymd_and_hms(2021, 2, 3, 4, 5, 6).unwrap();
     let change = MetadataChange {
         created: Some(time),
@@ -85,7 +85,7 @@ fn attributes_and_times_survive() {
 #[test]
 fn a_directory_handle_survives_a_rename() {
     let image = SharedImage::new(layouts()[0].build());
-    let mut fs = open_writable(&image, KIND);
+    let fs = open_writable(&image, KIND);
     writer(fs.as_ref()).create_directory("old").expect("create");
     writer(fs.as_ref()).create_file("old/file").expect("create");
     let directory = fs
@@ -105,7 +105,7 @@ fn a_directory_handle_survives_a_rename() {
 #[test]
 fn a_drive_letter_in_a_new_name_is_an_error() {
     let image = SharedImage::new(layouts()[0].build());
-    let mut fs = open_writable(&image, KIND);
+    let fs = open_writable(&image, KIND);
     let result = writer(fs.as_ref()).create_file("a:b");
     assert!(matches!(result, Err(FsError::InvalidPath(_))));
 }
@@ -115,7 +115,7 @@ fn a_new_file_has_the_time_of_the_given_clock() {
     let clock = Clock::new(|| Utc.with_ymd_and_hms(2021, 2, 3, 4, 5, 6).unwrap());
     let image = SharedImage::new(layouts()[0].build());
     let options = FilesystemOpenOptions::new().with_clock(clock);
-    let mut fs = default_registry()
+    let fs = default_registry()
         .open_writable(Box::new(image), KIND, &options)
         .expect("open the volume for writes");
     writer(fs.as_ref()).create_file("file").expect("create");

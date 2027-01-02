@@ -334,7 +334,7 @@ pub(crate) fn change(
             // The removed files lose their space, also with an open handle.
             drop(fs);
             model.handles.clear();
-            let mut reader = default_registry()
+            let reader = default_registry()
                 .open(Box::new(image.clone()), kind)
                 .expect("open the volume for reads");
             compare(&mut model, reader.as_ref());
@@ -351,7 +351,7 @@ pub(crate) fn change(
 
 /// Removes all files and directories, and returns the free space.
 pub(crate) fn remove_all(image: &SharedImage, kind: DetectedBootSector, model: &Model) -> u64 {
-    let mut fs = open_writable(image, kind);
+    let fs = open_writable(image, kind);
     for (path, content) in model.paths.iter().rev() {
         match content {
             Some(_) => writer(fs.as_ref()).remove_file(path),

@@ -4,12 +4,15 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
+use core::ops::ControlFlow;
 
 use fsmnt_parser_core::io::read_growing;
 use fsmnt_parser_core::memory;
 use fsmnt_vfs::{
-    DeletedFile, FsEntry, FsError, FsMetadata, FsResult, FsTree, OpenedDirectory, OpenedFile,
-    OpenedTarget, Progress, TargetFilesystem, read_directories,
+    AttributeEntry, DeletedFile, Detail, DetailMask, FileKind, FileRef, FsDetails, FsEntry,
+    FsError, FsMetadata, FsResult, FsTree, ListDetail, ListEntry, ListOutcome, ListPosition,
+    OpenedDirectory, OpenedFile, OpenedTarget, Progress, StreamEntry, TargetFilesystem, VolumeInfo,
+    list_entries, read_directories,
 };
 
 use super::{AtPath, FormatError};
@@ -43,6 +46,9 @@ impl NodeKind {
         }
     }
 }
+
+/// The function that gets the entries of a listing.
+pub type ListVisitor<'v> = dyn FnMut(&ListEntry<'_>) -> ControlFlow<()> + 'v;
 
 /// An open volume of one format.
 ///
@@ -90,6 +96,83 @@ pub trait Format: Send + Sync {
     /// See [`TargetFilesystem::read_link`].
     fn read_link(&self, _node: &Self::Node, _path: &str) -> FsResult<Vec<u8>> {
         Err(FsError::Unsupported("read a symbolic link"))
+    }
+
+    /// Lists a directory in parts, as [`TargetFilesystem::list_open_directory`] does.
+    /// `None` if the format cannot, so that [`FormatFilesystem`] keeps the whole list.
+    fn list_from(
+        &self,
+        _node: &Self::Node,
+        _path: &str,
+        _from: ListPosition,
+        _detail: ListDetail,
+        _visit: &mut ListVisitor<'_>,
+    ) -> Option<FsResult<ListOutcome>> {
+        None
+    }
+
+    /// See [`TargetFilesystem::details`].
+    fn details(&self, node: &Self::Node, path: &str, _want: DetailMask) -> FsResult<FsDetails> {
+        let kind = FileKind::from_metadata(&self.metadata(node, path)?);
+        let mut details = FsDetails::default();
+        details.kind = kind.map_or(Detail::Unknown, Detail::Known);
+        Ok(details)
+    }
+
+    /// See [`TargetFilesystem::list_attributes`].
+    fn list_attributes(
+        &self,
+        _node: &Self::Node,
+        _path: &str,
+        _visit: &mut dyn FnMut(&AttributeEntry<'_>) -> ControlFlow<()>,
+    ) -> FsResult<()> {
+        Err(FsError::Unsupported("read extended attributes"))
+    }
+
+    /// See [`TargetFilesystem::read_attribute`].
+    fn read_attribute(
+        &self,
+        _node: &Self::Node,
+        _path: &str,
+        _name: &[u8],
+        _offset: u64,
+        _buffer: &mut [u8],
+    ) -> FsResult<Option<usize>> {
+        Err(FsError::Unsupported("read extended attributes"))
+    }
+
+    /// See [`TargetFilesystem::list_streams`]. The default is for a format without named
+    /// streams.
+    fn list_streams(
+        &self,
+        _node: &Self::Node,
+        _path: &str,
+        _visit: &mut dyn FnMut(&StreamEntry<'_>) -> ControlFlow<()>,
+    ) -> FsResult<()> {
+        Ok(())
+    }
+
+    /// Opens a named stream, which has a name. The result also has the object, because
+    /// the stream can be open longer than the file. The default is for a format without
+    /// named streams.
+    fn open_named_stream(
+        &self,
+        _node: &Self::Node,
+        path: &str,
+        _name: &str,
+    ) -> FsResult<(Self::Node, Self::Stream)> {
+        Err(FsError::with_path(FsError::NotFound, path))
+    }
+
+    /// See [`TargetFilesystem::security_descriptor`]. The default is for a format without
+    /// descriptors.
+    fn security_descriptor(&self, _node: &Self::Node, _path: &str) -> FsResult<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
+    /// See [`TargetFilesystem::volume_info`].
+    fn volume_info(&self) -> FsResult<VolumeInfo> {
+        Ok(VolumeInfo::default())
     }
 
     /// Reads the whole tree from the tables of the format. `None` if it has no
@@ -180,6 +263,20 @@ impl<F: Format> FormatFilesystem<F> {
         Ok(memory::try_box(self)?)
     }
 
+    /// Calls `action` with the object of a path or a handle.
+    fn with_node<T>(
+        &self,
+        file: FileRef<'_>,
+        action: impl FnOnce(&F::Node, &str) -> FsResult<T>,
+    ) -> FsResult<T> {
+        let target: &TargetOf<F> = match file {
+            FileRef::Path(path) => return action(&self.format.resolve(path)?, path),
+            FileRef::File(file) => file.context()?,
+            FileRef::Directory(directory) => directory.context()?,
+        };
+        action(&target.node, file.path())
+    }
+
     fn stream(&self, path: &str) -> FsResult<(F::Node, F::Stream)> {
         let node = self.format.resolve(path)?;
         let stream = self.format.open_stream(&node, path)?;
@@ -236,6 +333,95 @@ impl<F: Format> TargetFilesystem for FormatFilesystem<F> {
     fn load_open_directory(&self, directory: &OpenedDirectory) -> FsResult<Vec<FsEntry>> {
         let target = directory.context::<TargetOf<F>>()?;
         self.format.list(&target.node, directory.path())
+    }
+
+    fn list_open_directory(
+        &self,
+        directory: &OpenedDirectory,
+        from: ListPosition,
+        detail: ListDetail,
+        visit: &mut ListVisitor<'_>,
+    ) -> FsResult<ListOutcome> {
+        let target = directory.context::<TargetOf<F>>()?;
+        let path = directory.path();
+        match self
+            .format
+            .list_from(&target.node, path, from, detail, visit)
+        {
+            Some(outcome) => outcome,
+            None => {
+                let entries = self.opened_directory_entries(directory)?;
+                Ok(list_entries(entries, from, visit))
+            }
+        }
+    }
+
+    fn details(&self, file: FileRef<'_>, want: DetailMask) -> FsResult<FsDetails> {
+        self.with_node(file, |node, path| self.format.details(node, path, want))
+    }
+
+    fn list_attributes(
+        &self,
+        file: FileRef<'_>,
+        visit: &mut dyn FnMut(&AttributeEntry<'_>) -> ControlFlow<()>,
+    ) -> FsResult<()> {
+        self.with_node(file, |node, path| {
+            self.format.list_attributes(node, path, visit)
+        })
+    }
+
+    fn read_attribute(
+        &self,
+        file: FileRef<'_>,
+        name: &[u8],
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> FsResult<Option<usize>> {
+        self.with_node(file, |node, path| {
+            self.format.read_attribute(node, path, name, offset, buffer)
+        })
+    }
+
+    fn list_streams(
+        &self,
+        file: FileRef<'_>,
+        visit: &mut dyn FnMut(&StreamEntry<'_>) -> ControlFlow<()>,
+    ) -> FsResult<()> {
+        self.with_node(file, |node, path| {
+            self.format.list_streams(node, path, visit)
+        })
+    }
+
+    fn open_stream(&self, file: FileRef<'_>, name: &str) -> FsResult<OpenedFile> {
+        if name.is_empty() {
+            return Err(FsError::with_path(FsError::InvalidPath, file.path()));
+        }
+        let path = file.path();
+        let (node, stream) = self.with_node(file, |node, path| {
+            self.format.open_named_stream(node, path, name)
+        })?;
+        let metadata = FsMetadata {
+            size: F::length(&node, &stream),
+            allocated: None,
+            is_dir: false,
+            is_symlink: false,
+            ..self.format.metadata(&node, path)?
+        };
+        let target: TargetOf<F> = Target {
+            node,
+            stream: Some(stream),
+        };
+        Ok(OpenedFile::new(path, metadata, target)?)
+    }
+
+    fn security_descriptor(&self, file: FileRef<'_>) -> FsResult<Option<Vec<u8>>> {
+        self.with_node(file, |node, path| {
+            self.format.security_descriptor(node, path)
+        })
+    }
+
+    fn volume_info(&self) -> FsResult<VolumeInfo> {
+        self.format.volume_info()
     }
 
     fn read(&self, path: &str) -> FsResult<Vec<u8>> {

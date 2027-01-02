@@ -558,7 +558,7 @@ fn assert_positioned_reads_match(fs: &dyn TargetFilesystem, path: &str) {
 #[test]
 fn positioned_reads_agree_with_whole_file_reads() {
     if let Some(image) = fixture("fs-exfat", "testfs1") {
-        let (_, mut fs) = open(image);
+        let (_, fs) = open(image);
         let file = fs
             .read_dir("/")
             .expect("root")
@@ -570,7 +570,7 @@ fn positioned_reads_agree_with_whole_file_reads() {
         eprintln!("skipping exFAT: fs-exfat/testdata/testfs1 not generated");
     }
     if let Some(image) = fixture("fs-ext", "ext4.img") {
-        let (_, mut fs) = open(image);
+        let (_, fs) = open(image);
         assert_positioned_reads_match(fs.as_ref(), "/hello.txt");
         assert_positioned_reads_match(fs.as_ref(), "/multiblock.bin");
     } else {

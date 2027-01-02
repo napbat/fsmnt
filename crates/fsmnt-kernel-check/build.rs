@@ -10,6 +10,7 @@ use flate2::read::GzDecoder;
 use fsmnt_testkit::exfat::EmptyExFat;
 use fsmnt_testkit::fat::EmptyFat;
 use fsmnt_testkit::qnx6::FixtureByteOrder;
+use fsmnt_testkit::storage_spaces::pool::cached_parity;
 use fsmnt_testkit::{apfs, bitlocker, qnx6, read_zstd_fixture};
 
 /// The length of a block in an image. `src/kernel/image.rs` has the same value.
@@ -64,6 +65,13 @@ fn main() {
         let disk = unpack(&format!("fsmnt/testdata/lvm-on-raid5/disk{number}.img.gz"));
         save(&format!("raid-{number}"), &disk);
     }
+    for (number, disk) in (1..).zip(cached_parity(&ntfs)) {
+        let blocks = disk.pages().map(|(offset, page)| {
+            let index = offset / BLOCK as u64;
+            (u32::try_from(index).expect("a small disk"), &page[..])
+        });
+        save_blocks(&format!("pool-{number}"), disk.length(), blocks);
+    }
 }
 
 /// Reads a file of another crate.
@@ -81,23 +89,24 @@ fn unpack(path: &str) -> Vec<u8> {
     image
 }
 
+fn save(name: &str, image: &[u8]) {
+    save_blocks(name, image.len() as u64, (0..).zip(image.chunks(BLOCK)));
+}
+
 /// Writes an image without its empty blocks: the length, the number of blocks, the
 /// index of each block, and then the blocks.
-fn save(name: &str, image: &[u8]) {
-    assert!(
-        image.len().is_multiple_of(512),
-        "{name}: a part of a sector"
-    );
+fn save_blocks<'a>(name: &str, length: u64, image: impl Iterator<Item = (u32, &'a [u8])>) {
+    assert!(length.is_multiple_of(512), "{name}: a part of a sector");
     let mut indexes = Vec::new();
     let mut blocks = Vec::new();
-    for (index, block) in (0_u32..).zip(image.chunks(BLOCK)) {
+    for (index, block) in image {
         if block.iter().any(|&byte| byte != 0) {
             indexes.extend(index.to_le_bytes());
             blocks.extend(block);
             blocks.resize(blocks.len().next_multiple_of(BLOCK), 0);
         }
     }
-    let lengths = [image.len(), indexes.len() / 4].map(|length| (length as u64).to_le_bytes());
+    let lengths = [length, indexes.len() as u64 / 4].map(u64::to_le_bytes);
     let bytes = [lengths.as_flattened(), &indexes, &blocks].concat();
     fs::write(output(&format!("{name}.img")), bytes).expect("write an image");
 }

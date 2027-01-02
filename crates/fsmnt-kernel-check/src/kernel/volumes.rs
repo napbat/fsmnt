@@ -198,6 +198,19 @@ static DEGRADED: Case = Case::new(
     NUMBERS,
 );
 
+static POOL: Case = Case::new(
+    "NTFS on a parity of Storage Spaces, with a cache",
+    DetectedBootSector::Ntfs,
+    "/docs/new.txt",
+    b"new\nnew\n",
+);
+static DEGRADED_POOL: Case = Case::new(
+    "the same without a disk of the pool",
+    DetectedBootSector::Ntfs,
+    "/docs/new.txt",
+    b"new\nnew\n",
+);
+
 /// Checks each volume. A wrong result panics, which ends the kernel.
 pub(super) fn check() {
     // A driver makes its registry one time, when the system loads it.
@@ -210,6 +223,12 @@ pub(super) fn check() {
     DEGRADED.check(&registry, || {
         Ok(try_box(Source(managed::volume(&disks[1..])?))?)
     });
+    let pool = [image!("pool-1"), image!("pool-2"), image!("pool-3")];
+    for (case, disks) in [(&POOL, &pool[..]), (&DEGRADED_POOL, &pool[1..])] {
+        case.check(&registry, || {
+            Ok(try_box(Source(managed::partition(disks)?))?)
+        });
+    }
     changes::check(&registry);
 }
 

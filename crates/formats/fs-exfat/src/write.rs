@@ -241,13 +241,25 @@ impl Metadata {
         fs: &mut T,
         operation: impl FnOnce(&mut Self, &mut T) -> Result<R>,
     ) -> Result<R> {
+        self.prepare(fs, |metadata, fs| {
+            let result = operation(metadata, fs);
+            match metadata.space.flush(fs) {
+                Ok(()) => result,
+                Err(error) => result.and(Err(error)),
+            }
+        })
+    }
+
+    /// Runs the first part of an operation. Its changes of the bitmap can stay in
+    /// memory until the next change.
+    fn prepare<T: Read + Write + Seek, R>(
+        &mut self,
+        fs: &mut T,
+        operation: impl FnOnce(&mut Self, &mut T) -> Result<R>,
+    ) -> Result<R> {
         self.marks.set(fs)?;
         self.free_removed(fs, false);
         let result = operation(self, fs);
-        let result = match self.space.flush(fs) {
-            Ok(()) => result,
-            Err(error) => result.and(Err(error)),
-        };
         self.note_damage(&result);
         result
     }

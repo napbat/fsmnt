@@ -22,6 +22,7 @@ pub mod qnx6;
 mod reader;
 mod shared_image;
 mod stack;
+pub mod storage_spaces;
 mod stress;
 #[cfg(feature = "vfs")]
 mod vfs;

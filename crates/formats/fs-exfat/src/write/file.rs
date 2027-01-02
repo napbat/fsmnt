@@ -366,7 +366,7 @@ impl ExFatWriter {
         let (mut end, mut new) = (end, None);
         if end.max(state.size) > held {
             let mut metadata = self.metadata.lock();
-            (end, new) = metadata.change(fs, |metadata, fs| {
+            (end, new) = metadata.prepare(fs, |metadata, fs| {
                 let space = &mut metadata.space;
                 let most = old_count.saturating_add(space.bitmap.free_count());
                 let end = end.min(space.bytes(most));

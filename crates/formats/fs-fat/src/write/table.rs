@@ -17,6 +17,14 @@ pub(super) struct NewClusters {
     pub(super) count: u32,
 }
 
+impl NewClusters {
+    /// Whether the clusters follow each other in the volume. The search goes up, and
+    /// starts again at the front at most one time, so the two ends show it.
+    pub(super) fn is_contiguous(&self) -> bool {
+        self.last.checked_sub(self.first) == Some(self.count - 1)
+    }
+}
+
 /// The FAT with its copies.
 ///
 /// It keeps one sector in memory and writes it when it needs another sector.

@@ -24,7 +24,7 @@
 //! let mut entries = fat.root_dir_entries();
 //!
 //! while let Some(entry) = entries.try_next(&mut fs).unwrap() {
-//!     println!("{}", entry.name());
+//!     println!("{}", entry.name().unwrap());
 //! }
 //! ```
 //!
