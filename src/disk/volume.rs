@@ -121,6 +121,18 @@ impl Volume {
         })
     }
 
+    pub(super) fn opened(
+        filesystem: Box<dyn TargetFilesystem>,
+        format: DetectedBootSector,
+        size_bytes: u64,
+    ) -> Self {
+        Self {
+            filesystem,
+            format: Some(format),
+            size_bytes: Some(size_bytes),
+        }
+    }
+
     /// Makes a volume from a filesystem of the program itself, or from a
     /// [`DirFilesystem`](crate::DirFilesystem).
     #[must_use]

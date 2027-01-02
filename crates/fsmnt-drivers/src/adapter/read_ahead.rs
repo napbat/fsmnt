@@ -17,6 +17,8 @@ struct Window {
     best: Option<(f64, usize)>,
     /// How many lengths in sequence were not faster.
     misses: u32,
+    /// The reads since the length is settled.
+    settled: u32,
 }
 
 impl Window {
@@ -32,6 +34,9 @@ impl Window {
     const GAIN: f64 = 1.05;
     /// One slow read can have another reason, such as a second program.
     const MISSES: u32 = 2;
+    /// The speed of a device changes, and the first reads can come from a cache.
+    /// So after this many reads, a settled length is measured again.
+    const SETTLED: u32 = 16;
 
     /// `table_length` is the number of bytes that the caller reads in sequence.
     fn new(table_length: u64) -> Self {
@@ -43,13 +48,18 @@ impl Window {
             limit,
             best: None,
             misses: 0,
+            settled: 0,
         }
     }
 
     /// Learns from a read of the whole length.
     fn learn(&mut self, duration: Duration) {
         if self.misses == Self::MISSES {
-            return;
+            self.settled += 1;
+            if self.settled < Self::SETTLED {
+                return;
+            }
+            self.measure_again();
         }
         let bytes = u32::try_from(self.length).map_or(f64::INFINITY, f64::from);
         let speed = bytes / duration.as_secs_f64().max(f64::MIN_POSITIVE);
@@ -73,8 +83,13 @@ impl Window {
     /// good bytes around a bad sector are not read again and again.
     fn shrink(&mut self) {
         self.length = (self.length / 2).max(Self::SMALLEST).min(self.limit);
+        self.measure_again();
+    }
+
+    fn measure_again(&mut self) {
         self.best = None;
         self.misses = 0;
+        self.settled = 0;
     }
 }
 
@@ -402,14 +417,18 @@ mod tests {
         }
     }
 
+    fn learn_from(window: &mut Window, latency: Duration, bytes_per_second: f64, reads: u32) {
+        for _ in 0..reads {
+            let bytes = u32::try_from(window.length).map_or(f64::INFINITY, f64::from);
+            window.learn(latency + Duration::from_secs_f64(bytes / bytes_per_second));
+        }
+    }
+
     /// The length that [`Window`] chooses for a device that transfers
     /// `bytes_per_second`, and needs `latency` for each read.
     fn chosen_length(latency: Duration, bytes_per_second: f64, table_length: u64) -> usize {
         let mut window = Window::new(table_length);
-        for _ in 0..40 {
-            let bytes = u32::try_from(window.length).map_or(f64::INFINITY, f64::from);
-            window.learn(latency + Duration::from_secs_f64(bytes / bytes_per_second));
-        }
+        learn_from(&mut window, latency, bytes_per_second, 40);
         window.length
     }
 
@@ -420,6 +439,13 @@ mod tests {
         let slow = chosen_length(Duration::from_millis(1), 3e7, large);
         assert!(fast >= 16 * 1024 * 1024, "{fast}");
         assert!(slow <= 1024 * 1024, "{slow}");
+        // Two reads from a cache at the start.
+        let mut noisy = Window::new(large);
+        for _ in 0..2 {
+            noisy.learn(Duration::from_nanos(1));
+        }
+        learn_from(&mut noisy, Duration::from_millis(1), 4e9, 80);
+        assert!(noisy.length >= 8 * 1024 * 1024, "{}", noisy.length);
         // Never longer than the table.
         assert_eq!(chosen_length(Duration::from_millis(1), 4e9, 5000), 5000);
     }

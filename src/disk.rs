@@ -13,10 +13,11 @@ use std::{fmt, io};
 
 use fsmnt_core::FsError;
 use fsmnt_device::{
-    DeviceMember, DeviceReader, DeviceSetError, DriverRegistry, HostDriveEnumerator as _,
-    HostDriveError, HostDriveId, HostDriveInfo, HostVolumeResolver as _, ImageOpenError,
-    ImageReader, LogicalVolume, LogicalVolumeId, PartitionReader, PhysicalExtent, SectorReader,
-    SourceMemberId, SourceSelection,
+    DetectedBootSector, DeviceMember, DeviceReader, DeviceSetError, DeviceWriter, DriverRegistry,
+    FilesystemOpenOptions, HostDriveEnumerator as _, HostDriveError, HostDriveId, HostDriveInfo,
+    HostVolumeResolver as _, ImageOpenError, ImageReader, ImageWriter, LogicalVolume,
+    LogicalVolumeId, PartitionReader, PhysicalExtent, SectorReader, SourceMemberId,
+    SourceSelection,
 };
 
 use crate::{
@@ -60,6 +61,12 @@ pub enum DiskError {
     NoVolume {
         /// The path that the caller asked for.
         path: PathBuf,
+    },
+    /// The library does not write to a drive, only to an image.
+    #[error("fsmnt does not write to {disk}")]
+    ReadOnlyDrive {
+        /// The drive.
+        disk: String,
     },
     /// The members of a volume do not fit together.
     #[error(transparent)]
@@ -282,6 +289,22 @@ impl Disk {
         }
     }
 
+    /// Opens all bytes of an image for reading and for changes. See
+    /// [`ImageWriter`] for the formats, and for new images.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DiskError::ReadOnlyDrive`] for a drive, and another error if
+    /// the image cannot be written.
+    pub fn writer(&self) -> Result<Box<dyn DeviceWriter>, DiskError> {
+        match &self.source {
+            Source::Drive(_) => Err(DiskError::ReadOnlyDrive {
+                disk: self.to_string(),
+            }),
+            Source::Image(path) => Ok(Box::new(ImageWriter::open(path)?)),
+        }
+    }
+
     fn no_partition(&self, index: usize) -> DiskError {
         DiskError::NoPartition {
             disk: self.to_string(),
@@ -379,6 +402,45 @@ impl Partition {
             self.layout.offset,
             self.layout.available_bytes(),
         )))
+    }
+
+    /// Opens the bytes of the partition for reading and for changes. It cannot
+    /// write outside the partition.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the disk is a drive, or if the image cannot be
+    /// written.
+    pub fn writer(&self) -> Result<Box<dyn DeviceWriter>, DiskError> {
+        Ok(Box::new(PartitionReader::new(
+            self.disk.writer()?,
+            self.layout.offset,
+            self.layout.available_bytes(),
+        )))
+    }
+
+    /// Opens the filesystem for changes, through
+    /// [`FilesystemDriver::open_writable`](crate::device::FilesystemDriver::open_writable).
+    ///
+    /// The drivers of this crate only read, so this is for a driver that the
+    /// program adds with [`Disk::with_drivers`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the image cannot be written, or if no driver can
+    /// write the filesystem.
+    pub fn open_writable(&self) -> Result<Volume, DiskError> {
+        let detected = self.layout.detected.unwrap_or(DetectedBootSector::Unknown);
+        let filesystem = self.disk.registry().open_writable(
+            self.writer()?,
+            detected,
+            &FilesystemOpenOptions::new(),
+        )?;
+        Ok(Volume::opened(
+            filesystem,
+            detected,
+            self.layout.available_bytes(),
+        ))
     }
 
     /// Opens the partition as one member of a volume on several disks.

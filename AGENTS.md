@@ -132,8 +132,9 @@ The crates follow the
 - Treat each image and each device as hostile. Check each offset, length and count that it states
   before you use it. A malformed image gives an error, not a panic.
 - A mount is read-only unless the user asks for changes. Write to a source only from an
-  implementation of `WritableFilesystem`, which a filesystem returns from `writer()`. Open an image
-  or a device for writes only through `FilesystemDriver::open_writable`. Report a missing operation
+  implementation of `WritableFilesystem`, which a filesystem returns from `writer()`. A filesystem
+  driver gets an image for writes only through `FilesystemDriver::open_writable`. The library writes
+  the bytes of an image only through `ImageWriter`, and it does not write to a drive. Report a missing operation
   as `FsError::Unsupported`; do not ignore a change.
 
 ## Tests

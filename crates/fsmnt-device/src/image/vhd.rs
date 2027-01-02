@@ -1,5 +1,7 @@
 //! Native, bounded-memory reader for the legacy Microsoft VHD format.
 
+pub(super) mod fixed;
+
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -37,6 +39,10 @@ pub(super) enum VhdError {
     InvalidChecksum { structure: &'static str },
     #[error("unsupported VHD disk type {0}")]
     UnsupportedDiskType(u32),
+    #[error("only a fixed VHD can be written, not a dynamic or a differencing one")]
+    NotFixed,
+    #[error("a VHD cannot have {0} bytes: the length is a multiple of 512, up to 2 TiB")]
+    InvalidLength(u64),
     #[error("VHD structure offset or length is outside the container")]
     OutOfBounds,
     #[error("VHD parent chain exceeds {PARENT_CHAIN_LIMIT} layers")]
@@ -55,6 +61,8 @@ impl From<VhdError> for io::Error {
             VhdError::Io(error) => error,
             VhdError::ParentNotFound(_) => io::Error::new(io::ErrorKind::NotFound, error),
             VhdError::OutOfBounds => io::Error::new(io::ErrorKind::UnexpectedEof, error),
+            VhdError::NotFixed => io::Error::new(io::ErrorKind::Unsupported, error),
+            VhdError::InvalidLength(_) => io::Error::new(io::ErrorKind::InvalidInput, error),
             other => io::Error::new(io::ErrorKind::InvalidData, other),
         }
     }

@@ -35,8 +35,8 @@ auto-detected from the format's identifying structures.
 
 ## Read-only guarantees
 
-fsmnt never writes to an image or a device. It opens them read-only, and the
-volume is presented write-protected (Dokan `WRITE_PROTECT`, FUSE `ro`). The one
+The `fsmnt` program never writes to an image or a device. It opens them
+read-only, and the volume is presented write-protected (Dokan `WRITE_PROTECT`, FUSE `ro`). The one
 source that can change is a host directory, and only when the mount asks for it
 with `--read-write`. Two points that matter for evidence handling:
 
@@ -966,7 +966,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 - `Disk::reader` and `Partition::reader` give the decoded bytes, without a
-  filesystem.
+  filesystem. `Disk::writer` and `Partition::writer` can also change them, in a
+  raw image or a fixed VHD. `ImageWriter::create` makes such an image. The
+  library does not write to a drive.
 - `Volume::from_members` opens a filesystem on several partitions, in any mix of
   drives and images. `Volume::from_reader` opens one in any bytes, such as a
   RAID that `device::AssembledVolume` puts together.
