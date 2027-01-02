@@ -35,7 +35,8 @@ pub(crate) struct FilesystemMountOptions {
     /// Present the volume exactly as it sits on disk: skip ext journal and
     /// orphan replay, and show the last checkpoint of F2FS. Replay only ever
     /// builds an in-memory overlay — the source is never written either way —
-    /// so this selects the raw view over the recovered one, e.g. to compare against carving results.
+    /// so this selects the raw view over the recovered one, e.g. to compare
+    /// against carving results.
     #[arg(long)]
     pub(crate) no_journal_replay: bool,
 
