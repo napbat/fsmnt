@@ -6,6 +6,8 @@ use alloc::string::String;
 use core::error::Error;
 
 use fsmnt_parser_core::memory::{OutOfMemory, try_box, try_to_string};
+#[cfg(not(feature = "std"))]
+use fsmnt_parser_core::{ErrorKind, io_error_kind};
 use nostdio::IoError;
 
 /// Errors returned by [`TargetFilesystem`](crate::TargetFilesystem) operations.
@@ -242,15 +244,13 @@ fn io_kind(error: &IoError) -> FsErrorKind {
     }
 }
 
+// Another crate of the build can turn on `std` for `IoError` only, so this does not
+// name the variants of the error.
 #[cfg(not(feature = "std"))]
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "the error of the host, in the other version, is not `Copy`"
-)]
 fn io_kind(error: &IoError) -> FsErrorKind {
-    match error {
-        IoError::InvalidSeek => FsErrorKind::InvalidArgument,
-        IoError::OutOfMemory => FsErrorKind::OutOfMemory,
+    match io_error_kind(error) {
+        ErrorKind::InvalidInput => FsErrorKind::InvalidArgument,
+        ErrorKind::OutOfMemory => FsErrorKind::OutOfMemory,
         _ => FsErrorKind::Device,
     }
 }
