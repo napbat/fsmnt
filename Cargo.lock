@@ -1054,6 +1054,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "linux-lvm"
+version = "0.5.0"
+dependencies = [
+ "fsmnt-parser-core",
+ "fsmnt-testkit",
+ "thiserror",
+]
+
+[[package]]
+name = "linux-md"
+version = "0.5.0"
+dependencies = [
+ "fsmnt-parser-core",
+ "fsmnt-testkit",
+ "thiserror",
+]
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1159,9 +1177,8 @@ dependencies = [
 
 [[package]]
 name = "nostdio"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e818b1435af48545c0f098dc3f267548c7c01640651c8f556f8123562df0be54"
+version = "0.2.1"
+source = "git+https://github.com/coconutbird/nostdio?rev=c847bb91b9910a800f50d3832c1c30f2ca1d787c#c847bb91b9910a800f50d3832c1c30f2ca1d787c"
 
 [[package]]
 name = "nt-bitlocker"
@@ -1188,6 +1205,15 @@ dependencies = [
  "fsmnt-parser-core",
  "fsmnt-testkit",
  "proptest",
+ "thiserror",
+]
+
+[[package]]
+name = "nt-ldm"
+version = "0.5.0"
+dependencies = [
+ "fsmnt-parser-core",
+ "fsmnt-testkit",
  "thiserror",
 ]
 

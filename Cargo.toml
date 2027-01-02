@@ -32,7 +32,8 @@ fsmnt-fuse = { path = "crates/fsmnt-fuse" }
 fsmnt-parser-core = { path = "crates/fsmnt-parser-core", default-features = false }
 fsmnt-proxy = { path = "crates/fsmnt-proxy" }
 fsmnt-testkit = { path = "crates/fsmnt-testkit" }
-nostdio = { version = "0.2", default-features = false }
+# Version 0.2.1 is not on crates.io until the audit of the crate is complete.
+nostdio = { git = "https://github.com/coconutbird/nostdio", rev = "c847bb91b9910a800f50d3832c1c30f2ca1d787c", default-features = false }
 
 # Vendored filesystem-format crates (crates/formats/). Their manifests
 # reference these entries with `<name> = { workspace = true }`.
@@ -51,6 +52,9 @@ fs-qnx6 = { path = "crates/formats/fs-qnx6", default-features = false }
 # filesystem the kernel wires it into — ext4 today, f2fs/ubifs/ceph next —
 # so it lives beside the parsers rather than inside one of them.
 linux-fscrypt = { path = "crates/formats/linux-fscrypt", default-features = false }
+linux-md = { path = "crates/formats/linux-md", default-features = false }
+linux-lvm = { path = "crates/formats/linux-lvm", default-features = false }
+nt-ldm = { path = "crates/formats/nt-ldm", default-features = false }
 nt-compression = { path = "crates/formats/nt-compression", default-features = false }
 nt-bitlocker = { path = "crates/formats/nt-bitlocker", default-features = false }
 

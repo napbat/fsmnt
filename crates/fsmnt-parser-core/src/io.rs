@@ -7,16 +7,8 @@
 //! The `std` feature of this crate also turns on `nostdio/std`. If another
 //! crate of the same build turns on `nostdio/std`, turn on `std` here too.
 
-pub use nostdio::{IoError as Error, NoProgress, Progress, Read, Seek, SeekFrom};
-
-#[cfg(not(feature = "std"))]
-pub use nostdio::Cursor;
-// With `std`, each read of `nostdio::Cursor` 0.2 allocates an error that it
-// does not use.
-#[cfg(feature = "std")]
-pub use std::io::Cursor;
-
 pub use crate::error::ErrorKind;
+pub use nostdio::{Cursor, IoError as Error, NoProgress, Progress, Read, Seek, SeekFrom};
 
 /// The result of an I/O operation.
 pub type Result<T> = core::result::Result<T, Error>;
