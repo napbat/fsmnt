@@ -158,6 +158,12 @@ pub(crate) enum Commands {
     #[command(visible_alias = "ls")]
     List(Box<ListArgs>),
 
+    /// Copy a drive, a partition or an image to a new image.
+    ///
+    /// Bad sectors become zeros, and the report lists them. It also has the
+    /// SHA-256 of the copy. An empty part of the disk needs no space.
+    Image(ImageArgs),
+
     /// Mount a directory, a disk image, or a drive as a volume.
     ///
     /// Images are raw, EWF (`.E01`/`.Ex01`), VHD or VHDX; drives are read
@@ -274,6 +280,26 @@ pub(crate) struct MediaOptions {
 
     #[command(flatten)]
     pub(crate) filesystem: FilesystemMountOptions,
+}
+
+/// Options of `image`.
+#[derive(Args, Clone, Debug)]
+pub(crate) struct ImageArgs {
+    /// The drive, as `fsmnt drives` prints it, or an image to convert.
+    pub(crate) source: String,
+
+    /// The new image. The command never replaces a file. A name that ends with
+    /// `.vhd` makes a fixed VHD, and another name a raw image.
+    pub(crate) output: PathBuf,
+
+    /// Copy only this partition, as `fsmnt partitions SOURCE` counts them. An
+    /// encrypted partition stays encrypted.
+    #[arg(long)]
+    pub(crate) partition: Option<usize>,
+
+    /// Read the new image again, and compare its SHA-256.
+    #[arg(long)]
+    pub(crate) verify: bool,
 }
 
 /// Options of `volumes`.
@@ -495,6 +521,7 @@ impl Commands {
             | Self::Partitions(_)
             | Self::Scan(_)
             | Self::Volumes(_)
+            | Self::Image(_)
             | Self::List(_)
             | Self::Unmount { .. } => None,
         }

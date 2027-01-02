@@ -810,6 +810,8 @@ dependencies = [
  "ewf",
  "fsmnt-device",
  "fsmnt-parser-core",
+ "nostdio",
+ "sha2",
  "tempfile",
  "thiserror",
  "tracing",

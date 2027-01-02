@@ -18,6 +18,7 @@ mod args;
 mod commands;
 mod logging;
 mod output;
+mod progress;
 mod size;
 mod source;
 mod warnings;
@@ -88,6 +89,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Commands::Drives => commands::handle_drives(output),
         Commands::Partitions(args) => commands::handle_partitions(&args, output),
         Commands::Scan(args) => commands::handle_scan(&args, output),
+        Commands::Image(args) => commands::handle_image(&args, output),
         Commands::Volumes(args) => commands::handle_volumes(&args, output),
         Commands::List(args) => commands::handle_list(&args, output),
         Commands::Mount(args) => commands::handle_mount(&args, output),

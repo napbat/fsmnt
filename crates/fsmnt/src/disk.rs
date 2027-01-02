@@ -227,16 +227,25 @@ impl Disk {
         }
     }
 
+    /// Returns the size of a logical sector in bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the disk cannot be read.
+    pub fn sector_size(&self) -> Result<u32, DiskError> {
+        let sector_size = match &self.source {
+            Source::Drive(id) => HostDrives::get_drive_info(id)?.sector_size,
+            Source::Image(path) => Some(image_layout(path)?.sector_size),
+        };
+        Ok(sector_size.unwrap_or(crate::layout::DEFAULT_SECTOR_SIZE))
+    }
+
     /// Opens the whole disk as one member of a volume on several disks.
     fn member(&self) -> Result<DeviceMember, DiskError> {
         let mut reader = self.reader()?;
         let length = reader.seek(SeekFrom::End(0))?;
         let identity = SourceMemberId::Synthetic(self.to_string());
-        let sector_size = match &self.source {
-            Source::Drive(id) => HostDrives::get_drive_info(id)?.sector_size,
-            Source::Image(path) => Some(image_layout(path)?.sector_size),
-        };
-        let sector_size = sector_size.unwrap_or(crate::layout::DEFAULT_SECTOR_SIZE);
+        let sector_size = self.sector_size()?;
         Ok(DeviceMember::new(identity, reader, length, sector_size)?)
     }
 
