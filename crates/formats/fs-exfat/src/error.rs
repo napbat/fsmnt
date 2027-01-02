@@ -175,6 +175,49 @@ pub enum ExFatError {
         minor: u8,
     },
 
+    /// An operation that requires a regular file received a directory.
+    #[error("Entry is a directory")]
+    IsADirectory,
+
+    /// No cluster is free for new data.
+    #[error("The volume is full")]
+    DiskFull,
+
+    /// A directory cannot have more than 256 MiB.
+    #[error("The directory is full")]
+    DirectoryFull,
+
+    /// The end of the file would be beyond the range of 64 bits.
+    #[error("The file would be too large")]
+    FileTooLarge,
+
+    /// The name to create exists already.
+    #[error("File or directory exists already")]
+    AlreadyExists,
+
+    /// The directory to remove or replace has entries.
+    #[error("The directory is not empty")]
+    DirectoryNotEmpty,
+
+    /// exFAT cannot store the name, or the path names the root directory.
+    #[error("Invalid file name")]
+    InvalidName,
+
+    /// A directory cannot move into itself.
+    #[error("A directory cannot move into itself")]
+    MoveIntoItself,
+
+    /// The handle belongs to another volume, or the volume was closed.
+    #[error("The file handle does not belong to this volume")]
+    UnknownHandle,
+
+    /// The layout of the volume does not permit changes.
+    #[error("The volume cannot be changed: {reason}")]
+    NotWritable {
+        /// What is wrong with the layout.
+        reason: &'static str,
+    },
+
     /// An I/O error occurred.
     #[error("I/O error: {0:?}")]
     Io(io::Error),

@@ -70,7 +70,7 @@ pub(super) fn find<R: Read + Seek + Send>(
     };
     Ok(found
         .into_iter()
-        .map(|file| describe(file, &mut directories, reader))
+        .map(|file| describe(&file, &mut directories, reader))
         .collect())
 }
 
@@ -101,7 +101,7 @@ fn check_clusters<R: Read + Seek + Send>(
 }
 
 fn describe<R: Read + Seek>(
-    file: NtfsDeletedFile,
+    file: &NtfsDeletedFile,
     directories: &mut Directories<'_>,
     reader: &mut R,
 ) -> DeletedFile {
@@ -118,7 +118,7 @@ fn describe<R: Read + Seek>(
         is_dir: file.is_directory,
         size: file.logical_size,
         modified: file.modified.and_then(ntfs_time_to_datetime),
-        content: content(&file),
+        content: content(file),
     }
 }
 
@@ -169,16 +169,9 @@ impl Directories<'_> {
             if unknown.len() == MAX_DEPTH {
                 break (String::new(), true);
             }
-            match self.name_and_parent(reference, reader) {
-                Some((name, parent)) => {
-                    unknown.push((reference, Some(name)));
-                    next = Some(parent);
-                }
-                None => {
-                    unknown.push((reference, None));
-                    next = None;
-                }
-            }
+            let found = self.name_and_parent(reference, reader);
+            next = found.as_ref().map(|(_, parent)| *parent);
+            unknown.push((reference, found.map(|(name, _)| name)));
         };
         while let Some((reference, name)) = unknown.pop() {
             match name {

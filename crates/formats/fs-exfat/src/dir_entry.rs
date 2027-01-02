@@ -13,7 +13,7 @@
 
 use bitflags::bitflags;
 use zerocopy::byteorder::LittleEndian;
-use zerocopy::{FromBytes, Immutable, KnownLayout, U16, U32, U64, Unaligned};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, U16, U32, U64, Unaligned};
 
 /// End-of-directory marker (not in use, type code 0).
 pub const ENTRY_TYPE_END: u8 = 0x00;
@@ -47,6 +47,13 @@ pub const ENTRY_TYPE_VENDOR_EXT: u8 = 0xE0;
 
 /// Vendor Allocation entry (benign secondary).
 pub const ENTRY_TYPE_VENDOR_ALLOC: u8 = 0xE1;
+
+/// Flag of a secondary entry: it can have clusters.
+pub(crate) const FLAG_ALLOCATION_POSSIBLE: u8 = 0x01;
+
+/// Flag of a secondary entry: its clusters are contiguous, and the FAT does not
+/// describe them.
+pub(crate) const FLAG_NO_FAT_CHAIN: u8 = 0x02;
 
 /// Size of every directory entry in bytes.
 pub const DIR_ENTRY_SIZE: usize = 32;
@@ -101,6 +108,12 @@ impl EntryTypeInfo {
     pub const fn is_primary(&self) -> bool {
         !self.type_category
     }
+
+    /// Returns `true` if the entry is a secondary entry in use that an
+    /// implementation can ignore.
+    pub(crate) const fn is_benign_secondary(self) -> bool {
+        self.in_use && self.type_category && self.type_importance
+    }
 }
 
 bitflags! {
@@ -128,7 +141,7 @@ bitflags! {
 /// The primary entry for a file or directory. Contains timestamps,
 /// file attributes, and the count of secondary entries that follow.
 #[repr(C, packed)]
-#[derive(Clone, Debug, FromBytes, Immutable, KnownLayout, Unaligned)]
+#[derive(Clone, Debug, FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
 pub struct FileDirectoryEntry {
     /// Entry type byte (0x85 for in-use file entry).
     pub entry_type: u8,
@@ -172,7 +185,7 @@ pub struct FileDirectoryEntry {
 /// file's data stream location (first cluster and length) and the
 /// file name hash and length.
 #[repr(C, packed)]
-#[derive(Clone, Debug, FromBytes, Immutable, KnownLayout, Unaligned)]
+#[derive(Clone, Debug, FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
 pub struct StreamExtensionEntry {
     /// Entry type byte (0xC0 for in-use stream extension).
     pub entry_type: u8,
@@ -202,7 +215,7 @@ pub struct StreamExtensionEntry {
 /// Contains up to 15 UTF-16LE characters of the file name. Multiple
 /// file name entries are chained together for longer names.
 #[repr(C, packed)]
-#[derive(Clone, Debug, FromBytes, Immutable, KnownLayout, Unaligned)]
+#[derive(Clone, Debug, FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
 pub struct FileNameEntry {
     /// Entry type byte (0xC1 for in-use file name).
     pub entry_type: u8,

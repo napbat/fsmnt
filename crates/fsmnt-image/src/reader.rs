@@ -58,7 +58,9 @@ impl ImageReader {
     ///
     /// # Errors
     ///
-    /// Returns an error if the path cannot be inspected, a declared container
+    /// Returns an error if the path cannot be inspected, if another program
+    /// changes the image through an [`ImageWriter`](crate::ImageWriter) and does
+    /// not finish in some seconds, or if a declared container
     /// is invalid, an EWF segment or virtual-disk parent is missing, or required
     /// container metadata cannot be parsed.
     #[tracing::instrument(skip_all, fields(path = %path.as_ref().display()))]
@@ -66,6 +68,7 @@ impl ImageReader {
         let path = path.as_ref();
         let failed = |error| ImageOpenError::new(path, error);
         let mut file = File::open(path).map_err(failed)?;
+        crate::lock::wait_for_writer(&file).map_err(failed)?;
         let length = file.metadata().map_err(failed)?.len();
         let inner: Box<dyn ImageContainer> = match detect(path, &mut file, length)
             .map_err(failed)?

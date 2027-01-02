@@ -2,6 +2,7 @@
 //! composed.
 
 mod btrfs;
+mod deleted;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod disk;
 mod drive;

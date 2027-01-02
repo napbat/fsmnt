@@ -473,7 +473,7 @@ pub(crate) struct MountArgs {
     pub(crate) fstab: Option<String>,
 
     /// Let programs change the files of SOURCE through the volume. SOURCE is
-    /// a directory, or a raw image or a fixed VHD with a FAT filesystem. No
+    /// a directory, or a raw image or a fixed VHD with FAT or exFAT. No
     /// other program must use the image at the same time.
     #[arg(
         long,

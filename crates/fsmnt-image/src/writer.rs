@@ -1,6 +1,6 @@
 //! Writes to the media in a disk image.
 
-use std::fs::{File, OpenOptions, TryLockError};
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
@@ -11,6 +11,7 @@ use super::error::ImageOpenError;
 use super::format::ImageFormat;
 use super::reader::detect;
 use super::vhd::fixed;
+use crate::lock;
 use fsmnt_device::PartitionReader;
 
 /// The media of a disk image, for reading and for changes.
@@ -19,8 +20,8 @@ use fsmnt_device::PartitionReader;
 /// changes: a write past the end gives [`io::ErrorKind::WriteZero`], and the
 /// footer of a VHD stays as it is.
 ///
-/// The writer locks the file, so an image has one writer at a time. On Windows,
-/// the lock also keeps readers away.
+/// The writer locks the file, so an image has one writer at a time. Another
+/// writer, and an [`ImageReader`](crate::ImageReader), wait some seconds for it.
 ///
 /// ```rust,no_run
 /// use fsmnt_image::{ImageFormat, ImageReader, ImageWriter};
@@ -62,7 +63,7 @@ impl ImageWriter {
 
     fn open_file(path: &Path) -> io::Result<Self> {
         let mut file = OpenOptions::new().read(true).write(true).open(path)?;
-        lock(&file)?;
+        lock::for_changes(&file)?;
         let file_length = file.metadata()?.len();
         let format = detect(path, &mut file, file_length)?;
         let length = match format {
@@ -106,7 +107,7 @@ impl ImageWriter {
             .write(true)
             .create_new(true)
             .open(path)?;
-        lock(&file)?;
+        lock::for_changes(&file)?;
         // Windows attaches no VHD that is a sparse file.
         if format == ImageFormat::Raw {
             sparse::allow_holes(&file);
@@ -131,21 +132,6 @@ impl ImageWriter {
     /// Returns an error if the system could not store all changes.
     pub fn finish(self) -> io::Result<()> {
         self.media.into_inner().sync_all()
-    }
-}
-
-/// Keeps other writers away until the file closes. Two of them would destroy the
-/// filesystem in the image.
-fn lock(file: &File) -> io::Result<()> {
-    match file.try_lock() {
-        Ok(()) => Ok(()),
-        Err(TryLockError::WouldBlock) => Err(io::Error::new(
-            io::ErrorKind::ResourceBusy,
-            "another program uses the image",
-        )),
-        // Some network filesystems have no locks.
-        Err(TryLockError::Error(error)) if error.kind() == io::ErrorKind::Unsupported => Ok(()),
-        Err(TryLockError::Error(error)) => Err(error),
     }
 }
 

@@ -13,6 +13,7 @@ use fsmnt_parser_core::traverse::{EntryKind, FsDirEntry, FsDirectory, FsId};
 use crate::entry_set::{ExFatDirItem, ExFatEntrySet};
 use crate::error::{ExFatError, Result};
 use crate::exfat::ExFat;
+use crate::fat::ClusterSpan;
 use crate::io::{Read, Seek};
 
 /// An exFAT directory handle implementing [`FsDirectory`].
@@ -21,13 +22,13 @@ use crate::io::{Read, Seek};
 /// directory entries via the shared trait interface.
 pub struct ExFatDirectory<'e> {
     exfat: &'e ExFat,
-    cluster: u32,
+    clusters: ClusterSpan,
 }
 
 impl core::fmt::Debug for ExFatDirectory<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ExFatDirectory")
-            .field("cluster", &self.cluster)
+            .field("cluster", &self.clusters.first)
             .finish_non_exhaustive()
     }
 }
@@ -36,7 +37,10 @@ impl<'e> ExFatDirectory<'e> {
     /// Creates a directory handle for the given cluster.
     #[must_use]
     pub fn new(exfat: &'e ExFat, cluster: u32) -> Self {
-        Self { exfat, cluster }
+        Self {
+            exfat,
+            clusters: ClusterSpan::chain(cluster),
+        }
     }
 
     /// Creates a directory handle for the root directory.
@@ -51,11 +55,11 @@ impl<'e, R: Read + Seek> FsDirectory<R> for ExFatDirectory<'e> {
     type EntryIter = ExFatDirectoryIter<'e>;
 
     fn entries(&mut self, _r: &mut R) -> core::result::Result<ExFatDirectoryIter<'e>, ExFatError> {
-        Ok(ExFatDirectoryIter::new(self.exfat, self.cluster))
+        Ok(ExFatDirectoryIter::new(self.exfat, self.clusters))
     }
 
     fn id(&self) -> Option<FsId> {
-        Some(FsId(u64::from(self.cluster)))
+        Some(FsId(u64::from(self.clusters.first)))
     }
 }
 
@@ -79,9 +83,9 @@ impl core::fmt::Debug for ExFatDirectoryIter<'_> {
 
 impl<'e> ExFatDirectoryIter<'e> {
     /// Creates a new traversal iterator for the given directory.
-    pub(crate) fn new(exfat: &'e ExFat, start_cluster: u32) -> Self {
+    pub(crate) fn new(exfat: &'e ExFat, clusters: ClusterSpan) -> Self {
         Self {
-            inner: exfat.dir_entries(start_cluster),
+            inner: crate::dir_iter::ExFatDirEntries::new(exfat, clusters),
             exfat,
         }
     }
@@ -175,10 +179,10 @@ impl<'e, R: Read + Seek> FsDirEntry<R> for ExFatTraversalEntry<'e> {
         if !self.entry_set.is_directory() {
             return Ok(None);
         }
-        Ok(Some(ExFatDirectory::new(
-            self.exfat,
-            self.entry_set.first_cluster(),
-        )))
+        Ok(Some(ExFatDirectory {
+            exfat: self.exfat,
+            clusters: self.exfat.clusters_of(&self.entry_set),
+        }))
     }
 }
 

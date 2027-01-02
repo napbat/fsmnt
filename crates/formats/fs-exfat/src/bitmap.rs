@@ -20,6 +20,11 @@ impl ExFatBitmap {
         }
     }
 
+    /// The raw bits, which can be fewer than the clusters on a damaged volume.
+    pub(crate) fn bits(&self) -> &[u8] {
+        &self.data
+    }
+
     /// Returns whether the given cluster is allocated.
     ///
     /// Clusters are numbered starting at 2. Bit 0 of byte 0

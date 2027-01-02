@@ -6,6 +6,7 @@ mod copy;
 mod error;
 mod ewf;
 mod format;
+mod lock;
 mod raw;
 mod reader;
 mod util;

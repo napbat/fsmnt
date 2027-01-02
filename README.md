@@ -39,7 +39,7 @@ The `fsmnt` program never writes to a drive, and it writes to an image only if t
 mount has `--read-write`. Without that option it opens each source read-only, and
 the volume is presented write-protected (Dokan `WRITE_PROTECT`, FUSE `ro`).
 `--read-write` takes a host directory, or a raw image or a fixed VHD with FAT12,
-FAT16 or FAT32. Two points that matter for evidence handling:
+FAT16, FAT32 or exFAT. Two points that matter for evidence handling:
 
 - **Journals are never replayed onto the source.** If an ext volume has a
   dirty journal (`INCOMPAT_RECOVER`) or pending orphans
@@ -279,7 +279,7 @@ replaces a file, and the empty parts of a disk need no space in a raw image.
 ```sh
 fsmnt mount ./export Z: --volname Evidence               # a host directory
 fsmnt mount ./work Z: --read-write                       # a directory that programs can change
-fsmnt mount stick.img Z: --read-write                    # a FAT image that programs can change
+fsmnt mount stick.img Z: --read-write                    # a FAT or exFAT image that programs can change
 fsmnt mount disk.img Z:                                  # an image that is one filesystem
 fsmnt mount disk.bin Z: --partition 3                    # one partition of a whole-disk image
 fsmnt mount evidence.E01 /mnt/evidence --partition 2

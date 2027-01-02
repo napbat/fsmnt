@@ -4,6 +4,8 @@
 //! image is absent does nothing.
 
 mod btrfs;
+mod exfat;
 mod ext;
 mod fat;
+mod model;
 mod registry;

@@ -13,6 +13,9 @@
 //!    [`ExFat::new`].
 //! 2. Query boot sector fields via typed accessors.
 //! 3. Compute cluster byte offsets with [`ExFat::cluster_offset`].
+//!
+//! [`ExFatWriter`] is the write side. It needs a source that also implements
+//! [`io::Write`].
 
 #![cfg_attr(all(not(feature = "std"), not(test)), no_std)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
@@ -34,6 +37,7 @@ mod test_helpers;
 mod time;
 pub mod traverse;
 mod upcase;
+mod write;
 
 pub use bitmap::ExFatBitmap;
 pub use boot_sector::VolumeFlags;
@@ -54,5 +58,6 @@ pub use fsmnt_parser_core::FsReadSeek;
 pub use time::ExFatTimestamp;
 pub use traverse::{ExFatDirectory, ExFatDirectoryIter, ExFatTraversalEntry};
 pub use upcase::{ExFatUpcaseTable, compute_name_hash, compute_upcase_checksum};
+pub use write::{ExFatAttributeChange, ExFatHandle, ExFatWriter};
 
 pub use fsmnt_parser_core::io;
