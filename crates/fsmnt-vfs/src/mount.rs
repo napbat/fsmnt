@@ -1,6 +1,7 @@
 //! What a mount backend needs to know about a volume.
 
 use crate::{FsError, FsResult, TargetFilesystem};
+use alloc::string::String;
 
 /// Whether programs can change a mounted volume.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

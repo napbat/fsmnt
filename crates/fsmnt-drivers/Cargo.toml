@@ -12,7 +12,7 @@ rust-version.workspace = true
 chrono = { workspace = true, features = ["std"] }
 fsmnt-device = { workspace = true }
 fsmnt-driver-api = { workspace = true }
-fsmnt-vfs = { workspace = true }
+fsmnt-vfs = { workspace = true, features = ["std"] }
 
 # `FsTryIterator` / `FsReadSeek`, used by the NTFS, FAT, ext and exFAT
 # adapters to drive parser iterators and file readers.

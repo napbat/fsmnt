@@ -1,6 +1,6 @@
 //! Changes in a namespace, sent to the filesystem that holds the path.
 
-use std::io;
+use alloc::string::ToString;
 
 use super::{MountNamespace, NamespaceFile, Route, canonical_path};
 use crate::{FsError, FsResult, MetadataChange, OpenedFile, WritableFilesystem};
@@ -24,7 +24,7 @@ impl MountNamespace {
     fn route_name(&self, path: &str) -> FsResult<Route> {
         let path = canonical_path(path)?;
         if self.has_mounted_descendant(&path) || self.mounts.contains_key(&path) {
-            return Err(io::Error::from(io::ErrorKind::ResourceBusy).into());
+            return Err(FsError::Busy);
         }
         Ok(self.route(&path))
     }
@@ -115,7 +115,7 @@ impl WritableFilesystem for MountNamespace {
         let source = self.route_name(from)?;
         let target = self.route_name(to)?;
         if source.mount_point != target.mount_point {
-            return Err(io::Error::from(io::ErrorKind::CrossesDevices).into());
+            return Err(FsError::CrossesDevices);
         }
         self.writer_at(source.mount_point.as_deref(), from)?.rename(
             &source.relative,

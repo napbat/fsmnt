@@ -23,7 +23,7 @@ fsmnt-host = { workspace = true }
 fsmnt-image = { workspace = true }
 fsmnt-mount = { workspace = true, optional = true }
 fsmnt-proxy = { workspace = true }
-fsmnt-vfs = { workspace = true }
+fsmnt-vfs = { workspace = true, features = ["std"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 

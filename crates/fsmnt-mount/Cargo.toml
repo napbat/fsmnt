@@ -9,7 +9,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-fsmnt-vfs = { workspace = true }
+fsmnt-vfs = { workspace = true, features = ["std"] }
 thiserror = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]

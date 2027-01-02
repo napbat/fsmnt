@@ -33,7 +33,7 @@ fsmnt-mount = { path = "crates/fsmnt-mount" }
 fsmnt-parser-core = { path = "crates/fsmnt-parser-core", default-features = false }
 fsmnt-proxy = { path = "crates/fsmnt-proxy" }
 fsmnt-testkit = { path = "crates/fsmnt-testkit" }
-fsmnt-vfs = { path = "crates/fsmnt-vfs" }
+fsmnt-vfs = { path = "crates/fsmnt-vfs", default-features = false }
 # Version 0.2.1 is not on crates.io until the audit of the crate is complete.
 nostdio = { git = "https://github.com/coconutbird/nostdio", rev = "c847bb91b9910a800f50d3832c1c30f2ca1d787c", default-features = false }
 

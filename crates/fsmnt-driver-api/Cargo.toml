@@ -10,7 +10,7 @@ repository.workspace = true
 
 [dependencies]
 fsmnt-device = { workspace = true }
-fsmnt-vfs = { workspace = true }
+fsmnt-vfs = { workspace = true, features = ["std"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 # `Zeroizing` for the fscrypt master keys in `FilesystemOpenOptions`.

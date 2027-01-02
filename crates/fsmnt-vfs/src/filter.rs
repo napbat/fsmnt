@@ -1,18 +1,18 @@
 //! Directory-listing filtering shared by the mount backends.
 
-use std::collections::HashSet;
+use alloc::collections::BTreeSet;
 
 use crate::{FsEntry, FsEntryFlags};
 
 /// Collects [`FsEntry::file_id`] values for entries that have a long
 /// (non-8.3) name.  Used to suppress duplicate short-name entries in
 /// directory listings.
-fn long_name_ids(entries: &[FsEntry]) -> HashSet<u64> {
+fn long_name_ids(entries: &[FsEntry]) -> BTreeSet<u64> {
     if !entries
         .iter()
         .any(|entry| entry.flags.contains(FsEntryFlags::SHORT_NAME) && entry.file_id.is_some())
     {
-        return HashSet::new();
+        return BTreeSet::new();
     }
 
     entries
@@ -29,7 +29,7 @@ fn long_name_ids(entries: &[FsEntry]) -> HashSet<u64> {
 /// - DOS 8.3 short-name duplicates (when a long name exists for the
 ///   same file)
 /// - Filesystem system/metadata files (e.g. NTFS `$MFT`, `$Bitmap`)
-fn should_hide(entry: &FsEntry, long_ids: &HashSet<u64>) -> bool {
+fn should_hide(entry: &FsEntry, long_ids: &BTreeSet<u64>) -> bool {
     // Suppress short-name duplicates.
     if entry.flags.contains(FsEntryFlags::SHORT_NAME)
         && entry.file_id.is_some_and(|id| long_ids.contains(&id))
@@ -70,7 +70,6 @@ mod tests {
     fn entry(name: &str, flags: FsEntryFlags, file_id: Option<u64>) -> FsEntry {
         FsEntry {
             name: name.to_string(),
-            path: name.into(),
             flags,
             file_id,
             metadata: FsMetadata::default(),

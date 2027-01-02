@@ -8,6 +8,8 @@
 
 mod write;
 
+use alloc::string::String;
+use alloc::vec::Vec;
 pub use write::{MetadataChange, WritableFilesystem};
 
 use nostdio::{NoProgress, Progress};
@@ -282,7 +284,7 @@ pub trait TargetFilesystem: Send {
     /// not valid UTF-8.
     fn read_to_string(&mut self, path: &str) -> FsResult<String> {
         let bytes = self.read(path)?;
-        String::from_utf8(bytes).map_err(|e| FsError::Filesystem(format!("Invalid UTF-8: {e}")))
+        String::from_utf8(bytes).map_err(FsError::format)
     }
 
     /// Returns the total size of the filesystem volume in bytes, if known.

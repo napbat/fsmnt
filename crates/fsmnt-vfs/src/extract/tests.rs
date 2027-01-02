@@ -41,7 +41,7 @@ impl TargetFilesystem for Image {
 
     fn read_at(&mut self, path: &str, offset: u64, buffer: &mut [u8]) -> FsResult<usize> {
         if path.ends_with("damaged") && offset > 0 {
-            return Err(FsError::Filesystem("bad block".to_owned()));
+            return Err(FsError::format("bad block"));
         }
         let data = self.read(path)?;
         let rest = &data[usize::try_from(offset).expect("offset").min(data.len())..];
@@ -80,7 +80,6 @@ impl TargetFilesystem for Image {
             .into_iter()
             .map(|(name, is_dir)| FsEntry {
                 name: name.to_owned(),
-                path: name.into(),
                 flags: FsEntryFlags::empty(),
                 file_id: None,
                 metadata: FsMetadata {

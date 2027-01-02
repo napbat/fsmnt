@@ -130,9 +130,7 @@ impl DirFilesystem {
 
 /// The native file of a handle that this filesystem opened.
 fn native_file(file: &mut OpenedFile) -> FsResult<&mut std::fs::File> {
-    file.context_mut().ok_or_else(|| {
-        FsError::Filesystem("directory filesystem received a foreign file handle".to_string())
-    })
+    file.context_mut()
 }
 
 impl TargetFilesystem for DirFilesystem {
@@ -170,11 +168,7 @@ impl TargetFilesystem for DirFilesystem {
 
     fn load_open_directory(&mut self, directory: &mut OpenedDirectory) -> FsResult<Vec<FsEntry>> {
         let path = directory.path().to_string();
-        let resolved = directory.context_mut::<PathBuf>().ok_or_else(|| {
-            FsError::Filesystem(
-                "directory filesystem received a foreign directory handle".to_string(),
-            )
-        })?;
+        let resolved = directory.context_mut::<PathBuf>()?;
         read_host_directory(resolved, &path)
     }
 
@@ -243,7 +237,6 @@ fn read_host_directory(resolved: &Path, path: &str) -> FsResult<Vec<FsEntry>> {
         let meta = entry.metadata().map_err(FsError::Io)?;
         result.push(FsEntry {
             name: entry.file_name().to_string_lossy().into_owned(),
-            path: entry.path(),
             flags: FsEntryFlags::empty(),
             // The hard links of a file share its number. Other systems tell it
             // only for an open file.

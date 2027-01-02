@@ -1,6 +1,9 @@
 //! Puts entries in any order together to a tree.
 
-use std::fmt;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt;
 
 use super::{FsTree, Info, MAX_DEPTH, NO_PARENT, Node, TreeMetadata, UNKNOWN, to_usize};
 use crate::FsEntryFlags;
@@ -184,7 +187,7 @@ impl Order {
                 ROOT => &mut root_head,
                 parent => &mut heads[to_usize(parent)],
             };
-            next[index] = std::mem::replace(head, to_u32(index));
+            next[index] = core::mem::replace(head, to_u32(index));
         }
 
         Self {

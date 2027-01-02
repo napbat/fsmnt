@@ -1,6 +1,9 @@
 //! Makes a tree from the listing of each directory.
 
-use std::collections::HashSet;
+use alloc::collections::BTreeSet;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
 
 use chrono::{DateTime, Utc};
 use nostdio::Progress;
@@ -17,7 +20,7 @@ const ROOT: u64 = 0;
 /// The filesystems do not all tell which files have hard links. The file number
 /// alone is not enough: each subvolume of Btrfs has its own numbers.
 #[derive(Default)]
-struct HardLinks(HashSet<(u64, u64, Option<DateTime<Utc>>)>);
+struct HardLinks(BTreeSet<(u64, u64, Option<DateTime<Utc>>)>);
 
 impl HardLinks {
     fn flags(&mut self, entry: &FsEntry) -> FsEntryFlags {

@@ -1,6 +1,6 @@
 //! The form of a path in a filesystem.
 
-use std::borrow::Cow;
+use alloc::borrow::Cow;
 
 /// Normalizes a filesystem path by converting backslashes to forward slashes
 /// and stripping a leading drive letter (for example, `C:\foo` becomes

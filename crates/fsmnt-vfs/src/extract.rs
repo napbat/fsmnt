@@ -275,10 +275,7 @@ impl Extraction<'_> {
     ) -> Result<(), ExtractError> {
         // Damaged directories can hold each other.
         if depth > MAX_DEPTH {
-            self.fail(
-                path,
-                FsError::Filesystem("too many directories in each other".to_owned()),
-            );
+            self.fail(path, FsError::format("too many directories in each other"));
             return Ok(());
         }
         if metadata.is_symlink {
@@ -384,9 +381,8 @@ impl Extraction<'_> {
             };
             let target = parent.join(&candidate);
             match create(&target) {
-                Err(error)
-                    if error.kind() == io::ErrorKind::AlreadyExists && number < MAX_SAME_NAME =>
-                {
+                // Windows denies the access to a file if a directory has its name.
+                Err(_) if number < MAX_SAME_NAME && target.symlink_metadata().is_ok() => {
                     number += 1;
                 }
                 Err(error) => return Err(error),

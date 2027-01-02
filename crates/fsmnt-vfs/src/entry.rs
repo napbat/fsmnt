@@ -1,7 +1,6 @@
 //! What a filesystem tells about a file or a directory.
 
-use std::path::PathBuf;
-
+use alloc::string::String;
 use chrono::{DateTime, Utc};
 
 /// Metadata about a file or directory.
@@ -89,8 +88,6 @@ bitflags::bitflags! {
 pub struct FsEntry {
     /// Entry name within its parent directory.
     pub name: String,
-    /// Full path of the entry as reported by the backend.
-    pub path: PathBuf,
     /// Special properties of this entry.  Empty for normal files/dirs.
     pub flags: FsEntryFlags,
     /// Filesystem-level file identifier (NTFS file record number, ext4

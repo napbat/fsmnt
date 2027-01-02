@@ -3,7 +3,10 @@
 mod build;
 mod walk;
 
-use std::fmt;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt;
 
 use chrono::{DateTime, Utc};
 
@@ -309,5 +312,5 @@ fn to_usize(value: u32) -> usize {
     usize::try_from(value).expect("the supported platforms have a 32-bit address space at least")
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests;

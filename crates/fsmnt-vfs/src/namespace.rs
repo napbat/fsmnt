@@ -2,8 +2,11 @@
 
 mod write;
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::string::ToString;
+use alloc::vec::Vec;
 
 use crate::{
     FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, OpenedDirectory, OpenedFile,
@@ -18,9 +21,7 @@ struct NamespaceFile {
 impl NamespaceFile {
     /// The state that this namespace put in `file`.
     fn of(file: &mut OpenedFile) -> FsResult<&mut Self> {
-        file.context_mut().ok_or_else(|| {
-            FsError::Filesystem("mount namespace received a foreign file handle".to_string())
-        })
+        file.context_mut()
     }
 }
 
@@ -42,8 +43,8 @@ pub struct MountNamespace {
     mounts: BTreeMap<String, Box<dyn TargetFilesystem>>,
 }
 
-impl std::fmt::Debug for MountNamespace {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for MountNamespace {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("MountNamespace")
             .field("mounts", &self.mounts.keys().collect::<Vec<_>>())
             .finish_non_exhaustive()
@@ -81,9 +82,7 @@ impl MountNamespace {
             ));
         }
         if self.mounts.contains_key(&mount_point) {
-            return Err(FsError::Filesystem(format!(
-                "mount point {mount_point:?} is already occupied"
-            )));
+            return Err(FsError::AlreadyExists(mount_point));
         }
         if !self.try_is_dir(&mount_point)? {
             return Err(FsError::NotADirectory(mount_point));
@@ -179,7 +178,6 @@ impl MountNamespace {
 
     fn mounted_child_entry(
         &mut self,
-        parent: &str,
         name: String,
         exact_mount: Option<String>,
     ) -> FsResult<FsEntry> {
@@ -191,14 +189,8 @@ impl MountNamespace {
                 .metadata("")?,
             None => directory_metadata(),
         };
-        let path = if parent.is_empty() {
-            PathBuf::from("/").join(&name)
-        } else {
-            PathBuf::from(parent).join(&name)
-        };
         Ok(FsEntry {
             name,
-            path,
             flags: FsEntryFlags::empty(),
             file_id: None,
             metadata,
@@ -212,17 +204,10 @@ impl MountNamespace {
     ) -> FsResult<Vec<FsEntry>> {
         let mut by_name: BTreeMap<String, FsEntry> = entries
             .into_iter()
-            .map(|mut entry| {
-                entry.path = if path.is_empty() {
-                    PathBuf::from("/").join(&entry.name)
-                } else {
-                    PathBuf::from(path).join(&entry.name)
-                };
-                (entry.name.clone(), entry)
-            })
+            .map(|entry| (entry.name.clone(), entry))
             .collect();
         for (name, exact_mount) in self.direct_mount_children(path) {
-            let entry = self.mounted_child_entry(path, name.clone(), exact_mount)?;
+            let entry = self.mounted_child_entry(name.clone(), exact_mount)?;
             by_name.insert(name, entry);
         }
         Ok(by_name.into_values().collect())
@@ -288,13 +273,7 @@ impl TargetFilesystem for MountNamespace {
 
     fn load_open_directory(&mut self, directory: &mut OpenedDirectory) -> FsResult<Vec<FsEntry>> {
         let path = directory.path().to_string();
-        let context = directory
-            .context_mut::<NamespaceDirectory>()
-            .ok_or_else(|| {
-                FsError::Filesystem(
-                    "mount namespace received a foreign directory handle".to_string(),
-                )
-            })?;
+        let context = directory.context_mut::<NamespaceDirectory>()?;
         let entries = match context {
             NamespaceDirectory::Backing {
                 mount_point,
@@ -457,5 +436,5 @@ fn directory_metadata() -> FsMetadata {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests;

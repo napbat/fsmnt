@@ -1,6 +1,7 @@
 //! Open files and directories.
 
-use std::any::Any;
+use alloc::boxed::Box;
+use core::any::Any;
 
 use crate::{FsEntry, FsError, FsMetadata, FsResult};
 
@@ -16,8 +17,8 @@ pub struct OpenedFile {
     context: Box<dyn Any + Send>,
 }
 
-impl std::fmt::Debug for OpenedFile {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for OpenedFile {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("OpenedFile")
             .field("path", &self.path)
             .field("metadata", &self.metadata)
@@ -48,13 +49,13 @@ impl OpenedFile {
         &self.metadata
     }
 
-    /// Returns the backend context when it has type `T`.
+    /// Returns the state that the filesystem put in the handle.
     ///
-    /// Filesystem implementations use this to recover the concrete parser
-    /// handle they placed in [`OpenedFile::new`]. A missing value indicates
-    /// that a handle was passed to a different filesystem implementation.
-    pub fn context_mut<T: Any + Send>(&mut self) -> Option<&mut T> {
-        self.context.downcast_mut()
+    /// # Errors
+    ///
+    /// Returns [`FsError::ForeignHandle`] if another filesystem made the handle.
+    pub fn context_mut<T: Any + Send>(&mut self) -> FsResult<&mut T> {
+        self.context.downcast_mut().ok_or(FsError::ForeignHandle)
     }
 }
 
@@ -70,8 +71,8 @@ pub struct OpenedDirectory {
     pub(crate) entries: Option<Box<[FsEntry]>>,
 }
 
-impl std::fmt::Debug for OpenedDirectory {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for OpenedDirectory {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("OpenedDirectory")
             .field("path", &self.path)
             .field("metadata", &self.metadata)
@@ -103,12 +104,13 @@ impl OpenedDirectory {
         &self.metadata
     }
 
-    /// Returns the backend context when it has type `T`.
+    /// Returns the state that the filesystem put in the handle.
     ///
-    /// Filesystem implementations use this to recover the concrete parser
-    /// state they placed in [`OpenedDirectory::new`].
-    pub fn context_mut<T: Any + Send>(&mut self) -> Option<&mut T> {
-        self.context.downcast_mut()
+    /// # Errors
+    ///
+    /// Returns [`FsError::ForeignHandle`] if another filesystem made the handle.
+    pub fn context_mut<T: Any + Send>(&mut self) -> FsResult<&mut T> {
+        self.context.downcast_mut().ok_or(FsError::ForeignHandle)
     }
 }
 

@@ -6,10 +6,15 @@ rust-version.workspace = true
 
 [dependencies]
 bitflags = { workspace = true }
-chrono = { workspace = true, features = ["std"] }
-fs4 = { workspace = true }
-nostdio = { workspace = true, features = ["std"] }
+chrono = { workspace = true }
+fs4 = { workspace = true, optional = true }
+nostdio = { workspace = true }
 thiserror = { workspace = true }
+
+[features]
+default = []
+# `DirFilesystem`, `extract` and `recover`, which need a host.
+std = ["chrono/std", "dep:fs4", "nostdio/std", "thiserror/std"]
 
 [dev-dependencies]
 tempfile = { workspace = true }
