@@ -269,7 +269,7 @@ def make() -> None:
         WORK.mkdir()
         for index in range(count):
             with (WORK / f"{index}.img").open("wb") as file:
-                file.truncate(256 * MIB)
+                file.truncate(512 * MIB)
         run("mkfs.btrfs", "--force", *arguments, *sorted(WORK.glob("*.img")))
         (OUT / name).mkdir()
         with Volume(name, options):
@@ -337,9 +337,10 @@ def check() -> None:
         good = good and same
     log = run("dmesg")
     for line in log.splitlines():
-        if re.search(r"BTRFS.*(error|warning|critical)|WARNING|BUG", line):
+        if re.search(r"BTRFS.*(error|warning|critical)|WARNING: CPU|BUG:", line):
             print(line)
-            good = good and "warning" in line.lower() and "WARNING" not in line
+            # Linux warns about the old space cache.
+            good = good and "BTRFS warning" in line
     if not good:
         sys.exit(1)
 

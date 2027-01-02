@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use fsmnt_parser_core::memory::try_push;
+use fsmnt_parser_core::sync::{Lock, LockRank, Locks, SharedGuard};
 
 use super::BtrfsSpace;
 use super::device::{Blocks, Chunk, Geometry, STRIPE};
@@ -308,31 +309,93 @@ fn is_reserved(physical: u64) -> bool {
 
 /// The requests that use addresses of data without the lock of the metadata.
 ///
-/// There are two counts. A request adds itself to the one of the present phase. When
-/// the other count is zero, all requests from before this phase are done.
-#[derive(Default)]
-pub(super) struct Users([AtomicUsize; 2]);
+/// There are two phases. A request belongs to the one that it begins in. When the other
+/// one has no request, all requests from before this phase are done.
+///
+/// Each phase has a count, which needs no wait, and a lock that its requests share. A
+/// thread that needs the space of old requests takes the lock of their phase alone.
+pub(super) struct Users {
+    phases: [Phase; 2],
+    /// The phase of [`Space`], for a request that does not have the metadata yet.
+    present: AtomicUsize,
+}
+
+struct Phase {
+    count: AtomicUsize,
+    lock: Lock<()>,
+}
+
+/// A request that begins. It does not have the lock of the metadata yet.
+pub(super) struct Entry<'a> {
+    phase: &'a Phase,
+    number: usize,
+    lock: SharedGuard<'a, ()>,
+}
 
 /// A request that can use the addresses that it found.
-pub(super) struct UseGuard<'a>(&'a AtomicUsize);
+pub(super) struct UseGuard<'a> {
+    /// Before the lock: who gets the lock alone must see the count without this request.
+    _count: Counted<'a>,
+    _lock: SharedGuard<'a, ()>,
+}
 
-impl Users {
-    /// Protects the addresses that a request finds while it has the lock of the
-    /// metadata now.
-    pub(super) fn enter(&self, space: &Space) -> UseGuard<'_> {
-        let count = &self.0[space.phase];
-        count.fetch_add(1, Ordering::AcqRel);
-        UseGuard(count)
-    }
+struct Counted<'a>(&'a AtomicUsize);
 
-    fn is_idle(&self, phase: usize) -> bool {
-        self.0[phase].load(Ordering::Acquire) == 0
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
-impl Drop for UseGuard<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+impl Users {
+    pub(super) fn new(locks: Locks) -> Result<Self> {
+        let phase = || -> Result<Phase> {
+            Ok(Phase {
+                count: AtomicUsize::new(0),
+                lock: Lock::new(locks, LockRank::FileGrowth, ())?,
+            })
+        };
+        Ok(Self {
+            phases: [phase()?, phase()?],
+            present: AtomicUsize::new(0),
+        })
+    }
+
+    /// Begins a request. The next step is the lock of the metadata, and then
+    /// [`Entry::enter`].
+    pub(super) fn begin(&self) -> Entry<'_> {
+        let number = self.present.load(Ordering::Acquire);
+        let phase = &self.phases[number];
+        Entry {
+            phase,
+            number,
+            lock: phase.lock.share(),
+        }
+    }
+
+    fn is_idle(&self, phase: usize) -> bool {
+        self.phases[phase].count.load(Ordering::Acquire) == 0
+    }
+
+    /// Waits for the requests of a phase. The caller has no lock but that of a file.
+    pub(super) fn wait(&self, phase: usize) {
+        drop(self.phases[phase].lock.lock());
+    }
+}
+
+impl<'a> Entry<'a> {
+    /// Protects the addresses that the request finds while it has the lock of the
+    /// metadata now. Returns `None` if another phase began, and the request must begin
+    /// again.
+    pub(super) fn enter(self, space: &Space) -> Option<UseGuard<'a>> {
+        if self.number != space.phase {
+            return None;
+        }
+        self.phase.count.fetch_add(1, Ordering::AcqRel);
+        Some(UseGuard {
+            _count: Counted(&self.phase.count),
+            _lock: self.lock,
+        })
     }
 }
 
@@ -512,16 +575,26 @@ impl Space {
     /// Frees the extents that no request uses any more.
     pub(super) fn release(&mut self, users: &Users) {
         for _ in 0..2 {
-            if self.fresh.is_empty() && self.waiting.is_empty() || !users.is_idle(1 - self.phase) {
+            if self.fresh.is_empty() && self.waiting.is_empty() {
                 return;
             }
+            self.next_phase(users);
+        }
+    }
+
+    /// Begins another phase if the requests of the last one are done. Returns the number
+    /// of the phase before the present one.
+    pub(super) fn next_phase(&mut self, users: &Users) -> usize {
+        if users.is_idle(1 - self.phase) {
             let free = core::mem::take(&mut self.waiting);
             for extent in &free {
                 self.give(extent.logical, extent.length);
             }
             self.waiting = core::mem::take(&mut self.fresh);
             self.phase = 1 - self.phase;
+            users.present.store(self.phase, Ordering::Release);
         }
+        1 - self.phase
     }
 }
 
@@ -653,7 +726,10 @@ impl View<'_> {
 
 #[cfg(test)]
 mod tests {
-    use fsmnt_testkit::Random;
+    use std::sync::mpsc::channel;
+
+    use fsmnt_testkit::{Random, checked_locks};
+    use spin::Mutex;
 
     use super::*;
 
@@ -696,17 +772,31 @@ mod tests {
             logical: 0,
             length: 4096,
         };
-        let users = Users::default();
-        let mut space = Space::new();
-        let first = users.enter(&space);
-        space.dropped.push(extent);
-        space.end_change(&users);
-        // This one cannot find the extent any more.
-        let second = users.enter(&space);
-        assert!(space.has_held());
-        drop(first);
-        space.release(&users);
-        assert!(!space.has_held());
+        let users = Users::new(checked_locks()).expect("locks");
+        let space = Mutex::new(Space::new());
+        let enter = || users.begin().enter(&space.lock()).expect("the phase");
+        let (begun, start) = channel();
+        let (done, end) = channel::<()>();
+        let second = std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                let _user = enter();
+                begun.send(()).expect("the other thread waits");
+                // The other end goes away.
+                let _ = end.into_iter().next();
+            });
+            start.recv().expect("the first request");
+            space.lock().dropped.push(extent);
+            space.lock().end_change(&users);
+            // This one cannot find the extent any more.
+            let second = enter();
+            space.lock().release(&users);
+            assert!(space.lock().has_held());
+            drop(done);
+            first.join().expect("the first request");
+            second
+        });
+        space.lock().release(&users);
+        assert!(!space.lock().has_held());
         drop(second);
     }
 }

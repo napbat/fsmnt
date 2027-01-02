@@ -44,10 +44,12 @@ impl ExtWriter {
         loop {
             let mut metadata = self.lock_active(fs)?;
             match self.attempt(&mut metadata, fs, time, &operation) {
-                Ok(result) => {
+                Ok((result, old)) => {
                     done(&result, &mut metadata);
                     let is_large = metadata.is_large();
                     drop(metadata);
+                    // Other threads do not wait for the allocator.
+                    drop(old);
                     if is_large {
                         match self.commit(fs) {
                             // The operation is done. The next one tries again.
@@ -112,7 +114,8 @@ impl ExtWriter {
         }
     }
 
-    /// Runs `operation`, and keeps its result. It is not part of its caller, so that the
+    /// Runs `operation`, and keeps its changes. Returns its result, and the memory that the
+    /// metadata does not need any more. It is not part of its caller, so that the
     /// blocks of an operation with several changes do not add up on the stack.
     #[inline(never)]
     fn attempt<T: Read + Write + Seek, R>(
@@ -121,25 +124,20 @@ impl ExtWriter {
         fs: &mut T,
         time: ExtTimestamp,
         operation: &impl Fn(&mut Change<'_>, &mut View<'_, '_, T>) -> Result<R>,
-    ) -> core::result::Result<R, Failure> {
+    ) -> core::result::Result<(R, Sealed), Failure> {
         let mut change = self.new_change(metadata, time)?;
         let mut view = View::new(fs, metadata);
         let result = operation(&mut change, &mut view)?;
-        let (sealed, orphans) = change.seal(&mut view)?;
-        let mut inodes = Vec::new();
-        inodes
-            .try_reserve(sealed.inodes.len())
-            .map_err(ExtError::from)?;
-        inodes.extend_from_slice(&sealed.inodes);
+        let (mut sealed, orphans) = change.seal(&mut view)?;
         if self.log.is_some() {
-            if !metadata.merge(sealed, orphans, time)? {
+            if !metadata.merge(&mut sealed, orphans, time)? {
                 return Err(Failure::Full);
             }
         } else {
-            self.write_stages(metadata, fs, sealed, orphans)?;
+            self.write_stages(metadata, fs, &mut sealed, orphans)?;
         }
-        self.forget_maps(&inodes);
-        Ok(result)
+        self.forget_maps(&sealed.inodes);
+        Ok((result, sealed))
     }
 
     pub(super) fn new_change<'a>(
@@ -156,14 +154,12 @@ impl ExtWriter {
         &self,
         metadata: &mut Metadata,
         fs: &mut T,
-        mut sealed: Sealed,
+        sealed: &mut Sealed,
         orphans: Vec<u32>,
     ) -> Result<()> {
         let block_size = u64::from(self.ext.block_size());
-        let superblock = sealed.superblock.take();
-        let stages = core::mem::take(&mut sealed.stages);
         let mut write = || -> Result<()> {
-            for (number, stage) in stages.iter().enumerate() {
+            for (number, stage) in sealed.stages.iter().enumerate() {
                 // The stage before this one and the data must arrive first. The first
                 // stage does not depend on the last one of another operation, and marks
                 // do not depend on the data.
@@ -176,7 +172,7 @@ impl ExtWriter {
                     write_at(fs, block * block_size, content)?;
                 }
             }
-            if let Some(content) = &superblock {
+            if let Some(content) = &sealed.superblock {
                 write_at(fs, self.ext.superblock_host().0 * block_size, content)?;
             }
             if !sealed.freed.is_empty() {
@@ -190,7 +186,7 @@ impl ExtWriter {
             metadata.stopped = true;
             return Err(error);
         }
-        metadata.apply(superblock, sealed.groups, orphans);
+        metadata.apply(sealed, orphans);
         Ok(())
     }
 
@@ -403,9 +399,7 @@ impl ExtWriter {
     /// See [`sync`](Self::sync).
     pub fn finish<T: Read + Write + Seek>(&mut self, fs: &mut T, time: ExtTimestamp) -> Result<()> {
         while let Some(number) = self.take_removed() {
-            let result = self.free_inode(fs, number, time, None);
-            self.end_leftover(number, result.is_ok());
-            result?;
+            self.free_leftover(fs, number, time)?;
         }
         self.flush(fs)
     }

@@ -60,7 +60,7 @@ fn run(layout: Layout, seed: u64, scale: Scale) {
         if round + 1 < scale.rounds && models.len() < 6 {
             // The snapshot has the state in the middle of the operations.
             let name = format!("snapshot {round}");
-            let now = time(77 + round as i64);
+            let now = time(77 + i64::try_from(round).unwrap());
             let uuid = [u8::try_from(round + 1).unwrap(); 16];
             match volume.create_snapshot("", &name, false, uuid, now) {
                 Ok(id) => {
@@ -182,7 +182,7 @@ fn a_small_file_with_space_after_its_data_can_grow() {
     let id = volume.node(&file).unwrap().file;
     let set = |change: &mut Change<'_>| {
         change.edit_inode(id, |raw| {
-            raw.flags = (raw.flags.get() | PREALLOCATED).into()
+            raw.flags = (raw.flags.get() | PREALLOCATED).into();
         })
     };
     volume.run(time(1), Need::Space, set, |()| {}).unwrap();

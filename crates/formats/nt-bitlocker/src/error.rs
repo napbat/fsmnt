@@ -77,6 +77,25 @@ pub enum BitLockerError {
         detail: &'static str,
     },
 
+    /// The volume encrypts on write: Windows moves each sector when a program writes
+    /// it, and the places are in a structure that this crate does not read.
+    #[error("the encryption of the volume is not complete, and it encrypts on write")]
+    EncryptOnWrite,
+
+    /// A write to the volume is not safe.
+    #[error("cannot write to the BitLocker volume: {reason}")]
+    NotWritable {
+        /// Why it is not safe.
+        reason: &'static str,
+    },
+
+    /// A write to the metadata of `BitLocker`. Windows also refuses it.
+    #[error("the bytes at {offset:#x} belong to the metadata of BitLocker")]
+    MetadataArea {
+        /// The offset of the write in the volume.
+        offset: u64,
+    },
+
     /// The system has no memory for the operation.
     #[error("out of memory")]
     OutOfMemory,

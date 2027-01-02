@@ -25,7 +25,7 @@ use crate::{
     image_layout, open_device_partition_with_options, open_image_with_options,
 };
 
-pub use error::DiskError;
+pub use error::{DiskError, SelectVolumeError};
 pub use managed::{ManagedVolume, ManagedVolumes};
 pub use partition::Partition;
 pub use system::SystemVolume;

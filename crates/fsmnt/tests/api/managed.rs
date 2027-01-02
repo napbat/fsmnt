@@ -7,7 +7,7 @@ use std::sync::Arc;
 use flate2::read::GzDecoder;
 use fsmnt::device::DetectedBootSector;
 use fsmnt::drivers::VolumeManager;
-use fsmnt::{Disk, DiskError, ManagedVolume, ManagedVolumes};
+use fsmnt::{Disk, DiskError, ManagedVolume, ManagedVolumes, SelectVolumeError};
 use fsmnt_testkit::storage_spaces::disk::Sparse;
 use fsmnt_testkit::storage_spaces::pool::{
     Builder, KIB, MIB, cached_parity, mirror, partitioned, simple,
@@ -240,6 +240,10 @@ fn a_virtual_disk_that_is_not_supported_does_not_hide_the_others() {
         unreadable.reason.to_string(),
         "the virtual disk has a read cache; this is not supported"
     );
+    assert!(matches!(
+        found.by_name(&unreadable.name),
+        Err(SelectVolumeError::Unreadable { .. })
+    ));
     // This one has no partition table.
     let [volume] = &found.volumes[..] else {
         panic!("one virtual disk: {:?}", found.volumes);
@@ -247,4 +251,26 @@ fn a_virtual_disk_that_is_not_supported_does_not_hide_the_others() {
     assert!(!volume.holds_volumes());
     let files = volume.open().expect("open the filesystem");
     assert_eq!(files.read("docs/kept.txt").expect("file"), b"kept\n");
+}
+
+#[test]
+fn a_volume_has_a_name_and_an_identifier() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let disks = disks(directory.path());
+    let mut found = find(&disks.iter().collect::<Vec<_>>());
+    let names: Vec<_> = found.volumes.iter().map(|volume| volume.name()).collect();
+    let (name, id) = (names[1].to_owned(), found.volumes[1].id().to_owned());
+    for select in [&name, &id] {
+        assert_eq!(found.by_name(select).expect("the volume").id(), id);
+    }
+    let Err(SelectVolumeError::NotFound { known, .. }) = found.by_name("other") else {
+        panic!("no volume has this name");
+    };
+    assert!(known.contains(&name), "{known:?}");
+
+    found.volumes.push(found.volumes[1].clone());
+    let Err(SelectVolumeError::Ambiguous { ids, .. }) = found.by_name(&name) else {
+        panic!("two volumes have this name");
+    };
+    assert_eq!(ids, [id.clone(), id]);
 }

@@ -25,10 +25,6 @@ impl<V> Table<V> {
         }
     }
 
-    pub(super) const fn len(&self) -> usize {
-        self.count
-    }
-
     /// The first slot for a key.
     fn home(&self, key: u64) -> usize {
         // The high bits of the product depend on all bits of the key.
@@ -118,13 +114,6 @@ impl<V> Table<V> {
         Some(value)
     }
 
-    pub(super) fn iter(&self) -> impl Iterator<Item = (u64, &V)> {
-        self.slots
-            .iter()
-            .flatten()
-            .map(|(key, value)| (*key, value))
-    }
-
     pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = (u64, &mut V)> {
         self.slots
             .iter_mut()
@@ -169,11 +158,11 @@ mod tests {
             assert_eq!(table.get(key), model.get(&key));
             assert_eq!(table.get_mut(key), model.get_mut(&key));
         }
-        assert_eq!(table.len(), model.len());
+        assert_eq!(table.count, model.len());
         assert_eq!(
             table
-                .iter()
-                .map(|(key, &value)| (key, value))
+                .iter_mut()
+                .map(|(key, value)| (key, *value))
                 .collect::<HashMap<_, _>>(),
             model
         );

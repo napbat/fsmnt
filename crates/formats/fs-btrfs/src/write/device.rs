@@ -17,6 +17,10 @@ const MAX_COPIES: usize = 4;
 pub(super) const STRIPE: u64 = 64 << 10;
 
 /// The sizes and the identity of a volume.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each one is a feature of the format"
+)]
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Geometry {
     pub(super) node_size: usize,

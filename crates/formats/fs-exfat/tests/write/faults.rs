@@ -19,7 +19,7 @@ fn run(volume: &mut ExFatWriter, fs: &mut CrashDrive, is_flushed: bool) -> Vec<E
         volume.write(fs, &file, 4000, &pattern(seed, 1000), TIME)?;
         Ok(())
     }
-    let steps: [Step; 16] = [
+    let steps: [Step; 19] = [
         |volume, fs| volume.create_directory(fs, "one", TIME),
         |volume, fs| volume.create_directory(fs, "one/a directory below", TIME),
         |volume, fs| fill(volume, fs, "FIRST", 1),
@@ -50,7 +50,10 @@ fn run(volume: &mut ExFatWriter, fs: &mut CrashDrive, is_flushed: bool) -> Vec<E
             volume.write(fs, &file, 5000, b"more", TIME)?;
             Ok(())
         },
+        |volume, fs| volume.set_label(fs, "first label"),
         |volume, fs| fill(volume, fs, "LAST", 5),
+        |volume, fs| volume.set_label(fs, "second"),
+        |volume, fs| volume.set_label(fs, ""),
         |volume, fs| {
             // Two files that take turns are not contiguous.
             let first = volume.create_file(fs, "first of two", TIME)?;

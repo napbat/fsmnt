@@ -147,8 +147,8 @@ impl ExtWriter {
         found
     }
 
-    /// Returns a removed file that no handle uses. The caller must free it, and
-    /// call [`end_leftover`](Self::end_leftover).
+    /// Returns a removed file that no handle uses. The caller must free it with
+    /// [`free_leftover`](Self::free_leftover).
     pub(super) fn take_leftover(&self) -> Option<u32> {
         self.take_left(|is_open| !is_open)
     }
@@ -172,11 +172,21 @@ impl ExtWriter {
         found
     }
 
-    /// Notes whether a leftover is free now.
-    pub(super) fn end_leftover(&self, inode: u32, is_free: bool) {
+    /// Notes that the removed file with this inode is free. The caller still has the lock
+    /// of the metadata: after it, another file can have the number, and lose its name too.
+    pub(super) fn mark_freed(&self, inode: u32) {
         self.files.for_each(|node, _| {
             if node.inode == inode && node.is_left() {
-                node.freed.store(is_free, Ordering::Release);
+                node.freed.store(true, Ordering::Release);
+            }
+        });
+    }
+
+    /// Lets another thread free a removed file, after an error. The inode is still in use,
+    /// so no other file has its number.
+    pub(super) fn release_claim(&self, inode: u32) {
+        self.files.for_each(|node, _| {
+            if node.inode == inode && node.is_left() {
                 node.claimed.store(false, Ordering::Release);
             }
         });

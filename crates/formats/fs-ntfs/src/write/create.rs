@@ -53,12 +53,12 @@ pub enum NtfsNewKind<'a> {
     },
 }
 
-/// A new file with its attributes, for [`NtfsWriter::create`].
+/// A new file with its attributes, for [`NtfsWriter::create`](super::NtfsWriter::create).
 #[derive(Clone, Copy, Debug)]
 pub struct NtfsCreate<'a> {
     /// What to make.
     pub kind: NtfsNewKind<'a>,
-    /// The attributes, with the limit of [`NtfsAttributeChange::set`]. A file also gets
+    /// The attributes, with the limit of [`NtfsAttributeChange::set`](super::NtfsAttributeChange::set). A file also gets
     /// [`ARCHIVE`](Flags::ARCHIVE).
     pub attributes: Flags,
     /// The creation time. `None` is the time of the operation, for each of the times.

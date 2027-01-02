@@ -1,6 +1,7 @@
 //! The superblock of the formats 1.0, 1.1 and 1.2. It is little-endian.
 
 use fsmnt_parser_core::bytes::{le_u16, le_u32, le_u64};
+use fsmnt_parser_core::is_checksum;
 use fsmnt_parser_core::memory::{try_collect, try_lossy_string};
 
 use super::{Candidate, Layout, Level, Member, Role, SUPERBLOCK, Version, checksum, has_magic};
@@ -35,7 +36,7 @@ pub(super) fn parse(candidate: &Candidate<'_>, version: Version) -> Result<Optio
         .ok_or(candidate.field("max_dev"))?;
     let end = HEADER + role_count * 2;
     let (stored, actual) = (le_u32(bytes, CHECKSUM), sum(&bytes[..end]));
-    if stored != actual {
+    if !is_checksum(actual, stored) {
         return Err(candidate.checksum(stored, actual));
     }
 

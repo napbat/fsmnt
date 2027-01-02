@@ -559,6 +559,11 @@ impl<D: WriteAt> TargetFilesystem for WritableExtFilesystem<D> {
         Some(self.writer.ext().size())
     }
 
+    /// A volume has no links to directories.
+    fn directory_places(&self) -> Option<usize> {
+        Some(1)
+    }
+
     fn free_space(&self) -> Option<u64> {
         let blocks = self.writer.free_blocks(&mut self.cursor(), self.now());
         Some(blocks.ok()? * u64::from(self.writer.ext().block_size()))

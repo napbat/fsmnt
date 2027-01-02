@@ -41,7 +41,7 @@ pub use boot_sector::{
     ext_backup_superblock_info, ext_root_inode_location, ext_root_inode_plausible, ext_start_check,
     ext_superblock_info, ext4_crc16, is_btrfs_primary_superblock,
 };
-pub use checksum::{crc32c, crc32c_update};
+pub use checksum::{crc32c, crc32c_update, is_checksum};
 pub use error::{ErrorKind, ParserError, io_error_kind};
 pub use io::{Attached, FsReadSeek};
 pub use iter::{FsTryIterator, FsTryIteratorExt, FsTryIteratorType};

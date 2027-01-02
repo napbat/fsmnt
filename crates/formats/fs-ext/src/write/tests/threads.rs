@@ -1,10 +1,11 @@
 //! Many threads that use one volume.
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use fsmnt_parser_core::io::{ReadAt, ReadCursor};
 use fsmnt_testkit::{
-    BlockingSource, Cursor, DataSource, FailingAllocator, SharedImage, checked_locks,
+    BlockingSource, Cursor, DataSource, FailingAllocator, SharedImage, at_unlock, checked_locks,
     fail_each_allocation, stress,
 };
 
@@ -75,6 +76,48 @@ fn threads_that_change_their_own_files_do_not_disturb_each_other() {
             assert!(found[offset..count] == data);
         });
         close(&mut volume, &image);
+    }
+}
+
+/// A system can stop a thread while it frees a file. Another file can have the same inode
+/// then, and lose its name too.
+#[test]
+fn a_new_file_can_have_the_inode_of_one_that_just_became_free() {
+    for layout in [EXT2, EXT4] {
+        for number in 0.. {
+            let image = SharedImage::new(layout.format());
+            let mut fs = ReadCursor::new(&image);
+            let mut volume = ExtWriter::new(&mut fs, checked_locks()).unwrap();
+            let data = pattern(1, 3000);
+            let old = volume.create_file(&mut fs, "old", &MODE, NOW).unwrap();
+            volume.write(&mut fs, &old, 0, &data, NOW).unwrap();
+            let kept = Mutex::new(None);
+            let free = || {
+                let mut fs = ReadCursor::new(&image);
+                volume.remove_file(&mut fs, "old", NOW).unwrap();
+                drop(old);
+                volume.free_blocks(&mut fs, NOW).unwrap();
+            };
+            let replace = || {
+                let mut fs = ReadCursor::new(&image);
+                let new = volume.create_file(&mut fs, "new", &MODE, NOW).unwrap();
+                volume.write(&mut fs, &new, 0, &data, NOW).unwrap();
+                volume.create_file(&mut fs, "other", &MODE, NOW).unwrap();
+                volume.rename(&mut fs, "other", "new", true, NOW).unwrap();
+                *kept.lock().unwrap() = Some(new);
+            };
+            let is_reached = at_unlock(number, free, replace);
+            if let Some(new) = kept.into_inner().unwrap() {
+                let mut found = vec![0; data.len()];
+                volume.read(&mut fs, &new, 0, &mut found).unwrap();
+                assert!(found == data);
+            }
+            close(&mut volume, &image);
+            if !is_reached {
+                assert!(number > 2);
+                break;
+            }
+        }
     }
 }
 

@@ -37,7 +37,7 @@ impl<'a> Change<'a> {
     ) -> Result<Self> {
         Ok(Self {
             ext: volume.ext,
-            mutator: try_box(Mutator::live(volume, !has_journal)?)?,
+            mutator: try_box(Mutator::live(volume, !has_journal))?,
             time,
             system: volume.system,
             has_journal,

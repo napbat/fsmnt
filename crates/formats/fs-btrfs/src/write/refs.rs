@@ -39,6 +39,10 @@ pub(super) struct Target {
 }
 
 /// The changes of one extent.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each one is a fact about the extent, and all combinations occur"
+)]
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Head {
     pub(super) target: Target,

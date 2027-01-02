@@ -19,7 +19,7 @@ fn run(volume: &mut FatWriter, fs: &mut CrashDrive, is_flushed: bool) -> Vec<Fat
         volume.write(fs, &file, 4000, &pattern(seed, 1000), TIME)?;
         Ok(())
     }
-    let steps: [Step; 14] = [
+    let steps: [Step; 17] = [
         |volume, fs| volume.create_directory(fs, "one", TIME),
         |volume, fs| volume.create_directory(fs, "one/a directory below", TIME),
         |volume, fs| fill(volume, fs, "FIRST", 1),
@@ -50,7 +50,10 @@ fn run(volume: &mut FatWriter, fs: &mut CrashDrive, is_flushed: bool) -> Vec<Fat
             volume.write(fs, &file, 5000, b"more", TIME)?;
             Ok(())
         },
+        |volume, fs| volume.set_label(fs, "first label", TIME),
         |volume, fs| fill(volume, fs, "LAST", 5),
+        |volume, fs| volume.set_label(fs, "second", TIME),
+        |volume, fs| volume.set_label(fs, "", TIME),
         |volume, fs| volume.remove_file(fs, "one/some file 3"),
         |volume, fs| {
             volume.create_directory(fs, "gone", TIME)?;

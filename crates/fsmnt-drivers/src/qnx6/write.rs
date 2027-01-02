@@ -279,6 +279,11 @@ impl<S: WriteAt> TargetFilesystem for WritableQnx6Filesystem<S> {
     }
 
     /// The space that files can have. The system keeps the rest for its next snapshot.
+    /// A volume has no links to directories.
+    fn directory_places(&self) -> Option<usize> {
+        Some(1)
+    }
+
     fn free_space(&self) -> Option<u64> {
         Some(u64::from(self.writer.free_blocks()) * u64::from(self.writer.block_size()))
     }

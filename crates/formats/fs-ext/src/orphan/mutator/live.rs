@@ -88,8 +88,8 @@ impl<'a> Mutator<'a> {
     ///
     /// With `ordered`, it keeps the order of the changes for a volume without a
     /// journal.
-    pub(crate) fn live(volume: Volume<'a>, ordered: bool) -> MutatorResult<Self> {
-        let mut mutator = Self::new(volume.ext, volume.superblock)?;
+    pub(crate) fn live(volume: Volume<'a>, ordered: bool) -> Self {
+        let mut mutator = Self::with_superblock(volume.ext, volume.superblock, None);
         mutator.groups = volume.groups;
         mutator.live = Some(Live {
             system: volume.system,
@@ -99,7 +99,7 @@ impl<'a> Mutator<'a> {
             fresh: Vec::new(),
             order: ordered.then(Order::default),
         });
-        Ok(mutator)
+        mutator
     }
 
     /// Makes sure that the changes so far are on the disk before the next
@@ -163,7 +163,7 @@ impl<'a> Mutator<'a> {
             inodes.try_reserve(scratch.mutated_inodes.len())?;
             inodes.extend(scratch.mutated_inodes.iter().copied());
         }
-        let superblock = self.sb_dirty.then_some(self.sb_host_scratch);
+        let superblock = self.sb_host_scratch.filter(|_| self.sb_dirty);
         let (order, busy, freed) = match self.live {
             Some(live) => (live.order, live.busy, live.freed),
             None => (None, SortedMap::new(), Vec::new()),

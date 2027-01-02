@@ -195,6 +195,15 @@ fn a_path_finds_its_entry() {
         let found = tree.find(path).map(|entry| entry.metadata().size);
         assert_eq!(found, size, "{path}");
     }
+    let names = |path| {
+        let entries = tree.list(path)?;
+        Some(entries.map(|entry| entry.name()).collect::<Vec<_>>())
+    };
+    assert_eq!(names(""), names("/"));
+    assert_eq!(names("").map(|names| names.len()), Some(2));
+    assert_eq!(names("top").map(|names| names.len()), Some(2));
+    assert_eq!(names("Top/File"), Some(Vec::new()));
+    assert_eq!(names("Top/other"), None);
 }
 
 #[test]

@@ -1,9 +1,9 @@
-//! Read-only `BitLocker` metadata parsing and transparent volume decryption.
+//! `BitLocker` volumes: the metadata, and the bytes of the volume in clear text.
 //!
 //! The crate validates all three FVE metadata copies, identifies the selected
 //! encryption method and key protectors, unwraps a volume master key from a
-//! supplied credential, and exposes decrypted volume bytes through
-//! [`io::Read`] and [`io::Seek`].
+//! supplied credential, and gives the bytes of the volume: [`UnlockedVolume`] reads
+//! them, and [`WritableVolume`] also changes them.
 //!
 //! `BitLocker` cryptographic keys are held in zeroizing containers where
 //! practical, and no `Debug` output holds key material.
@@ -27,14 +27,11 @@ mod keys;
 mod metadata;
 mod redacted;
 mod unlock;
+mod volume;
 
 /// The I/O traits through which a volume is read.
 pub use fsmnt_parser_core::io;
 
-pub use crypto::Decryptor;
-pub use crypto::cbc::{AesCbcDecryptor, AesCbcDiffuserDecryptor};
-pub use crypto::diffuser;
-pub use crypto::xts::AesXtsDecryptor;
 pub use error::{BitLockerError, MetadataFailure, Result};
 pub use keys::bek::BekFile;
 pub use keys::password::hash_user_password;
@@ -50,4 +47,5 @@ pub use metadata::{
     BitLockerMetadata, BitLockerVolume, BlockStatus, EncryptionMethod, EncryptionState,
     KeyProtectorInfo, MetadataDiagnostics, ProtectorType,
 };
-pub use unlock::{UnlockError, UnlockedVolume};
+pub use unlock::UnlockError;
+pub use volume::{UnlockedVolume, WritableVolume};

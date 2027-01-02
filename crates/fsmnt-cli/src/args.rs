@@ -506,7 +506,6 @@ pub(crate) struct MountArgs {
         conflicts_with_all = [
             "offset", "scan", "sector_size", "managed", "fstab", "fs_root", "no_journal_replay",
             "backup_superblock", "salvage", "fscrypt_key", "best_effort_reads",
-            "recovery_password", "bek_file",
         ]
     )]
     pub(crate) read_write: bool,
@@ -516,6 +515,12 @@ pub(crate) struct MountArgs {
     /// image. Without the option, such a volume does not mount with --read-write.
     #[arg(long, requires = "read_write")]
     pub(crate) repair: bool,
+
+    /// Accept changes to a format that no system of its vendor has checked: no
+    /// macOS has checked the APFS volumes that fsmnt changes. Keep a copy of the
+    /// image.
+    #[arg(long, requires = "read_write")]
+    pub(crate) unproven_writes: bool,
 
     /// Volume label shown in the OS file manager. Defaults to the directory
     /// name, the image file stem, or the drive model.

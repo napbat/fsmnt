@@ -4,7 +4,7 @@ use fs_apfs::{ApfsAttributeChange, ApfsError, ApfsNewKind, ApfsTimes, FileType};
 use fsmnt_testkit::SharedImage;
 
 use crate::check::{Object, check};
-use crate::support::{NEW, SENSITIVE, SMALL, TIME, bytes, empty, open, pattern};
+use crate::support::{FILLED, NEW, SENSITIVE, SMALL, TIME, bytes, empty, open, pattern};
 
 #[test]
 fn a_handle_outlives_its_names() {
@@ -109,6 +109,34 @@ fn attributes_and_times_change_alone() {
     );
     volume.flush().expect("flush");
     check(&bytes(&image));
+}
+
+#[test]
+fn attributes_read_in_parts() {
+    let image = SharedImage::new(empty(FILLED[0]));
+    let volume = open(&image);
+    volume
+        .set_attribute("text", "small", Some(b"0123456789"), |_| true, TIME)
+        .expect("store");
+    for name in ["small", "a large value"] {
+        let whole = check(&bytes(&image));
+        let mut content = vec![0; 100_000];
+        let read = |offset, buffer: &mut [u8]| {
+            let count = volume.read_attribute("text", name, offset, buffer);
+            count.expect("read").expect("the attribute is there")
+        };
+        let count = read(0, &mut content);
+        if let Some(expected) = whole["/text"].1.get(name) {
+            assert!(content[..count] == **expected);
+        }
+        let mut part = vec![0; 5];
+        assert_eq!(read(count as u64 - 7, &mut part), 5);
+        assert_eq!(part, content[count - 7..count - 2]);
+        assert_eq!(read(count as u64 - 2, &mut part), 2);
+        assert_eq!(read(count as u64 + 9, &mut part), 0);
+    }
+    let missing = volume.read_attribute("text", "none", 0, &mut []);
+    assert_eq!(missing.expect("look"), None);
 }
 
 #[test]

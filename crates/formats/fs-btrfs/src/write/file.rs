@@ -347,7 +347,13 @@ impl<R: ReadAt + WriteAt> BtrfsWriter<R> {
         buffer: &mut [u8],
     ) -> Result<(Part, u64, Option<UseGuard<'_>>)> {
         let geometry = &self.volume.geometry;
-        let metadata = self.metadata.share();
+        let (guard, metadata) = loop {
+            let entry = self.users.begin();
+            let metadata = self.metadata.share();
+            if let Some(guard) = entry.enter(&metadata.space) {
+                break (guard, metadata);
+            }
+        };
         let view = metadata.view(&self.volume);
         let root = view.root(file.tree)?;
         let raw = view.raw_inode(&root, file.inode)?;
@@ -397,7 +403,7 @@ impl<R: ReadAt + WriteAt> BtrfsWriter<R> {
         }
         if extent.kind != ExtentKind::Inline {
             part.length = shorten(extent.logical_bytes - inside);
-            user = Some(self.users.enter(&metadata.space));
+            user = Some(guard);
         }
         if is_plain(&extent) {
             let logical = extent.disk_logical + extent.extent_offset + inside;

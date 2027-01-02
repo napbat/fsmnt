@@ -19,7 +19,7 @@ pub(crate) fn open_writable(
         .open_writable(
             Box::new(image.clone()),
             kind,
-            &FilesystemOpenOptions::default(),
+            &FilesystemOpenOptions::default().with_unproven_writes(true),
         )
         .expect("open the volume for writes")
 }
@@ -364,11 +364,12 @@ pub(crate) fn change(
             let free = reader.free_space();
             fs = open_writable(image, kind);
             assert_eq!(fs.notices(), [] as [String; 0], "the volume is clean");
-            if kind == DetectedBootSector::Qnx6 {
+            match kind {
+                // The reader does not tell it.
+                DetectedBootSector::Apfs => assert_eq!(free, None),
                 // The writer keeps some blocks for its next snapshot.
-                assert!(fs.free_space() <= free);
-            } else {
-                assert_eq!(fs.free_space(), free);
+                DetectedBootSector::Qnx6 => assert!(fs.free_space() <= free),
+                _ => assert_eq!(fs.free_space(), free),
             }
         }
     }

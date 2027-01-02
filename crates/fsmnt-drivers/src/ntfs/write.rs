@@ -594,6 +594,11 @@ impl<D: WriteAt> TargetFilesystem for WritableNtfsFilesystem<D> {
         Some(self.writer.ntfs().size())
     }
 
+    /// A volume has no links to directories.
+    fn directory_places(&self) -> Option<usize> {
+        Some(1)
+    }
+
     fn free_space(&self) -> Option<u64> {
         Some(self.writer.free_clusters() * u64::from(self.writer.ntfs().cluster_size()))
     }

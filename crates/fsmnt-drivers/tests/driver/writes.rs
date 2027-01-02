@@ -24,7 +24,7 @@ fn writer(volume: &dyn TargetFilesystem) -> &dyn WritableFilesystem {
 
 /// The place where `change` writes the start of `data` on a copy of the image.
 fn place_of(image: &Image, data: &[u8], change: impl FnOnce(&dyn WritableFilesystem)) -> u64 {
-    let copy = Image::new(image.name, bytes_of(image));
+    let copy = image.in_clear_text();
     let volume = open_writable(copy.kind(), copy.source.clone()).expect("open for writes");
     change(writer(&*volume));
     drop(volume);

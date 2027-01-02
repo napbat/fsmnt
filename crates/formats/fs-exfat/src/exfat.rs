@@ -1,3 +1,5 @@
+use alloc::string::String;
+
 use crate::bitmap::ExFatBitmap;
 use crate::boot_sector::{VolumeFlags, read_and_validate_boot_sector, verify_boot_checksum};
 use crate::dir_entry::{
@@ -5,7 +7,7 @@ use crate::dir_entry::{
     UpcaseTableDirectoryEntry,
 };
 use crate::dir_iter::ExFatDirEntries;
-use crate::entry_set::ExFatEntrySet;
+use crate::entry_set::{ExFatDirItem, ExFatEntrySet};
 use crate::error::{ExFatError, Result};
 use crate::fat::{ClusterSpan, ExFatClusterIterator};
 use crate::io::{Read, Seek};
@@ -303,6 +305,21 @@ impl ExFat {
     #[must_use]
     pub fn root_dir_entries(&self) -> ExFatDirEntries<'_> {
         self.dir_entries(self.root_directory_cluster())
+    }
+
+    /// Returns the label of the volume, if it has one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the root directory cannot be read.
+    pub fn volume_name<T: Read + Seek>(&self, fs: &mut T) -> Result<Option<String>> {
+        let mut items = self.root_dir_entries();
+        while let Some(item) = items.next(fs) {
+            if let ExFatDirItem::VolumeLabel(label) = item? {
+                return Ok(Some(label));
+            }
+        }
+        Ok(None)
     }
 
     // ---------------------------------------------------------------

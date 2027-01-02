@@ -10,9 +10,12 @@ use super::directory::{Located, Place};
 use super::file::{EntryPlace, FatHandle, Node};
 use super::name::NewName;
 use super::slots::Directory;
-use super::{FatWriter, Metadata, write_at, write_zeros};
-use crate::dir_entry::{DIR_ENTRY_SIZE, DirFileEntryData, FatAttributes};
+use super::{FatWriter, Metadata, read_at, write_at, write_zeros};
+use crate::dir_entry::{
+    DIR_ENTRY_DELETED, DIR_ENTRY_SIZE, DirFileEntryData, FatAttributes, SFN_SIZE,
+};
 use crate::error::{FatError, Result};
+use crate::fat::FatType;
 use crate::io::{Read, Seek, Write};
 use crate::time::FatTime;
 
@@ -44,9 +47,25 @@ impl Default for FatAttributeChange {
     }
 }
 
+/// What the boot sector has if the volume has no label.
+const NO_LABEL: &[u8; SFN_SIZE] = b"NO NAME    ";
+
 /// Splits a path into names.
 pub(super) fn components(path: &str) -> Result<Vec<&str>> {
     Ok(try_path_names(path, &['/', '\\'])?)
+}
+
+/// The bytes of a label, as an entry and the boot sector store it.
+fn label_bytes(label: &str) -> Result<[u8; SFN_SIZE]> {
+    let is_valid =
+        |byte: u8| matches!(byte, b' '..=b'~') && !br#""*+,./:;<=>?[\]|"#.contains(&byte);
+    if label.len() > SFN_SIZE || label.starts_with(' ') || !label.bytes().all(is_valid) {
+        return Err(FatError::InvalidName);
+    }
+    let mut bytes = [b' '; SFN_SIZE];
+    bytes[..label.len()].copy_from_slice(label.as_bytes());
+    bytes.make_ascii_uppercase();
+    Ok(bytes)
 }
 
 /// A move to check and to run.
@@ -153,6 +172,27 @@ impl FatWriter {
         self.metadata
             .lock()
             .set_attributes(&mut self.stage.on(fs), path, change)
+    }
+
+    /// Changes the label of the volume, also in the boot sector and its copy. An empty
+    /// text removes it. Small letters become capital letters, as Windows stores them.
+    ///
+    /// `time` becomes the time of the entry in the root directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FatError::InvalidName`] if the label has more than 11 characters or one
+    /// that FAT does not permit. This writer permits only ASCII, because the code page of
+    /// the volume is not known. Returns another error if the root directory has no space.
+    pub fn set_label<T: Read + Write + Seek>(
+        &self,
+        fs: &mut T,
+        label: &str,
+        time: FatTime,
+    ) -> Result<()> {
+        self.metadata
+            .lock()
+            .set_label(&mut self.stage.on(fs), label, time)
     }
 
     /// Moves a file or directory to a new path. The handles stay valid.
@@ -368,6 +408,68 @@ impl Metadata {
                 data.attributes |= (change.set & CHANGEABLE).bits();
             })
         })
+    }
+
+    fn set_label<T: Read + Write + Seek>(
+        &mut self,
+        fs: &mut Staged<'_, T>,
+        label: &str,
+        time: FatTime,
+    ) -> Result<()> {
+        let bytes = label_bytes(label)?;
+        let old = self.find_label(fs)?;
+        if label.is_empty() {
+            return self.change(fs, |volume, fs| {
+                if let Some(offset) = old {
+                    fs.put(Rank::Head, offset, &[DIR_ENTRY_DELETED])?;
+                }
+                volume.write_boot_label(fs, *NO_LABEL)
+            });
+        }
+        let edit = |data: &mut DirFileEntryData| {
+            data.name = bytes;
+            data.set_modified(time);
+        };
+        if let Some(offset) = old {
+            return self.change(fs, |volume, fs| {
+                Self::edit_entry(fs, Rank::Head, offset, edit)?;
+                volume.write_boot_label(fs, bytes)
+            });
+        }
+        let mut place = self.find_place(fs, self.root(), &NewName::label(bytes), &[])?;
+        self.change(fs, |volume, fs| {
+            volume.reserve(fs, &mut place)?;
+            let mut data = new_entry(FatAttributes::VOLUME_ID, time);
+            edit(&mut data);
+            Self::store_label(fs, &place, &data)?;
+            volume.write_boot_label(fs, bytes)
+        })
+    }
+
+    /// Writes the label to the boot sector and its copy, if they have a place for it.
+    /// Windows ignores it there, but other tools compare it.
+    fn write_boot_label<T: Read + Write + Seek>(
+        &self,
+        fs: &mut Staged<'_, T>,
+        label: [u8; SFN_SIZE],
+    ) -> Result<()> {
+        // The signature is before the serial number, and the label after it.
+        let signature = match self.fat.fat_type() {
+            FatType::Fat12 | FatType::Fat16 => 0x26,
+            FatType::Fat32 => 0x42,
+        };
+        for sector in [Some(0), self.fat.backup_boot_sector()]
+            .into_iter()
+            .flatten()
+        {
+            let start = u64::from(sector) * u64::from(self.fat.sector_size());
+            let mut bytes = [0];
+            read_at(fs, start + signature, &mut bytes)?;
+            if bytes == [0x29] {
+                fs.put(Rank::Head, start + signature + 5, &label)?;
+            }
+        }
+        Ok(())
     }
 
     fn rename<T: Read + Write + Seek>(

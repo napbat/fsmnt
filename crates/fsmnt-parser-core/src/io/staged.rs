@@ -39,6 +39,15 @@ use spin::RwLock;
 use super::{ErrorKind, Read, ReadAt, Result, Seek, SeekFrom, Write, seek_target};
 use crate::memory::{OutOfMemory, Shared, Spare, try_zeroed};
 
+/// The memory for the sectors that wait, if the caller does not choose it. With less, the
+/// flushes of a large copy take longer than its writes.
+#[cfg(feature = "std")]
+pub const DEFAULT_STAGE_BYTES: usize = 256 * 1024;
+/// The memory for the sectors that wait, if the caller does not choose it. A system
+/// without `std` can have little memory, and a copy of large files is then slower.
+#[cfg(not(feature = "std"))]
+pub const DEFAULT_STAGE_BYTES: usize = 64 * 1024;
+
 /// When a change goes to the device, from the first to the last.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Rank {

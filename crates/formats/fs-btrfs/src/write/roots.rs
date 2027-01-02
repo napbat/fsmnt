@@ -103,8 +103,7 @@ impl Change<'_> {
             let found = self.view().last_to(&root, last)?;
             found
                 .map_or(0, |found| found.key().object_id)
-                .checked_add(1)
-                .unwrap_or(u64::MAX)
+                .saturating_add(1)
                 .max(FIRST_FREE_OBJECT_ID + 1)
         };
         if number >= LAST_FREE_OBJECT_ID {

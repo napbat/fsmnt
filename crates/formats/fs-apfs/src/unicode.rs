@@ -9,17 +9,15 @@
 //! Normalization (NFD) is exact: Unicode's Normalization Stability Policy
 //! freezes every canonical decomposition, so the `unicode-normalization`
 //! crate matches Apple's Unicode-10 tables for all assigned code points.
-//! Case folding here is `char::to_lowercase`, which is *conservative* —
-//! it never reports two distinct names as equal, so its only failure mode
-//! is missing a match for the few code points where Unicode case folding
-//! differs from lowercasing (`ß`/`ss`, the `ﬀ` ligatures, `İ`). Apple's
-//! exact fold table is GPL-licensed and cannot be vendored here.
+//! Case folding is the full one of Unicode 9, in which `ß` is `ss`. The hashes of the
+//! kernel module `linux-apfs-rw` for 2,610 letters agree. It keeps the letters that got a
+//! case later, and so does this module.
 //!
 //! apfs-fuse `ApfsLib/Util.cpp` (`HashFilename`), `ApfsLib/Crc32.cpp`.
 
 use alloc::vec::Vec;
-use core::char::ToLowercase;
 
+use fsmnt_parser_core::casefold::case_fold;
 use fsmnt_parser_core::crc32c_update;
 use fsmnt_parser_core::memory::{OutOfMemory, try_collect};
 use unicode_normalization::char::{canonical_combining_class, decompose_canonical};
@@ -110,43 +108,75 @@ impl Iterator for Decomposed<'_> {
     }
 }
 
-/// Streaming normalization and optional case folding.
-struct NormalizedChars<I> {
-    chars: I,
-    lowercase: Option<ToLowercase>,
-    case_fold: bool,
+/// Whether the letter got a case after Unicode 9. APFS cannot know it, unless a later
+/// macOS changed the format.
+pub(crate) const fn has_new_case(letter: char) -> bool {
+    matches!(
+        letter,
+        '\u{1C89}'..='\u{1CBF}'
+            | '\u{2C2F}'
+            | '\u{2C5F}'
+            | '\u{A7B8}'..='\u{A7FF}'
+            | '\u{10570}'..='\u{105BF}'
+            | '\u{10D50}'..='\u{10D8F}'
+            | '\u{16E40}'..='\u{16E7F}'
+            | '\u{16EA0}'..='\u{16EDF}'
+    )
 }
 
-impl<I> Iterator for NormalizedChars<I>
-where
-    I: Iterator<Item = char>,
-{
+/// The case folding of one letter, and its length.
+// Not inline: the iterators of the standard library are large, and a request has a small
+// stack.
+#[inline(never)]
+fn fold(letter: char) -> ([char; 3], usize) {
+    let mut letters = [letter; 3];
+    if has_new_case(letter) {
+        return (letters, 1);
+    }
+    let mut length = 0;
+    for (place, folded) in letters.iter_mut().zip(case_fold(letter)) {
+        *place = folded;
+        length += 1;
+    }
+    (letters, length)
+}
+
+/// Streaming normalization and optional case folding.
+struct NormalizedChars<'a> {
+    letters: Decomposed<'a>,
+    folds_case: bool,
+    /// The folding of the last letter, and the part of it that comes next.
+    folded: [char; 3],
+    rest: core::ops::Range<usize>,
+}
+
+impl Iterator for NormalizedChars<'_> {
     type Item = char;
 
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if let Some(lowercase) = &mut self.lowercase {
-                if let Some(ch) = lowercase.next() {
-                    return Some(ch);
-                }
-                self.lowercase = None;
-            }
-
-            let ch = self.chars.next()?;
-            if self.case_fold {
-                self.lowercase = Some(ch.to_lowercase());
-            } else {
-                return Some(ch);
-            }
+    fn next(&mut self) -> Option<char> {
+        if let Some(index) = self.rest.next() {
+            return Some(self.folded[index]);
         }
+        let letter = self.letters.next()?;
+        if letter.is_ascii() && self.folds_case {
+            return Some(letter.to_ascii_lowercase());
+        }
+        if !self.folds_case {
+            return Some(letter);
+        }
+        let length;
+        (self.folded, length) = fold(letter);
+        self.rest = 1..length;
+        Some(self.folded[0])
     }
 }
 
-fn normalized_chars(name: &str, case_fold: bool) -> impl Iterator<Item = char> + '_ {
+const fn normalized_chars(name: &str, folds_case: bool) -> NormalizedChars<'_> {
     NormalizedChars {
-        chars: Decomposed::new(name),
-        lowercase: None,
-        case_fold,
+        letters: Decomposed::new(name),
+        folds_case,
+        folded: ['\0'; 3],
+        rest: 0..0,
     }
 }
 
@@ -289,6 +319,25 @@ mod tests {
         // Case variants collide only under case folding.
         assert_eq!(name_hash("Photos", true), name_hash("photos", true));
         assert_ne!(name_hash("Photos", false), name_hash("photos", false));
+    }
+
+    /// Hashes that `linux-apfs-rw` stored for names of one letter after six digits.
+    #[test]
+    fn name_hash_folds_as_the_kernel_module() {
+        for (name, hash) in [
+            ("0000df\u{df}", 0x0036_43BB),
+            ("001e9e\u{1e9e}", 0x003C_C563),
+            ("0003c2\u{03c2}", 0x002F_A428),
+            ("000149\u{0149}", 0x0010_3173),
+            ("00fb03\u{fb03}", 0x001B_94F8),
+            ("00abaa\u{abaa}", 0x0000_2970),
+            ("000131\u{0131}", 0x001E_B4F1),
+            ("001caf\u{1caf}", 0x003C_0F02),
+            ("002c6f\u{2c6f}", 0x0022_DE10),
+            ("0003d0\u{03d0}", 0x0020_221F),
+        ] {
+            assert_eq!(name_hash(name, true) >> J_DREC_HASH_SHIFT, hash, "{name}");
+        }
     }
 
     #[test]

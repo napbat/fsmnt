@@ -63,7 +63,9 @@ pub(super) enum Item {
     /// A slot after the last entry, with its type. The first such slot has the
     /// type 0. The others should have it too.
     Unused(u64, u8),
-    /// A slot in use that does not describe a file.
+    /// The label of the volume.
+    Label(u64),
+    /// Another slot in use that does not describe a file.
     Other,
     /// A file or a directory, with the offsets of its slots.
     Set(Offsets, EntrySet),
@@ -130,9 +132,8 @@ impl SlotWalk {
         }
         match kind {
             ENTRY_TYPE_FILE => self.read_set(exfat, fs, offset, bytes).map(Some),
-            ENTRY_TYPE_BITMAP | ENTRY_TYPE_UPCASE | ENTRY_TYPE_VOLUME_LABEL => {
-                Ok(Some(Item::Other))
-            }
+            ENTRY_TYPE_VOLUME_LABEL => Ok(Some(Item::Label(offset))),
+            ENTRY_TYPE_BITMAP | ENTRY_TYPE_UPCASE => Ok(Some(Item::Other)),
             _ if info.is_benign() || !info.is_primary() => Ok(Some(Item::Other)),
             // The specification forbids changes next to such an entry.
             entry_type => Err(ExFatError::UnknownCriticalEntry {

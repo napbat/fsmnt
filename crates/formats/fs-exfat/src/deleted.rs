@@ -17,6 +17,7 @@ use fsmnt_parser_core::deleted::{
     ClusterRanges, ClusterState, Clusters, DeletedEntry, DeletedSearch, SearchDirectory,
 };
 use fsmnt_parser_core::io::{BlockCache, Progress};
+use fsmnt_parser_core::is_checksum;
 use fsmnt_parser_core::memory::{try_collect, try_push, try_resize};
 use zerocopy::FromBytes;
 
@@ -257,7 +258,7 @@ fn parse_set(entries: &[Entry]) -> Result<Option<ExFatEntrySet>> {
     let [file, stream, names @ ..] = entries else {
         return Ok(None);
     };
-    let is_valid = u16::from_le_bytes([file[2], file[3]]) == checksum
+    let is_valid = is_checksum(checksum, u16::from_le_bytes([file[2], file[3]]))
         && stream[0] | IN_USE == ENTRY_TYPE_STREAM;
     if !is_valid {
         return Ok(None);

@@ -298,11 +298,49 @@ impl Checker<'_> {
         sectors
     }
 
+    /// Checks the extents of a file, and the numbers of its inode for them.
+    fn check_extents(&self, tree: u64, sums: &BTreeSet<u64>, inode: u64, raw: &RawInodeItem) {
+        let items = &self.trees[&tree];
+        let geometry = self.view.io.geometry();
+        let has_sums = raw.flags.get() & 1 == 0;
+        let (mut bytes, mut end) = (0, 0);
+        for (key, item) in items.range((inode, 108, 0)..(inode, 109, 0)) {
+            assert!(key.2 >= end, "two extents at {} of {inode}", key.2);
+            if item[extents::KIND] == extents::INLINE {
+                bytes += le_u64(item, 8);
+                // With `no_holes`, a hole can come after the data.
+                assert!(geometry.no_holes || raw.size.get() <= geometry.sector());
+                end = geometry.sector();
+                continue;
+            }
+            assert!(
+                geometry.no_holes || key.2 == end,
+                "a hole at {end} of {inode} has no item"
+            );
+            let length = le_u64(item, 45);
+            end = key.2 + length;
+            let logical = le_u64(item, extents::LOGICAL);
+            if logical == 0 {
+                continue;
+            }
+            bytes += length;
+            let start = logical + le_u64(item, extents::OFFSET);
+            let is_plain = item[16..20] == [0; 4] && item[extents::KIND] == 1;
+            if is_plain {
+                for sector in (start..start + length).step_by(geometry.sector_size) {
+                    assert_eq!(sums.contains(&sector), has_sums, "checksum of {sector}");
+                }
+            }
+        }
+        assert_eq!(raw.allocated_bytes.get(), bytes, "the bytes of {inode}");
+        let file_end = raw.size.get().next_multiple_of(geometry.sector());
+        assert!(geometry.no_holes || end >= file_end || raw.size.get() == 0);
+    }
+
     /// Checks the inodes, names and extents of a subvolume. Returns the number of inodes
     /// without a name.
     fn check_files(&self, tree: u64, sums: &BTreeSet<u64>) -> usize {
         let items = &self.trees[&tree];
-        let geometry = self.view.io.geometry();
         let inodes: Vec<(u64, RawInodeItem)> = items
             .iter()
             .filter(|(key, _)| key.1 == 1)
@@ -379,39 +417,7 @@ impl Checker<'_> {
                 assert_eq!(raw.size.get(), size, "the size of the directory {inode}");
                 continue;
             }
-            let has_sums = raw.flags.get() & 1 == 0;
-            let (mut bytes, mut end) = (0, 0);
-            for (key, item) in items.range((*inode, 108, 0)..(*inode, 109, 0)) {
-                assert!(key.2 >= end, "two extents at {} of {inode}", key.2);
-                if item[extents::KIND] == extents::INLINE {
-                    bytes += le_u64(item, 8);
-                    // With `no_holes`, a hole can come after the data.
-                    assert!(geometry.no_holes || raw.size.get() <= geometry.sector());
-                    end = geometry.sector();
-                    continue;
-                }
-                assert!(
-                    geometry.no_holes || key.2 == end,
-                    "a hole at {end} of {inode} has no item"
-                );
-                let length = le_u64(item, 45);
-                end = key.2 + length;
-                let logical = le_u64(item, extents::LOGICAL);
-                if logical == 0 {
-                    continue;
-                }
-                bytes += length;
-                let start = logical + le_u64(item, extents::OFFSET);
-                let is_plain = item[16..20] == [0; 4] && item[extents::KIND] == 1;
-                if is_plain {
-                    for sector in (start..start + length).step_by(geometry.sector_size) {
-                        assert_eq!(sums.contains(&sector), has_sums, "checksum of {sector}");
-                    }
-                }
-            }
-            assert_eq!(raw.allocated_bytes.get(), bytes, "the bytes of {inode}");
-            let file_end = raw.size.get().next_multiple_of(geometry.sector());
-            assert!(geometry.no_holes || end >= file_end || raw.size.get() == 0);
+            self.check_extents(tree, sums, *inode, raw);
         }
         items.keys().filter(|key| key.1 == 48).count()
     }

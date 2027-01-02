@@ -8,7 +8,7 @@ license.workspace = true
 
 [dependencies]
 bitflags = { workspace = true }
-fsmnt-parser-core = { workspace = true, default-features = false }
+fsmnt-parser-core = { workspace = true, default-features = false, features = ["unicode-casefold"] }
 sha2 = { workspace = true }
 spin = { workspace = true, features = ["once"] }
 thiserror = { workspace = true }

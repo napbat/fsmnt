@@ -772,6 +772,11 @@ impl<R: ReadAt> Format for ExtFormat<R> {
         Some(self.ext.size())
     }
 
+    /// The salvage directory has each directory one more time, with all directories below it.
+    fn directory_places(&self) -> Option<usize> {
+        Some(if self.salvage { 64 } else { 1 })
+    }
+
     fn free_space(&self) -> Option<u64> {
         Some(self.ext.free_bytes())
     }

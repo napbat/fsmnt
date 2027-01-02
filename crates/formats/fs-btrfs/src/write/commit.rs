@@ -32,6 +32,8 @@ use crate::item::{
 use crate::superblock::RawDeviceItem;
 use crate::{BtrfsError, BtrfsTimestamp, DiskKey, Result};
 
+/// How often a request tries to get more space.
+const LAST_TRY: u32 = 12;
 /// The largest write of tree blocks.
 const WRITE_BYTES: usize = 256 << 10;
 /// The tree of the quotas, and its item for the state.
@@ -79,7 +81,6 @@ impl Change<'_> {
     /// Completes the trees of the transaction.
     #[inline(never)]
     fn complete_trees(&mut self) -> Result<()> {
-        self.mark_quotas()?;
         loop {
             // Each step can copy blocks, which changes references again. The copies of a
             // transaction need no other copies, so this ends.
@@ -103,8 +104,13 @@ impl Change<'_> {
         let Some(item) = self.item(QUOTA_TREE, key)? else {
             return Ok(());
         };
-        if item.len() > 16 && item[16] & QUOTA_INCONSISTENT == 0 {
-            self.edit(QUOTA_TREE, key, |bytes| bytes[16] |= QUOTA_INCONSISTENT)?;
+        if item.len() > 16 {
+            // Linux also writes the number of each transaction there.
+            let generation = self.state.generation.to_le_bytes();
+            self.edit(QUOTA_TREE, key, |bytes| {
+                bytes[8..16].copy_from_slice(&generation);
+                bytes[16] |= QUOTA_INCONSISTENT;
+            })?;
         }
         Ok(())
     }
@@ -159,7 +165,10 @@ impl Metadata {
 
     #[inline(never)]
     fn complete_trees(&mut self, io: &dyn Blocks, time: BtrfsTimestamp) -> Result<()> {
-        self.change(io, time, |change| change.complete_trees())
+        self.change(io, time, |change| {
+            change.mark_quotas()?;
+            change.complete_trees()
+        })
     }
 
     #[inline(never)]
@@ -440,9 +449,10 @@ impl<R: ReadAt + WriteAt> BtrfsWriter<R> {
                 // only for a volume that stays full after a commit.
                 1 if lacks_data => Step::Chunk,
                 2 | 4 if !lacks_data => Step::Chunk,
-                1 | 2 => Step::Commit,
                 3 if need != Need::Release => Step::Files,
-                3 => continue,
+                // Other threads can have taken the space of the first commit. At the end,
+                // nobody makes space free any more, and a commit has nothing to do.
+                1..=LAST_TRY => Step::Commit,
                 _ => return Ok(false),
             };
             let has_more = match step {
@@ -475,9 +485,20 @@ impl<R: ReadAt + WriteAt> BtrfsWriter<R> {
         };
         if has_held {
             self.flush()?;
-            self.metadata.lock().space.release(&self.users);
+            self.wait_for_users();
         }
         Ok(has_held)
+    }
+
+    /// Waits until the requests that began before are done, and frees the space that only
+    /// they used. New requests go on.
+    pub(super) fn wait_for_users(&self) {
+        // The requests before are in the present phase or in the one before.
+        for _ in 0..2 {
+            let old = self.metadata.lock().space.next_phase(&self.users);
+            self.users.wait(old);
+        }
+        self.metadata.lock().space.release(&self.users);
     }
 
     /// Makes a new chunk.

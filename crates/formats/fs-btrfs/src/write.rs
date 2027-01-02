@@ -28,8 +28,10 @@
 //!
 //! 1. The data of an open file. Writes of whole sectors share it. A write that keeps a
 //!    part of a sector and a change of the size have it alone.
-//! 2. The journal, for a commit.
-//! 3. The metadata. A search shares it, and an operation has it alone. Nobody has it
+//! 2. The present phase of the requests, which each request for data shares. See `space`.
+//!    Who needs the space of old requests has the lock of their phase alone.
+//! 3. The journal, for a commit.
+//! 4. The metadata. A search shares it, and an operation has it alone. Nobody has it
 //!    during I/O for the data of a file, or while a commit writes.
 //!
 //! A request can use the address of data without a lock: no space that it can have
@@ -208,7 +210,7 @@ impl<R: ReadAt + WriteAt> BtrfsWriter<R> {
             metadata: Lock::new(locks, LockRank::Metadata, metadata)?,
             volume,
             must_commit: AtomicBool::new(false),
-            users: Users::default(),
+            users: Users::new(locks)?,
             files: OpenFiles::new()?,
             locks,
             decoders: Spare::new(),
@@ -245,16 +247,16 @@ impl<R: ReadAt + WriteAt> BtrfsWriter<R> {
 
     /// The size of a tree block in bytes.
     #[must_use]
-    pub const fn node_size(&self) -> u32 {
+    pub fn node_size(&self) -> u32 {
         // At most 64 KiB.
-        self.volume.geometry.node_size as u32
+        u32::try_from(self.volume.geometry.node_size).unwrap_or(u32::MAX)
     }
 
     /// The size of the smallest extent in bytes.
     #[must_use]
-    pub const fn sector_size(&self) -> u32 {
+    pub fn sector_size(&self) -> u32 {
         // At most 64 KiB.
-        self.volume.geometry.sector_size as u32
+        u32::try_from(self.volume.geometry.sector_size).unwrap_or(u32::MAX)
     }
 
     /// Returns the size and the free space of the volume in bytes, as a file can use them:

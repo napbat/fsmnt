@@ -37,7 +37,7 @@ fn threads_that_change_their_own_files_do_not_disturb_each_other() {
         let images = layout.format();
         let volume = open(&images);
         stress(6, 60, |thread, random| {
-            let now = time(random.below(1000) as i64);
+            let now = time(i64::try_from(random.below(1000)).unwrap());
             let name = |number: usize| format!("{thread}-{number}");
             let (path, other) = (name(random.below(4)), name(4 + random.below(4)));
             let data = pattern(random.below(200), 1 + random.below(40_000));
@@ -145,6 +145,37 @@ fn a_read_never_sees_the_data_of_another_file() {
                 volume.rename(&new, name, true, time(5)).unwrap();
             }
         }
+    });
+    close(&volume, &images);
+}
+
+/// The space that a removal makes free is free after the reads that began before it. A
+/// write that needs this space waits for them.
+#[test]
+fn a_write_to_a_full_volume_waits_for_a_read_of_old_data() {
+    let images = Layout { size: 20, ..SINGLE }.format();
+    let volume = open(&images);
+    let file = volume.create_file("old", &NEW, time(1)).unwrap();
+    let data = vec![1; 64 << 20];
+    let size = volume.write(&file, 0, &data, time(1)).unwrap();
+    assert!(size < data.len(), "the volume is full");
+    drop(file);
+    volume.flush().unwrap();
+
+    let (begun, start) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let user = volume.users.begin().enter(&volume.metadata.share().space);
+            begun.send(()).unwrap();
+            // The read takes some time.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(user.expect("nothing else uses the volume"));
+        });
+        start.recv().unwrap();
+        volume.remove_file("old", time(2)).unwrap();
+        let file = volume.create_file("new", &NEW, time(2)).unwrap();
+        let written = volume.write(&file, 0, &data[..size / 2], time(2));
+        assert_eq!(written.unwrap(), size / 2);
     });
     close(&volume, &images);
 }
@@ -281,6 +312,9 @@ fn is_memory_error(error: &BtrfsError) -> bool {
 
 /// Each operation one time.
 fn work(volume: &BtrfsWriter<SharedImage>) -> crate::Result<()> {
+    // Each allocation of the test itself would fail too.
+    static DATA: [u8; 50_000] = [2; 50_000];
+
     let now = time(3);
     volume.create_directory("d", &NEW, now)?;
     for number in 0..20 {
@@ -292,7 +326,7 @@ fn work(volume: &BtrfsWriter<SharedImage>) -> crate::Result<()> {
     for place in [0, 5000, 90_000] {
         volume.write(&file, place, &[1; 3000], now)?;
     }
-    volume.write(&file, 8192, &[2; 50_000], now)?;
+    volume.write(&file, 8192, &DATA, now)?;
     volume.flush()?;
     volume.set_size(&file, 6000, now)?;
     volume.create_symlink("l", [b't'; 120], &NEW, now)?;

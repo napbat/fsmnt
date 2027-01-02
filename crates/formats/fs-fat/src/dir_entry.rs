@@ -561,6 +561,10 @@ pub struct FatDirEntries<'n> {
     base_offset: u64,
     /// Most recently used FAT sector for adjacent chain entries.
     fat_cache: BlockCache,
+    /// The number of the next slot in the directory.
+    slot: u32,
+    /// Entries that start before this slot do not appear.
+    first_slot: u32,
 }
 
 impl<'n> FatDirEntries<'n> {
@@ -579,6 +583,8 @@ impl<'n> FatDirEntries<'n> {
             clusters_traversed: 0,
             base_offset: 0, // overwritten by fill_buffer() before any entry is parsed
             fat_cache: BlockCache::new(usize::from(fat.sector_size())),
+            slot: 0,
+            first_slot: 0,
         }
     }
 
@@ -596,7 +602,64 @@ impl<'n> FatDirEntries<'n> {
             clusters_traversed: 0,
             base_offset: 0, // overwritten by fill_buffer() before any entry is parsed
             fat_cache: BlockCache::new(usize::from(fat.sector_size())),
+            slot: 0,
+            first_slot: 0,
         }
+    }
+
+    /// Returns the number of the slot after the last entry. An entry never moves to
+    /// another slot, so a later listing can [start](Self::start_at) there.
+    #[must_use]
+    pub const fn position(&self) -> u32 {
+        self.slot
+    }
+
+    /// Continues with the entries that start at the slot `slot` or after it. Call this
+    /// before the first [`next`](Self::next).
+    ///
+    /// It follows the chain of the directory, but it does not read the clusters before
+    /// the slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the chain is damaged or cannot be read.
+    pub fn start_at<T>(&mut self, fs: &mut T, slot: u32) -> Result<()>
+    where
+        T: Read + Seek,
+    {
+        self.first_slot = slot;
+        // A longer name can be over the slot now. Its parts must not look like an entry
+        // without a long name, so the whole name is read.
+        let longest = u32::try_from(LFN_MAX_ENTRIES).map_err(|_| FatError::BpbOverflow)?;
+        let mut left = slot.saturating_sub(longest).min(DIR_MAX_SLOTS);
+        self.slot = left;
+        let size = self.fat.cluster_size();
+        while left * 32 >= size {
+            left -= size / 32;
+            match &mut self.source {
+                DirSource::Fixed {
+                    start_offset,
+                    remaining,
+                } => {
+                    let part = size.min(*remaining);
+                    *start_offset += u64::from(part);
+                    *remaining -= part;
+                }
+                DirSource::ClusterChain { current_cluster } => {
+                    let Some(cluster) = *current_cluster else {
+                        break;
+                    };
+                    *current_cluster =
+                        self.fat
+                            .next_cluster_cached(fs, cluster, &mut self.fat_cache)?;
+                    self.clusters_traversed += 1;
+                }
+            }
+        }
+        self.fill_buffer(fs)?;
+        let within = usize::try_from(left * 32).map_err(|_| FatError::BpbOverflow)?;
+        self.buffer_offset = within.min(self.buffer.len());
+        Ok(())
     }
 
     /// Returns the next directory entry, or `None` if the end of the directory is reached.
@@ -617,6 +680,7 @@ impl<'n> FatDirEntries<'n> {
                 let entry_bytes =
                     &self.buffer[self.buffer_offset..self.buffer_offset + DIR_ENTRY_SIZE];
                 self.buffer_offset += DIR_ENTRY_SIZE;
+                self.slot += 1;
 
                 // Parse the entry. The error branch is currently
                 // unreachable: FromBytes accepts any bit pattern for a
@@ -659,6 +723,12 @@ impl<'n> FatDirEntries<'n> {
                 }
 
                 let long_name = self.long_name.finish(&entry.name);
+                // The slots of the long name are before the one of the entry.
+                let slots = long_name.len().div_ceil(LFN_PART_LEN) + 1;
+                let skipped = self.slot.saturating_sub(self.first_slot);
+                if usize::try_from(skipped).is_ok_and(|skipped| skipped < slots) {
+                    continue;
+                }
                 return Some(FatDirEntry::with_lfn(entry, long_name));
             }
 

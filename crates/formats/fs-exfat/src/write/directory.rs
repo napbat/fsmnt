@@ -17,7 +17,7 @@ use crate::io::{Read, Seek, Write};
 const SLOT: u64 = 32;
 
 /// Bit of an entry type: the entry is in use.
-const IN_USE: u8 = 0x80;
+pub(super) const IN_USE: u8 = 0x80;
 
 /// The type of a file entry that is not in use.
 const REMOVED_FILE: u8 = 0x05;
@@ -226,7 +226,7 @@ impl Metadata {
                         }
                     }
                 }
-                Item::Set(..) | Item::Other => place.slots.clear(),
+                Item::Set(..) | Item::Label(_) | Item::Other => place.slots.clear(),
             }
             if place.slots.len() == needed {
                 return Ok(place);
@@ -349,6 +349,29 @@ impl Metadata {
             end = start;
         }
         Ok(())
+    }
+
+    /// Writes the one slot of the volume label.
+    pub(super) fn store_label<T: Read + Write + Seek>(
+        fs: &mut Staged<'_, T>,
+        place: &Place,
+        slot: &SlotBytes,
+    ) -> Result<()> {
+        let &offset = place.slots.first().ok_or(ExFatError::DirectoryFull)?;
+        Ok(fs.put(Rank::Head, offset, slot)?)
+    }
+
+    /// Returns the offset of the volume label.
+    pub(super) fn find_label<T: Read + Seek>(&self, fs: &mut T) -> Result<Option<u64>> {
+        let mut walk = SlotWalk::new(&self.exfat, &self.root);
+        while let Some(item) = walk.next(&self.exfat, fs)? {
+            match item {
+                Item::Unused(..) => break,
+                Item::Label(offset) => return Ok(Some(offset)),
+                _ => {}
+            }
+        }
+        Ok(None)
     }
 
     /// Removes an entry set from its directory. The clusters stay allocated.

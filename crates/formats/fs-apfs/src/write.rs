@@ -168,7 +168,8 @@ struct Metadata {
 /// # What checked the result
 ///
 /// The tools of Linux: `apfsck` of `apfsprogs`, the kernel module `linux-apfs-rw`, and the
-/// tests of this crate. **No macOS has checked it.** So keep a copy of a container that
+/// tests of this crate. `testdata/check-with-linux.sh` runs them. No tool could make a
+/// container with several volumes for these tests. **No macOS has checked it.** So keep a copy of a container that
 /// has the only version of your files.
 ///
 /// # What it refuses

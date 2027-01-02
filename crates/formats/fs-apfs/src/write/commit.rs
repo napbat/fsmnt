@@ -138,7 +138,7 @@ pub(super) struct Checkpoint {
     /// Whether the free queue had too many entries for the last checkpoint.
     is_queue_cut: bool,
     /// Whether the first block has an old superblock.
-    is_open: bool,
+    pub(super) is_open: bool,
 }
 
 impl Checkpoint {

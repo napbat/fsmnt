@@ -13,7 +13,7 @@ fn new_mutator_starts_with_empty_scratch() {
     assert!(mutator.group_tallies.is_empty());
     assert_eq!(mutator.total_clusters_freed, 0);
     assert_eq!(mutator.total_inodes_freed, 0);
-    assert_eq!(mutator.sb_host_scratch.len(), ext.block_size() as usize);
+    assert_eq!(mutator.superblock_bytes().len(), ext.block_size() as usize);
 }
 
 #[test]
@@ -30,7 +30,7 @@ fn patch_superblock_bytes_mutates_sb_host_scratch() {
             Ok(())
         })
         .expect("patch sb");
-    assert_eq!(mutator.sb_host_scratch[0x1C], 0xBB);
+    assert_eq!(mutator.superblock_bytes()[0x1C], 0xBB);
 }
 
 #[test]

@@ -388,10 +388,10 @@ impl<R: ReadAt + WriteAt> BtrfsWriter<R> {
         fill: impl Fn(&mut Change<'_>, FileId) -> Result<()>,
     ) -> Result<BtrfsHandle> {
         let operation = |change: &mut Change<'_>| {
-            let file = change.create(self.subvolume, path, create, kind)?;
-            fill(change, file)?;
+            let id = change.create(self.subvolume, path, create, kind)?;
+            fill(change, id)?;
             // Without memory for the handle, there is no file.
-            self.add_file(file)
+            self.add_file(id)
         };
         self.run(time, Need::Space, operation, |_| {})
     }

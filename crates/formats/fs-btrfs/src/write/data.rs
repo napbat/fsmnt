@@ -481,14 +481,20 @@ impl<R: ReadAt + WriteAt> BtrfsWriter<R> {
         time: BtrfsTimestamp,
     ) -> Result<Reservation<'_, R>> {
         let length = sectors.len() as u64;
-        let mut metadata = self.metadata.lock();
+        let (user, mut metadata) = loop {
+            let entry = self.users.begin();
+            let metadata = self.metadata.lock();
+            if let Some(user) = entry.enter(&metadata.space) {
+                break (user, metadata);
+            }
+        };
         let segments = metadata.change(&self.volume, time, |change| {
             change.find_space(file, state, sectors.start, length)
         })?;
         Ok(Reservation {
             writer: self,
             segments,
-            _user: self.users.enter(&metadata.space),
+            _user: user,
             is_used: false,
         })
     }

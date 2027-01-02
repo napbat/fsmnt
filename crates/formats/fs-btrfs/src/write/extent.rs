@@ -436,14 +436,14 @@ impl Change<'_> {
         let bytes = &item.bytes;
         if head.is_new {
             self.insert(EXTENT_TREE, item.key, size, |new| {
-                new.copy_from_slice(bytes)
+                new.copy_from_slice(bytes);
             })?;
             self.count_extent(head.target, false)?;
         } else if size == old_size {
             self.edit(EXTENT_TREE, item.key, |new| new.copy_from_slice(bytes))?;
         } else {
             self.resize(EXTENT_TREE, item.key, size, |new| {
-                new.copy_from_slice(bytes)
+                new.copy_from_slice(bytes);
             })?;
         }
         Ok(false)
@@ -480,10 +480,8 @@ impl Change<'_> {
         for adds in [true, false] {
             let mut place = head.first_user();
             while let Some((user, count, next)) = self.state.references.user_at(place) {
-                if count != 0 && (count > 0) == adds {
-                    if !self.change_user(&mut item, user, count)? {
-                        self.change_keyed_user(item.key, user, count)?;
-                    }
+                if count != 0 && (count > 0) == adds && !self.change_user(&mut item, user, count)? {
+                    self.change_keyed_user(item.key, user, count)?;
                 }
                 place = next;
             }

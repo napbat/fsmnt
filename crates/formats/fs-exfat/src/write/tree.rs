@@ -5,12 +5,12 @@ use alloc::vec::Vec;
 use fsmnt_parser_core::io::{Rank, Staged};
 use fsmnt_parser_core::memory::try_path_names;
 
-use super::directory::{Directory, Located, Place};
+use super::directory::{Directory, IN_USE, Located, Place};
 use super::file::{ExFatHandle, Node, SetPlace};
-use super::set::{DataPlace, EntrySet, NewName};
+use super::set::{DataPlace, EntrySet, NewName, SlotBytes, is_forbidden};
 use super::stream::Stream;
 use super::{ExFatWriter, Metadata};
-use crate::dir_entry::ExFatFileAttributes;
+use crate::dir_entry::{DIR_ENTRY_SIZE, ENTRY_TYPE_VOLUME_LABEL, ExFatFileAttributes};
 use crate::error::{ExFatError, Result};
 use crate::io::{Read, Seek, Write};
 use crate::time::ExFatTimestamp;
@@ -145,6 +145,19 @@ impl ExFatWriter {
             .set_attributes(&mut self.stage.on(fs), path, change)
     }
 
+    /// Changes the label of the volume. An empty text removes it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExFatError::InvalidName`] if the label has more than 11 UTF-16 code units
+    /// or a character that a name cannot have, and another error if the root directory has
+    /// no space.
+    pub fn set_label<T: Read + Write + Seek>(&self, fs: &mut T, label: &str) -> Result<()> {
+        self.metadata
+            .lock()
+            .set_label(&mut self.stage.on(fs), label)
+    }
+
     /// Moves a file or directory to a new path. The handles stay valid.
     ///
     /// With `replace`, a file can take the place of a file, and a directory the
@@ -168,7 +181,48 @@ impl ExFatWriter {
     }
 }
 
+/// Makes the slot of a label. It is not in use if the label is empty.
+fn label_slot(label: &str) -> Result<SlotBytes> {
+    if label.contains(is_forbidden) {
+        return Err(ExFatError::InvalidName);
+    }
+    let mut slot = [0; DIR_ENTRY_SIZE];
+    slot[0] = ENTRY_TYPE_VOLUME_LABEL;
+    let (units, _) = slot[2..24].as_chunks_mut::<2>();
+    let mut places = units.iter_mut();
+    let mut count = 0;
+    for unit in label.encode_utf16() {
+        *places.next().ok_or(ExFatError::InvalidName)? = unit.to_le_bytes();
+        count += 1;
+    }
+    slot[1] = count;
+    if count == 0 {
+        slot[0] &= !IN_USE;
+    }
+    Ok(slot)
+}
+
 impl Metadata {
+    fn set_label<T: Read + Write + Seek>(
+        &mut self,
+        fs: &mut Staged<'_, T>,
+        label: &str,
+    ) -> Result<()> {
+        let slot = label_slot(label)?;
+        if let Some(offset) = self.find_label(fs)? {
+            return self.change(fs, |_, fs| Ok(fs.put(Rank::Head, offset, &slot)?));
+        }
+        if label.is_empty() {
+            return Ok(());
+        }
+        let mut root = self.root_directory();
+        let mut place = self.find_place(fs, &root, 1, &[])?;
+        self.change(fs, |volume, fs| {
+            volume.reserve(fs, &mut root, &mut place)?;
+            Self::store_label(fs, &place, &slot)
+        })
+    }
+
     fn create_file<T: Read + Write + Seek>(
         &mut self,
         fs: &mut Staged<'_, T>,

@@ -65,6 +65,11 @@ pub(crate) fn check_options(
         &[
             ("--read-write", args.read_write, WRITABLE),
             ("--repair", args.repair, &[SourceKind::Image]),
+            (
+                "--unproven-writes",
+                args.unproven_writes,
+                &[SourceKind::Image],
+            ),
             ("--fstab", args.fstab.is_some(), MEDIA),
         ],
     )?;
@@ -215,7 +220,9 @@ fn mount_writable_image(
             .get(index)
             .ok_or_else(|| format!("{} has no partition {index}", path.display()))?,
     };
-    let options = fsmnt::driver::FilesystemOpenOptions::new().with_repair(args.repair);
+    let options = fsmnt::driver::FilesystemOpenOptions::new()
+        .with_repair(args.repair)
+        .with_unproven_writes(args.unproven_writes);
     let volume = partition.open_writable_with_options(&options)?;
     ensure_unix_mountpoint(&args.mountpoint)?;
     let label = volume.format().map_or("unknown", fs_label);

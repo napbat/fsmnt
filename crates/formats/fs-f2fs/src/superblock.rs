@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use fsmnt_parser_core::bytes::{le_u16, le_u32, le_u64};
+use fsmnt_parser_core::is_checksum;
 use fsmnt_parser_core::memory::{try_lossy_string, try_push, try_string, try_zeroed};
 
 use crate::checksum::checksum;
@@ -123,7 +124,10 @@ impl F2fsSuperblock {
         let features = le_u32(bytes, 2180);
         if features & feature::SUPERBLOCK_CHECKSUM != 0
             && (le_u32(bytes, 32) as usize != CHECKSUM_OFFSET
-                || checksum(&bytes[..CHECKSUM_OFFSET]) != le_u32(bytes, CHECKSUM_OFFSET))
+                || !is_checksum(
+                    checksum(&bytes[..CHECKSUM_OFFSET]),
+                    le_u32(bytes, CHECKSUM_OFFSET),
+                ))
         {
             return Err(F2fsError::InvalidSuperblock("the checksum is wrong"));
         }

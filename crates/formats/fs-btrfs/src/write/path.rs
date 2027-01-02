@@ -60,7 +60,7 @@ impl View<'_> {
     }
 
     /// Finds the directory of a path, and its name there.
-    pub(super) fn target<'p>(self, subvolume: u64, path: &'p [u8]) -> Result<Target<'p>> {
+    pub(super) fn target(self, subvolume: u64, path: &[u8]) -> Result<Target<'_>> {
         let names = components(path)?;
         let (&name, parents) = names.split_last().ok_or(BtrfsError::InvalidName)?;
         check_name(name)?;

@@ -8,6 +8,8 @@ mod read;
 #[cfg(any(feature = "ext", feature = "ntfs"))]
 mod read_ahead;
 #[cfg(any(feature = "exfat", feature = "fat"))]
+pub(crate) mod slots;
+#[cfg(any(feature = "exfat", feature = "fat"))]
 mod writable;
 
 #[cfg(any(feature = "exfat", feature = "fat"))]

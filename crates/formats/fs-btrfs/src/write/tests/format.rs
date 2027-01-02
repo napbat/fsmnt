@@ -20,10 +20,15 @@ const MIB: u64 = 1 << 20;
 const FSID: [u8; 16] = [0x5a; 16];
 const CHUNK_TREE_UUID: [u8; 16] = [0x33; 16];
 const SECTOR: usize = 4096;
+const SECTOR_BYTES: u32 = 4096;
 /// The tree for moved data, which a mount needs.
 const DATA_RELOCATION: u64 = u64::MAX - 8;
 
 /// What a volume looks like.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each one is a feature of the format"
+)]
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Layout {
     pub(super) node_size: usize,
@@ -130,6 +135,15 @@ fn device_uuid(index: usize) -> [u8; 16] {
     [u8::try_from(index + 1).unwrap(); 16]
 }
 
+/// The bytes of a device that chunks have.
+fn device_length(chunks: &[ChunkMapping], index: usize) -> u64 {
+    let uses = |stripe: &&ChunkStripe| stripe.device_id == index as u64 + 1;
+    chunks
+        .iter()
+        .map(|chunk| stripe_length(chunk) * chunk.stripes.iter().filter(uses).count() as u64)
+        .sum()
+}
+
 /// The number of copies and of stripes of a chunk.
 fn stripes(flags: u64, devices: usize) -> Vec<usize> {
     match flags & profile::MASK {
@@ -204,23 +218,15 @@ impl Layout {
         }
     }
 
-    fn device_length(&self, chunks: &[ChunkMapping], index: usize) -> u64 {
-        let uses = |stripe: &&ChunkStripe| stripe.device_id == index as u64 + 1;
-        chunks
-            .iter()
-            .map(|chunk| stripe_length(chunk) * chunk.stripes.iter().filter(uses).count() as u64)
-            .sum()
-    }
-
     fn device_item(&self, chunks: &[ChunkMapping], index: usize) -> Vec<u8> {
         let mut item = vec![0; 98];
         item[..24].copy_from_slice(&numbers(&[
             index as u64 + 1,
             self.size * MIB,
-            self.device_length(chunks, index),
+            device_length(chunks, index),
         ]));
         for at in [24, 28, 32] {
-            item[at..at + 4].copy_from_slice(&(SECTOR as u32).to_le_bytes());
+            item[at..at + 4].copy_from_slice(&SECTOR_BYTES.to_le_bytes());
         }
         item[66..82].copy_from_slice(&device_uuid(index));
         item[82..].copy_from_slice(&FSID);
@@ -403,10 +409,10 @@ impl Layout {
         raw.bytes_used = U64::new(places_of_trees.len() as u64 * self.node_size as u64);
         raw.root_dir_object_id = U64::new(6);
         raw.num_devices = U64::new(self.devices as u64);
-        raw.sector_size = U32::new(SECTOR as u32);
+        raw.sector_size = U32::new(SECTOR_BYTES);
         raw.node_size = U32::new(node);
         raw.leaf_size = U32::new(node);
-        raw.stripe_size = U32::new(SECTOR as u32);
+        raw.stripe_size = U32::new(SECTOR_BYTES);
         raw.chunk_root_generation = U64::new(1);
         raw.checksum_type = U16::new(match self.checksum {
             ChecksumType::Crc32c => 0,
@@ -467,7 +473,7 @@ fn stripe_length(chunk: &ChunkMapping) -> u64 {
 
 fn chunk_item(chunk: &ChunkMapping) -> Vec<u8> {
     let mut item = numbers(&[chunk.length, 2, 64 << 10, chunk.flags]);
-    for value in [64_u32 << 10, 64 << 10, SECTOR as u32] {
+    for value in [64_u32 << 10, 64 << 10, SECTOR_BYTES] {
         item.extend(value.to_le_bytes());
     }
     item.extend(u16::try_from(chunk.stripes.len()).unwrap().to_le_bytes());

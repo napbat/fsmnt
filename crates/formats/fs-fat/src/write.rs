@@ -35,7 +35,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use fsmnt_parser_core::io::{Mirrors, Staged, StagedSectors};
+use fsmnt_parser_core::io::{DEFAULT_STAGE_BYTES, Mirrors, Staged, StagedSectors};
 use fsmnt_parser_core::memory::Shared;
 use fsmnt_parser_core::open_files::{FilesOwner, OpenFiles};
 use fsmnt_parser_core::sync::{Lock, LockRank, Locks};
@@ -60,9 +60,7 @@ use file::Node;
 use marks::Marks;
 use table::Table;
 
-/// The bytes of the sectors that wait, and the smallest number of them. With fewer, the
-/// flushes of a large copy take longer than its writes.
-const STAGE_BYTES: usize = 256 * 1024;
+/// The smallest number of sectors that wait. An operation needs space for its own ones.
 const STAGE_SECTORS: usize = 64;
 
 /// The most sectors that an operation on a name changes.
@@ -126,13 +124,30 @@ impl FatWriter {
     /// Returns the errors of [`Fat::new`], [`FatError::NotWritable`] if the
     /// layout is not safe to change, and an error if `locks` gives no lock.
     pub fn new<T: Read + Write + Seek>(fs: &mut T, locks: Locks) -> Result<Self> {
+        Self::with_stage(fs, locks, DEFAULT_STAGE_BYTES)
+    }
+
+    /// Does the same, and chooses the memory for the changes that wait. The open
+    /// allocates all of it.
+    ///
+    /// With less, the changes go to the device more often. The smallest value is 64
+    /// sectors, also for zero.
+    ///
+    /// # Errors
+    ///
+    /// See [`new`](Self::new).
+    pub fn with_stage<T: Read + Write + Seek>(
+        fs: &mut T,
+        locks: Locks,
+        stage_bytes: usize,
+    ) -> Result<Self> {
         let fat = Fat::new(fs)?;
         check_layout(&fat, fs)?;
         let (start, length, copies) = fat.written_tables();
         let sector_size = usize::from(fat.sector_size());
         let stage = Shared::try_new(StagedSectors::new(
             sector_size,
-            (STAGE_BYTES / sector_size).max(STAGE_SECTORS),
+            (stage_bytes / sector_size).max(STAGE_SECTORS),
             Mirrors {
                 start,
                 length,

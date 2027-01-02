@@ -446,10 +446,10 @@ impl<'v, R: ReadAt + WriteAt> Runner<'v, R> {
                 matches!(result, Err(BtrfsError::NotADirectory))
             } else if !is_directory(index) && is_directory(victim) {
                 matches!(result, Err(BtrfsError::IsADirectory))
-            } else if is_directory(victim) && !self.model.directory(victim).is_empty() {
-                matches!(result, Err(BtrfsError::DirectoryNotEmpty))
             } else {
-                false
+                is_directory(victim)
+                    && !self.model.directory(victim).is_empty()
+                    && matches!(result, Err(BtrfsError::DirectoryNotEmpty))
             };
             if expected {
                 return Ok(());
@@ -485,8 +485,8 @@ impl<'v, R: ReadAt + WriteAt> Runner<'v, R> {
     fn attributes(&mut self, now: BtrfsTimestamp) -> Result<(), BtrfsError> {
         let (path, index) = self.pick(|_| true).expect("the root directory");
         let change = BtrfsAttributeChange {
-            mode: Some(0o100_000 | self.random.below(0o10000) as u32),
-            uid: Some(self.random.below(9) as u32),
+            mode: Some(0o100_000 | u32::try_from(self.random.below(0o10000)).unwrap()),
+            uid: Some(u32::try_from(self.random.below(9)).unwrap()),
             modified: Some(time(self.now + 1000)),
             ..BtrfsAttributeChange::default()
         };

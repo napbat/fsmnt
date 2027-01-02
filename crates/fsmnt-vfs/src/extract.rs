@@ -11,7 +11,7 @@ use nostdio::Progress;
 
 use crate::filter::filter_entries;
 use crate::time::checked_system_time;
-use crate::tree::MAX_DEPTH;
+use crate::tree::{DirectoryPlaces, MAX_DEPTH};
 use crate::{
     DeletedFile, FsError, FsMetadata, OpenedFile, OpenedTarget, TargetFilesystem, normalize_path,
 };
@@ -180,6 +180,7 @@ pub fn extract_with(
             Err(error) => copy.fail(path, error),
         }
     }
+    let mut places = DirectoryPlaces::new(filesystem, paths.len().max(1));
     while let Some(directory) = copy.waiting.pop() {
         if directory.path.is_empty() {
             match filesystem.metadata("") {
@@ -207,6 +208,18 @@ pub fn extract_with(
             } else {
                 format!("{}/{}", directory.path, entry.name)
             };
+            // Damaged directories can hold each other.
+            if entry.metadata.is_dir {
+                let problem = match places.enter(entry.file_id) {
+                    Ok(true) => None,
+                    Ok(false) => Some(FsError::damaged("another directory holds it too")),
+                    Err(error) => Some(error.into()),
+                };
+                if let Some(problem) = problem {
+                    copy.fail(&path, problem);
+                    continue;
+                }
+            }
             copy.add(
                 filesystem,
                 &path,

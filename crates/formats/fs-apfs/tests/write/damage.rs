@@ -73,6 +73,11 @@ fn a_container_that_was_not_closed_needs_an_option() {
     let result = open(image.clone(), false);
     assert!(matches!(result, Err(ApfsError::NotClosed)), "{result:?}");
 
+    // An open without a change closes it too.
+    let mut volume = open(image.clone(), true).expect("open");
+    volume.finish().expect("finish");
+    open(bytes(volume.source()), false).expect("a closed container");
+
     let mut volume = open(image, true).expect("open");
     volume.create_file("more", &NEW).expect("create");
     volume.finish().expect("finish");

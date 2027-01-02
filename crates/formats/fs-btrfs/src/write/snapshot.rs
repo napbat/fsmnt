@@ -258,6 +258,8 @@ impl<R: ReadAt + WriteAt> BtrfsWriter<R> {
             change.create_snapshot(source.tree, &target, is_read_only, uuid)
         };
         let id = self.run(time, Need::Space, add, |_| {})?;
+        // A write in place that began before can still change data of the snapshot.
+        self.wait_for_users();
         // In this transaction, each change of the source copies its blocks again.
         self.flush()?;
         Ok(id)

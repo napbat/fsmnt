@@ -1,8 +1,7 @@
 //! `BitLocker` driver over the vendored `nt-bitlocker` crate.
 //!
-//! [`BitLockerDriver`] unlocks an FVE-encrypted volume and hands the
-//! decrypted stream to [`NtfsFilesystem`], which is what every
-//! `BitLocker`-protected Windows volume contains.
+//! [`BitLockerDriver`] unlocks an FVE-encrypted volume and hands the decrypted bytes to
+//! the driver of the filesystem inside: NTFS, or FAT and `exFAT` on a removable drive.
 //!
 //! [`FilesystemDriver::open`] takes no credentials, so they live on the
 //! driver: build one with [`BitLockerDriver::new`] and the
@@ -14,17 +13,22 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
-use nt_bitlocker::{BitLockerError, BitLockerVolume, Credential, KeyProtectorInfo, UnlockMethod};
+use nt_bitlocker::{
+    BitLockerError, BitLockerVolume, Credential, KeyProtectorInfo, UnlockMethod, UnlockedVolume,
+};
 
-use fsmnt_device::DetectedBootSector;
+use fsmnt_device::{DetectedBootSector, SectorWriter, detect_boot_sector_at};
 use fsmnt_driver_api::{FilesystemDriver, FilesystemOpenOptions};
-use fsmnt_parser_core::io::{ReadAt, WriteAt};
-use fsmnt_parser_core::memory::{OutOfMemory, try_collect, try_push, try_to_string, try_to_vec};
+use fsmnt_parser_core::io::{self, ReadAt, WriteAt};
+use fsmnt_parser_core::memory::{
+    OutOfMemory, try_box, try_collect, try_push, try_to_string, try_to_vec,
+};
+use fsmnt_parser_core::sync::Locks;
 use fsmnt_vfs::{FsError, FsResult, TargetFilesystem};
 use tracing::debug;
 
 use crate::adapter::{AtPath, FormatError};
-use crate::ntfs::NtfsFilesystem;
+use crate::ntfs::NtfsDriver;
 
 /// The volume stays locked, because no credential of the driver opens it.
 ///
@@ -160,35 +164,35 @@ impl BitLockerDriver {
         }
         Ok(methods)
     }
-}
 
-impl FilesystemDriver for BitLockerDriver {
-    fn name(&self) -> &'static str {
-        "bitlocker"
+    /// Returns the unlocked volume on the heap, and what is inside.
+    // Not inline, like the next one: the volume must not be on the stack while another
+    // driver opens the filesystem.
+    #[inline(never)]
+    fn unlocked(&self, reader: Box<dyn ReadAt>) -> FsResult<(Box<dyn ReadAt>, DetectedBootSector)> {
+        let volume: Box<dyn ReadAt> = try_box(self.unlock(reader)?)?;
+        let inside = detect_boot_sector_at(&volume, 0)?;
+        Ok((volume, inside))
     }
 
-    fn supports(&self, detected: DetectedBootSector) -> bool {
-        detected == DetectedBootSector::BitLocker
-    }
-
-    /// Refuses the volume: this driver cannot encrypt.
-    fn open_writable(
+    /// Does the same for a volume that can change.
+    #[inline(never)]
+    fn unlocked_writer(
         &self,
-        _device: Box<dyn WriteAt>,
-        _detected: DetectedBootSector,
-        _options: &FilesystemOpenOptions,
-    ) -> FsResult<Box<dyn TargetFilesystem>> {
-        Err(FsError::Unsupported(
-            "write to a BitLocker volume; turn BitLocker off in Windows first, or open the volume \
-             only for reads",
-        ))
+        device: Box<dyn WriteAt>,
+        locks: Locks,
+    ) -> FsResult<(Box<dyn WriteAt>, DetectedBootSector)> {
+        let volume = self.unlock(device)?.into_writable().at("/")?;
+        let (length, sector_size) = (volume.size()?, volume.sector_size().into());
+        let volume =
+            SectorWriter::new(volume, length, sector_size, locks).map_err(io::Error::from)?;
+        let volume: Box<dyn WriteAt> = try_box(volume)?;
+        let inside = detect_boot_sector_at(&volume, 0)?;
+        Ok((volume, inside))
     }
 
-    fn open(
-        &self,
-        reader: Box<dyn ReadAt>,
-        _detected: DetectedBootSector,
-    ) -> FsResult<Box<dyn TargetFilesystem>> {
+    /// Unlocks the volume with the first method that works.
+    fn unlock<R: ReadAt>(&self, reader: R) -> FsResult<UnlockedVolume<R>> {
         let mut volume = BitLockerVolume::open(reader).at("/")?;
         // The clear key is always tried, so an attempt replaces this value.
         let mut reason = BitLockerError::AuthenticationFailed;
@@ -202,9 +206,9 @@ impl FilesystemDriver for BitLockerDriver {
                 Ok(unlocked) => {
                     debug!(
                         protector = protector_name(method),
-                        "unlocked the BitLocker volume; opening the NTFS filesystem inside"
+                        "unlocked the BitLocker volume"
                     );
-                    return NtfsFilesystem::new(unlocked)?.boxed();
+                    return Ok(unlocked);
                 }
                 // Each failed attempt hands the volume back for the next one.
                 Err(error) => {
@@ -231,6 +235,63 @@ impl FilesystemDriver for BitLockerDriver {
                 reason,
             }),
         })
+    }
+}
+
+impl FilesystemDriver for BitLockerDriver {
+    fn name(&self) -> &'static str {
+        "bitlocker"
+    }
+
+    fn supports(&self, detected: DetectedBootSector) -> bool {
+        detected == DetectedBootSector::BitLocker
+    }
+
+    fn open(
+        &self,
+        reader: Box<dyn ReadAt>,
+        detected: DetectedBootSector,
+    ) -> FsResult<Box<dyn TargetFilesystem>> {
+        self.open_with_options(reader, detected, &FilesystemOpenOptions::new())
+    }
+
+    fn open_with_options(
+        &self,
+        reader: Box<dyn ReadAt>,
+        _detected: DetectedBootSector,
+        options: &FilesystemOpenOptions,
+    ) -> FsResult<Box<dyn TargetFilesystem>> {
+        let (volume, inside) = self.unlocked(reader)?;
+        driver_of(inside).open_with_options(volume, inside, options)
+    }
+
+    /// Encrypts each write as Windows does, and never changes the metadata of
+    /// `BitLocker`.
+    ///
+    /// A suspended volume also opens: its data is encrypted in the same way, and it stays
+    /// suspended. The open fails while Windows encrypts or decrypts the volume.
+    fn open_writable(
+        &self,
+        device: Box<dyn WriteAt>,
+        _detected: DetectedBootSector,
+        options: &FilesystemOpenOptions,
+    ) -> FsResult<Box<dyn TargetFilesystem>> {
+        let (volume, inside) = self.unlocked_writer(device, options.locks())?;
+        driver_of(inside).open_writable(volume, inside, options)
+    }
+}
+
+/// Returns the driver for the filesystem in an unlocked volume. It is the one of NTFS if
+/// the boot sector is damaged, because that driver knows where its copy is.
+fn driver_of(detected: DetectedBootSector) -> &'static dyn FilesystemDriver {
+    match detected {
+        #[cfg(feature = "fat")]
+        DetectedBootSector::Fat12 | DetectedBootSector::Fat16 | DetectedBootSector::Fat32 => {
+            &crate::fat::FatDriver
+        }
+        #[cfg(feature = "exfat")]
+        DetectedBootSector::ExFat => &crate::exfat::ExFatDriver,
+        _ => &NtfsDriver,
     }
 }
 

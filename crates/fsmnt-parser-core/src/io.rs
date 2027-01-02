@@ -33,7 +33,7 @@ mod shared;
 pub use shared::{ReadAt, ReadCursor, WriteAt};
 
 mod staged;
-pub use staged::{Mirrors, Rank, Staged, StagedSectors, StagedSource};
+pub use staged::{DEFAULT_STAGE_BYTES, Mirrors, Rank, Staged, StagedSectors, StagedSource};
 
 #[cfg(test)]
 mod test_support;

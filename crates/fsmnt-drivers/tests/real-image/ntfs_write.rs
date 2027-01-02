@@ -355,13 +355,21 @@ fn a_volume_that_is_in_use_tells_what_to_do() {
     assert!(matches!(*error, NtfsOpenError::Hibernated(_)), "{error}");
     assert!(error.to_string().contains("shutdown /s"), "{error}");
 
+    // The same volume in a BitLocker volume has the same reason.
+    let image = SharedImage::new(fsmnt_testkit::bitlocker::encrypt(&bytes_of(&image)));
     let registry = registry_with_bitlocker(BitLockerDriver::new());
     let error = registry.open_writable(
         Box::new(image),
         DetectedBootSector::BitLocker,
         &FilesystemOpenOptions::default(),
     );
-    assert!(matches!(error, Err(FsError::Unsupported(text)) if text.contains("BitLocker")));
+    let Err(FsError::Format(error)) = error else {
+        panic!("the volume must not open");
+    };
+    assert!(matches!(
+        error.downcast_ref::<NtfsOpenError>(),
+        Some(NtfsOpenError::Hibernated(_))
+    ));
 }
 
 #[test]
@@ -379,4 +387,11 @@ fn a_removed_file_stays_usable_through_its_handle() {
     ));
     let mut buffer = [0; 10];
     assert_eq!(fs.read_open_file(&file, 0, &mut buffer).expect("read"), 7);
+}
+
+fn bytes_of(image: &SharedImage) -> Vec<u8> {
+    let size = fsmnt_device::ReadAt::size(image).expect("the size");
+    let mut bytes = vec![0; usize::try_from(size).expect("a small image")];
+    fsmnt_device::ReadAt::read_exact_at(image, 0, &mut bytes).expect("read");
+    bytes
 }

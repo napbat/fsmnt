@@ -4,6 +4,7 @@ use crate::checksum::crc32_without;
 use crate::error::{Result, SpacesError, Structure, malformed};
 use crate::field::{BLOCK, Block, array, be_u16, be_u32};
 use crate::guid::Guid;
+use fsmnt_parser_core::is_checksum;
 
 const STRUCTURE: Structure = Structure::DiskHeader;
 const SIGNATURE: &[u8] = b"SPACEDB ";
@@ -50,7 +51,7 @@ pub(crate) fn check(block: &Block, signature: &[u8], structure: Structure) -> Re
     if !block.starts_with(signature) {
         return Err(SpacesError::Missing(structure));
     }
-    if crc32_without(block, CHECKSUM) != be_u32(block, CHECKSUM) {
+    if !is_checksum(crc32_without(block, CHECKSUM), be_u32(block, CHECKSUM)) {
         return Err(SpacesError::Checksum(structure));
     }
     if usize::from(be_u16(block, LENGTH)) != BLOCK {

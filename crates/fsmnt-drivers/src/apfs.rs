@@ -10,6 +10,7 @@
 //! typed errors rather than as empty or garbage data.
 
 mod details;
+mod write;
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -26,8 +27,8 @@ use fsmnt_device::DetectedBootSector;
 use fsmnt_driver_api::{
     FilesystemDriver, FilesystemOpenOptions, FilesystemRoot, OpenError, reject_unsupported_recovery,
 };
-use fsmnt_parser_core::io::{ReadAt, ReadCursor};
-use fsmnt_parser_core::memory::OutOfMemory;
+use fsmnt_parser_core::io::{ReadAt, ReadCursor, WriteAt};
+use fsmnt_parser_core::memory::{OutOfMemory, try_box};
 use fsmnt_vfs::{
     AttributeEntry, DetailMask, FsDetails, FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult,
     ListDetail, ListOutcome, ListPosition, TargetFilesystem, VolumeInfo,
@@ -38,6 +39,8 @@ use crate::adapter::{
     AtPath, Format, FormatError, FormatFilesystem, ListVisitor, NodeKind, link_flags,
 };
 use crate::identity;
+
+pub use write::WritableApfsFilesystem;
 
 /// The name of the driver.
 const NAME: &str = "apfs";
@@ -85,6 +88,18 @@ impl FormatError for ApfsError {
     fn at(self, path: &str) -> FsError {
         match self {
             Self::NotFound { .. } => FsError::with_path(FsError::NotFound, path),
+            Self::NotADirectory => FsError::with_path(FsError::NotADirectory, path),
+            Self::NotAFile => FsError::with_path(FsError::NotAFile, path),
+            Self::AlreadyExists => FsError::with_path(FsError::AlreadyExists, path),
+            Self::NotEmpty => FsError::with_path(FsError::DirectoryNotEmpty, path),
+            Self::InvalidName | Self::MoveIntoItself => {
+                FsError::with_path(FsError::InvalidPath, path)
+            }
+            Self::SystemObject => FsError::with_path(FsError::PermissionDenied, path),
+            Self::NoSpace => FsError::NoSpace,
+            Self::FileTooLarge => FsError::FileTooLarge,
+            Self::InvalidLinkTarget => FsError::InvalidArgument,
+            Self::UnknownHandle => FsError::ForeignHandle,
             Self::Io(error) => FsError::Io(error),
             Self::OutOfMemory => FsError::OutOfMemory,
             error => FsError::format(error),
@@ -197,6 +212,23 @@ fn select_volume_index(
     }
 }
 
+/// Finds the volume for `selector`, which must not be encrypted.
+fn readable_volume<R: ReadAt>(
+    apfs: &Apfs,
+    cursor: &mut ReadCursor<'_, R>,
+    selector: &VolumeSelector,
+) -> FsResult<(usize, ApfsSuperblock)> {
+    let mut volumes = apfs.volumes(cursor).at("/")?;
+    let index = select_volume_index(&volumes, selector)?;
+    let superblock = volumes.swap_remove(index);
+    if superblock.is_encrypted() {
+        return Err(FsError::key_required(ApfsVolumeError::Encrypted(
+            superblock.name,
+        )));
+    }
+    Ok((index, superblock))
+}
+
 /// The BSD flag of a file whose content is compressed in an attribute
 /// (`UF_COMPRESSED`).
 const BSD_COMPRESSED: u32 = 0x20;
@@ -244,7 +276,7 @@ fn metadata_of(inode: &Inode, sizes: &StreamSizes) -> FsMetadata {
         created: ts_to_utc(inode.created()),
         modified: ts_to_utc(inode.modified()),
         accessed: ts_to_utc(inode.accessed()),
-        readonly: false,
+        readonly: inode.permissions() & 0o222 == 0,
         hidden: false,
         system: false,
     }
@@ -300,13 +332,7 @@ impl<R: ReadAt> FormatFilesystem<ApfsFormat<R>> {
     pub fn open(reader: R, selector: &VolumeSelector) -> FsResult<Self> {
         let mut cursor = ReadCursor::new(&reader);
         let apfs = Apfs::new(&mut cursor).at("/")?;
-        let mut volumes = apfs.volumes(&mut cursor).at("/")?;
-        let index = select_volume_index(&volumes, selector)?;
-        let superblock = &volumes[index];
-        if superblock.is_encrypted() {
-            let error = ApfsVolumeError::Encrypted(superblock.name.clone());
-            return Err(FsError::key_required(error));
-        }
+        let (index, mut superblock) = readable_volume(&apfs, &mut cursor, selector)?;
         let block_size = apfs.block_size();
         let total_size = apfs.block_count().saturating_mul(u64::from(block_size));
         let volume_uuid = superblock.vol_uuid.0;
@@ -314,7 +340,6 @@ impl<R: ReadAt> FormatFilesystem<ApfsFormat<R>> {
             volume = %superblock.name,
             role = ?superblock.role,
             index,
-            volumes = volumes.len(),
             block_size,
             size_bytes = total_size,
             "opened an APFS volume from its container"
@@ -323,7 +348,7 @@ impl<R: ReadAt> FormatFilesystem<ApfsFormat<R>> {
         Self::from_format(ApfsFormat {
             reader,
             volume,
-            label: core::mem::take(&mut volumes[index].name),
+            label: core::mem::take(&mut superblock.name),
             volume_uuid,
             block_size,
             total_size,
@@ -540,6 +565,20 @@ impl FilesystemDriver for ApfsDriver {
     ) -> FsResult<Box<dyn TargetFilesystem>> {
         reject_unsupported_recovery(self.name(), options)?;
         ApfsFilesystem::open(reader, &requested_volume(options.root())?)?.boxed()
+    }
+
+    /// Fails without [the option](FilesystemOpenOptions::with_unproven_writes) for changes
+    /// that no macOS has checked.
+    fn open_writable(
+        &self,
+        device: Box<dyn WriteAt>,
+        _detected: DetectedBootSector,
+        options: &FilesystemOpenOptions,
+    ) -> FsResult<Box<dyn TargetFilesystem>> {
+        reject_unsupported_recovery(self.name(), options)?;
+        Ok(try_box(WritableApfsFilesystem::with_options(
+            device, options,
+        )?)?)
     }
 }
 

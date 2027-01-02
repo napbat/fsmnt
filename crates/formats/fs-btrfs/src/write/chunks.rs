@@ -296,11 +296,8 @@ impl Change<'_> {
         } else {
             1
         };
-        for (stripe, bytes) in chunk
-            .stripes
-            .iter()
-            .zip(item[CHUNK_HEADER..].chunks_exact_mut(CHUNK_STRIPE))
-        {
+        let (records, _) = item[CHUNK_HEADER..].as_chunks_mut::<CHUNK_STRIPE>();
+        for (stripe, bytes) in chunk.stripes.iter().zip(records) {
             let (id, uuid) = self.io.device(stripe.device).ok_or(BtrfsError::NoDevices)?;
             put(bytes, 0, id);
             put(bytes, 8, stripe.offset);

@@ -1,7 +1,7 @@
 //! Names, directories and moves.
 
 use fs_exfat::{
-    ExFatAttributeChange, ExFatError, ExFatFileAttributes, ExFatTimestamp, ExFatWriter,
+    ExFat, ExFatAttributeChange, ExFatError, ExFatFileAttributes, ExFatTimestamp, ExFatWriter,
 };
 use fsmnt_testkit::{Cursor, checked_locks};
 
@@ -314,4 +314,29 @@ fn a_contiguous_directory_has_all_its_files() {
     assert!(directory.data_length() > 512);
     volume.flush(&mut fs).expect("flush");
     assert_eq!(check(fs.get_ref()).files.len(), 40);
+}
+
+#[test]
+fn a_label_changes_in_the_root_directory() {
+    for layout in LAYOUTS {
+        let mut fs = Cursor::new(layout.build());
+        let volume = ExFatWriter::new(&mut fs, checked_locks()).expect("open for writes");
+        for label in [
+            "",
+            "My Label",
+            "gr\u{F6}\u{DF}e \u{1F4BE}",
+            "",
+            "12345678901",
+        ] {
+            volume.set_label(&mut fs, label).expect("set");
+            volume.flush(&mut fs).expect("flush");
+            let exfat = ExFat::new(&mut fs).expect("open the volume");
+            let name = exfat.volume_name(&mut fs).expect("read the label");
+            assert_eq!(name.unwrap_or_default(), label);
+        }
+        for label in ["123456789012", "a/b", "a\n"] {
+            let result = volume.set_label(&mut fs, label);
+            assert!(matches!(result, Err(ExFatError::InvalidName)), "{label:?}");
+        }
+    }
 }

@@ -296,3 +296,62 @@ fn deleted_files_get_their_old_place_and_stay_in_the_target() {
         b"../../up"
     );
 }
+
+/// Each of its two directories has both of them.
+struct Loop;
+
+impl TargetFilesystem for Loop {
+    fn directory_places(&self) -> Option<usize> {
+        Some(1)
+    }
+
+    fn open(&self, path: &str) -> FsResult<OpenedTarget> {
+        Err(FsError::NotAFile(path.to_owned()))
+    }
+
+    fn read(&self, path: &str) -> FsResult<Vec<u8>> {
+        Err(FsError::NotAFile(path.to_owned()))
+    }
+
+    fn try_exists(&self, _path: &str) -> FsResult<bool> {
+        Ok(true)
+    }
+
+    fn try_is_dir(&self, _path: &str) -> FsResult<bool> {
+        Ok(true)
+    }
+
+    fn try_is_file(&self, _path: &str) -> FsResult<bool> {
+        Ok(false)
+    }
+
+    fn metadata(&self, _path: &str) -> FsResult<FsMetadata> {
+        Ok(FsMetadata {
+            is_dir: true,
+            ..FsMetadata::default()
+        })
+    }
+
+    fn read_dir(&self, path: &str) -> FsResult<Vec<FsEntry>> {
+        let entry = |(name, id): (&str, u64)| {
+            Ok(FsEntry {
+                name: name.to_owned(),
+                flags: FsEntryFlags::empty(),
+                file_id: Some(id),
+                metadata: self.metadata(path)?,
+            })
+        };
+        [("a", 1), ("b", 2)].into_iter().map(entry).collect()
+    }
+}
+
+#[test]
+fn directories_that_hold_each_other_have_an_end() {
+    let tree = Loop.tree().expect("tree");
+    // The root has two, and each of them has two entries that lead nowhere new.
+    assert_eq!((tree.len(), tree.unreadable()), (6, 4));
+
+    let target = tempfile::tempdir().expect("target");
+    let report = run(&Loop, &[], target.path());
+    assert_eq!((report.directories, report.failures.len()), (2, 4));
+}

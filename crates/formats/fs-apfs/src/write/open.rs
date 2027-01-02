@@ -96,18 +96,22 @@ struct OpenVolume {
     names: NameRule,
 }
 
-/// Finds the last checkpoint. Like the other steps of an open, this is not inline: their
+/// Finds the last checkpoint, and whether the container was closed. Like the other steps of an open, this is not inline: their
 /// values must not be on the stack at the same time.
 #[inline(never)]
-fn read_checkpoint<S: ReadAt>(source: &S, accepts_unclosed: bool) -> Result<Box<LastCheckpoint>> {
+fn read_checkpoint<S: ReadAt>(
+    source: &S,
+    accepts_unclosed: bool,
+) -> Result<(Box<LastCheckpoint>, bool)> {
     let mut cursor = ReadCursor::new(source);
     let first = NxSuperblock::parse(&read_block(&mut cursor, NX_MINIMUM_BLOCK_SIZE, 0)?)?;
     let checkpoint = try_box(latest_checkpoint(&mut cursor, &first)?)?;
     check_container(&checkpoint.superblock)?;
-    if first.xid != checkpoint.superblock.xid && !accepts_unclosed {
+    let is_closed = first.xid == checkpoint.superblock.xid;
+    if !is_closed && !accepts_unclosed {
         return Err(ApfsError::NotClosed);
     }
-    Ok(checkpoint)
+    Ok((checkpoint, is_closed))
 }
 
 /// Parses an object map that the writer can change.
@@ -227,7 +231,7 @@ impl Metadata {
         accepts_unclosed: bool,
         locks: Locks,
     ) -> Result<Box<Self>> {
-        let last = read_checkpoint(source, accepts_unclosed)?;
+        let (last, is_closed) = read_checkpoint(source, accepts_unclosed)?;
         let superblock = &last.superblock;
         let reader = Blocks {
             source,
@@ -240,7 +244,8 @@ impl Metadata {
             catalog,
             names,
         } = *read_volume(&reader, superblock, index)?;
-        let (space, checkpoint) = read_objects(&reader, &last, blocks)?;
+        let (space, mut checkpoint) = read_objects(&reader, &last, blocks)?;
+        checkpoint.is_open = !is_closed;
         let files = OpenFiles::new()?;
         Ok(try_box_with(|| Self {
             block_size: superblock.block_size,

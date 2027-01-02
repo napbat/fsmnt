@@ -16,7 +16,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use fs_exfat::{
     ExFat, ExFatDirEntries, ExFatDirItem, ExFatEntrySet, ExFatError, ExFatFile,
     ExFatFileAttributes, ExFatTimestamp,
@@ -24,16 +24,16 @@ use fs_exfat::{
 use fsmnt_device::DetectedBootSector;
 use fsmnt_driver_api::{FilesystemDriver, FilesystemOpenOptions};
 use fsmnt_parser_core::io::{Read, ReadAt, ReadCursor, Seek, WriteAt};
-use fsmnt_parser_core::memory::try_push;
 use fsmnt_vfs::{
-    DeletedFile, FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, Progress, TargetFilesystem,
-    relative_path,
+    DeletedFile, DetailMask, FsDetails, FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult,
+    ListDetail, ListOutcome, ListPosition, Progress, TargetFilesystem, VolumeInfo, relative_path,
 };
 use tracing::debug;
 
+use crate::adapter::slots::{self, SlotVisitor, TimeSteps};
 use crate::adapter::{
-    AtPath, Format, FormatFilesystem, NodeKind, deleted_files, fat_error, open_writable,
-    root_metadata,
+    AtPath, Format, FormatFilesystem, ListVisitor, NodeKind, deleted_files, fat_error,
+    open_writable, root_metadata,
 };
 use crate::boot_backup;
 use crate::identity;
@@ -128,31 +128,59 @@ impl<T: ReadAt> FormatFilesystem<ExFatFormat<T>> {
     }
 }
 
-/// Read all entries of a directory.
-fn list<T: Read + Seek>(
+/// The steps of the three times.
+const TIME_STEPS: TimeSteps = TimeSteps {
+    created: TimeDelta::milliseconds(10),
+    modified: TimeDelta::milliseconds(10),
+    accessed: TimeDelta::seconds(2),
+};
+
+/// Gives the entries of a directory to `visit`, from the slot `from` on.
+fn read_entries<T: Read + Seek>(
     mut items: ExFatDirEntries<'_>,
     reader: &mut T,
     cluster_size: u32,
-) -> Result<Vec<FsEntry>, ExFatError> {
-    let mut entries = Vec::new();
+    from: u32,
+    visit: &mut SlotVisitor<'_>,
+) -> Result<(), ExFatError> {
+    if from != 0 {
+        items.start_at(reader, from)?;
+    }
     while let Some(item) = items.next(reader) {
         // Volume labels, benign and deleted entries are filtered by the
         // iterator's default options; only file entry sets arrive here.
         let ExFatDirItem::FileEntry(entry) = item? else {
             continue;
         };
-        let first_cluster = entry.first_cluster();
         let found = FsEntry {
             name: entry.name_string()?,
             flags: FsEntryFlags::empty(),
-            // Cluster 0 means "no allocation yet" (an empty file), so
-            // it identifies nothing.
-            file_id: (first_cluster != 0).then(|| u64::from(first_cluster)),
+            file_id: slots::file_id(entry.first_cluster()),
             metadata: metadata_of(&entry, cluster_size),
         };
-        try_push(&mut entries, found)?;
+        if visit(found, items.position())?.is_break() {
+            break;
+        }
     }
-    Ok(entries)
+    Ok(())
+}
+
+impl<T: ReadAt> ExFatFormat<T> {
+    fn read_directory(
+        &self,
+        node: Option<&ExFatEntrySet>,
+        path: &str,
+        from: u32,
+        visit: &mut SlotVisitor<'_>,
+    ) -> FsResult<()> {
+        let entries = match node {
+            None => self.exfat.root_dir_entries(),
+            Some(entry) if entry.is_directory() => self.exfat.dir_entries_of(entry),
+            Some(_) => return Err(FsError::with_path(FsError::NotADirectory, path)),
+        };
+        let mut reader = ReadCursor::new(&self.reader);
+        read_entries(entries, &mut reader, self.exfat.cluster_size(), from, visit).at(path)
+    }
 }
 
 /// The root directory has no entry set.
@@ -182,13 +210,37 @@ impl<T: ReadAt> Format for ExFatFormat<T> {
     }
 
     fn list(&self, node: &Self::Node, path: &str) -> FsResult<Vec<FsEntry>> {
-        let entries = match node {
-            None => self.exfat.root_dir_entries(),
-            Some(entry) if entry.is_directory() => self.exfat.dir_entries_of(entry),
-            Some(_) => return Err(FsError::with_path(FsError::NotADirectory, path)),
-        };
-        let mut reader = ReadCursor::new(&self.reader);
-        list(entries, &mut reader, self.exfat.cluster_size()).at(path)
+        let mut entries = Vec::new();
+        self.read_directory(node.as_ref(), path, 0, &mut slots::keep_all(&mut entries))?;
+        Ok(entries)
+    }
+
+    fn list_from(
+        &self,
+        node: &Self::Node,
+        path: &str,
+        from: ListPosition,
+        _detail: ListDetail,
+        visit: &mut ListVisitor<'_>,
+    ) -> Option<FsResult<ListOutcome>> {
+        Some(slots::list_slots(from, visit, |from, visit| {
+            self.read_directory(node.as_ref(), path, from, visit)
+        }))
+    }
+
+    fn details(&self, node: &Self::Node, _path: &str, _want: DetailMask) -> FsResult<FsDetails> {
+        let (is_directory, cluster) = node.as_ref().map_or((true, 0), |entry| {
+            (entry.is_directory(), entry.first_cluster())
+        });
+        Ok(slots::details(is_directory, slots::file_id(cluster)))
+    }
+
+    fn volume_info(&self) -> FsResult<VolumeInfo> {
+        let label = self.exfat.volume_name(&mut ReadCursor::new(&self.reader));
+        Ok(slots::volume_info(
+            label.at("/")?.unwrap_or_default(),
+            &TIME_STEPS,
+        ))
     }
 
     fn open_stream(&self, node: &Self::Node, path: &str) -> FsResult<ExFatFile> {

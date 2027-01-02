@@ -413,6 +413,11 @@ impl<R: ReadAt> Format for BtrfsFormat<R> {
         Some(self.volume.superblock().total_bytes())
     }
 
+    /// Each subvolume has its own numbers.
+    fn directory_places(&self) -> Option<usize> {
+        None
+    }
+
     fn free_space(&self) -> Option<u64> {
         Some(
             self.volume

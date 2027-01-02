@@ -139,6 +139,8 @@ pub struct Fat {
     active_fat: Option<u8>,
     /// Sector of the `FSInfo` structure (FAT32 only, 0 for none).
     fs_info_sector: u16,
+    /// Sector of the copy of the boot sector, or 0.
+    backup_boot_sector: u16,
     /// Number of sectors in the root directory (FAT12/16 only, 0 for FAT32).
     root_dir_sectors: u32,
     /// First data sector (where cluster 2 begins).
@@ -392,6 +394,7 @@ impl Fat {
             fat.active_fat = Some(active);
         }
         fat.fs_info_sector = ebpb.fs_info_sector.get();
+        fat.backup_boot_sector = ebpb.backup_boot_sector.get();
         Ok(fat)
     }
 
@@ -460,6 +463,7 @@ impl Fat {
             fat_count: bpb.num_fats,
             active_fat: None,
             fs_info_sector: 0,
+            backup_boot_sector: 0,
             root_dir_sectors,
             first_data_sector,
             total_clusters,
@@ -521,6 +525,13 @@ impl Fat {
     #[must_use]
     pub fn fs_info_sector(&self) -> Option<u16> {
         (self.fs_info_sector != 0).then_some(self.fs_info_sector)
+    }
+
+    /// Returns the sector of the copy of the boot sector, which only FAT32 has.
+    #[must_use]
+    pub fn backup_boot_sector(&self) -> Option<u16> {
+        let sector = self.backup_boot_sector;
+        (sector != 0 && u32::from(sector) < self.fat_start_sector).then_some(sector)
     }
 
     /// The first sector of the copy to read.

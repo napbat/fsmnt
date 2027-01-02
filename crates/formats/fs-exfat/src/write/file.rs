@@ -234,6 +234,15 @@ impl ExFatWriter {
         Ok(self.node(handle)?.state()?.size)
     }
 
+    /// Returns the first cluster of an open file or directory, if it has one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the handle belongs to another volume.
+    pub fn first_cluster(&self, handle: &ExFatHandle) -> Result<Option<u32>> {
+        Ok(self.node(handle)?.state()?.stream.first())
+    }
+
     /// Calls `read` with the entries of an open directory, which does not change
     /// until `read` returns. `read` must not use this writer, because a thread
     /// cannot lock two times.

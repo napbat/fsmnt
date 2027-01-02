@@ -9,6 +9,7 @@ use fsmnt_parser_core::memory::{try_lossy_string, try_push, try_to_vec};
 
 use super::bytes::{put, u16_at, u64_at};
 use super::change::{Change, Nodes, Tree, View};
+use super::extent::extents_of;
 use super::file::{ApfsHandle, ApfsObject};
 use super::record::{
     ACCESSED, CHANGED, CREATED, EntryRecord, GROUP, InodeRecord, MAX_NAME, MODIFIED, NameRule,
@@ -22,8 +23,8 @@ use crate::extended_field::INO_EXT_TYPE_RDEV;
 use crate::inode::{FileType, Inode, InodeFlags, MIN_USER_INO_NUM, ROOT_DIR_INO_NUM};
 use crate::io::{ReadAt, WriteAt};
 use crate::traverse::SYMLINK_XATTR_NAME as SYMLINK_XATTR;
-use crate::unicode::names_equal;
-use crate::xattr::{Xattr, XattrFlags, parse_xattr};
+use crate::unicode::{has_new_case, names_equal};
+use crate::xattr::{Xattr, XattrFlags, XattrValue, parse_xattr};
 
 const WRITE: u16 = 0o222;
 const WRITE_BY_OWNER: u16 = 0o200;
@@ -104,29 +105,11 @@ fn split(path: &str) -> Result<(&str, &str)> {
     Ok((parent, name))
 }
 
-/// Whether the two cases of a letter are sure. The table of Apple is not free, and the one
-/// of Rust has the lowercase letters and not the folded ones. They differ for letters such
-/// as `ß`, and for those that are newer than the table of Apple.
+/// Whether the hash of a letter is sure. Nobody knows what macOS does with letters that got
+/// a case after the format, and the kernel module of Linux hangs with an iota subscript.
 fn has_known_case(letter: char) -> bool {
-    if letter.is_ascii() {
-        return true;
-    }
-    if matches!(letter, '\u{13A0}'..='\u{13FD}' | '\u{1C80}'..='\u{1CBF}' | '\u{A7AE}'..='\u{A7FF}'
-        | '\u{AB70}'..='\u{ABBF}' | '\u{10570}'..='\u{105BF}' | '\u{16E40}'..='\u{16E7F}'
-        | '\u{1E900}'..='\u{1E943}')
-    {
-        return false;
-    }
-    let mut lower = letter.to_lowercase();
-    let (Some(first), None) = (lower.next(), lower.next()) else {
-        return false;
-    };
-    let mut upper = first.to_uppercase();
-    let (Some(big), None) = (upper.next(), upper.next()) else {
-        return false;
-    };
-    let mut again = big.to_lowercase();
-    again.next() == Some(first) && again.next().is_none()
+    let has_subscript = matches!(letter, '\u{345}' | '\u{1F80}'..='\u{1FFF}');
+    letter.is_ascii() || !has_new_case(letter) && !has_subscript
 }
 
 /// An entry of a directory, with its key.
@@ -506,6 +489,45 @@ impl<S: WriteAt> ApfsWriter<S> {
                 Ok(try_push(&mut list, parse_xattr(key, value)?)?)
             })?;
             Ok(list)
+        })
+    }
+
+    /// Reads bytes of an extended attribute, and returns their number. Returns `None` if the
+    /// object does not have it. No metadata changes during the read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the object does not exist or cannot be read.
+    pub fn read_attribute<'a>(
+        &self,
+        object: impl Into<ApfsObject<'a>>,
+        name: &str,
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> Result<Option<usize>> {
+        let object = object.into();
+        self.view(|view| {
+            let (number, _) = self.find_in(view, object)?;
+            let key = attribute_key(number, name)?;
+            let Some(value) = view.get(Tree::Catalog, &key)? else {
+                return Ok(None);
+            };
+            let attribute = parse_xattr(&key, &value)?;
+            let rest = attribute.len().saturating_sub(offset);
+            let count = usize::try_from(rest).map_or(buffer.len(), |rest| rest.min(buffer.len()));
+            let buffer = &mut buffer[..count];
+            match &attribute.value {
+                XattrValue::Embedded(value) => {
+                    let start = value
+                        .len()
+                        .saturating_sub(usize::try_from(rest).unwrap_or(0));
+                    buffer.copy_from_slice(&value[start..start + count]);
+                }
+                XattrValue::Stream { xattr_obj_id, .. } => {
+                    self.read_data(&extents_of(view, *xattr_obj_id)?, offset, buffer)?;
+                }
+            }
+            Ok(Some(count))
         })
     }
 

@@ -24,7 +24,9 @@ struct Model {
     others: Contents,
 }
 
-const NAMES: [&str; 12] = [
+const NAMES: [&str; 14] = [
+    "stra\u{df}e",
+    "STRASSE",
     "a",
     "B",
     "b",
@@ -54,7 +56,7 @@ impl Model {
             .replace("e\u{301}", "\u{e9}")
             .replace("E\u{301}", "\u{c9}");
         if self.folds_case {
-            path.to_lowercase()
+            path.to_lowercase().replace('\u{df}', "ss")
         } else {
             path
         }

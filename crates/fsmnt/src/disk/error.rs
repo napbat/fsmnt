@@ -5,6 +5,7 @@ use std::io;
 use std::path::PathBuf;
 
 use fsmnt_device::{AssemblyError, DeviceSetError, HostDriveError, HostDriveId, SectorError};
+use fsmnt_drivers::VolumeError;
 use fsmnt_image::ImageOpenError;
 use fsmnt_vfs::{FsError, FsErrorKind};
 
@@ -67,6 +68,9 @@ pub enum DiskError {
     /// The members of a volume do not fit together.
     #[error(transparent)]
     Members(#[from] DeviceSetError),
+    /// The name does not select one volume of a volume manager.
+    #[error(transparent)]
+    SelectVolume(#[from] SelectVolumeError),
     /// A volume on several disks cannot be put together.
     #[error(transparent)]
     Assembly(#[from] AssemblyError),
@@ -76,6 +80,45 @@ pub enum DiskError {
     /// The filesystem of a drive could not be opened.
     #[error(transparent)]
     Device(#[from] OpenDeviceError),
+}
+
+/// Why [`ManagedVolumes::by_name`](crate::ManagedVolumes::by_name) gives no volume.
+#[derive(Clone, Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum SelectVolumeError {
+    /// No volume has the name.
+    #[error("no volume has the name {name}{}", known_names(known))]
+    NotFound {
+        /// The name that the caller asked for.
+        name: String,
+        /// The names of the volumes that can be read. A volume without a name has its
+        /// identifier here.
+        known: Vec<String>,
+    },
+    /// More than one volume has the name.
+    #[error("more than one volume has the name {name}: {}", ids.join(", "))]
+    Ambiguous {
+        /// The name that the caller asked for.
+        name: String,
+        /// The identifiers of these volumes, which also select them.
+        ids: Vec<String>,
+    },
+    /// The volume exists, but it cannot be read.
+    #[error("{name} cannot be read: {reason}")]
+    Unreadable {
+        /// The name that the caller asked for.
+        name: String,
+        /// The error of the parser.
+        reason: VolumeError,
+    },
+}
+
+fn known_names(known: &[String]) -> String {
+    if known.is_empty() {
+        "; there are no volumes".to_owned()
+    } else {
+        format!("; the volumes are {}", known.join(", "))
+    }
 }
 
 impl DiskError {

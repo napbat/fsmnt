@@ -245,27 +245,15 @@ pub(crate) fn open_managed(
         .map(|disk| disk.with_drivers(std::sync::Arc::clone(&drivers)))
         .collect();
     let found = fsmnt::ManagedVolume::find(&disks)?;
-    let mut matches = found
-        .volumes
-        .iter()
-        .filter(|volume| volume.name() == name || volume.id() == name);
-    let volume = match (matches.next(), matches.next()) {
-        (Some(volume), None) => volume,
-        (Some(_), Some(_)) => {
-            return Err(format!(
-                "more than one volume has the name {name}; use the identifier that `fsmnt volumes` prints"
-            )
-            .into());
+    let volume = found.by_name(name).map_err(|error| match error {
+        fsmnt::SelectVolumeError::NotFound { name, .. } => {
+            format!("no volume has the name {name}; list them with `fsmnt volumes`")
         }
-        (None, _) => {
-            if let Some(volume) = found.unreadable.iter().find(|volume| volume.name == name) {
-                return Err(format!("{name} cannot be read: {}", volume.reason).into());
-            }
-            return Err(
-                format!("no volume has the name {name}; list them with `fsmnt volumes`").into(),
-            );
-        }
-    };
+        fsmnt::SelectVolumeError::Ambiguous { name, .. } => format!(
+            "more than one volume has the name {name}; use the identifier that `fsmnt volumes` prints"
+        ),
+        error => error.to_string(),
+    })?;
     if volume.is_degraded() {
         tracing::warn!(
             "a disk of {name} is missing or has old data; its bytes come from the other disks"

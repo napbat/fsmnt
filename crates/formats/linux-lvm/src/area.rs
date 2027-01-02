@@ -3,6 +3,7 @@
 use alloc::vec::Vec;
 
 use fsmnt_parser_core::bytes;
+use fsmnt_parser_core::is_checksum;
 use fsmnt_parser_core::memory::OutOfMemory;
 
 use crate::checksum::checksum;
@@ -34,7 +35,7 @@ pub(crate) fn read_text<S: ReadAt + ?Sized>(
     if &header[4..20] != MAGIC {
         return Err(fail(AreaFault::Magic));
     }
-    if checksum(&[&header[4..]]) != bytes::le_u32(&header, 0) {
+    if !is_checksum(checksum(&[&header[4..]]), bytes::le_u32(&header, 0)) {
         return Err(fail(AreaFault::HeaderChecksum));
     }
     if bytes::le_u32(&header, 20) != 1 {
@@ -82,7 +83,7 @@ pub(crate) fn read_text<S: ReadAt + ?Sized>(
             .map_err(OutOfMemory::from)?;
         text.extend_from_slice(&rest);
     }
-    if checksum(&[&text]) != bytes::le_u32(&header, 56) {
+    if !is_checksum(checksum(&[&text]), bytes::le_u32(&header, 56)) {
         return Err(fail(AreaFault::TextChecksum));
     }
     Ok(Some(text))

@@ -3,15 +3,15 @@
 use std::io::Read as _;
 use std::sync::Arc;
 
+use chrono::DateTime;
 use flate2::read::GzDecoder;
 use fsmnt_device::{
     AssembledVolume, DetectedBootSector, DeviceMember, PartitionReader, ReadAt, SourceMemberId,
     WriteAt, detect_boot_sector_at,
 };
-use fsmnt_driver_api::{DriverRegistry, FilesystemOpenOptions, FscryptKeySpec};
+use fsmnt_driver_api::{Clock, DriverRegistry, FilesystemOpenOptions, FscryptKeySpec};
 use fsmnt_drivers::{
-    BitLockerDriver, SourceKind, VolumeSource, default_registry, find_volumes,
-    registry_with_bitlocker,
+    BitLockerDriver, SourceKind, VolumeSource, find_volumes, registry_with_bitlocker,
 };
 use fsmnt_parser_core::memory::{try_box, try_collect};
 use fsmnt_testkit::exfat::EmptyExFat;
@@ -97,6 +97,15 @@ impl Image {
         }
     }
 
+    /// Returns the volume in clear text, whose bytes are at the same places.
+    pub(crate) fn in_clear_text(&self) -> Self {
+        let bytes = match &self.layout {
+            Layout::Encrypted(plain) => plain.clone(),
+            _ => bytes_of(self),
+        };
+        Self::new(self.name, bytes)
+    }
+
     /// The place of the start of a file, as [`place`] finds it.
     pub(crate) fn place(&self, file: &File) -> Option<u64> {
         match &self.layout {
@@ -179,8 +188,14 @@ pub(crate) fn open_writable(
     kind: DetectedBootSector,
     source: impl WriteAt + 'static,
 ) -> FsResult<Box<dyn TargetFilesystem>> {
-    let options = FilesystemOpenOptions::default().with_locks(checked_locks());
-    default_registry().open_writable(Box::new(source), kind, &options)
+    let options = FilesystemOpenOptions::default()
+        .with_locks(checked_locks())
+        // Without `std` there is no time of the system, and APFS reads 1970 as no time.
+        .with_clock(Clock::new(|| {
+            DateTime::from_timestamp_nanos(1_700_000_000_000_000_000)
+        }))
+        .with_unproven_writes(true);
+    registry_with_bitlocker(BitLockerDriver::new()).open_writable(Box::new(source), kind, &options)
 }
 
 fn unpack(path: &str) -> Vec<u8> {
@@ -288,7 +303,24 @@ pub(crate) fn images() -> Vec<Image> {
 
 /// Volumes of the formats that can change, with two files and a directory.
 pub(crate) fn writable_images() -> Vec<Image> {
-    writable_images_with(1, 1000)
+    let mut images = writable_images_with(1, 1000);
+    let encrypted = ["exFAT", "NTFS for changes"].map(|inside| {
+        let image = images.iter().find(|image| image.name == inside);
+        let plain = bytes_of(image.expect("an image of this format"));
+        Image {
+            layout: Layout::Encrypted(plain.clone()),
+            ..Image::new(
+                if inside == "exFAT" {
+                    "BitLocker with exFAT"
+                } else {
+                    "BitLocker with NTFS"
+                },
+                bitlocker::encrypt(&plain),
+            )
+        }
+    });
+    images.extend(encrypted);
+    images
 }
 
 /// Does the same for other clusters. FAT16 has at least 4,200 of them.
@@ -328,7 +360,15 @@ pub(crate) fn snapshot_images() -> Vec<Image> {
         inodes: 256,
         reserve: 3,
     };
-    vec![with_files(Image::new("QNX6 for changes", qnx6.build()))]
+    let apfs = read_zstd_fixture(
+        env!("CARGO_MANIFEST_DIR"),
+        "../formats/fs-apfs/testdata/empty-sensitive.img.zst",
+    );
+    let apfs = apfs.expect("Git has this image");
+    vec![
+        with_files(Image::new("QNX6 for changes", qnx6.build())),
+        with_files(Image::new("APFS for changes", apfs)),
+    ]
 }
 
 fn with_files(image: Image) -> Image {

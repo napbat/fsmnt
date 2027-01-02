@@ -39,7 +39,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use fsmnt_parser_core::io::{Mirrors, Staged, StagedSectors};
+use fsmnt_parser_core::io::{DEFAULT_STAGE_BYTES, Mirrors, Staged, StagedSectors};
 use fsmnt_parser_core::memory::Shared;
 use fsmnt_parser_core::open_files::{FilesOwner, OpenFiles};
 use fsmnt_parser_core::sync::{Lock, LockRank, Locks};
@@ -67,9 +67,7 @@ use file::Node;
 use marks::Marks;
 use stream::{Space, Stream};
 
-/// The bytes of the sectors that wait, and the smallest number of them. With fewer, the
-/// flushes of a large copy take longer than its writes.
-const STAGE_BYTES: usize = 256 * 1024;
+/// The smallest number of sectors that wait. An operation needs space for its own ones.
 const STAGE_SECTORS: usize = 64;
 
 /// The most sectors that an operation on a name changes.
@@ -137,6 +135,23 @@ impl ExFatWriter {
     /// if `locks` gives no lock. A volume with two FATs, which `TexFAT` uses, is not
     /// safe to change.
     pub fn new<T: Read + Write + Seek>(fs: &mut T, locks: Locks) -> Result<Self> {
+        Self::with_stage(fs, locks, DEFAULT_STAGE_BYTES)
+    }
+
+    /// Does the same, and chooses the memory for the changes that wait. The open
+    /// allocates all of it.
+    ///
+    /// With less, the changes go to the device more often. The smallest value is 64
+    /// sectors, also for zero.
+    ///
+    /// # Errors
+    ///
+    /// See [`new`](Self::new).
+    pub fn with_stage<T: Read + Write + Seek>(
+        fs: &mut T,
+        locks: Locks,
+        stage_bytes: usize,
+    ) -> Result<Self> {
         let mut exfat = ExFat::new(fs)?;
         check_layout(&exfat, fs)?;
         exfat.load_metadata(fs)?;
@@ -150,7 +165,7 @@ impl ExFatWriter {
             length: 0,
             copies: 1,
         };
-        let count = (STAGE_BYTES / sector_size).max(STAGE_SECTORS);
+        let count = (stage_bytes / sector_size).max(STAGE_SECTORS);
         let stage = Shared::try_new(StagedSectors::new(sector_size, count, mirrors)?)?;
         let fs = &mut stage.on(fs);
         // A system file in free clusters would get the data of another file.

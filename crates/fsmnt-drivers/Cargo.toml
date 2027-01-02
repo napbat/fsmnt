@@ -88,7 +88,7 @@ all = [
     "zstd",
 ]
 apfs = ["dep:fs-apfs"]
-# An unlocked volume has NTFS.
+# An unlocked volume has NTFS. With `fat` and `exfat`, it can also have these formats.
 bitlocker = ["dep:nt-bitlocker", "ntfs"]
 btrfs = ["dep:fs-btrfs"]
 exfat = ["dep:fs-exfat"]

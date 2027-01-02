@@ -3,6 +3,7 @@ use alloc::vec::Vec;
 use fsmnt_parser_core::memory::try_to_vec;
 
 use zerocopy::FromBytes;
+use zerocopy::little_endian::U64;
 
 use super::layout::{FveBlockHeader, FveDatasetHeader, FveValidation};
 use crate::redacted::Redacted;
@@ -14,7 +15,7 @@ const DATASET_HEADER_SIZE: usize = size_of::<FveDatasetHeader>();
 const MIN_BLOCK_SIZE: usize = BLOCK_HEADER_SIZE + DATASET_HEADER_SIZE;
 /// Version 2 (Windows 7+): the block header `size` field is shifted left
 /// by 4 to obtain the total metadata block size in bytes.
-const V_SEVEN: u16 = 2;
+pub(super) const V_SEVEN: u16 = 2;
 
 /// Parsed FVE metadata block (block header + dataset header + datum data).
 ///
@@ -23,6 +24,8 @@ const V_SEVEN: u16 = 2;
 pub struct FveBlock {
     block_version: u16,
     encryption_state_raw: u16,
+    next_state_raw: u16,
+    metadata_offsets: [u64; 3],
     encrypted_volume_size: u64,
     nb_backup_sectors: u32,
     boot_sectors_backup: u64,
@@ -151,6 +154,8 @@ impl FveBlock {
         Ok(Self {
             block_version,
             encryption_state_raw: block_hdr.curr_state.get(),
+            next_state_raw: block_hdr.next_state.get(),
+            metadata_offsets: block_hdr.fve_metadata_offsets.map(U64::get),
             encrypted_volume_size: block_hdr.encrypted_volume_size.get(),
             nb_backup_sectors: block_hdr.nb_backup_sectors.get(),
             boot_sectors_backup: block_hdr.boot_sectors_backup.get(),
@@ -172,6 +177,18 @@ impl FveBlock {
     /// Returns the raw on-disk encryption-state identifier.
     pub fn encryption_state_raw(&self) -> u16 {
         self.encryption_state_raw
+    }
+
+    #[must_use]
+    /// Returns the raw identifier of the state that the volume goes to.
+    pub fn next_state_raw(&self) -> u16 {
+        self.next_state_raw
+    }
+
+    #[must_use]
+    /// Returns the offsets of the three metadata blocks, as this block states them.
+    pub fn metadata_offsets(&self) -> [u64; 3] {
+        self.metadata_offsets
     }
 
     #[must_use]

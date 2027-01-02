@@ -8,6 +8,7 @@
 //! writes the two places in turn. All numbers are little endian.
 
 use fsmnt_parser_core::bytes::{le_u32, le_u64};
+use fsmnt_parser_core::is_checksum;
 use fsmnt_parser_core::memory::try_zeroed;
 
 use crate::checksum::crc32_without;
@@ -57,7 +58,7 @@ fn parse(page: &[u8]) -> Option<(u64, u32)> {
     let count = le_u32(page, 0x10);
     let length = usize::try_from(count).ok()?.checked_mul(ENTRY)?;
     let table = page.get(..REGIONS.checked_add(length)?)?;
-    let is_valid =
-        table.starts_with(&SIGNATURE) && crc32_without(table, CHECKSUM) == le_u32(table, CHECKSUM);
+    let is_valid = table.starts_with(&SIGNATURE)
+        && is_checksum(crc32_without(table, CHECKSUM), le_u32(table, CHECKSUM));
     is_valid.then(|| (le_u64(table, 8), count))
 }

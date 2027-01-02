@@ -58,7 +58,7 @@ fn list(model: &Model) -> Vec<String> {
     for (_, index) in &paths {
         *links.entry(*index).or_default() += 1;
     }
-    let lines = paths.iter().map(|(path, index)| {
+    let describe = |(path, index): &(String, usize)| {
         let object = &model.objects[*index];
         let content: &[u8] = match &object.content {
             Content::File(data) | Content::Link(data) => data,
@@ -86,10 +86,10 @@ fn list(model: &Model) -> Vec<String> {
         )
         .expect("write to a string");
         line
-    });
-    let mut lines: Vec<_> = lines.collect();
-    lines.sort();
-    lines
+    };
+    let mut list: Vec<_> = paths.iter().map(describe).collect();
+    list.sort();
+    list
 }
 
 /// Compares the subvolumes with the lists of Linux, and returns them.

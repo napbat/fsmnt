@@ -309,3 +309,86 @@ fn attributes_and_times_change_alone() {
     assert_eq!(entry.creation_time(), created);
     assert_eq!(entry.modification_time(), TIME);
 }
+
+#[test]
+fn a_label_changes_in_the_root_directory_and_in_the_boot_sectors() {
+    for layout in [FAT12, FAT16, FAT32] {
+        let mut fs = Cursor::new(layout.build());
+        let volume = FatWriter::new(&mut fs, checked_locks()).expect("open for writes");
+        // A file can have the same short name.
+        volume
+            .create_file(&mut fs, "MYLABEL", TIME)
+            .expect("create");
+        let place = if layout.bits == 32 { 0x47 } else { 0x2B };
+        for (label, stored) in [
+            ("MyLabel", "MYLABEL"),
+            ("a longer 1", "A LONGER 1"),
+            ("", "NO NAME"),
+            ("12345678901", "12345678901"),
+        ] {
+            volume.set_label(&mut fs, label, TIME).expect("set");
+            volume.flush(&mut fs).expect("flush");
+            let fat = Fat::new(&mut fs).expect("open the volume");
+            let name = fat.volume_name(&mut fs).expect("read the label");
+            let expected = (!label.is_empty()).then_some(stored);
+            assert_eq!(name.as_deref(), expected);
+            let boot = &fs.get_ref()[place..place + 11];
+            assert_eq!(boot, format!("{stored:11}").as_bytes());
+            if let Some(copy) = fat.backup_boot_sector() {
+                let start = usize::from(copy) * usize::from(fat.sector_size()) + place;
+                assert_eq!(
+                    &fs.get_ref()[start..start + 11],
+                    format!("{stored:11}").as_bytes()
+                );
+            }
+        }
+        for label in ["123456789012", "a.b", "\u{E4}", " a", "a\n"] {
+            let result = volume.set_label(&mut fs, label, TIME);
+            assert!(matches!(result, Err(FatError::InvalidName)), "{label:?}");
+        }
+        assert!(volume.open(&mut fs, "MYLABEL").is_ok());
+    }
+}
+
+#[test]
+fn a_listing_starts_at_the_slot_after_an_entry() {
+    for layout in [FAT12, FAT32] {
+        let mut fs = Cursor::new(layout.build());
+        let volume = FatWriter::new(&mut fs, checked_locks()).expect("open for writes");
+        let root = volume.open(&mut fs, "/").expect("open");
+        let create = |fs: &mut Cursor<Vec<u8>>, name: &str| {
+            volume.create_file(fs, name, TIME).expect("create");
+        };
+        for name in ["A", "a middle name of two slots", "B", "C"] {
+            create(&mut fs, name);
+        }
+        let list = |fs: &mut Cursor<Vec<u8>>, from: u32| {
+            let found = volume.list(fs, &root, |mut entries, fs| {
+                entries.start_at(fs, from).expect("find the slot");
+                let mut found = Vec::new();
+                while let Some(entry) = entries.next(fs) {
+                    let name = entry.expect("an entry").name().expect("memory");
+                    found.push((name, entries.position()));
+                }
+                found
+            });
+            found.expect("list")
+        };
+        let all = list(&mut fs, 0);
+        for (index, (_, next)) in all.iter().enumerate() {
+            assert_eq!(list(&mut fs, *next), all[index + 1..]);
+        }
+        // The new name is over the slots of four entries, and over two positions. It
+        // must not appear there with its short name.
+        for (name, _) in &all {
+            volume.remove_file(&mut fs, name).expect("remove");
+        }
+        let long = "a name that needs all of the slots before it and some more of them";
+        create(&mut fs, long);
+        for (_, next) in &all {
+            assert_eq!(list(&mut fs, *next), []);
+        }
+        assert_eq!(list(&mut fs, 0)[0].0, long);
+        assert_eq!(list(&mut fs, u32::MAX), []);
+    }
+}

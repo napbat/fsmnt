@@ -11,13 +11,132 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
+flate2 = { workspace = true }
 fs-btrfs = { workspace = true, features = ["fuzzing", "std"] }
+fsmnt-device = { workspace = true, features = ["std"] }
+fsmnt-driver-api = { workspace = true, features = ["std"] }
+fsmnt-drivers = { workspace = true, features = ["all", "std"] }
+fsmnt-image = { workspace = true, features = ["std"] }
+fsmnt-parser-core = { workspace = true, features = ["std"] }
+# The fixtures, and the builders of the images.
+fsmnt-testkit = { workspace = true, features = ["zstd"] }
+fsmnt-vfs = { workspace = true, features = ["std"] }
 libfuzzer-sys = { workspace = true }
 zerocopy = { workspace = true }
+
+[lib]
+test = false
+doctest = false
+bench = false
 
 [[bin]]
 name = "btrfs-parser"
 path = "src/bin/btrfs-parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "f2fs"
+path = "src/bin/f2fs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "deleted-ext"
+path = "src/bin/deleted-ext.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "deleted-fat"
+path = "src/bin/deleted-fat.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "deleted-exfat"
+path = "src/bin/deleted-exfat.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "deleted-ntfs"
+path = "src/bin/deleted-ntfs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "linux-volumes"
+path = "src/bin/linux-volumes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dynamic-disks"
+path = "src/bin/dynamic-disks.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "storage-spaces"
+path = "src/bin/storage-spaces.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vhd"
+path = "src/bin/vhd.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vhdx"
+path = "src/bin/vhdx.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "write-fat"
+path = "src/bin/write-fat.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "write-exfat"
+path = "src/bin/write-exfat.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "write-ext"
+path = "src/bin/write-ext.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "write-ntfs"
+path = "src/bin/write-ntfs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "write-qnx6"
+path = "src/bin/write-qnx6.rs"
 test = false
 doc = false
 bench = false

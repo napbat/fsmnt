@@ -10,7 +10,7 @@ use super::inode::{
     ACCESSED, CHANGED, CREATED, MODIFIED, TYPE_DIRECTORY, TYPE_MASK, TYPE_REGULAR, TYPE_SYMLINK,
     set_owner, set_size, set_time,
 };
-use super::metadata::View;
+use super::metadata::{Metadata, View};
 use super::path::{self, Target};
 use crate::error::{ExtError, Result};
 use crate::ext::Ext;
@@ -412,12 +412,21 @@ impl ExtWriter {
     ) -> Result<bool> {
         let mut found = false;
         while let Some(number) = self.take_leftover() {
-            let result = self.free_inode(fs, number, time, None);
-            self.end_leftover(number, result.is_ok());
-            result?;
+            self.free_leftover(fs, number, time)?;
             found = true;
         }
         Ok(found)
+    }
+
+    /// Frees a removed file that this thread has claimed.
+    pub(super) fn free_leftover<T: Read + Write + Seek>(
+        &self,
+        fs: &mut T,
+        number: u32,
+        time: ExtTimestamp,
+    ) -> Result<()> {
+        self.free_inode(fs, number, time, None)
+            .inspect_err(|_| self.release_claim(number))
     }
 
     /// Frees an inode without a name and its blocks. `slot` is its place in the
@@ -438,7 +447,12 @@ impl ExtWriter {
             }
             Ok(true)
         };
-        while !self.run_with_limit(fs, time, free, |_, _| {})? {}
+        let note = |is_free: &bool, _: &mut Metadata| {
+            if *is_free {
+                self.mark_freed(number);
+            }
+        };
+        while !self.run_with_limit(fs, time, free, note)? {}
         Ok(())
     }
 

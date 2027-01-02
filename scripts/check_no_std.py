@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import json
 import os
-import os
 import shutil
 import subprocess
 import sys
@@ -23,8 +22,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 FORMATS = ROOT / "crates" / "formats"
-# Targets without std. rust-toolchain.toml and the `ci` task install them. The
-# second one has soft floats, so its x86_64 code cannot enable SSE or AVX.
+# Targets without std. rust-toolchain.toml and the `ci` task install them.
+# The first one stands for small systems: it has no 64-bit atomics, so `AtomicU64`
+# does not exist, and a `usize` has 32 bits.
+# The second one stands for a kernel on a PC: it has soft floats, so its x86_64 code
+# cannot enable SSE or AVX.
 BARE_TARGETS = ("thumbv7em-none-eabi", "x86_64-unknown-none")
 # The packages outside of crates/formats that build without std.
 NO_STD_PACKAGES = {
@@ -49,6 +51,7 @@ KERNEL_FLAGS = (
     "--cfg=polyval_force_soft",
 )
 QEMU = "qemu-system-x86_64"
+QEMU_WINDOWS = r"C:\Program Files\qemu"
 # The kernel writes 0x10 to the exit device, and QEMU ends with 2 * 0x10 + 1.
 KERNEL_SUCCESS = 33
 
@@ -188,7 +191,8 @@ def check_kernel(target_directory: str) -> None:
         "clippy", *arguments, "--no-deps", "--", "-D", "warnings", environment=flags
     )
     run_cargo("build", *arguments, environment=flags)
-    qemu = shutil.which(QEMU)
+    # The installer for Windows does not add its directory to PATH.
+    qemu = shutil.which(QEMU) or shutil.which(QEMU, path=QEMU_WINDOWS)
     if qemu is None and os.environ.get("CI"):
         raise SystemExit(f"{KERNEL}: {QEMU} is not there, and CI must run the kernel")
     if qemu is None:

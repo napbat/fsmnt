@@ -159,7 +159,10 @@ pub(super) struct GroupValues {
 }
 
 /// The blocks that no transaction changed, as far as memory has them.
-pub(super) struct Cache(Vec<Mutex<[Option<(u64, Block)>; WAYS]>>);
+pub(super) struct Cache(Vec<CacheSet>);
+
+/// The blocks whose addresses have the same hash.
+type CacheSet = Mutex<[Option<(u64, Block)>; WAYS]>;
 
 impl Cache {
     fn new(node_size: usize) -> Result<Self> {
@@ -170,7 +173,7 @@ impl Cache {
         Ok(Self(cache))
     }
 
-    fn set(&self, logical: u64) -> &Mutex<[Option<(u64, Block)>; WAYS]> {
+    fn set(&self, logical: u64) -> &CacheSet {
         let hash = logical.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
         // The remainder fits, because it is smaller than the length.
         &self.0[usize::try_from(hash % self.0.len() as u64).unwrap_or(0)]

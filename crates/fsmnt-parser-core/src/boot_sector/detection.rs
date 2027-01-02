@@ -162,6 +162,9 @@ impl DetectedBootSector {
     }
 
     /// Check if this is a filesystem (not a partition table)
+    ///
+    /// It is false for `BitLocker`, whose filesystem is encrypted. To find out what can be
+    /// opened, ask the registry of the drivers.
     #[must_use]
     pub fn is_filesystem(&self) -> bool {
         matches!(

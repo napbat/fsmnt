@@ -298,7 +298,12 @@ impl<S: WriteAt> ApfsWriter<S> {
     }
 
     /// Reads bytes of a file whose blocks must stay until the return.
-    fn read_data(&self, extents: &[Extent], mut offset: u64, mut output: &mut [u8]) -> Result<()> {
+    pub(super) fn read_data(
+        &self,
+        extents: &[Extent],
+        mut offset: u64,
+        mut output: &mut [u8],
+    ) -> Result<()> {
         let block_size = u64::from(self.block_size);
         let mut index = extents.partition_point(|extent| extent.end() * block_size <= offset);
         while !output.is_empty() {

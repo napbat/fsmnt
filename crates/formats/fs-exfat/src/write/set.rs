@@ -24,6 +24,15 @@ const NAME_PART: usize = 15;
 /// The largest number of entries after the file entry.
 const MAX_SECONDARY: usize = 18;
 
+/// Whether a name cannot have this character.
+pub(super) fn is_forbidden(character: char) -> bool {
+    character < ' '
+        || matches!(
+            character,
+            '"' | '*' | '/' | ':' | '<' | '>' | '?' | '\\' | '|'
+        )
+}
+
 /// A valid name, ready for the disk.
 #[derive(Debug)]
 pub(super) struct NewName {
@@ -33,11 +42,9 @@ pub(super) struct NewName {
 
 impl NewName {
     pub(super) fn parse(name: &str, upcase: &ExFatUpcaseTable) -> Result<Self> {
-        let forbidden =
-            |c: char| c < ' ' || matches!(c, '"' | '*' | '/' | ':' | '<' | '>' | '?' | '\\' | '|');
         // Windows cuts spaces and periods from the end, so it cannot open such
         // a name. This also refuses `.` and `..`.
-        if name.is_empty() || name.ends_with([' ', '.']) || name.contains(forbidden) {
+        if name.is_empty() || name.ends_with([' ', '.']) || name.contains(is_forbidden) {
             return Err(ExFatError::InvalidName);
         }
         if name.encode_utf16().count() > usize::from(u8::MAX) {

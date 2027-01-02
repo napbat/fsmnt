@@ -3,6 +3,7 @@
 use std::path::Path;
 use std::sync::mpsc::channel;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use fsmnt_drivers::WritableFatFilesystem;
 use fsmnt_mount::{MountError, mount, unmount};
@@ -64,7 +65,19 @@ struct Unmount<'a>(&'a str);
 
 impl Drop for Unmount<'_> {
     fn drop(&mut self) {
-        let result = unmount(self.0);
+        let mut result = unmount(self.0);
+        // `cargo test` runs the tests as threads of one process. A thread that starts a
+        // program copies the open files of the others for a moment, and the system then
+        // refuses an unmount. Nextest has a process for each test, so a refusal there is a
+        // defect of the mount.
+        let start = Instant::now();
+        while matches!(result, Err(MountError::Refused { .. }))
+            && std::env::var_os("NEXTEST").is_none()
+            && start.elapsed() < Duration::from_secs(5)
+        {
+            thread::sleep(Duration::from_millis(10));
+            result = unmount(self.0);
+        }
         if !thread::panicking() {
             result.expect("unmount");
         }

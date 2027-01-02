@@ -122,7 +122,7 @@ pub(super) fn volume(label: &str, names: NameComparison) -> Result<VolumeInfo, O
 
 /// Returns whether the filesystem uses the attribute for itself, as for the target of a
 /// symbolic link.
-const fn is_internal(attribute: &Xattr) -> bool {
+pub(super) const fn is_internal(attribute: &Xattr) -> bool {
     attribute.flags.contains(XattrFlags::FILE_SYSTEM_OWNED)
 }
 

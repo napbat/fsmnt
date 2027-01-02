@@ -289,6 +289,29 @@ impl Metadata {
         place.slots.last().copied().ok_or(FatError::DirectoryFull)
     }
 
+    /// Writes the entry of the volume label. A file can have the same short name.
+    pub(super) fn store_label<T: Read + Write + Seek>(
+        fs: &mut Staged<'_, T>,
+        place: &Place,
+        data: &DirFileEntryData,
+    ) -> Result<()> {
+        let &offset = place.slots.first().ok_or(FatError::DirectoryFull)?;
+        Ok(fs.put(Rank::Head, offset, data.as_bytes())?)
+    }
+
+    /// Returns the offset of the entry of the volume label.
+    pub(super) fn find_label<T: Read + Seek>(&self, fs: &mut T) -> Result<Option<u64>> {
+        let mut walk = SlotWalk::new(&self.fat, self.root());
+        while let Some(slot) = walk.next(&self.fat, fs)? {
+            match slot {
+                Slot::Unused(..) => break,
+                Slot::Entry(offset, data) if data.is_volume_id() => return Ok(Some(offset)),
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
+
     /// Removes an entry from its directory. The clusters stay allocated.
     ///
     /// The source can have the entry already, or only after a rank of an earlier

@@ -49,7 +49,7 @@ const END_POLL: Duration = Duration::from_millis(5);
 ///   `SIGHUP`, all handled through `ctrlc`'s `termination` feature — after
 ///   which the session is dropped, which unmounts the volume; or
 /// - the volume is unmounted from elsewhere ([`unmount`], `fusermount -u`,
-///   `umount`), which [`is_mounted`] detects.
+///   `umount`), which [`is_over`] detects.
 ///
 /// Either way the volume is unmounted by the time this returns.
 ///
@@ -98,7 +98,7 @@ pub(crate) fn mount(
             debug!(mountpoint, "termination signal received, unmounting");
             break;
         }
-        if !is_mounted(mountpoint) {
+        if is_over(&session, mountpoint) {
             debug!(mountpoint, "volume unmounted from outside this process");
             break;
         }
@@ -117,6 +117,15 @@ pub(crate) fn mount(
     flusher
         .map_or(Ok(()), Flusher::finish)
         .map_err(MountError::Flush)
+}
+
+/// Returns whether something else unmounted the volume.
+///
+/// The session ends with the volume. On Linux, this is all that it looks at: a look at the
+/// mount point would use the volume for a moment, and the system refuses an unmount at that
+/// moment. Nobody tested the end of a session of macFUSE, so there it looks at both.
+fn is_over(session: &BackgroundSession, mountpoint: &str) -> bool {
+    session.guard.is_finished() || cfg!(not(target_os = "linux")) && !is_mounted(mountpoint)
 }
 
 /// Unmounts the volume of this process, unless something else did that before.
