@@ -60,11 +60,7 @@ pub(crate) fn check_sum(block: &Block, structure: Structure) -> Result<()> {
     }
 }
 
-pub(crate) fn read_at<R: Read + Seek>(
-    reader: &mut R,
-    offset: u64,
-    bytes: &mut [u8],
-) -> Result<()> {
+pub(crate) fn read_at<R: Read + Seek>(reader: &mut R, offset: u64, bytes: &mut [u8]) -> Result<()> {
     reader.seek(SeekFrom::Start(offset))?;
     reader.read_exact(bytes)?;
     Ok(())

@@ -15,7 +15,7 @@ filesystem drivers and is wired up identically by ext4, f2fs, UBIFS, and
 Ceph — `fs-ext` contributes only the ext4 glue).
 
 Mount integration lives in `fsmnt-drivers`, whose adapters implement
-`fsmnt_core::TargetFilesystem` and `fsmnt_device::FilesystemDriver`.
+`fsmnt_vfs::TargetFilesystem` and `fsmnt_driver_api::FilesystemDriver`.
 
 Most parser crates are vendored from tracium. `fs-qnx6` is a first-party
 implementation of the same portable parser boundary.

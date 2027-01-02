@@ -775,6 +775,7 @@ dependencies = [
  "fsmnt-parser-core",
  "fsmnt-testkit",
  "fsmnt-vfs",
+ "linux-lvm",
  "nt-bitlocker",
  "tracing",
 ]
@@ -1062,8 +1063,9 @@ dependencies = [
 name = "linux-lvm"
 version = "0.5.0"
 dependencies = [
+ "crc32fast",
+ "flate2",
  "fsmnt-parser-core",
- "fsmnt-testkit",
  "thiserror",
 ]
 

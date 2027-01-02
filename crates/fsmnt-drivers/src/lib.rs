@@ -73,6 +73,7 @@ mod patched;
 mod qnx6;
 #[cfg(test)]
 mod test_support;
+mod volumes;
 
 pub use apfs::{ApfsDriver, ApfsFilesystem, VolumeSelector};
 pub use bitlocker::BitLockerDriver;
@@ -83,6 +84,10 @@ pub use fat::{FatDriver, FatFilesystem};
 pub use ntfs::{NtfsDriver, NtfsFilesystem};
 pub use patched::PatchedReader;
 pub use qnx6::{Qnx6Driver, Qnx6Filesystem};
+pub use volumes::{
+    FoundVolume, FoundVolumes, SourceKind, UnreadableVolume, VolumeManager, VolumeSource,
+    find_volumes,
+};
 
 use fsmnt_driver_api::DriverRegistry;
 

@@ -24,8 +24,8 @@ use fsmnt_image::{ImageFormat, ImageOpenError, ImageReader};
 use fsmnt_vfs::{FsError, TargetFilesystem};
 
 use super::truncation;
-use crate::ext_backup;
 use crate::layout::{self, ImageLayoutOptions, LayoutOrigin};
+use crate::scan::ext_backup;
 
 /// A filesystem opened from a decoded disk-image container, ready to mount.
 pub struct OpenedImage {

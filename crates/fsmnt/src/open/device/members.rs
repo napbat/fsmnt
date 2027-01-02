@@ -24,9 +24,9 @@ use fsmnt_driver_api::{
 use super::{
     LocatedPartition, OpenedPartition, locate_partition, locate_partitions, whole_sectors,
 };
-use crate::ext_backup;
 use crate::layout::LayoutOrigin;
 use crate::open::truncation;
+use crate::scan::ext_backup;
 
 /// How member readers treat data the source cannot provide.
 #[derive(Clone, Default)]

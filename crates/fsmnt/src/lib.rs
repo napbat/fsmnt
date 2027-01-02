@@ -172,26 +172,24 @@ pub use fsmnt_proxy as proxy;
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod disk;
-mod ext_backup;
-mod fstab_mount;
 mod layout;
 mod open;
 mod scan;
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-pub use disk::{Disk, DiskError, Partition, SystemVolume, Volume};
+pub use disk::{Disk, DiskError, ManagedVolume, ManagedVolumes, Partition, SystemVolume, Volume};
 #[cfg(feature = "mount")]
 pub use fsmnt_mount::{MountError, is_mounted, mount, unmount};
-pub use fstab_mount::{FstabError, open_device_partition_with_fstab, open_image_with_fstab};
 pub use layout::{
     DriveLayout, DriveLayoutError, DriveLayoutOptions, ImageLayout, ImageLayoutOptions, LayoutKind,
     LayoutOrigin, LayoutPartition, drive_layout, image_layout, image_layout_with_options,
     image_layout_with_sector_size,
 };
 pub use open::{
-    ImageOpenOptions, OpenDeviceError, OpenImageError, OpenedImage, OpenedPartition,
+    FstabError, ImageOpenOptions, OpenDeviceError, OpenImageError, OpenedImage, OpenedPartition,
     PartitionOpenOptions, missing_filesystem_bytes, open_device_at_offset, open_device_partition,
-    open_device_partition_with_options, open_image, open_image_with_options,
+    open_device_partition_with_fstab, open_device_partition_with_options, open_image,
+    open_image_with_fstab, open_image_with_options,
 };
 pub use scan::{
     DEFAULT_STRIDE, ExtBackupSuperblock, MediaScanError, ScanError, ScanHit, ScanHitKind,

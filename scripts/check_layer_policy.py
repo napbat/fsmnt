@@ -42,9 +42,15 @@ FORMAT_CONSUMERS = frozenset({"fsmnt-drivers", "fsmnt-fuzz"})
 PARSER_CORE = "fsmnt-parser-core"
 TESTKIT = "fsmnt-testkit"
 FOUNDATION_DEPENDENCIES: dict[str, frozenset[str]] = {
-    "fsmnt-core": frozenset(),
+    "fsmnt-vfs": frozenset(),
     PARSER_CORE: frozenset(),
-    "fsmnt-device": frozenset({"fsmnt-core", PARSER_CORE}),
+    "fsmnt-device": frozenset({PARSER_CORE}),
+    "fsmnt-image": frozenset({"fsmnt-device", PARSER_CORE}),
+    "fsmnt-driver-api": frozenset({"fsmnt-device", "fsmnt-vfs"}),
+    "fsmnt-proxy": frozenset(),
+    "fsmnt-host": frozenset({"fsmnt-device", "fsmnt-proxy"}),
+    "fsmnt-mount": frozenset({"fsmnt-vfs"}),
+    "fsmnt-cli": frozenset({"fsmnt"}),
 }
 INHERITED_KEYS = ("version", "edition", "rust-version")
 DEPENDENCY_TABLES = ("dependencies", "dev-dependencies", "build-dependencies")
@@ -240,14 +246,14 @@ def self_test() -> int:
         return Package(name, directory, {**clean, **tables})
 
     packages = [
-        planted("fsmnt-core", "crates/fsmnt-core/", dependencies={"fsmnt-device": inherited}),
-        planted("fsmnt-device", "crates/fsmnt-device/", dependencies={"fsmnt-core": inherited}),
+        planted("fsmnt-vfs", "crates/fsmnt-vfs/", dependencies={"fsmnt-device": inherited}),
+        planted("fsmnt-device", "crates/fsmnt-device/"),
         planted("fsmnt-drivers", "crates/fsmnt-drivers/", dependencies={"fs-a": inherited}),
         planted(TESTKIT, "crates/fsmnt-testkit/"),
         planted(
             "fs-a",
             f"{FORMAT_DIRECTORY}fs-a/",
-            target={"cfg(unix)": {"dependencies": {"fsmnt-core": inherited}}},
+            target={"cfg(unix)": {"dependencies": {"fsmnt-vfs": inherited}}},
             **{"dev-dependencies": {TESTKIT: inherited}},
         ),
         planted("fsmnt", "", dependencies={"fs-a": inherited, TESTKIT: inherited}),

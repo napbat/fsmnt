@@ -6,8 +6,8 @@ use chrono::{DateTime, Utc};
 use nostdio::Progress;
 
 use super::{FsTree, FsTreeBuilder, MAX_DEPTH, TreeMetadata};
-use crate::filesystem::{FsEntry, FsEntryFlags, FsError, FsResult, TargetFilesystem};
 use crate::filter::filter_entries;
+use crate::{FsEntry, FsEntryFlags, FsError, FsResult, TargetFilesystem};
 
 /// The identifier of the root. The other directories count from here.
 const ROOT: u64 = 0;

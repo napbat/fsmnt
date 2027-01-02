@@ -38,6 +38,7 @@
 //!   [`Mbr::is_plausible_table`]). What fails those tests is still
 //!   reported — as what it actually is, folded into one line.
 
+pub(crate) mod ext_backup;
 mod hit;
 
 use std::io::{Read, Seek, SeekFrom};

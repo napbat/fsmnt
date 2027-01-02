@@ -197,6 +197,18 @@ impl BlockMap {
         Ok(Self { segments, length })
     }
 
+    /// Gives each member another index. A parser counts the members that it got,
+    /// and its caller can have a longer list.
+    #[must_use]
+    pub fn with_members(mut self, index: impl Fn(usize) -> usize) -> Self {
+        for segment in &mut self.segments {
+            for place in segment.mapping.columns_mut().iter_mut().flatten() {
+                place.member = index(place.member);
+            }
+        }
+        self
+    }
+
     /// Returns the segments in the order of the volume.
     #[must_use]
     pub fn segments(&self) -> &[Segment] {
@@ -234,6 +246,18 @@ impl Mapping {
             | Self::Parity { columns, .. }
             | Self::DoubleParity { columns, .. } => columns,
             Self::Zero => &[],
+        }
+    }
+
+    fn columns_mut(&mut self) -> &mut [Option<Place>] {
+        match self {
+            Self::Linear(place) => core::slice::from_mut(place),
+            Self::Mirrored(columns)
+            | Self::Striped { columns, .. }
+            | Self::StripedCopies { columns, .. }
+            | Self::Parity { columns, .. }
+            | Self::DoubleParity { columns, .. } => columns,
+            Self::Zero => &mut [],
         }
     }
 

@@ -16,6 +16,7 @@
 #   disk <group> <index> <bytes of the disk>
 #   data <group> <index> <offset> <bytes in hex>   (label, header, text, superblocks)
 #   run <group> <volume> <sector in the volume> <index> <sector on the disk> <sectors>
+#   image <group> <volume> <image> <chunk> <first bytes of the chunk in hex>   (parity)
 set -euo pipefail
 out=${1:?the output file}
 work=$(mktemp -d)
@@ -60,6 +61,21 @@ tag() {
         }
         close($f) or die;' "/dev/$1/$2" "${3:-$2}"
     sync "/dev/$1/$2"
+}
+# images <group> <volume>: the first chunks of 16 KiB of each image of a RAID.
+images() {
+    local image device
+    for image in 0 1 2 3 4; do
+        device=/dev/mapper/$1-${2}_rimage_$image
+        [ -e "$device" ] || break
+        dd if="$device" iflag=direct bs=16k count=5 status=none |
+            perl -e "
+                my \$chunk = 0;
+                while (read(STDIN, my \$s, 16384) == 16384) {
+                    print \"image $1 $2 $image \$chunk \", unpack(\"H112\", \$s), \"\\n\";
+                    \$chunk++;
+                }" >> "$work/real"
+    done
 }
 wait_sync() {
     for _ in $(seq 200); do
@@ -110,13 +126,13 @@ record() {
     ' "$work" "$1" >> "$work/real"
 }
 
-# One of each type, on fragmented disks. The last disk has no metadata area.
+# One of each type, on fragmented disks. Only two disks have a metadata area.
 groups+=(types)
 devs=()
 for index in 0 1 2 3 4 5; do
     disk types $index 24
     devs+=("$dev")
-    if [ $index = 5 ]; then pvcreate -qq --metadatacopies 0 "$dev"; else pvcreate -qq "$dev"; fi
+    if [ $index -ge 2 ]; then pvcreate -qq --metadatacopies 0 "$dev"; else pvcreate -qq "$dev"; fi
 done
 vgcreate -qq -s 64k types "${devs[@]}"
 make() { lvcreate -qq -y -Wn -Zn "$@" types; }
@@ -147,6 +163,9 @@ wait_sync types
 for name in linear striped mirror raid0 raid0_meta raid1 raid10 raid4 raid5_{ls,la,rs,ra,n} \
     raid6_{zr,nr,nc,n_6,ls_6,la_6,rs_6,ra_6}; do
     tag types $name
+done
+for name in raid4 raid5_{ls,la,rs,ra,n} raid6_{zr,nr,nc,n_6,ls_6,la_6,rs_6,ra_6}; do
+    images types $name
 done
 lvcreate -qq -s -n snap -l 2 types/linear
 lvcreate -qq --type thin-pool -n pool -l 32 types

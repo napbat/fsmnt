@@ -11,6 +11,8 @@ repository.workspace = true
 [[bin]]
 name = "fsmnt"
 path = "src/main.rs"
+# The library has the same name.
+doc = false
 
 [dependencies]
 clap = { workspace = true }

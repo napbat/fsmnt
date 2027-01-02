@@ -3,5 +3,6 @@
 *.bin binary
 *.img binary
 *.pdf binary
+*.gz binary
 /crates/formats/*/tests/crashes/** binary
 /crates/formats/fs-exfat/testdata/testfs1 binary

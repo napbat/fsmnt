@@ -83,7 +83,9 @@ pub(crate) fn private_headers<R: Read + Seek>(
     } else {
         return Ok(None);
     };
-    places.offsets.retain(|&offset| fits(offset, BLOCK as u64, length));
+    places
+        .offsets
+        .retain(|&offset| fits(offset, BLOCK as u64, length));
     Ok(Some(places))
 }
 

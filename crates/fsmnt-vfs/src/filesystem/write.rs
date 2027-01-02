@@ -2,7 +2,7 @@
 
 use chrono::{DateTime, Utc};
 
-use super::{FsError, FsResult, OpenedFile, TargetFilesystem};
+use crate::{FsError, FsResult, OpenedFile, TargetFilesystem};
 
 /// The attributes to change on a file or directory. `None` keeps a value.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

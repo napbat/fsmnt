@@ -91,7 +91,9 @@ pub enum LdmError {
     },
 
     /// The database has more or fewer records than its header tells.
-    #[error("the LDM database has {found} records of the type \"{structure}\" instead of {expected}")]
+    #[error(
+        "the LDM database has {found} records of the type \"{structure}\" instead of {expected}"
+    )]
     RecordCount {
         /// The type of the records.
         structure: Structure,

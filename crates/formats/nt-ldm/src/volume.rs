@@ -21,7 +21,7 @@ const MAX_PLACES: usize = 8192;
 /// A volume that [`volumes`] leaves out.
 #[derive(Debug)]
 #[non_exhaustive]
-pub struct RefusedVolume {
+pub struct UnsupportedVolume {
     /// The GUID as text, as in [`ManagedVolume::id`].
     pub id: String,
     /// The name of the group and of the volume, as in [`ManagedVolume::name`].
@@ -37,9 +37,10 @@ pub struct RefusedVolume {
 /// without a member is a missing disk, and its columns are `None`.
 ///
 /// A mirror and a RAID 5 can have a column with old content, for example after a
-/// disk was away. Such a column is `None` too, if the volume is readable without it.
+/// disk was away. The records or an older database on that disk show it. Such a
+/// column is `None` too, if the database has enough columns that are current.
 ///
-/// A volume without a map does not hide the others. [`refused_volumes`] returns it
+/// A volume without a map does not hide the others. [`unsupported_volumes`] returns it
 /// and the reason.
 ///
 /// # Errors
@@ -70,13 +71,13 @@ pub fn volumes(members: &[Member]) -> Result<Vec<ManagedVolume>> {
 ///
 /// Returns an error if the members are not from one group, or if no member has a
 /// current database.
-pub fn refused_volumes(members: &[Member]) -> Result<Vec<RefusedVolume>> {
+pub fn unsupported_volumes(members: &[Member]) -> Result<Vec<UnsupportedVolume>> {
     let results = map_volumes(members)?;
     Ok(results
         .into_iter()
         .filter_map(|(label, result)| {
             let error = result.err()?;
-            Some(RefusedVolume {
+            Some(UnsupportedVolume {
                 id: label.id,
                 name: label.name,
                 error,
@@ -129,6 +130,8 @@ struct PublicRegion {
     member: usize,
     start: u64,
     length: u64,
+    /// Whether the disk was away when the database changed.
+    stale: bool,
 }
 
 /// A partition as a part of a column, in bytes.
@@ -165,7 +168,11 @@ impl Geometry {
             }
             _ => return Err(LdmError::Layout("the type of a component is unknown")),
         };
-        let least = if component.layout == layout::RAID { 3 } else { 1 };
+        let least = if component.layout == layout::RAID {
+            3
+        } else {
+            1
+        };
         if chunk == 0 || columns < least {
             return Err(malformed(STRUCTURE, "its chunks or columns are impossible"));
         }
@@ -185,15 +192,6 @@ impl Geometry {
     fn column_length(self, length: u64) -> Option<u64> {
         let stripe = self.chunk.checked_mul(self.data_columns())?;
         Some(length / stripe * self.chunk + (length % stripe).min(self.chunk))
-    }
-
-    /// Returns the bytes of a column after which the layout repeats.
-    fn period(self) -> Option<u64> {
-        if self.layout == layout::RAID {
-            self.chunk.checked_mul(u64::from(self.columns))
-        } else {
-            Some(self.chunk)
-        }
     }
 }
 
@@ -221,6 +219,7 @@ impl<'a> Group<'a> {
                         member: index,
                         start: member.header.public_start,
                         length: member.header.public_length,
+                        stale: member.database.sequence < database.sequence,
                     })
             })
             .collect();
@@ -290,7 +289,8 @@ impl<'a> Group<'a> {
                 .database
                 .disk_index(partition.disk)
                 .ok_or(malformed(Structure::Partition, "its disk is unknown"))?;
-            let place = self.disks[index]
+            let disk = self.disks[index];
+            let place = disk
                 .map(|disk| disk.place(partition.start, partition.length))
                 .transpose()?;
             extents.push(Extent {
@@ -302,7 +302,10 @@ impl<'a> Group<'a> {
                 offset: partition.column_offset,
                 length: partition.length,
                 place,
-                stale: component.stale || partition.stale || self.database.disks[index].detached,
+                stale: component.stale
+                    || partition.stale
+                    || self.database.disks[index].detached
+                    || disk.is_some_and(|disk| disk.stale),
             });
         }
         extents.sort_by_key(|extent| (extent.column, extent.offset));
@@ -372,11 +375,8 @@ fn segments(
     if starts.len().saturating_mul(columns.len()) > MAX_PLACES {
         return Err(LdmError::Layout("it has too many partitions"));
     }
-    let period = geometry
-        .period()
-        .ok_or(malformed(Structure::Component, "its chunks are too large"))?;
-    if starts.iter().any(|start| start % period != 0) {
-        return Err(LdmError::Layout("a partition starts inside a stripe"));
+    if starts.iter().any(|start| start % geometry.chunk != 0) {
+        return Err(LdmError::Layout("a partition starts inside a chunk"));
     }
     // No start is after the last stripe, so its product is not above `length`.
     let in_volume = |start: u64| start * geometry.data_columns();
@@ -384,18 +384,22 @@ fn segments(
         .iter()
         .enumerate()
         .map(|(index, &start)| {
-            let end = starts.get(index + 1).map_or(length, |&next| in_volume(next));
+            let end = starts
+                .get(index + 1)
+                .map_or(length, |&next| in_volume(next));
+            let places = places(columns, copies, geometry, start);
             Segment {
                 start: in_volume(start),
                 length: end - in_volume(start),
-                mapping: mapping(places(columns, copies, geometry, start), copies, geometry),
+                mapping: mapping(places, copies, geometry, start / geometry.chunk),
             }
         })
         .collect())
 }
 
-/// Returns the places of the columns at an offset, without the old content that the
-/// volume does not need.
+/// Returns the places of the columns at an offset. A column with old content has no
+/// place if the database has enough current columns, also if their disks are missing:
+/// old content must not replace the lost content without a sign.
 fn places(
     columns: &[&[Extent]],
     copies: usize,
@@ -415,18 +419,14 @@ fn places(
             (place, extent.stale)
         })
         .collect();
-    // The columns that replace each other, and how many of them must be current.
+    // The columns that replace each other, and how many of them a read needs.
     let (redundant, least) = if geometry.layout == layout::RAID {
         (columns.len(), columns.len() - 1)
     } else {
         (copies, 1)
     };
     for set in found.chunks_mut(redundant) {
-        let current = set
-            .iter()
-            .filter(|(place, stale)| place.is_some() && !stale)
-            .count();
-        if current >= least {
+        if set.iter().filter(|(_, stale)| !stale).count() >= least {
             for (place, _) in set.iter_mut().filter(|(_, stale)| *stale) {
                 *place = None;
             }
@@ -435,12 +435,18 @@ fn places(
     found.into_iter().map(|(place, _)| place).collect()
 }
 
-fn mapping(columns: Vec<Option<Place>>, copies: usize, geometry: Geometry) -> Mapping {
+fn mapping(
+    columns: Vec<Option<Place>>,
+    copies: usize,
+    geometry: Geometry,
+    first_stripe: u64,
+) -> Mapping {
     let chunk = geometry.chunk;
     match (geometry.layout, copies) {
         (layout::RAID, _) => Mapping::Parity {
             chunk,
             layout: ParityLayout::LeftSymmetric,
+            first_stripe,
             columns,
         },
         (layout::STRIPED, 1) => Mapping::Striped { chunk, columns },

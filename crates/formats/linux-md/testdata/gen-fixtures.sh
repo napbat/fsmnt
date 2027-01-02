@@ -216,12 +216,21 @@ for layout, count in [("n2", 4), ("n2", 5), ("n3", 4)]:
 for layout in ["f2", "o2"]:
     Array(f"raid10-{layout}", [2] * 3).create(f"{V12} -l 10 {EVEN} --layout={layout}").stop().emit(start)
 
-# The old format. The members of `swapped` have the byte order of big-endian computers.
+# The old format. `swapped` has the byte order of big-endian computers: each word is swapped, and the
+# halves of the event counter change places. mdadm reads it as the format 0.swap.
 Array("old-linear", [1, 1.5, 1]).create(f"{V09} -l linear").fill().stop().emit(old)
 Array("old-raid5", [1] * 3).create(f"{V09} -l 5 {EVEN}").fill().stop().emit(old, 1)
 array = Array("old-swapped", [1] * 3).create(f"{V09} -l 5 {EVEN}").stop()
-sh(f"mdadm -A {MD} --update=byteorder {' '.join(array.loops)}", check=False)
-sh(f"mdadm --stop {MD}", check=False)
+for path in array.files:
+    with open(path, "r+b") as file:
+        file.seek(MIB - 65536)
+        words = list(struct.unpack("<1024I", file.read(4096)))
+        words[39], words[40], words[41], words[42] = words[40], words[39], words[42], words[41]
+        file.seek(MIB - 65536)
+        file.write(struct.pack(">1024I", *words))
+sh("sync; echo 3 >/proc/sys/vm/drop_caches")
+report = sh(f"mdadm -E -e 0.swap {array.loops[1]}")
+assert "- correct" in report and "left-symmetric" in report, report
 array.emit(old)
 
 # States. `frozen` stops each recovery before it starts.

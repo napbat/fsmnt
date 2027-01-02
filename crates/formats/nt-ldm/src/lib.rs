@@ -62,4 +62,4 @@ mod volume;
 pub use database::DatabaseState;
 pub use error::{LdmError, Result, Structure};
 pub use member::{DiskInfo, Member, PartitionInfo, VolumeInfo, VolumeKind};
-pub use volume::{RefusedVolume, refused_volumes, volumes};
+pub use volume::{UnsupportedVolume, unsupported_volumes, volumes};

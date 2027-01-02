@@ -7,7 +7,7 @@ use std::fmt;
 
 use chrono::{DateTime, Utc};
 
-use crate::filesystem::FsEntryFlags;
+use crate::FsEntryFlags;
 
 pub use build::FsTreeBuilder;
 pub(crate) use walk::read_directories;

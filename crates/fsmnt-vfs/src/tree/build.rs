@@ -3,7 +3,7 @@
 use std::fmt;
 
 use super::{FsTree, Info, MAX_DEPTH, NO_PARENT, Node, TreeMetadata, UNKNOWN, to_usize};
-use crate::filesystem::FsEntryFlags;
+use crate::FsEntryFlags;
 
 /// The parent of an entry in the root, while the tree is built.
 const ROOT: u32 = u32::MAX - 1;

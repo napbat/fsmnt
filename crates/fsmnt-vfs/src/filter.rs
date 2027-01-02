@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use crate::filesystem::{FsEntry, FsEntryFlags};
+use crate::{FsEntry, FsEntryFlags};
 
 /// Collects [`FsEntry::file_id`] values for entries that have a long
 /// (non-8.3) name.  Used to suppress duplicate short-name entries in
@@ -65,7 +65,7 @@ pub fn filter_entries(entries: &[FsEntry]) -> impl Iterator<Item = &FsEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::filesystem::FsMetadata;
+    use crate::FsMetadata;
 
     fn entry(name: &str, flags: FsEntryFlags, file_id: Option<u64>) -> FsEntry {
         FsEntry {
