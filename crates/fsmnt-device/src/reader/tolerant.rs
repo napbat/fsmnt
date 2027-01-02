@@ -17,18 +17,22 @@
 //! This is opt-in: substituted zeros can look like an empty file or a
 //! zeroed directory block, and the default open would rather fail loudly.
 
-use std::collections::BTreeMap;
-use std::io::{self, Read, Seek, SeekFrom};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::fmt;
+use core::ops::Deref;
 
+use fsmnt_parser_core::io::{self, ErrorKind, ReadAt};
+use fsmnt_parser_core::io_error_kind;
+use fsmnt_parser_core::memory::OutOfMemory;
+use spin::Mutex;
 use tracing::{debug, trace};
 
-use crate::reader::AbsentHead;
+use super::clamp;
 
 /// Granularity at which a failing read is written off as zeros: one
 /// sector, so a bad-sector error costs 512 bytes, not the whole request.
-const ERROR_ZERO_FILL_GRANULE: u64 = 512;
+const ERROR_ZERO_FILL_GRANULE: usize = 512;
 
 /// What a [`TolerantReader`] substituted, as *distinct* byte ranges.
 ///
@@ -38,58 +42,57 @@ const ERROR_ZERO_FILL_GRANULE: u64 = 512;
 /// The ranges are coalesced instead: the totals are the bytes of the media
 /// that were asked for and were not there, each counted once.
 ///
-/// Shared (`Arc`) between the reader and whoever reports at the end, since
-/// the reader is moved into the filesystem driver.
+/// The reader and whoever reports at the end share it, since the reader is moved
+/// into the filesystem driver. The caller selects how: see
+/// [`TolerantReader::with_stats`].
 #[derive(Debug, Default)]
 pub struct ReadSubstitutions {
+    counts: Mutex<Counts>,
+}
+
+#[derive(Debug, Default)]
+struct Counts {
     /// Coalesced `start..end` ranges served as zeros because they lie past
     /// the end of the source.
-    missing: Mutex<Ranges>,
+    missing: Ranges,
     /// Coalesced ranges served as zeros because the source reported an I/O
     /// error.
-    errored: Mutex<Ranges>,
+    errored: Ranges,
     /// Coalesced ranges served as zeros because they lie *before* the first
     /// byte the medium carries — the acquisition began inside the
     /// filesystem, so these bytes were never captured.
-    absent: Mutex<Ranges>,
+    absent: Ranges,
     /// Number of I/O errors that were absorbed (every occurrence, since a
     /// sector that fails on every read is still one bad sector but the
     /// count says how often it was hit).
-    read_errors: AtomicU64,
+    read_errors: u64,
 }
 
-/// A coalesced set of half-open byte ranges keyed by start.
+/// Half-open byte ranges in their order. No two of them overlap or touch.
 #[derive(Debug, Default)]
-struct Ranges(BTreeMap<u64, u64>);
+struct Ranges(Vec<(u64, u64)>);
 
 impl Ranges {
-    /// Add `start..end`, merging with anything it touches.
-    fn add(&mut self, start: u64, end: u64) {
+    /// Adds `start..end`, and puts it together with each range that it touches.
+    fn add(&mut self, start: u64, end: u64) -> Result<(), OutOfMemory> {
         if end <= start {
-            return;
+            return Ok(());
         }
-        let (mut start, mut end) = (start, end);
-        // Absorb the predecessor if it reaches into the new range.
-        if let Some((&prev_start, &prev_end)) = self.0.range(..=start).next_back()
-            && prev_end >= start
-        {
-            start = prev_start;
-            end = end.max(prev_end);
-            self.0.remove(&prev_start);
+        let first = self.0.partition_point(|range| range.1 < start);
+        let after = self.0.partition_point(|range| range.0 <= end);
+        if first == after {
+            self.0.try_reserve(1)?;
+            self.0.insert(first, (start, end));
+        } else {
+            self.0[first] = (start.min(self.0[first].0), end.max(self.0[after - 1].1));
+            self.0.drain(first + 1..after);
         }
-        // Absorb every successor the (possibly extended) range reaches.
-        while let Some((&next_start, &next_end)) = self.0.range(start..).next()
-            && next_start <= end
-        {
-            end = end.max(next_end);
-            self.0.remove(&next_start);
-        }
-        self.0.insert(start, end);
+        Ok(())
     }
 
     /// Total bytes covered.
     fn total(&self) -> u64 {
-        self.0.iter().map(|(s, e)| e - s).sum()
+        self.0.iter().map(|(start, end)| end - start).sum()
     }
 }
 
@@ -97,13 +100,13 @@ impl ReadSubstitutions {
     /// Distinct bytes past the end of the source that were served as zeros.
     #[must_use]
     pub fn missing_bytes(&self) -> u64 {
-        self.missing.lock().map_or(0, |ranges| ranges.total())
+        self.counts.lock().missing.total()
     }
 
     /// Distinct bytes served as zeros because the source failed to read them.
     #[must_use]
     pub fn errored_bytes(&self) -> u64 {
-        self.errored.lock().map_or(0, |ranges| ranges.total())
+        self.counts.lock().errored.total()
     }
 
     /// Distinct bytes served as zeros because they lie in front of the
@@ -117,30 +120,38 @@ impl ReadSubstitutions {
     /// evidence simply starts later than the volume does.
     #[must_use]
     pub fn absent_bytes(&self) -> u64 {
-        self.absent.lock().map_or(0, |ranges| ranges.total())
+        self.counts.lock().absent.total()
     }
 
     /// I/O errors that were absorbed.
     #[must_use]
     pub fn read_errors(&self) -> u64 {
-        self.read_errors.load(Ordering::Relaxed)
+        self.counts.lock().read_errors
     }
 
     /// Whether anything at all was substituted.
     #[must_use]
     pub fn any(&self) -> bool {
-        self.missing_bytes() > 0 || self.errored_bytes() > 0 || self.absent_bytes() > 0
+        self.counts.lock().any()
     }
 
-    fn record(&self, why: Substituted, start: u64, end: u64) {
+    /// Counts the range, and returns whether it is the first one.
+    fn record(&self, why: Substituted, start: u64, end: u64) -> Result<bool, OutOfMemory> {
+        let mut counts = self.counts.lock();
+        let is_first = !counts.any();
         let ranges = match why {
-            Substituted::Missing => &self.missing,
-            Substituted::Errored => &self.errored,
-            Substituted::Absent => &self.absent,
+            Substituted::Missing => &mut counts.missing,
+            Substituted::Errored => &mut counts.errored,
+            Substituted::Absent => &mut counts.absent,
         };
-        if let Ok(mut ranges) = ranges.lock() {
-            ranges.add(start, end);
-        }
+        ranges.add(start, end)?;
+        Ok(is_first)
+    }
+}
+
+impl Counts {
+    const fn any(&self) -> bool {
+        !(self.missing.0.is_empty() && self.errored.0.is_empty() && self.absent.0.is_empty())
     }
 }
 
@@ -166,43 +177,48 @@ impl Substituted {
     }
 }
 
-/// `Read + Seek` adapter that zero-fills what its source cannot provide.
+/// Reads zeros where its source has no bytes.
 ///
 /// The reader presents `length` bytes: reads beyond the source's actual end
 /// (up to `length`) return zeros, and a read the source fails with an I/O
 /// error returns zeros for one sector and moves on. Reads at or beyond
 /// `length` return 0 bytes like any end of file.
-pub struct TolerantReader<R> {
+///
+/// A read that fails because the system has no memory is not a defect of the
+/// source, so it stays an error. The same is true if there is no memory to count
+/// the zeros.
+pub struct TolerantReader<R, S = Arc<ReadSubstitutions>> {
     inner: R,
     /// Where the source actually ends.
     inner_len: u64,
     /// Where this reader claims to end (≥ `inner_len`).
     length: u64,
-    position: u64,
-    stats: Arc<ReadSubstitutions>,
-    /// Whether this reader has already substituted anything, so the first
-    /// one can be announced. Logging only; nothing else reads it.
-    substituted: bool,
+    /// The bytes at the start that the caller knows to be absent.
+    absent_head: u64,
+    stats: S,
 }
 
-impl<R> std::fmt::Debug for TolerantReader<R> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<R, S> fmt::Debug for TolerantReader<R, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TolerantReader")
             .field("inner_len", &self.inner_len)
             .field("length", &self.length)
-            .field("position", &self.position)
-            .field("substituted", &self.substituted)
             .finish_non_exhaustive()
     }
 }
 
-impl<R: Read + Seek> TolerantReader<R> {
+#[cfg(feature = "std")]
+impl<R: ReadAt> TolerantReader<R> {
     /// Wrap `inner`, presenting at least `declared_length` bytes.
     ///
     /// `declared_length` is what the caller believes the media should hold
     /// (a partition's extent, a filesystem's own size); if the source is
     /// longer, its real length is used. Substitution counts are shared
     /// through the returned [`ReadSubstitutions`].
+    ///
+    /// This needs the feature `std`, because an [`Arc`] stops the program when
+    /// there is no memory for it. [`with_stats`](Self::with_stats) makes no
+    /// allocation.
     ///
     /// # Errors
     ///
@@ -212,29 +228,39 @@ impl<R: Read + Seek> TolerantReader<R> {
         let reader = Self::with_stats(inner, declared_length, Arc::clone(&stats))?;
         Ok((reader, stats))
     }
+}
 
-    /// Like [`new`](Self::new), but charge substitutions to an existing
-    /// counter — so several readers (the members of a multi-device
-    /// filesystem, say) report one total.
+impl<R: ReadAt, S: Deref<Target = ReadSubstitutions>> TolerantReader<R, S> {
+    /// Wrap `inner`, presenting at least `declared_length` bytes, and charge
+    /// substitutions to `stats`.
+    ///
+    /// `stats` is a reference, a `Box` or an [`Arc`]. Several readers (the
+    /// members of a multi-device filesystem, say) can report one total.
     ///
     /// # Errors
     ///
     /// Returns an error if the source's length cannot be determined.
-    pub fn with_stats(
-        mut inner: R,
-        declared_length: u64,
-        stats: Arc<ReadSubstitutions>,
-    ) -> io::Result<Self> {
-        let inner_len = inner.seek(SeekFrom::End(0))?;
-        inner.seek(SeekFrom::Start(0))?;
+    pub fn with_stats(inner: R, declared_length: u64, stats: S) -> io::Result<Self> {
+        let inner_len = inner.size()?;
         Ok(Self {
             inner,
             inner_len,
             length: declared_length.max(inner_len),
-            position: 0,
+            absent_head: 0,
             stats,
-            substituted: false,
         })
+    }
+
+    /// Tells that the source does not have its first `length` bytes, as a
+    /// [`LeadingGapReader`](crate::LeadingGapReader) does. They read as zeros
+    /// without a request to the source.
+    ///
+    /// With the feature `std`, the reader also finds the gap by itself: the
+    /// error of the source carries an [`AbsentHead`](crate::AbsentHead).
+    #[must_use]
+    pub const fn with_absent_head(mut self, length: u64) -> Self {
+        self.absent_head = length;
+        self
     }
 
     /// The length this reader presents.
@@ -255,249 +281,240 @@ impl<R: Read + Seek> TolerantReader<R> {
         self.length - self.inner_len
     }
 
-    fn zero_fill(&mut self, buf: &mut [u8], count: usize, why: Substituted) -> usize {
-        buf[..count].fill(0);
-        let end = self.position + count as u64;
-        let reason = why.reason();
-        if !self.substituted {
-            self.substituted = true;
+    fn zero_fill(
+        &self,
+        offset: u64,
+        buffer: &mut [u8],
+        why: Substituted,
+    ) -> Result<usize, OutOfMemory> {
+        let (len, reason) = (buffer.len(), why.reason());
+        if self.stats.record(why, offset, offset + len as u64)? {
             debug!(
-                offset = self.position,
-                len = count,
+                offset,
+                len,
                 reason,
                 "best-effort reads are now serving zeros for bytes the source cannot give"
             );
         }
-        trace!(
-            offset = self.position,
-            len = count,
-            reason,
-            "substituted zeros"
-        );
-        self.stats.record(why, self.position, end);
-        self.position = end;
-        count
-    }
-
-    /// How many of the `n` bytes wanted at the current position lie in a
-    /// medium's absent head, when that — rather than a defect — is what
-    /// the failure was.
-    ///
-    /// The whole head is known to be missing, so unlike a bad sector there
-    /// is nothing to rediscover 512 bytes at a time: everything up to the
-    /// end of the gap can be written off in one substitution.
-    fn absent_prefix(&self, error: &io::Error, n: usize) -> Option<usize> {
-        let gap = AbsentHead::in_error(error)?.gap();
-        let absent = gap.checked_sub(self.position)?;
-        let count = usize::try_from(absent).unwrap_or(n).min(n);
-        (count > 0).then_some(count)
+        trace!(offset, len, reason, "substituted zeros");
+        buffer.fill(0);
+        Ok(len)
     }
 }
 
-impl<R: Read + Seek> Read for TolerantReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() || self.position >= self.length {
+/// How many of `wanted` bytes at `offset` lie in the first `absent_head` bytes.
+///
+/// The whole head is known to be missing, so unlike a bad sector there is
+/// nothing to rediscover 512 bytes at a time: everything up to the end of the
+/// gap can be written off in one substitution.
+fn absent_prefix(absent_head: u64, offset: u64, wanted: usize) -> Option<usize> {
+    let absent = absent_head.checked_sub(offset)?;
+    (absent > 0).then(|| clamp(wanted, absent))
+}
+
+impl<R, S> ReadAt for TolerantReader<R, S>
+where
+    R: ReadAt,
+    S: Deref<Target = ReadSubstitutions> + Send + Sync,
+{
+    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
+        let wanted = clamp(buffer.len(), self.length.saturating_sub(offset));
+        let buffer = &mut buffer[..wanted];
+        if buffer.is_empty() {
             return Ok(0);
         }
-        let want = usize::try_from((self.length - self.position).min(buf.len() as u64))
-            .unwrap_or(buf.len());
 
         // Entirely past the source: zeros up to the declared length.
-        if self.position >= self.inner_len {
-            let n = self.zero_fill(buf, want, Substituted::Missing);
-            return Ok(n);
+        if offset >= self.inner_len {
+            return Ok(self.zero_fill(offset, buffer, Substituted::Missing)?);
+        }
+        if let Some(count) = absent_prefix(self.absent_head, offset, wanted) {
+            return Ok(self.zero_fill(offset, &mut buffer[..count], Substituted::Absent)?);
         }
 
         // Within the source: read what is there, never crossing its end in
         // one call so the tail is served by the branch above.
-        let available = usize::try_from(self.inner_len - self.position).unwrap_or(want);
-        let n = want.min(available);
-        self.inner.seek(SeekFrom::Start(self.position))?;
-        match self.inner.read(&mut buf[..n]) {
-            Ok(0) => {
-                // The source is shorter than it said. Treat like the tail.
-                self.inner_len = self.position;
-                let filled = self.zero_fill(buf, n, Substituted::Missing);
-                Ok(filled)
-            }
-            Ok(read) => {
-                self.position += read as u64;
-                Ok(read)
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(0),
-            Err(error) => {
-                // Bytes in front of the medium were never acquired, which
-                // is not a defect of the source; they get their own bucket
-                // so the report can say the acquisition started late
-                // rather than that the drive is failing.
-                if let Some(count) = self.absent_prefix(&error, n) {
-                    return Ok(self.zero_fill(buf, count, Substituted::Absent));
-                }
-                // Write off one sector (bounded by the request) as zeros and
-                // let the caller continue past the bad spot.
-                let granule = usize::try_from(ERROR_ZERO_FILL_GRANULE).unwrap_or(n);
-                let count = granule.min(n);
-                self.stats.read_errors.fetch_add(1, Ordering::Relaxed);
-                let filled = self.zero_fill(buf, count, Substituted::Errored);
-                Ok(filled)
-            }
-        }
-    }
-}
-
-impl<R: Read + Seek> Seek for TolerantReader<R> {
-    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        let new = match pos {
-            SeekFrom::Start(offset) => offset,
-            SeekFrom::Current(delta) => self
-                .position
-                .checked_add_signed(delta)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "seek before start"))?,
-            SeekFrom::End(delta) => self
-                .length
-                .checked_add_signed(delta)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "seek before start"))?,
+        let wanted = clamp(wanted, self.inner_len - offset);
+        let buffer = &mut buffer[..wanted];
+        let error = match self.inner.read_at(offset, buffer) {
+            // The source is shorter than it said. Treat like the tail.
+            Ok(0) => return Ok(self.zero_fill(offset, buffer, Substituted::Missing)?),
+            Ok(count) => return Ok(count),
+            Err(error) => error,
         };
-        self.position = new;
-        Ok(new)
+        // The caller repeats an interrupted read.
+        if matches!(
+            io_error_kind(&error),
+            ErrorKind::Interrupted | ErrorKind::OutOfMemory
+        ) {
+            return Err(error);
+        }
+        // Bytes in front of the medium were never acquired, which is not a defect
+        // of the source; they get their own bucket so the report can say the
+        // acquisition started late rather than that the drive is failing.
+        #[cfg(feature = "std")]
+        if let Some(head) = crate::AbsentHead::in_error(&error)
+            && let Some(count) = absent_prefix(head.gap(), offset, wanted)
+        {
+            return Ok(self.zero_fill(offset, &mut buffer[..count], Substituted::Absent)?);
+        }
+        // Write off one sector (bounded by the request) as zeros and let the
+        // caller continue past the bad spot.
+        debug!(offset, %error, "the source failed a read");
+        let count = wanted.min(ERROR_ZERO_FILL_GRANULE);
+        let count = self.zero_fill(offset, &mut buffer[..count], Substituted::Errored)?;
+        self.stats.counts.lock().read_errors += 1;
+        Ok(count)
+    }
+
+    fn size(&self) -> io::Result<u64> {
+        Ok(self.length)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+
     use super::*;
-    use std::io::Cursor;
+
+    fn read_all(reader: &impl ReadAt) -> Vec<u8> {
+        let length = usize::try_from(reader.size().expect("size")).expect("length");
+        let mut bytes = vec![0xff; length];
+        reader.read_exact_at(0, &mut bytes).expect("read");
+        assert_eq!(reader.read_at(length as u64, &mut [0]).expect("end"), 0);
+        bytes
+    }
 
     #[test]
     fn reads_past_the_source_end_are_zeros_and_counted() {
-        let (mut reader, stats) = TolerantReader::new(Cursor::new(vec![7u8; 1000]), 1600).unwrap();
-        assert_eq!(reader.len(), 1600);
-        assert_eq!(reader.missing_tail(), 600);
+        let stats = ReadSubstitutions::default();
+        let reader = TolerantReader::with_stats(vec![7_u8; 1000], 1600, &stats).expect("size");
+        assert_eq!((reader.len(), reader.missing_tail()), (1600, 600));
 
-        reader.seek(SeekFrom::Start(900)).unwrap();
-        let mut buf = vec![0xFFu8; 300];
-        reader.read_exact(&mut buf).unwrap();
-        assert!(buf[..100].iter().all(|&b| b == 7), "real bytes first");
-        assert!(buf[100..].iter().all(|&b| b == 0), "then zeros");
-        assert_eq!(stats.missing_bytes(), 200);
-        assert_eq!(stats.errored_bytes(), 0);
-
-        // Beyond the declared length is a plain EOF.
-        reader.seek(SeekFrom::Start(1600)).unwrap();
-        assert_eq!(reader.read(&mut buf).unwrap(), 0);
-        assert_eq!(reader.seek(SeekFrom::End(0)).unwrap(), 1600);
+        let mut bytes = [0xff; 300];
+        reader.read_exact_at(900, &mut bytes).expect("read");
+        assert_eq!(bytes[..100], [7; 100]);
+        assert_eq!(bytes[100..], [0; 200]);
+        assert_eq!((stats.missing_bytes(), stats.errored_bytes()), (200, 0));
+        assert_eq!(reader.read_at(1600, &mut bytes).expect("end"), 0);
     }
 
     #[test]
     fn a_longer_source_keeps_its_real_length() {
-        let (reader, _) = TolerantReader::new(Cursor::new(vec![0u8; 4096]), 100).unwrap();
-        assert_eq!(reader.len(), 4096);
-        assert_eq!(reader.missing_tail(), 0);
+        let stats = ReadSubstitutions::default();
+        let reader = TolerantReader::with_stats(vec![0_u8; 4096], 100, &stats).expect("size");
+        assert_eq!((reader.len(), reader.missing_tail()), (4096, 0));
     }
 
-    /// A source that fails every read inside a bad range.
+    /// A source that fails each read that starts inside `bad`.
     struct BadSectors {
-        data: Cursor<Vec<u8>>,
-        bad: std::ops::Range<u64>,
+        data: Vec<u8>,
+        bad: core::ops::Range<u64>,
+        kind: ErrorKind,
     }
 
-    impl Read for BadSectors {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            let pos = self.data.position();
-            if self.bad.contains(&pos) {
-                return Err(io::Error::other("medium error"));
+    impl ReadAt for BadSectors {
+        fn read_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
+            if self.bad.contains(&offset) {
+                return Err(self.kind.into());
             }
             // Never read into the bad range in one go, like a real device.
-            let limit = if pos < self.bad.start {
-                usize::try_from(self.bad.start - pos)
-                    .unwrap_or(buf.len())
-                    .min(buf.len())
-            } else {
-                buf.len()
+            let wanted = match self.bad.start.checked_sub(offset) {
+                Some(good) => clamp(buffer.len(), good),
+                None => buffer.len(),
             };
-            self.data.read(&mut buf[..limit])
+            self.data.read_at(offset, &mut buffer[..wanted])
         }
-    }
 
-    impl Seek for BadSectors {
-        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-            self.data.seek(pos)
+        fn size(&self) -> io::Result<u64> {
+            self.data.size()
         }
     }
 
     #[test]
     fn read_errors_are_absorbed_one_sector_at_a_time() {
+        let data: Vec<u8> = (0..=250).cycle().take(4096).collect();
         let source = BadSectors {
-            data: Cursor::new((0..4096u32).map(|i| (i % 251) as u8).collect()),
+            data: data.clone(),
             bad: 1024..2048,
+            kind: ErrorKind::Other,
         };
-        let (mut reader, stats) = TolerantReader::new(source, 0).unwrap();
-        let mut all = Vec::new();
-        reader.read_to_end(&mut all).unwrap();
-        assert_eq!(all.len(), 4096, "the whole length is served");
-        assert!(
-            all[1024..2048].iter().all(|&b| b == 0),
-            "bad range is zeros"
-        );
-        assert_eq!(all[1023], (1023u32 % 251) as u8);
-        assert_eq!(all[2048], (2048u32 % 251) as u8);
-        assert_eq!(stats.errored_bytes(), 1024);
-        assert_eq!(stats.read_errors(), 2, "two 512-byte sectors failed");
+        let stats = ReadSubstitutions::default();
+        let reader = TolerantReader::with_stats(source, 0, &stats).expect("size");
+        let mut expected = data;
+        expected[1024..2048].fill(0);
+        assert_eq!(read_all(&reader), expected);
+        assert_eq!((stats.errored_bytes(), stats.read_errors()), (1024, 2));
         assert!(stats.any());
 
         // Reading the bad range again does not double-count the bytes, but
         // does count the errors — one bad sector hit twice is one bad
         // sector that failed twice.
-        reader.seek(SeekFrom::Start(1024)).unwrap();
-        let mut again = vec![0u8; 1024];
-        reader.read_exact(&mut again).unwrap();
-        assert_eq!(stats.errored_bytes(), 1024);
-        assert_eq!(stats.read_errors(), 4);
+        reader.read_exact_at(1024, &mut [0; 1024]).expect("read");
+        assert_eq!((stats.errored_bytes(), stats.read_errors()), (1024, 4));
+    }
+
+    #[test]
+    fn an_error_that_is_not_of_the_medium_goes_to_the_caller() {
+        for kind in [ErrorKind::Interrupted, ErrorKind::OutOfMemory] {
+            let source = BadSectors {
+                data: vec![7; 100],
+                bad: 0..100,
+                kind,
+            };
+            let stats = ReadSubstitutions::default();
+            let reader = TolerantReader::with_stats(source, 0, &stats).expect("size");
+            let error = reader.read_at(0, &mut [0; 8]).expect_err("no bytes");
+            assert_eq!(io_error_kind(&error), kind);
+            assert!(!stats.any());
+        }
     }
 
     #[test]
     fn an_absent_head_is_counted_apart_from_bad_sectors_and_short_dumps() {
-        use crate::LeadingGapReader;
-
         // 60 bytes of medium that begin 40 bytes into a 100-byte volume.
-        let medium = Cursor::new((0..60u8).collect::<Vec<_>>());
-        let gapped = LeadingGapReader::new(medium, 40).expect("length");
-        let (mut reader, stats) = TolerantReader::new(gapped, 100).unwrap();
-        assert_eq!(reader.len(), 100);
-
-        let mut all = Vec::new();
-        reader.read_to_end(&mut all).unwrap();
-        assert_eq!(all.len(), 100, "the whole volume is served");
-        assert!(all[..40].iter().all(|&b| b == 0), "the head reads as zeros");
-        assert_eq!(&all[40..50], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
-        assert_eq!(stats.absent_bytes(), 40);
-        assert_eq!(stats.missing_bytes(), 0, "nothing is past the end");
-        assert_eq!(stats.errored_bytes(), 0, "nothing failed to read");
-        assert_eq!(stats.read_errors(), 0, "an absent head is not an error");
-        assert!(stats.any());
-
-        // Re-reading the head counts the same bytes once, like the others.
-        reader.seek(SeekFrom::Start(0)).unwrap();
-        let mut again = vec![0u8; 40];
-        reader.read_exact(&mut again).unwrap();
-        assert_eq!(stats.absent_bytes(), 40);
+        let medium: Vec<u8> = (0..60).collect();
+        let gapped = || crate::LeadingGapReader::new(medium.clone(), 40).expect("size");
+        for is_known in [true, false] {
+            let stats = ReadSubstitutions::default();
+            let reader = TolerantReader::with_stats(gapped(), 100, &stats).expect("size");
+            // Only with `std` the error of the gapped reader tells the same.
+            let reader = if is_known || cfg!(not(feature = "std")) {
+                reader.with_absent_head(40)
+            } else {
+                reader
+            };
+            // The second time counts the same bytes.
+            for _ in 0..2 {
+                let bytes = read_all(&reader);
+                assert_eq!(bytes[..40], [0; 40]);
+                assert_eq!(bytes[40..], medium);
+            }
+            assert_eq!(stats.absent_bytes(), 40);
+            assert_eq!((stats.missing_bytes(), stats.errored_bytes()), (0, 0));
+            assert_eq!(stats.read_errors(), 0);
+        }
     }
 
     #[test]
     fn ranges_coalesce_overlaps_and_neighbours() {
         let mut ranges = Ranges::default();
-        ranges.add(10, 20);
-        ranges.add(30, 40);
-        assert_eq!(ranges.total(), 20);
-        ranges.add(20, 30); // bridges the two
-        assert_eq!(ranges.0.len(), 1);
-        assert_eq!(ranges.total(), 30);
-        ranges.add(5, 15); // overlaps the front
-        assert_eq!(ranges.total(), 35);
-        ranges.add(50, 50); // empty
-        assert_eq!(ranges.total(), 35);
-        ranges.add(0, 100); // swallows everything
-        assert_eq!(ranges.0.len(), 1);
+        for (start, end, expected) in [
+            (30, 40, &[(30, 40)][..]),
+            (10, 20, &[(10, 20), (30, 40)]),
+            (50, 50, &[(10, 20), (30, 40)]),
+            (12, 15, &[(10, 20), (30, 40)]),
+            (20, 30, &[(10, 40)]),
+            (5, 15, &[(5, 40)]),
+            (60, 70, &[(5, 40), (60, 70)]),
+            (80, 90, &[(5, 40), (60, 70), (80, 90)]),
+            (35, 82, &[(5, 90)]),
+            (0, 100, &[(0, 100)]),
+        ] {
+            ranges.add(start, end).expect("memory");
+            assert_eq!(ranges.0, expected);
+        }
         assert_eq!(ranges.total(), 100);
     }
 }

@@ -5,9 +5,8 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use fsmnt::device::{
-    DetectedBootSector, DeviceReader, HostDriveEnumerator, HostDriveError, HostDriveId,
-    HostDriveInfo, HostDriveResult, HostVolumeResolver, LogicalVolume, PhysicalExtent,
-    SourceSelection,
+    DetectedBootSector, HostDriveEnumerator, HostDriveError, HostDriveId, HostDriveInfo,
+    HostDriveResult, HostVolumeResolver, LogicalVolume, PhysicalExtent, ReadAt, SourceSelection,
 };
 use fsmnt::driver::{DriverRegistry, FilesystemDriver};
 use fsmnt::{
@@ -89,11 +88,11 @@ impl FilesystemDriver for FixtureDriver {
 
     fn open(
         &self,
-        mut reader: Box<dyn DeviceReader>,
+        reader: Box<dyn ReadAt>,
         _detected: DetectedBootSector,
     ) -> FsResult<Box<dyn TargetFilesystem>> {
         let mut prefix = [0_u8; 1025];
-        reader.read_exact(&mut prefix)?;
+        reader.read_exact_at(0, &mut prefix)?;
         Ok(Box::new(FixtureFilesystem::new(prefix[1024])?))
     }
 }
@@ -137,9 +136,7 @@ impl FixtureFilesystem {
                 files: BTreeMap::from([("nested.txt", b"nested".as_slice())]),
                 directories: &[""],
             }),
-            _ => Err(FsError::Filesystem(format!(
-                "unknown fixture marker {marker}"
-            ))),
+            _ => Err(FsError::damaged(format!("unknown fixture marker {marker}"))),
         }
     }
 
@@ -153,7 +150,7 @@ impl FixtureFilesystem {
 }
 
 impl TargetFilesystem for FixtureFilesystem {
-    fn read(&mut self, path: &str) -> FsResult<Vec<u8>> {
+    fn read(&self, path: &str) -> FsResult<Vec<u8>> {
         let path = Self::normalize(path);
         self.files
             .get(path)
@@ -167,20 +164,20 @@ impl TargetFilesystem for FixtureFilesystem {
             })
     }
 
-    fn try_exists(&mut self, path: &str) -> FsResult<bool> {
+    fn try_exists(&self, path: &str) -> FsResult<bool> {
         let path = Self::normalize(path);
         Ok(self.is_directory(path) || self.files.contains_key(path))
     }
 
-    fn try_is_dir(&mut self, path: &str) -> FsResult<bool> {
+    fn try_is_dir(&self, path: &str) -> FsResult<bool> {
         Ok(self.is_directory(Self::normalize(path)))
     }
 
-    fn try_is_file(&mut self, path: &str) -> FsResult<bool> {
+    fn try_is_file(&self, path: &str) -> FsResult<bool> {
         Ok(self.files.contains_key(Self::normalize(path)))
     }
 
-    fn metadata(&mut self, path: &str) -> FsResult<FsMetadata> {
+    fn metadata(&self, path: &str) -> FsResult<FsMetadata> {
         let path = Self::normalize(path);
         if self.is_directory(path) {
             return Ok(FsMetadata {
@@ -198,7 +195,7 @@ impl TargetFilesystem for FixtureFilesystem {
         })
     }
 
-    fn read_dir(&mut self, path: &str) -> FsResult<Vec<FsEntry>> {
+    fn read_dir(&self, path: &str) -> FsResult<Vec<FsEntry>> {
         let path = Self::normalize(path);
         if !self.is_directory(path) {
             return Err(FsError::NotADirectory(path.to_string()));
@@ -241,7 +238,6 @@ fn insert_direct_child(
     };
     entries.entry(name.to_string()).or_insert_with(|| FsEntry {
         name: name.to_string(),
-        path: PathBuf::from(candidate),
         flags: FsEntryFlags::empty(),
         file_id: None,
         metadata: FsMetadata {
@@ -273,7 +269,7 @@ fn fstab_resolves_cross_drive_uuids_and_routes_nested_mounts() {
         "/etc/fstab",
     )
     .expect("compose fixture namespace");
-    let mut filesystem = opened.filesystem;
+    let filesystem = opened.filesystem;
 
     assert_eq!(filesystem.read("/root.txt").expect("root"), b"root");
     assert_eq!(

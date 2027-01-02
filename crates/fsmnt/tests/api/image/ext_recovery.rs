@@ -72,7 +72,7 @@ fn the_backup_superblock_option_opens_a_wiped_primary() {
 
     let options = ImageOpenOptions::new()
         .with_filesystem_options(FilesystemOpenOptions::new().with_ext_backup_superblock(Some(1)));
-    let mut opened = open_image_with_options(file.path(), &drivers::default_registry(), options)
+    let opened = open_image_with_options(file.path(), &drivers::default_registry(), options)
         .expect("the group 1 backup should open the volume");
     let entries = opened
         .filesystem

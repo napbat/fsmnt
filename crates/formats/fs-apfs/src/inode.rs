@@ -7,6 +7,7 @@
 use alloc::vec::Vec;
 
 use bitflags::bitflags;
+use fsmnt_parser_core::memory::try_to_vec;
 use zerocopy::{
     FromBytes, I32, Immutable, KnownLayout, LittleEndian as LE, U16, U32, U64, Unaligned,
 };
@@ -189,6 +190,14 @@ pub struct Inode {
 }
 
 impl Inode {
+    /// Copies the inode. `clone` stops the program when it has no memory.
+    pub(crate) fn try_clone(&self) -> Result<Self> {
+        Ok(Self {
+            xfields: try_to_vec(&self.xfields)?,
+            ..*self
+        })
+    }
+
     /// Parses an inode from a `j_inode_val_t` record value.
     ///
     /// # Errors
@@ -217,7 +226,7 @@ impl Inode {
             group: raw.group.get(),
             mode: raw.mode.get(),
             uncompressed_size: raw.uncompressed_size.get(),
-            xfields: xfields.to_vec(),
+            xfields: try_to_vec(xfields)?,
         })
     }
 

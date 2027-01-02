@@ -67,6 +67,32 @@ impl ByteOrder {
     }
 }
 
+impl ByteOrder {
+    pub(crate) fn write_u16(self, bytes: &mut [u8], offset: usize, value: u16) {
+        let raw = match self {
+            Self::Little => value.to_le_bytes(),
+            Self::Big => value.to_be_bytes(),
+        };
+        bytes[offset..offset + 2].copy_from_slice(&raw);
+    }
+
+    pub(crate) fn write_u32(self, bytes: &mut [u8], offset: usize, value: u32) {
+        let raw = match self {
+            Self::Little => value.to_le_bytes(),
+            Self::Big => value.to_be_bytes(),
+        };
+        bytes[offset..offset + 4].copy_from_slice(&raw);
+    }
+
+    pub(crate) fn write_u64(self, bytes: &mut [u8], offset: usize, value: u64) {
+        let raw = match self {
+            Self::Little => value.to_le_bytes(),
+            Self::Big => value.to_be_bytes(),
+        };
+        bytes[offset..offset + 8].copy_from_slice(&raw);
+    }
+}
+
 /// Which of the paired superblock areas owns the selected snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SuperblockCopy {

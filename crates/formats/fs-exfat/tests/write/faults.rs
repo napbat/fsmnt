@@ -2,7 +2,7 @@
 
 use fs_exfat::io::{self, Read, Seek, SeekFrom, Write};
 use fs_exfat::{ExFatError, ExFatWriter, Result};
-use fsmnt_testkit::Cursor;
+use fsmnt_testkit::{Cursor, checked_locks};
 
 use crate::support::{FLAGS, LAYOUTS, TIME, check, pattern};
 
@@ -135,7 +135,7 @@ fn a_crash_loses_only_clusters() {
     for layout in LAYOUTS {
         let mut image = layout.build();
         let mut fs = Faulty::new(image.clone(), None);
-        let mut volume = ExFatWriter::new(&mut fs).expect("open for writes");
+        let mut volume = ExFatWriter::new(&mut fs, checked_locks()).expect("open for writes");
         let errors = run(&mut volume, &mut fs);
         assert!(errors.is_empty(), "{errors:?}");
         volume.finish(&mut fs).expect("finish");
@@ -157,7 +157,7 @@ fn a_write_error_keeps_the_volume_consistent() {
         let mut fail_at = 0;
         loop {
             let mut fs = Faulty::new(layout.build(), Some(fail_at));
-            let mut volume = ExFatWriter::new(&mut fs).expect("open for writes");
+            let mut volume = ExFatWriter::new(&mut fs, checked_locks()).expect("open for writes");
             run(&mut volume, &mut fs);
             if volume.finish(&mut fs).is_err() {
                 volume.finish(&mut fs).expect("finish again");
@@ -186,7 +186,7 @@ fn a_damaged_volume_gives_errors_and_no_panic() {
     };
     for layout in LAYOUTS {
         let mut fs = Faulty::new(layout.build(), None);
-        let mut volume = ExFatWriter::new(&mut fs).expect("open for writes");
+        let mut volume = ExFatWriter::new(&mut fs, checked_locks()).expect("open for writes");
         run(&mut volume, &mut fs);
         volume.finish(&mut fs).expect("finish");
         let clean = fs.inner.into_inner();
@@ -213,7 +213,7 @@ fn a_damaged_volume_gives_errors_and_no_panic() {
                 image[place] = [0, 1, 2, 3, 20, 0x05, 0x85, 0xC0, 0xC1, 0xFF][random(10)];
             }
             let mut fs = Faulty::new(image, None);
-            if let Ok(mut volume) = ExFatWriter::new(&mut fs) {
+            if let Ok(mut volume) = ExFatWriter::new(&mut fs, checked_locks()) {
                 run(&mut volume, &mut fs);
                 // The result can be an error, because the volume is damaged.
                 let _ = volume.finish(&mut fs);

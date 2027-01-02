@@ -6,6 +6,7 @@ use zerocopy::{FromBytes, Immutable, KnownLayout, LittleEndian, U16, U32, Unalig
 use crate::attribute::NtfsAttributeType;
 use crate::attribute::value::{NtfsAttributeValue, NtfsResidentAttributeValue};
 use crate::error::{NtfsError, Result};
+use crate::helpers::read_bytes;
 use crate::io::{Read, Seek};
 use crate::structured_values::{
     NtfsStructuredValue, NtfsStructuredValueFromResidentAttributeValue,
@@ -242,8 +243,7 @@ impl NtfsEa {
                 expected: u64::try_from(usize::MAX).unwrap_or(u64::MAX),
                 actual: value_length,
             })?;
-        let mut data = alloc::vec![0u8; len];
-        r.read_exact(&mut data)?;
+        let data = read_bytes(r, len)?;
         Ok(Self { data, position })
     }
 

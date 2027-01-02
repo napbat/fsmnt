@@ -15,8 +15,10 @@ description = "Read-only Linux fscrypt (file-based encryption) shared by ext4, f
 # = false` in `[workspace.dependencies]`); none of them may pull `std`.
 aes = { workspace = true }
 chacha20 = { workspace = true }
+fsmnt-parser-core = { workspace = true, default-features = false }
 hkdf = { workspace = true }
 hmac = { workspace = true }
+once_cell = { workspace = true }
 poly1305 = { workspace = true }
 polyval = { workspace = true }
 sha2 = { workspace = true }
@@ -24,12 +26,16 @@ siphasher = { workspace = true }
 sm4 = { workspace = true }
 subtle = { workspace = true }
 thiserror = { workspace = true }
-xts-mode = { workspace = true }
 zeroize = { workspace = true }
+
+[dev-dependencies]
+fsmnt-testkit = { workspace = true }
+# The reference for the XTS mode.
+xts-mode = { workspace = true }
 
 [features]
 default = []
-std = ["thiserror/std"]
+std = ["fsmnt-parser-core/std", "thiserror/std"]
 
 [lints]
 workspace = true

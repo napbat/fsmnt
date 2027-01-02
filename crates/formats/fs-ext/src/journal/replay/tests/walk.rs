@@ -40,10 +40,9 @@ fn walk_processes_one_tx_and_stops_at_bad_magic() {
 }
 
 #[test]
-fn classic_walk_reads_last_block_at_s_maxlen_index() {
-    // jbd2 1-indexed convention: for s_maxlen=N, valid data block
-    // indices are 1..=N inclusive. The walk must read the block at
-    // index s_maxlen itself.
+fn classic_walk_wraps_after_the_last_block() {
+    // The journal has `s_maxlen` blocks, so the last one is `s_maxlen - 1`.
+    // After it, the walk goes on at `s_first`.
     let bs = 4096usize;
     let mode = JournalChecksumMode::None;
     let mut source = dummy_source(
@@ -92,25 +91,22 @@ fn classic_walk_reads_last_block_at_s_maxlen_index() {
         1,
         "the descriptor at block 1 must commit"
     );
-    let stop = plan.stop.as_ref().expect("stop fires on block 5");
-    assert!(matches!(stop.reason, StopReason::BadMagic));
-    assert_eq!(
-        stop.position.journal_block, 5,
-        "stop must register at block index 5 = s_maxlen"
+    assert!(
+        plan.stop.is_none(),
+        "the log is full, and ends at its start"
     );
 }
 
 #[test]
-fn classic_walk_wraps_from_past_maxlen_back_to_first() {
-    // Start at s_maxlen itself. After reading that slot, descriptor data
-    // should wrap to s_first, then the walk should continue normally.
+fn classic_walk_wraps_in_a_transaction() {
+    // The descriptor is in the last block, and its data is at `s_first`.
     let bs = 4096usize;
     let mode = JournalChecksumMode::None;
     let mut source = dummy_source(
         u32::try_from(bs).expect("the test fixture value fits in u32"),
         mode,
     );
-    source.maxlen = 4;
+    source.maxlen = 5;
     source.first = 1;
     source.start = 4;
 

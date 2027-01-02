@@ -1,13 +1,14 @@
 use alloc::boxed::Box;
 use core::ops::Range;
 
-use fsmnt_parser_core::error::{self as fse, ParserError};
 use thiserror::Error;
 
 use crate::attribute::NtfsAttributeType;
 use crate::io;
 use crate::types::NtfsPosition;
 use crate::types::{Lcn, Vcn};
+
+mod conversion;
 
 /// Central result type of ntfs.
 pub type Result<T, E = NtfsError> = core::result::Result<T, E>;
@@ -16,6 +17,83 @@ pub type Result<T, E = NtfsError> = core::result::Result<T, E>;
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum NtfsError {
+    /// The file already exists.
+    #[error("the file already exists")]
+    AlreadyExists,
+    /// The writer does not change a stream that NTFS compresses.
+    #[error("a compressed file cannot change")]
+    CompressedFile,
+    /// A structure of a file is damaged, so the writer does not change it.
+    #[error("the file record {record} is damaged: {reason}")]
+    Damaged {
+        /// The number of the file record.
+        record: u64,
+        /// What is wrong.
+        reason: &'static str,
+    },
+    /// The directory has entries.
+    #[error("the directory is not empty")]
+    DirectoryNotEmpty,
+    /// The volume has no free space for the change.
+    #[error("the volume is full")]
+    DiskFull,
+    /// The writer does not change an encrypted stream.
+    #[error("an encrypted file cannot change")]
+    EncryptedFile,
+    /// The size is too large for the format or for the memory.
+    #[error("the file is too large")]
+    FileTooLarge,
+    /// A Windows that sleeps uses the volume, also after a fast startup.
+    #[error("the volume belongs to a Windows that is hibernated")]
+    Hibernated,
+    /// The name has characters that Windows does not permit, or a wrong length.
+    #[error("the name is invalid")]
+    InvalidName,
+    /// The operation needs a file.
+    #[error("the path is a directory")]
+    IsADirectory,
+    /// `$LogFile` has changes that are not on the volume.
+    #[error("the volume was not closed: its log has changes")]
+    LogNotClean,
+    /// A directory cannot go into itself.
+    #[error("a directory cannot move into itself")]
+    MoveIntoItself,
+    /// A volume that changes needs locks, and nobody gave them.
+    #[error("a volume that changes needs a lock of the system")]
+    NoLock,
+    /// The path does not exist.
+    #[error("the file does not exist")]
+    NotFound,
+    /// The volume is not safe to change.
+    #[error("the volume cannot change: {reason}")]
+    NotWritable {
+        /// Why it is not safe.
+        reason: &'static str,
+    },
+    /// The file belongs to the filesystem itself.
+    #[error("a file of the filesystem itself cannot change")]
+    SystemFile,
+    /// The file has the largest number of names.
+    #[error("the file has too many links")]
+    TooManyLinks,
+    /// The handle belongs to another volume, or its file is gone.
+    #[error("the handle is not an open file of this volume")]
+    UnknownHandle,
+    /// The writer knows only the versions 3.0 and 3.1.
+    #[error("the version {major}.{minor} of NTFS cannot change")]
+    UnsupportedVersion {
+        /// The major version.
+        major: u8,
+        /// The minor version.
+        minor: u8,
+    },
+    /// The volume has the dirty flag, so a checker must repair it first.
+    #[error("the volume is dirty: a checker must repair it first")]
+    VolumeDirty,
+    /// The writer does not change a file that the overlay filter of Windows
+    /// compressed.
+    #[error("a file with the compression of the overlay filter cannot change")]
+    WofFile,
     /// The caller cancelled the operation through its progress function.
     #[error("the operation was cancelled")]
     Cancelled,
@@ -581,12 +659,17 @@ pub enum NtfsError {
         #[doc = "Diagnostic reason value retained from the affected on-disk structure."]
         reason: &'static str,
     },
-    #[error("Decompression failed: {message}")]
-    #[doc = "Reports the decompression error condition encountered while reading NTFS data."]
-    DecompressionError {
-        #[doc = "Diagnostic `DecompressionError` value retained from the affected on-disk structure."]
-        message: alloc::string::String,
-    },
+    /// An allocation failed.
+    #[error("out of memory")]
+    OutOfMemory,
+    /// The size of the compression unit of a compressed attribute is zero or
+    /// too large.
+    #[error("The compression unit of a compressed attribute has an invalid size")]
+    InvalidCompressionUnit,
+    /// A compressed unit or chunk is damaged.
+    #[cfg(feature = "compression")]
+    #[error("Decompression failed: {0}")]
+    DecompressionError(#[source] nt_compression::Error),
     #[error("Invalid WOF compressed data: {reason}")]
     #[doc = "Reports malformed or inconsistent wof data metadata."]
     InvalidWofData {
@@ -761,127 +844,6 @@ pub enum NtfsError {
         #[doc = "Underlying error that caused this failure."]
         source: Box<NtfsError>,
     },
-}
-
-impl From<io::Error> for NtfsError {
-    fn from(error: io::Error) -> Self {
-        Self::Io(error)
-    }
-}
-
-impl From<fse::ErrorKind> for NtfsError {
-    fn from(kind: fse::ErrorKind) -> Self {
-        Self::Io(kind.into())
-    }
-}
-
-impl ParserError for NtfsError {
-    fn io_kind(&self) -> Option<fse::ErrorKind> {
-        let Self::Io(e) = self else {
-            return None;
-        };
-        Some(fse::io_error_kind(e))
-    }
-
-    fn byte_offset(&self) -> Option<u64> {
-        match self {
-            Self::AttributeNotFound { position, .. }
-            | Self::AttributeOfDifferentType { position, .. }
-            | Self::RecordTooSmall { position, .. }
-            | Self::InvalidAttributeLength { position, .. }
-            | Self::InvalidAttributeNameLength { position, .. }
-            | Self::InvalidAttributeNameOffset { position, .. }
-            | Self::InvalidByteCountInDataRunHeader { position, .. }
-            | Self::InvalidClusterCountInDataRunHeader { position, .. }
-            | Self::InvalidFileAllocatedSize { position, .. }
-            | Self::InvalidFileSignature { position, .. }
-            | Self::InvalidFileUsedSize { position, .. }
-            | Self::InvalidIndexAllocatedSize { position, .. }
-            | Self::InvalidIndexEntryDataRange { position, .. }
-            | Self::InvalidIndexEntrySize { position, .. }
-            | Self::InvalidIndexRootEntriesOffset { position, .. }
-            | Self::InvalidIndexRootUsedSize { position, .. }
-            | Self::InvalidIndexRootEntriesRange { position, .. }
-            | Self::InvalidIndexSignature { position, .. }
-            | Self::InvalidIndexUsedSize { position, .. }
-            | Self::InvalidNonResidentValueDataRange { position, .. }
-            | Self::InvalidResidentAttributeValueLength { position, .. }
-            | Self::InvalidResidentAttributeValueOffset { position, .. }
-            | Self::InvalidStructuredValueSize { position, .. }
-            | Self::InvalidTwoByteSignature { position, .. }
-            | Self::InvalidOemId { position, .. }
-            | Self::BitLockerEncrypted { position, .. }
-            | Self::InvalidUpdateSequenceCount { position, .. }
-            | Self::InvalidUpdateSequenceNumberRange { position, .. }
-            | Self::InvalidVcnInDataRunHeader { position, .. }
-            | Self::MissingIndexAllocation { position }
-            | Self::NotADirectory { position }
-            | Self::UnexpectedAttributeListAttribute { position }
-            | Self::UnexpectedNonResidentAttribute { position }
-            | Self::UnexpectedResidentAttribute { position }
-            | Self::UnsupportedAttributeType { position, .. }
-            | Self::UnsupportedFileNamespace { position, .. }
-            | Self::UpdateSequenceArrayExceedsRecordSize { position, .. }
-            | Self::UpdateSequenceNumberMismatch { position, .. }
-            | Self::VcnMismatchInIndexAllocation { position, .. }
-            | Self::VcnOutOfBoundsInIndexAllocation { position, .. }
-            | Self::InvalidUsnRecord { position, .. }
-            | Self::InvalidSid { position, .. }
-            | Self::InvalidSecurityDescriptor { position, .. }
-            | Self::InvalidAcl { position, .. }
-            | Self::InvalidQuotaEntry { position, .. }
-            | Self::InvalidObjectIdIndexEntry { position, .. }
-            | Self::InvalidReparsePointIndexEntry { position, .. }
-            | Self::InvalidAce { position, .. }
-            | Self::InvalidSdsEntry { position, .. }
-            | Self::CircularAttributeList { position, .. }
-            | Self::IndexBTreeTooDeep { position, .. }
-            | Self::InvalidReparsePointData { position, .. }
-            | Self::ReparseTagMismatch { position, .. }
-            | Self::ReparseDataTooLarge { position, .. }
-            | Self::InvalidLogFileRecord { position, .. }
-            | Self::InvalidEfsMetadata { position, .. }
-            | Self::InvalidTxfData { position, .. }
-            | Self::UnsupportedLfsVersion { position, .. } => {
-                position.value().map(core::num::NonZero::get)
-            }
-            Self::BufferTooSmall { .. }
-            | Self::Cancelled
-            | Self::InvalidFileRecordNumber { .. }
-            | Self::InvalidMftLcn
-            | Self::InvalidMftMirrLcn
-            | Self::InvalidRecordSizeInfo { .. }
-            | Self::InvalidSectorsPerCluster { .. }
-            | Self::InvalidTime
-            | Self::InvalidUpcaseTableSize { .. }
-            | Self::Io(..)
-            | Self::LcnTooBig { .. }
-            | Self::TotalSectorsTooBig { .. }
-            | Self::UnsupportedClusterSize { .. }
-            | Self::UnsupportedSectorSize { .. }
-            | Self::ClusterOutOfRange { .. }
-            | Self::DecompressionError { .. }
-            | Self::InvalidWofData { .. }
-            | Self::UnsupportedFeature { .. }
-            | Self::CompressedAttributeNotSupported
-            | Self::MftRecordParseFailed { .. }
-            | Self::VcnTooBig { .. } => None,
-        }
-    }
-}
-
-// To stay compatible with standardized interfaces (e.g. io::Read, io::Seek),
-// we sometimes need to convert from NtfsError to io::Error.
-impl From<NtfsError> for io::Error {
-    fn from(error: NtfsError) -> Self {
-        match error {
-            NtfsError::Io(e) => e,
-            #[cfg(feature = "std")]
-            other => std::io::Error::other(other),
-            #[cfg(not(feature = "std"))]
-            _ => io::ErrorKind::Other.into(),
-        }
-    }
 }
 
 #[cfg(test)]

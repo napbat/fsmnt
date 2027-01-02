@@ -1,10 +1,9 @@
 use super::{
-    APP_EXEC_LINK_REPARSE_DATA_HEADER_SIZE, AppExecLinkReparseDataHeader, ArrayVec, FromBytes,
+    APP_EXEC_LINK_REPARSE_DATA_HEADER_SIZE, AppExecLinkReparseDataHeader, FromBytes,
     LX_SYMLINK_REPARSE_DATA_HEADER_SIZE, LX_SYMLINK_VERSION, LxSymlinkReparseDataHeader,
-    MAX_PATH_BUFFER_SIZE, MOUNT_POINT_REPARSE_DATA_HEADER_SIZE, MountPointReparseDataHeader,
-    NtfsError, NtfsPosition, NtfsReparsePoint, Result, SYMLINK_REPARSE_DATA_HEADER_SIZE,
-    SymbolicLinkReparseDataHeader, decode_utf16le, reparse_tags, split_utf16le_null_terminated,
-    symlink_flags,
+    MOUNT_POINT_REPARSE_DATA_HEADER_SIZE, MountPointReparseDataHeader, NtfsError, NtfsPosition,
+    NtfsReparsePoint, Result, SYMLINK_REPARSE_DATA_HEADER_SIZE, SymbolicLinkReparseDataHeader, Vec,
+    decode_utf16le, reparse_tags, split_utf16le_null_terminated, symlink_flags, try_to_vec,
 };
 
 /// Reads one UTF-16LE name from the path buffer of a link.
@@ -13,8 +12,7 @@ fn read_name(
     offset: u16,
     length: u16,
     beyond_buffer: &'static str,
-    too_large: &'static str,
-) -> Result<ArrayVec<u8, MAX_PATH_BUFFER_SIZE>> {
+) -> Result<Vec<u8>> {
     let invalid = |reason| NtfsError::InvalidReparsePointData {
         position: NtfsPosition::none(),
         reason,
@@ -23,7 +21,7 @@ fn read_name(
     let bytes = path_buffer
         .get(start..start + usize::from(length))
         .ok_or_else(|| invalid(beyond_buffer))?;
-    ArrayVec::try_from(bytes).map_err(|_| invalid(too_large))
+    Ok(try_to_vec(bytes)?)
 }
 
 /// Parsed symbolic link reparse point.
@@ -36,9 +34,9 @@ fn read_name(
 #[derive(Clone, Debug)]
 pub struct NtfsSymbolicLink {
     /// The target path (substitute name) as UTF-16LE bytes.
-    substitute_name: ArrayVec<u8, MAX_PATH_BUFFER_SIZE>,
+    substitute_name: Vec<u8>,
     /// The display path (print name) as UTF-16LE bytes.
-    print_name: ArrayVec<u8, MAX_PATH_BUFFER_SIZE>,
+    print_name: Vec<u8>,
     /// True if this is a relative symlink.
     is_relative: bool,
 }
@@ -76,14 +74,12 @@ impl NtfsSymbolicLink {
             header.substitute_name_offset.get(),
             header.substitute_name_length.get(),
             "substitute name extends beyond path buffer",
-            "substitute name too large",
         )?;
         let print_name = read_name(
             path_buffer,
             header.print_name_offset.get(),
             header.print_name_length.get(),
             "print name extends beyond path buffer",
-            "print name too large",
         )?;
 
         let is_relative = header.flags.get() & symlink_flags::SYMLINK_FLAG_RELATIVE != 0;
@@ -145,9 +141,9 @@ impl NtfsSymbolicLink {
 #[derive(Clone, Debug)]
 pub struct NtfsMountPoint {
     /// The target path (substitute name) as UTF-16LE bytes.
-    substitute_name: ArrayVec<u8, MAX_PATH_BUFFER_SIZE>,
+    substitute_name: Vec<u8>,
     /// The display path (print name) as UTF-16LE bytes.
-    print_name: ArrayVec<u8, MAX_PATH_BUFFER_SIZE>,
+    print_name: Vec<u8>,
 }
 
 impl NtfsMountPoint {
@@ -183,14 +179,12 @@ impl NtfsMountPoint {
             header.substitute_name_offset.get(),
             header.substitute_name_length.get(),
             "substitute name extends beyond path buffer",
-            "substitute name too large",
         )?;
         let print_name = read_name(
             path_buffer,
             header.print_name_offset.get(),
             header.print_name_length.get(),
             "print name extends beyond path buffer",
-            "print name too large",
         )?;
 
         Ok(Self {
@@ -240,7 +234,7 @@ impl NtfsMountPoint {
 #[derive(Clone, Debug)]
 pub struct NtfsLxSymlink {
     /// The target path as UTF-8 bytes.
-    target_path: ArrayVec<u8, MAX_PATH_BUFFER_SIZE>,
+    target_path: Vec<u8>,
 }
 
 impl NtfsLxSymlink {
@@ -277,13 +271,7 @@ impl NtfsLxSymlink {
         }
 
         let path_bytes = &data[LX_SYMLINK_REPARSE_DATA_HEADER_SIZE..];
-        let mut target_path = ArrayVec::new();
-        target_path.try_extend_from_slice(path_bytes).map_err(|_| {
-            NtfsError::InvalidReparsePointData {
-                position: NtfsPosition::none(),
-                reason: "WSL symlink target path too large",
-            }
-        })?;
+        let target_path = try_to_vec(path_bytes)?;
 
         Ok(Self { target_path })
     }
@@ -321,13 +309,13 @@ pub struct NtfsAppExecLink {
     /// Version from the header (typically 3).
     version: u32,
     /// Package family name as UTF-16LE bytes.
-    package_id: ArrayVec<u8, MAX_PATH_BUFFER_SIZE>,
+    package_id: Vec<u8>,
     /// Application user model ID as UTF-16LE bytes.
-    entry_point: ArrayVec<u8, MAX_PATH_BUFFER_SIZE>,
+    entry_point: Vec<u8>,
     /// Target executable path as UTF-16LE bytes.
-    executable: ArrayVec<u8, MAX_PATH_BUFFER_SIZE>,
+    executable: Vec<u8>,
     /// Application type as UTF-16LE bytes (may be empty).
-    application_type: ArrayVec<u8, MAX_PATH_BUFFER_SIZE>,
+    application_type: Vec<u8>,
 }
 
 impl NtfsAppExecLink {
@@ -361,48 +349,20 @@ impl NtfsAppExecLink {
 
         // Split on UTF-16LE null terminators (0x00, 0x00).
         // We expect 3 required strings + 1 optional.
-        let strings = split_utf16le_null_terminated(string_data)?;
-
-        if strings.len() < 3 {
+        let mut strings = split_utf16le_null_terminated(string_data)?;
+        let (Some(package_id), Some(entry_point), Some(executable)) =
+            (strings.next(), strings.next(), strings.next())
+        else {
             return Err(NtfsError::InvalidReparsePointData {
                 position: NtfsPosition::none(),
                 reason: "AppExecLink data contains fewer than 3 strings",
             });
-        }
+        };
 
-        let mut package_id = ArrayVec::new();
-        package_id.try_extend_from_slice(strings[0]).map_err(|_| {
-            NtfsError::InvalidReparsePointData {
-                position: NtfsPosition::none(),
-                reason: "AppExecLink package ID too large",
-            }
-        })?;
-
-        let mut entry_point = ArrayVec::new();
-        entry_point.try_extend_from_slice(strings[1]).map_err(|_| {
-            NtfsError::InvalidReparsePointData {
-                position: NtfsPosition::none(),
-                reason: "AppExecLink entry point too large",
-            }
-        })?;
-
-        let mut executable = ArrayVec::new();
-        executable.try_extend_from_slice(strings[2]).map_err(|_| {
-            NtfsError::InvalidReparsePointData {
-                position: NtfsPosition::none(),
-                reason: "AppExecLink executable path too large",
-            }
-        })?;
-
-        let mut application_type = ArrayVec::new();
-        if strings.len() > 3 {
-            application_type
-                .try_extend_from_slice(strings[3])
-                .map_err(|_| NtfsError::InvalidReparsePointData {
-                    position: NtfsPosition::none(),
-                    reason: "AppExecLink application type too large",
-                })?;
-        }
+        let package_id = try_to_vec(package_id)?;
+        let entry_point = try_to_vec(entry_point)?;
+        let executable = try_to_vec(executable)?;
+        let application_type = try_to_vec(strings.next().unwrap_or_default())?;
 
         Ok(Self {
             version,

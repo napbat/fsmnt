@@ -18,18 +18,8 @@ use crate::types::{FscryptMasterKey, FscryptPolicy, FscryptPolicyKind};
 /// (v2 only; v1 + casefold is rejected by the kernel).
 #[must_use]
 pub fn derive_dirhash_key(master_key: &FscryptMasterKey, nonce: &[u8; 16]) -> [u8; 16] {
-    use zeroize::Zeroizing;
-
-    // Zeroizing wraps the heap derivation buffer so the bytes are
-    // scrubbed once we copy into the caller's [u8; 16] return value.
-    let okm: Zeroizing<alloc::vec::Vec<u8>> = Zeroizing::new(kdf::v2::derive(
-        master_key,
-        kdf::v2::ctx::DIRHASH_KEY,
-        nonce,
-        16,
-    ));
     let mut key = [0u8; 16];
-    key.copy_from_slice(&okm);
+    kdf::v2::derive(master_key, kdf::v2::ctx::DIRHASH_KEY, nonce, &mut key);
     key
 }
 
@@ -84,8 +74,8 @@ pub fn siphash24(key: &[u8; 16], name: &[u8]) -> (u32, u32) {
 /// rejects v1 + casefold, having no v1 path to a dirhash key),
 /// [`FscryptError::UnsupportedMode`] via
 /// [`crate::policy::validate_supported`] for any unsupported mode or
-/// flag combination, and [`FscryptError::KeyUnwrapFailed`] when a
-/// hardware-wrapped key will not unwrap.
+/// flag combination, [`FscryptError::KeyUnwrapFailed`] when a
+/// hardware-wrapped key will not unwrap, and [`FscryptError::OutOfMemory`].
 ///
 /// # Panics
 ///

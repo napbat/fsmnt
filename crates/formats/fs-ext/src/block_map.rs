@@ -1,9 +1,12 @@
+use fsmnt_parser_core::memory::{try_push, try_zeroed};
 use zerocopy::byteorder::U32;
 use zerocopy::{FromBytes, LittleEndian as LE};
 
 use crate::error::{ExtError, Result};
 use crate::ext::Ext;
 use crate::io::{Read, Seek, SeekFrom};
+
+pub(crate) mod edit;
 
 /// Number of direct block pointers in the `i_block` array.
 const DIRECT_BLOCKS: u32 = 12;
@@ -86,7 +89,7 @@ pub(crate) fn collect_block_map_blocks_into<T: Read + Seek>(
     for i in 0..DIRECT_BLOCKS as usize {
         let ptr = read_ptr(i_block, i * 4);
         if let Some(block) = validate_ptr(ext, ptr)? {
-            out.push(block);
+            try_push(out, block)?;
         }
     }
 
@@ -98,7 +101,7 @@ pub(crate) fn collect_block_map_blocks_into<T: Read + Seek>(
     ] {
         let ptr = read_ptr(i_block, offset);
         if let Some(block) = validate_ptr(ext, ptr)? {
-            out.push(block);
+            try_push(out, block)?;
             collect_indirect_blocks(ext, fs, block, levels, out)?;
         }
     }
@@ -119,13 +122,13 @@ fn collect_indirect_blocks<T: Read + Seek>(
 ) -> Result<()> {
     let block_size = ext.block_size as usize;
     fs.seek(SeekFrom::Start(pointer_block * u64::from(ext.block_size)))?;
-    let mut buf = alloc::vec![0u8; block_size];
+    let mut buf = try_zeroed(block_size)?;
     fs.read_exact(&mut buf)?;
 
     for i in 0..block_size / 4 {
         let ptr = read_ptr(&buf, i * 4);
         if let Some(block) = validate_ptr(ext, ptr)? {
-            out.push(block);
+            try_push(out, block)?;
             if levels > 1 {
                 collect_indirect_blocks(ext, fs, block, levels - 1, out)?;
             }

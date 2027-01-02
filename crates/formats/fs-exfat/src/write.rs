@@ -13,18 +13,30 @@
 //! - `file` reads and writes the data of open files.
 //! - `tree` creates, removes and moves files and directories.
 //!
+//! # Locks
+//!
+//! A request locks in this order: the open file, its growth, the metadata. It
+//! reads and writes the data of files without the lock of the metadata, and it
+//! follows the chain of a file on the source. This is safe, because a change only
+//! adds clusters after the end that the request knows. To cut a file, a request has
+//! the lock of the file alone.
+//!
 //! # Order of the writes
 //!
 //! Each operation writes in an order that never gives one cluster to two
-//! files. The bitmap gets new clusters first, then the FAT and the data, and
-//! then the entry set that uses them. An entry set goes before its clusters
+//! files. The bitmap gets new clusters first, then the data, the FAT,
+//! and the entry set that uses them. An entry set goes before its clusters
 //! become free. A crash can leave clusters that no entry set uses. The dirty
 //! flag tells a checker to look for them.
 //!
 //! One write changes the file entry and the stream entry together, because
 //! their checksum covers both. So they are never in two sectors.
 
-use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use fsmnt_parser_core::memory::Shared;
+use fsmnt_parser_core::open_files::{FilesOwner, OpenFiles};
+use fsmnt_parser_core::sync::{Lock, LockRank, Locks};
 
 use crate::error::{ExFatError, Result};
 use crate::exfat::ExFat;
@@ -52,17 +64,44 @@ use stream::{Space, Stream};
 ///
 /// Call [`finish`](Self::finish) at the end. It marks the volume as clean.
 ///
-/// While an `ExFatWriter` exists, nothing else can write to the volume. Another
-/// reader sees the result of each finished operation.
+/// While an `ExFatWriter` exists, nothing else can write to the volume.
+///
+/// # Many requests at the same time
+///
+/// Each thread gives its own `fs`. Requests wait for each other only for the
+/// changes of the bitmap, the FAT and the directories, and not for the data of a
+/// file:
+///
+/// - Reads and writes of files run at the same time, also in one file.
+/// - Writes after the last valid byte of the same file run one after the other. So a
+///   file never includes bytes that nobody wrote.
+/// - To cut a file, a request waits for the other requests of that file.
 #[derive(Debug)]
 pub struct ExFatWriter {
-    exfat: ExFat,
+    exfat: Shared<ExFat>,
+    was_dirty: bool,
+    metadata: Lock<Metadata>,
+    /// Recognizes the handles without the lock.
+    owner: FilesOwner,
+    /// Whether the volume is surely marked as dirty.
+    is_marked: AtomicBool,
+}
+
+/// The tables and the directories, which one request changes at a time.
+///
+/// Between two changes, the source has all of it. So a request that reads a
+/// directory only shares the lock.
+#[derive(Debug)]
+struct Metadata {
+    exfat: Shared<ExFat>,
     space: Space,
     /// The clusters of the root directory, which has no entry set.
     root: Stream,
     marks: Marks,
     /// The open files and directories.
-    nodes: Vec<Node>,
+    files: OpenFiles<Node>,
+    /// How to make the locks of an open file.
+    locks: Locks,
 }
 
 impl ExFatWriter {
@@ -70,10 +109,11 @@ impl ExFatWriter {
     ///
     /// # Errors
     ///
-    /// Returns the errors of [`ExFat::new`] and [`ExFat::load_metadata`], and
-    /// [`ExFatError::NotWritable`] if the layout is not safe to change. This
-    /// includes a volume with two FATs, which `TexFAT` uses.
-    pub fn new<T: Read + Write + Seek>(fs: &mut T) -> Result<Self> {
+    /// Returns the errors of [`ExFat::new`] and [`ExFat::load_metadata`],
+    /// [`ExFatError::NotWritable`] if the layout is not safe to change, and an error
+    /// if `locks` gives no lock. A volume with two FATs, which `TexFAT` uses, is not
+    /// safe to change.
+    pub fn new<T: Read + Write + Seek>(fs: &mut T, locks: Locks) -> Result<Self> {
         let mut exfat = ExFat::new(fs)?;
         check_layout(&exfat, fs)?;
         exfat.load_metadata(fs)?;
@@ -86,12 +126,26 @@ impl ExFatWriter {
             Stream::new(first, count, false).check(&mut space, fs)?;
         }
         let root = Stream::whole_chain(&mut space, fs, exfat.root_directory_cluster())?;
+        let marks = Marks::new(&exfat);
+        let files = OpenFiles::new()?;
+        let exfat = Shared::try_new(exfat)?;
         Ok(Self {
-            marks: Marks::new(&exfat),
+            was_dirty: marks.was_dirty(),
+            owner: files.owner(),
+            is_marked: AtomicBool::new(false),
+            metadata: Lock::new(
+                locks,
+                LockRank::Metadata,
+                Metadata {
+                    exfat: exfat.clone(),
+                    space,
+                    root,
+                    marks,
+                    files,
+                    locks,
+                },
+            )?,
             exfat,
-            space,
-            root,
-            nodes: Vec::new(),
         })
     }
 
@@ -107,21 +161,32 @@ impl ExFatWriter {
     /// Such a volume stays dirty, because only a checker can repair it.
     #[must_use]
     pub fn was_dirty(&self) -> bool {
-        self.marks.was_dirty()
+        self.was_dirty
+    }
+
+    /// Calls `read` while no directory and no table changes. So `read` can use
+    /// [`ExFat`] on the same source.
+    ///
+    /// `read` must not use this writer, because a thread cannot lock two times.
+    pub fn without_changes<R>(&self, read: impl FnOnce() -> R) -> R {
+        let _metadata = self.metadata.share();
+        read()
     }
 
     /// Returns the number of free clusters.
     ///
-    /// It first frees the clusters of removed files that no handle uses.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the bitmap cannot be changed.
-    pub fn free_clusters<T: Read + Write + Seek>(&mut self, fs: &mut T) -> Result<u32> {
-        if self.nodes.iter().any(Node::is_leftover) {
-            self.change(fs, |_, _| Ok(()))?;
-        }
-        Ok(self.space.bitmap.free_count())
+    /// This includes the clusters of removed files that no handle uses. The next
+    /// change frees them.
+    #[must_use]
+    pub fn free_clusters(&self) -> u32 {
+        let metadata = self.metadata.share();
+        let mut free = metadata.space.bitmap.free_count();
+        metadata.files.for_each(|node, is_open| {
+            if !is_open {
+                free += node.removed_clusters();
+            }
+        });
+        free
     }
 
     /// Writes the share of clusters in use and flushes the source.
@@ -129,11 +194,9 @@ impl ExFatWriter {
     /// # Errors
     ///
     /// Returns an error if a write fails.
-    pub fn flush<T: Read + Write + Seek>(&mut self, fs: &mut T) -> Result<()> {
-        self.space.flush(fs)?;
-        self.marks.write_percent(&self.space.bitmap, fs)?;
-        fs.flush()?;
-        Ok(())
+    pub fn flush<T: Read + Write + Seek>(&self, fs: &mut T) -> Result<()> {
+        self.metadata.lock().flush(fs)?;
+        Ok(fs.flush()?)
     }
 
     /// Ends the changes: it frees the clusters of all removed files, and marks
@@ -146,11 +209,30 @@ impl ExFatWriter {
     ///
     /// Returns an error if a write fails.
     pub fn finish<T: Read + Write + Seek>(&mut self, fs: &mut T) -> Result<()> {
-        self.free_removed(fs, |_| true);
-        self.flush(fs)?;
-        self.marks.clear(fs)?;
+        *self.is_marked.get_mut() = false;
+        let metadata = self.metadata.get_mut();
+        metadata.free_removed(fs, true);
+        metadata.flush(fs)?;
+        fs.flush()?;
+        metadata.marks.clear(fs)?;
         fs.flush()?;
         Ok(())
+    }
+
+    /// Marks the volume as dirty before its first change.
+    fn mark<T: Read + Write + Seek>(&self, fs: &mut T) -> Result<()> {
+        if !self.is_marked.load(Ordering::Acquire) {
+            self.metadata.lock().marks.set(fs)?;
+            self.is_marked.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+}
+
+impl Metadata {
+    fn flush<T: Write + Seek>(&mut self, fs: &mut T) -> Result<()> {
+        self.space.flush(fs)?;
+        self.marks.write_percent(&self.space.bitmap, fs)
     }
 
     /// Runs one operation that changes the volume.
@@ -159,30 +241,50 @@ impl ExFatWriter {
         fs: &mut T,
         operation: impl FnOnce(&mut Self, &mut T) -> Result<R>,
     ) -> Result<R> {
+        self.prepare(fs, |metadata, fs| {
+            let result = operation(metadata, fs);
+            match metadata.space.flush(fs) {
+                Ok(()) => result,
+                Err(error) => result.and(Err(error)),
+            }
+        })
+    }
+
+    /// Runs the first part of an operation. Its changes of the bitmap can stay in
+    /// memory until the next change.
+    fn prepare<T: Read + Write + Seek, R>(
+        &mut self,
+        fs: &mut T,
+        operation: impl FnOnce(&mut Self, &mut T) -> Result<R>,
+    ) -> Result<R> {
         self.marks.set(fs)?;
-        self.free_removed(fs, Node::is_leftover);
+        self.free_removed(fs, false);
         let result = operation(self, fs);
-        let result = match self.space.flush(fs) {
-            Ok(()) => result,
-            Err(error) => result.and(Err(error)),
-        };
-        // A failed write can leave an operation half done.
-        if matches!(result, Err(ExFatError::Io(_))) {
-            self.marks.keep_dirty();
-        }
+        self.note_damage(&result);
         result
     }
 
-    /// Frees the clusters of the removed files that `select` accepts.
-    fn free_removed<T: Read + Write + Seek>(&mut self, fs: &mut T, select: impl Fn(&Node) -> bool) {
+    /// Leaves the volume dirty after a failed write, which can leave an operation
+    /// half done.
+    fn note_damage<R>(&mut self, result: &Result<R>) {
+        if matches!(result, Err(ExFatError::Io(_))) {
+            self.marks.keep_dirty();
+        }
+    }
+
+    /// Frees the clusters of the removed files without a handle, or of all
+    /// removed files. The handles of a file without clusters are invalid.
+    fn free_removed<T: Read + Write + Seek>(&mut self, fs: &mut T, all: bool) {
         let (space, marks) = (&mut self.space, &mut self.marks);
-        self.nodes.retain_mut(|node| {
-            let free = node.is_removed() && select(node);
-            if free && node.stream.cut(space, fs, 0).is_err() {
+        self.files.retain(|node, is_open| {
+            if !node.is_removed() || is_open && !all {
+                return true;
+            }
+            if node.close().cut(space, fs, 0).is_err() {
                 // The rest of the clusters is lost until a checker frees them.
                 marks.keep_dirty();
             }
-            !free
+            false
         });
     }
 }

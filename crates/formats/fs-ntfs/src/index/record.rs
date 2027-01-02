@@ -1,14 +1,14 @@
 use core::ops::Range;
 
-use alloc::vec;
 use alloc::vec::Vec;
 use core::mem::offset_of;
 use fsmnt_parser_core::error::ErrorKind;
 use fsmnt_parser_core::io::FsReadSeek;
+use fsmnt_parser_core::memory::try_zeroed;
 
 use crate::attribute::value::NtfsAttributeValue;
 use crate::error::{NtfsError, Result};
-use crate::index::entry::{IndexNodeEntryRanges, NtfsIndexNodeEntries};
+use crate::index::entry::{IndexNodeCursor, NtfsIndexNodeEntries};
 use crate::indexes::NtfsIndexEntryType;
 use crate::io::{Read, Seek};
 use crate::record::Record;
@@ -90,7 +90,7 @@ const HAS_SUBNODES_FLAG: u8 = 0x01;
 impl NtfsIndexRecord {
     pub(crate) fn new<T>(
         fs: &mut T,
-        mut value: NtfsAttributeValue<'_, '_>,
+        value: &mut NtfsAttributeValue<'_, '_>,
         index_record_size: u32,
     ) -> Result<Self>
     where
@@ -101,7 +101,7 @@ impl NtfsIndexRecord {
 
         let buffer_size =
             usize::try_from(index_record_size).map_err(|_| ErrorKind::InvalidInput)?;
-        let mut data = vec![0; buffer_size];
+        let mut data = try_zeroed(buffer_size)?;
         value.read_exact(fs, &mut data)?;
 
         Self::from_raw_data(data, data_position)
@@ -175,12 +175,16 @@ impl NtfsIndexRecord {
         u32::from_le_bytes(validated_record_bytes(self.record.data(), start))
     }
 
-    pub(crate) fn into_entry_ranges<E>(self) -> IndexNodeEntryRanges<E>
+    /// Returns the bytes of the record, and a cursor over its entries.
+    pub(crate) fn into_parts<E>(self) -> (Vec<u8>, IndexNodeCursor<E>)
     where
         E: NtfsIndexEntryType,
     {
         let (entries_range, position) = self.entries_range_and_position();
-        IndexNodeEntryRanges::new(self.record.into_data(), entries_range, position)
+        (
+            self.record.into_data(),
+            IndexNodeCursor::new(entries_range, position),
+        )
     }
 
     fn validate_signature(record: &Record) -> Result<()> {
@@ -492,20 +496,20 @@ mod tests {
         // (256+1024 = 1280) and the `*`->`/` mutant value (256/1024 = 0), so
         // those mutants would wrongly reject this record.
         let data = build_indx_sectors(0x7, 16, 100, 1024, HAS_SUBNODES_FLAG, 4);
-        let value = NtfsAttributeValue::Resident(NtfsResidentAttributeValue::new(
+        let mut value = NtfsAttributeValue::Resident(NtfsResidentAttributeValue::new(
             &data,
             NtfsPosition::new(0x20000),
         ));
         let mut fs = fsmnt_testkit::Cursor::new(Vec::<u8>::new());
-        let record = NtfsIndexRecord::new(&mut fs, value, 2048).unwrap();
+        let record = NtfsIndexRecord::new(&mut fs, &mut value, 2048).unwrap();
         assert_eq!(record.index_allocated_size(), 1024);
 
         // A size above the real maximum must be rejected.
-        let value = NtfsAttributeValue::Resident(NtfsResidentAttributeValue::new(
+        let mut value = NtfsAttributeValue::Resident(NtfsResidentAttributeValue::new(
             &data,
             NtfsPosition::new(0x20000),
         ));
-        let err = NtfsIndexRecord::new(&mut fs, value, MAX_INDEX_RECORD_SIZE + 1).unwrap_err();
+        let err = NtfsIndexRecord::new(&mut fs, &mut value, MAX_INDEX_RECORD_SIZE + 1).unwrap_err();
         match err {
             NtfsError::InvalidIndexAllocatedSize { expected, .. } => {
                 assert_eq!(expected, u64::from(MAX_INDEX_RECORD_SIZE));

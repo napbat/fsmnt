@@ -1,10 +1,19 @@
 //! Composition of independent filesystems into one mounted namespace.
 
+mod extra;
 mod write;
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::string::ToString;
+use alloc::vec::Vec;
+use core::ops::ControlFlow;
 
+use crate::{
+    AttributeEntry, Detail, DetailMask, FileKind, FileRef, FsDetails, ListDetail, ListEntry,
+    ListOutcome, ListPosition, StreamEntry, VolumeFeatures, VolumeInfo,
+};
 use crate::{
     FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, OpenedDirectory, OpenedFile,
     OpenedTarget, TargetFilesystem, WritableFilesystem, normalize_path,
@@ -17,10 +26,8 @@ struct NamespaceFile {
 
 impl NamespaceFile {
     /// The state that this namespace put in `file`.
-    fn of(file: &mut OpenedFile) -> FsResult<&mut Self> {
-        file.context_mut().ok_or_else(|| {
-            FsError::Filesystem("mount namespace received a foreign file handle".to_string())
-        })
+    fn of(file: &OpenedFile) -> FsResult<&Self> {
+        file.context()
     }
 }
 
@@ -42,8 +49,8 @@ pub struct MountNamespace {
     mounts: BTreeMap<String, Box<dyn TargetFilesystem>>,
 }
 
-impl std::fmt::Debug for MountNamespace {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for MountNamespace {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("MountNamespace")
             .field("mounts", &self.mounts.keys().collect::<Vec<_>>())
             .finish_non_exhaustive()
@@ -72,7 +79,7 @@ impl MountNamespace {
     pub fn attach(
         &mut self,
         mount_point: &str,
-        mut filesystem: Box<dyn TargetFilesystem>,
+        filesystem: Box<dyn TargetFilesystem>,
     ) -> FsResult<()> {
         let mount_point = canonical_path(mount_point)?;
         if mount_point.is_empty() {
@@ -81,9 +88,7 @@ impl MountNamespace {
             ));
         }
         if self.mounts.contains_key(&mount_point) {
-            return Err(FsError::Filesystem(format!(
-                "mount point {mount_point:?} is already occupied"
-            )));
+            return Err(FsError::AlreadyExists(mount_point));
         }
         if !self.try_is_dir(&mount_point)? {
             return Err(FsError::NotADirectory(mount_point));
@@ -131,14 +136,14 @@ impl MountNamespace {
         }
     }
 
-    fn filesystem_mut(&mut self, mount_point: Option<&str>) -> &mut dyn TargetFilesystem {
+    fn filesystem(&self, mount_point: Option<&str>) -> &dyn TargetFilesystem {
         match mount_point {
             Some(mount_point) => self
                 .mounts
-                .get_mut(mount_point)
+                .get(mount_point)
                 .expect("route mount point must remain attached")
-                .as_mut(),
-            None => self.root.as_mut(),
+                .as_ref(),
+            None => self.root.as_ref(),
         }
     }
 
@@ -177,52 +182,30 @@ impl MountNamespace {
         children
     }
 
-    fn mounted_child_entry(
-        &mut self,
-        parent: &str,
-        name: String,
-        exact_mount: Option<String>,
-    ) -> FsResult<FsEntry> {
+    fn mounted_child_entry(&self, name: String, exact_mount: Option<String>) -> FsResult<FsEntry> {
         let metadata = match exact_mount {
             Some(mount_point) => self
                 .mounts
-                .get_mut(&mount_point)
+                .get(&mount_point)
                 .expect("direct child mount must remain attached")
                 .metadata("")?,
             None => directory_metadata(),
         };
-        let path = if parent.is_empty() {
-            PathBuf::from("/").join(&name)
-        } else {
-            PathBuf::from(parent).join(&name)
-        };
         Ok(FsEntry {
             name,
-            path,
             flags: FsEntryFlags::empty(),
             file_id: None,
             metadata,
         })
     }
 
-    fn merge_directory_entries(
-        &mut self,
-        path: &str,
-        entries: Vec<FsEntry>,
-    ) -> FsResult<Vec<FsEntry>> {
+    fn merge_directory_entries(&self, path: &str, entries: Vec<FsEntry>) -> FsResult<Vec<FsEntry>> {
         let mut by_name: BTreeMap<String, FsEntry> = entries
             .into_iter()
-            .map(|mut entry| {
-                entry.path = if path.is_empty() {
-                    PathBuf::from("/").join(&entry.name)
-                } else {
-                    PathBuf::from(path).join(&entry.name)
-                };
-                (entry.name.clone(), entry)
-            })
+            .map(|entry| (entry.name.clone(), entry))
             .collect();
         for (name, exact_mount) in self.direct_mount_children(path) {
-            let entry = self.mounted_child_entry(path, name.clone(), exact_mount)?;
+            let entry = self.mounted_child_entry(name.clone(), exact_mount)?;
             by_name.insert(name, entry);
         }
         Ok(by_name.into_values().collect())
@@ -231,76 +214,65 @@ impl MountNamespace {
 
 impl TargetFilesystem for MountNamespace {
     /// The namespace is writable if one of its filesystems is.
-    fn writer(&mut self) -> Option<&mut dyn WritableFilesystem> {
-        let writable = self.root.writer().is_some()
-            || self.mounts.values_mut().any(|fs| fs.writer().is_some());
+    fn writer(&self) -> Option<&dyn WritableFilesystem> {
+        let writable =
+            self.root.writer().is_some() || self.mounts.values().any(|fs| fs.writer().is_some());
         writable.then_some(self)
     }
 
-    fn open(&mut self, path: &str) -> FsResult<OpenedTarget> {
+    fn open(&self, path: &str) -> FsResult<OpenedTarget> {
         let path = canonical_path(path)?;
         let route = self.route(&path);
         let has_synthetic_fallback = self.has_mounted_descendant(&path)
             && route.mount_point.as_deref() != Some(path.as_str());
         let mount_point = route.mount_point;
         let opened = match self
-            .filesystem_mut(mount_point.as_deref())
+            .filesystem(mount_point.as_deref())
             .open(&route.relative)
         {
             Ok(opened) => opened,
             Err(FsError::NotFound(_)) if has_synthetic_fallback => {
                 return Ok(OpenedTarget::directory(
-                    path,
+                    &path,
                     directory_metadata(),
                     NamespaceDirectory::Synthetic,
-                ));
+                )?);
             }
             Err(error) => return Err(error),
         };
         let metadata = opened.metadata().clone();
         match opened {
             OpenedTarget::File(file) => Ok(OpenedTarget::file(
-                path,
+                &path,
                 metadata,
                 NamespaceFile { mount_point, file },
-            )),
+            )?),
             OpenedTarget::Directory(directory) => Ok(OpenedTarget::directory(
-                path,
+                &path,
                 metadata,
                 NamespaceDirectory::Backing {
                     mount_point,
                     directory,
                 },
-            )),
+            )?),
         }
     }
 
-    fn read_open_file(
-        &mut self,
-        file: &mut OpenedFile,
-        offset: u64,
-        buffer: &mut [u8],
-    ) -> FsResult<usize> {
+    fn read_open_file(&self, file: &OpenedFile, offset: u64, buffer: &mut [u8]) -> FsResult<usize> {
         let context = NamespaceFile::of(file)?;
-        self.filesystem_mut(context.mount_point.as_deref())
-            .read_open_file(&mut context.file, offset, buffer)
+        self.filesystem(context.mount_point.as_deref())
+            .read_open_file(&context.file, offset, buffer)
     }
 
-    fn load_open_directory(&mut self, directory: &mut OpenedDirectory) -> FsResult<Vec<FsEntry>> {
+    fn load_open_directory(&self, directory: &OpenedDirectory) -> FsResult<Vec<FsEntry>> {
         let path = directory.path().to_string();
-        let context = directory
-            .context_mut::<NamespaceDirectory>()
-            .ok_or_else(|| {
-                FsError::Filesystem(
-                    "mount namespace received a foreign directory handle".to_string(),
-                )
-            })?;
+        let context = directory.context::<NamespaceDirectory>()?;
         let entries = match context {
             NamespaceDirectory::Backing {
                 mount_point,
                 directory,
             } => self
-                .filesystem_mut(mount_point.as_deref())
+                .filesystem(mount_point.as_deref())
                 .opened_directory_entries(directory)?
                 .to_vec(),
             NamespaceDirectory::Synthetic => Vec::new(),
@@ -308,82 +280,175 @@ impl TargetFilesystem for MountNamespace {
         self.merge_directory_entries(&path, entries)
     }
 
-    fn read(&mut self, path: &str) -> FsResult<Vec<u8>> {
+    fn list_open_directory(
+        &self,
+        directory: &OpenedDirectory,
+        from: ListPosition,
+        detail: ListDetail,
+        visit: &mut dyn FnMut(&ListEntry<'_>) -> ControlFlow<()>,
+    ) -> FsResult<ListOutcome> {
+        self.list(directory, from, detail, visit)
+    }
+
+    fn details(&self, file: FileRef<'_>, want: DetailMask) -> FsResult<FsDetails> {
+        let file = self.place(file)?;
+        if file.is_synthetic() {
+            return Ok(FsDetails {
+                kind: Detail::Known(FileKind::Directory),
+                ..FsDetails::default()
+            });
+        }
+        file.filesystem.details(file.inner(), want)
+    }
+
+    fn list_attributes(
+        &self,
+        file: FileRef<'_>,
+        visit: &mut dyn FnMut(&AttributeEntry<'_>) -> ControlFlow<()>,
+    ) -> FsResult<()> {
+        let file = self.place(file)?;
+        if file.is_synthetic() {
+            return Ok(());
+        }
+        file.filesystem.list_attributes(file.inner(), visit)
+    }
+
+    fn attribute_size(&self, file: FileRef<'_>, name: &[u8]) -> FsResult<Option<u64>> {
+        let file = self.place(file)?;
+        if file.is_synthetic() {
+            return Ok(None);
+        }
+        file.filesystem.attribute_size(file.inner(), name)
+    }
+
+    fn read_attribute(
+        &self,
+        file: FileRef<'_>,
+        name: &[u8],
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> FsResult<Option<usize>> {
+        let file = self.place(file)?;
+        if file.is_synthetic() {
+            return Ok(None);
+        }
+        file.filesystem
+            .read_attribute(file.inner(), name, offset, buffer)
+    }
+
+    fn list_streams(
+        &self,
+        file: FileRef<'_>,
+        visit: &mut dyn FnMut(&StreamEntry<'_>) -> ControlFlow<()>,
+    ) -> FsResult<()> {
+        let file = self.place(file)?;
+        if file.is_synthetic() {
+            return Ok(());
+        }
+        file.filesystem.list_streams(file.inner(), visit)
+    }
+
+    fn open_stream(&self, file: FileRef<'_>, name: &str) -> FsResult<OpenedFile> {
+        let file = self.place(file)?;
+        if file.is_synthetic() {
+            return Err(FsError::with_path(FsError::NotFound, name));
+        }
+        let stream = file.filesystem.open_stream(file.inner(), name)?;
+        file.wrap(stream)
+    }
+
+    fn security_descriptor(&self, file: FileRef<'_>) -> FsResult<Option<Vec<u8>>> {
+        let file = self.place(file)?;
+        if file.is_synthetic() {
+            return Ok(None);
+        }
+        file.filesystem.security_descriptor(file.inner())
+    }
+
+    /// The information of the root filesystem.
+    fn volume_info(&self) -> FsResult<VolumeInfo> {
+        let mut info = self.root.volume_info()?;
+        // The other filesystems can have other rules for their positions.
+        info.features.remove(VolumeFeatures::STABLE_POSITIONS);
+        Ok(info)
+    }
+
+    fn read(&self, path: &str) -> FsResult<Vec<u8>> {
         let path = canonical_path(path)?;
         let route = self.route(&path);
         if self.has_mounted_descendant(&path) && route.mount_point.as_deref() != Some(path.as_str())
         {
             return Err(FsError::NotAFile(path));
         }
-        self.filesystem_mut(route.mount_point.as_deref())
+        self.filesystem(route.mount_point.as_deref())
             .read(&route.relative)
     }
 
-    fn read_link(&mut self, path: &str) -> FsResult<Vec<u8>> {
+    fn read_link(&self, path: &str) -> FsResult<Vec<u8>> {
         let path = canonical_path(path)?;
         let route = self.route(&path);
-        self.filesystem_mut(route.mount_point.as_deref())
+        self.filesystem(route.mount_point.as_deref())
             .read_link(&route.relative)
     }
 
-    fn read_at(&mut self, path: &str, offset: u64, buffer: &mut [u8]) -> FsResult<usize> {
+    fn read_at(&self, path: &str, offset: u64, buffer: &mut [u8]) -> FsResult<usize> {
         let path = canonical_path(path)?;
         let route = self.route(&path);
         if self.has_mounted_descendant(&path) && route.mount_point.as_deref() != Some(path.as_str())
         {
             return Err(FsError::NotAFile(path));
         }
-        self.filesystem_mut(route.mount_point.as_deref())
+        self.filesystem(route.mount_point.as_deref())
             .read_at(&route.relative, offset, buffer)
     }
 
-    fn try_exists(&mut self, path: &str) -> FsResult<bool> {
+    fn try_exists(&self, path: &str) -> FsResult<bool> {
         let path = canonical_path(path)?;
         let route = self.route(&path);
         if self.has_mounted_descendant(&path) {
             return Ok(true);
         }
-        self.filesystem_mut(route.mount_point.as_deref())
+        self.filesystem(route.mount_point.as_deref())
             .try_exists(&route.relative)
     }
 
-    fn try_is_dir(&mut self, path: &str) -> FsResult<bool> {
+    fn try_is_dir(&self, path: &str) -> FsResult<bool> {
         let path = canonical_path(path)?;
         let route = self.route(&path);
         if self.has_mounted_descendant(&path) {
             return Ok(true);
         }
-        self.filesystem_mut(route.mount_point.as_deref())
+        self.filesystem(route.mount_point.as_deref())
             .try_is_dir(&route.relative)
     }
 
-    fn try_is_file(&mut self, path: &str) -> FsResult<bool> {
+    fn try_is_file(&self, path: &str) -> FsResult<bool> {
         let path = canonical_path(path)?;
         let route = self.route(&path);
         if self.has_mounted_descendant(&path) {
             return Ok(false);
         }
-        self.filesystem_mut(route.mount_point.as_deref())
+        self.filesystem(route.mount_point.as_deref())
             .try_is_file(&route.relative)
     }
 
-    fn metadata(&mut self, path: &str) -> FsResult<FsMetadata> {
+    fn metadata(&self, path: &str) -> FsResult<FsMetadata> {
         let path = canonical_path(path)?;
         let route = self.route(&path);
         if self.has_mounted_descendant(&path) && route.mount_point.as_deref() != Some(path.as_str())
         {
             return Ok(directory_metadata());
         }
-        self.filesystem_mut(route.mount_point.as_deref())
+        self.filesystem(route.mount_point.as_deref())
             .metadata(&route.relative)
     }
 
-    fn read_dir(&mut self, path: &str) -> FsResult<Vec<FsEntry>> {
+    fn read_dir(&self, path: &str) -> FsResult<Vec<FsEntry>> {
         let path = canonical_path(path)?;
         let route = self.route(&path);
         let children = self.direct_mount_children(&path);
         let entries = match self
-            .filesystem_mut(route.mount_point.as_deref())
+            .filesystem(route.mount_point.as_deref())
             .read_dir(&route.relative)
         {
             Ok(entries) => entries,
@@ -397,7 +462,7 @@ impl TargetFilesystem for MountNamespace {
         self.root.total_size()
     }
 
-    fn free_space(&mut self) -> Option<u64> {
+    fn free_space(&self) -> Option<u64> {
         self.root.free_space()
     }
 
@@ -457,5 +522,5 @@ fn directory_metadata() -> FsMetadata {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests;

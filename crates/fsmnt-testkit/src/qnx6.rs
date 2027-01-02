@@ -140,6 +140,173 @@ pub fn image_with_deleted_root_file(byte_order: FixtureByteOrder) -> Vec<u8> {
     image
 }
 
+/// The layout of an empty QNX6 volume, as QNX 6.5 formats it.
+#[derive(Clone, Copy, Debug)]
+pub struct EmptyQnx6 {
+    /// The byte order of all numbers.
+    pub byte_order: FixtureByteOrder,
+    /// The bytes of a block.
+    pub block_size: u32,
+    /// The number of blocks.
+    pub blocks: u32,
+    /// The number of inodes. They must fill the last block of the inode table.
+    pub inodes: u32,
+    /// The part of the blocks that only the system can use, in percent.
+    pub reserve: u16,
+}
+
+impl EmptyQnx6 {
+    /// Build a volume with the root directory and the directory `.boot`.
+    ///
+    /// The bitmap tree and the inode tree are at the start. An area of the same size
+    /// follows, for the next snapshot.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the layout is not possible.
+    #[must_use]
+    pub fn build(&self) -> Vec<u8> {
+        const TIME: u32 = 1_600_000_000;
+        let order = self.byte_order;
+        let block_size = self.block_size as usize;
+        let mut system = Vec::new();
+
+        let bitmap_leaves = self.blocks.div_ceil(self.block_size * 8);
+        let inode_leaves = (self.inodes * 128).div_ceil(self.block_size);
+        let bitmap_first = push_indirect(&mut system, bitmap_leaves, self);
+        let bitmap_start = system.len();
+        system.resize(bitmap_start + bitmap_leaves as usize, vec![0; block_size]);
+        let inode_first = push_indirect(&mut system, inode_leaves, self);
+        let inode_start = system.len();
+        system.resize(inode_start + inode_leaves as usize, vec![0; block_size]);
+
+        let half = system.len();
+        let root = u32::try_from(2 * half).expect("a small volume");
+        let used = root + 2;
+        assert!(used < self.blocks, "no space for the system area");
+        for block in (0..used).chain(self.blocks..bitmap_leaves * self.block_size * 8) {
+            let byte = block as usize / 8;
+            system[bitmap_start + byte / block_size][byte % block_size] |= 1 << (block % 8);
+        }
+        for (number, mode, links) in [(1, 0o040_775, 3), (2, 0o040_700, 2)] {
+            let record = &mut system[inode_start][(number - 1) * 128..][..128];
+            put_u64(record, 0, self.block_size.into(), order);
+            for offset in [16, 20, 24, 28] {
+                put_u32(record, offset, TIME, order);
+            }
+            put_u16(record, 32, mode, order);
+            put_u16(record, 34, links, order);
+            record[36..100].fill(0xFF);
+            let block = root + u32::try_from(number - 1).expect("two directories");
+            put_u32(record, 36, block, order);
+            record[101] = 1;
+        }
+
+        let end = DATA_AREA_OFFSET + self.blocks as usize * block_size;
+        let mut image = vec![0; end + 0x1000];
+        let mut put = |block: usize, bytes: &[u8]| {
+            image[DATA_AREA_OFFSET + block * block_size..][..bytes.len()].copy_from_slice(bytes);
+        };
+        for (block, bytes) in system.iter().enumerate() {
+            put(block, bytes);
+        }
+        let entry = |inode, name: &[u8]| short_entry(inode, name, order);
+        put(
+            2 * half,
+            &[entry(1, b"."), entry(1, b".."), entry(2, b".boot")].concat(),
+        );
+        put(2 * half + 1, &[entry(2, b"."), entry(1, b"..")].concat());
+
+        let mut superblock = vec![0; SUPERBLOCK_SIZE];
+        put_u32(&mut superblock, 0, SUPERBLOCK_MAGIC, order);
+        put_u64(&mut superblock, 8, 1, order);
+        put_u32(&mut superblock, 16, TIME, order);
+        put_u32(&mut superblock, 20, TIME, order);
+        put_u32(&mut superblock, 24, 0x100, order);
+        put_u16(&mut superblock, 28, 4, order);
+        put_u16(&mut superblock, 30, self.reserve, order);
+        superblock[32..48].copy_from_slice(&VOLUME_ID);
+        put_u32(&mut superblock, 48, self.block_size, order);
+        put_u32(&mut superblock, 52, self.inodes, order);
+        put_u32(&mut superblock, 56, self.inodes - 2, order);
+        put_u32(&mut superblock, 60, self.blocks, order);
+        put_u32(&mut superblock, 64, self.blocks - used, order);
+        put_u32(&mut superblock, 68, 1, order);
+        let bitmap_size = u64::from(self.blocks.div_ceil(8));
+        let trees = [
+            (72, u64::from(self.inodes) * 128, inode_first, inode_start),
+            (152, bitmap_size, bitmap_first, bitmap_start),
+        ];
+        for (offset, size, (levels, roots), leaves) in trees {
+            let mut pointers = roots;
+            if levels == 0 {
+                let count = size.div_ceil(self.block_size.into());
+                let first = u32::try_from(leaves).expect("a small volume");
+                pointers = (0..u32::try_from(count).expect("a few blocks"))
+                    .map(|leaf| first + leaf)
+                    .collect();
+            }
+            write_root(
+                &mut superblock,
+                offset,
+                &Root::new(size, &pointers, levels),
+                order,
+            );
+        }
+        for offset in [232, 312] {
+            write_root(&mut superblock, offset, &Root::new(0, &[], 0), order);
+        }
+        for offset in [72, 152, 232, 312] {
+            superblock[offset + 73] = 1;
+        }
+        let checksum = crc32(&superblock[8..]);
+        put_u32(&mut superblock, 4, checksum, order);
+        image[PRIMARY_SUPERBLOCK_OFFSET..][..SUPERBLOCK_SIZE].copy_from_slice(&superblock);
+        image[end..][..SUPERBLOCK_SIZE].copy_from_slice(&superblock);
+        image
+    }
+}
+
+/// Adds the indirect blocks of a system tree, each one after the ones below it. Returns
+/// the number of levels, and the blocks for the descriptor.
+fn push_indirect(system: &mut Vec<Vec<u8>>, leaves: u32, layout: &EmptyQnx6) -> (u8, Vec<u32>) {
+    if leaves <= 16 {
+        return (0, Vec::new());
+    }
+    let fan_out = layout.block_size / 4;
+    let lower = leaves.div_ceil(fan_out);
+    let upper = if lower <= 16 {
+        0
+    } else {
+        lower.div_ceil(fan_out)
+    };
+    assert!(upper <= 16, "the tree is too deep");
+    let first_leaf = u32::try_from(system.len()).expect("a small volume") + lower + upper;
+    let pointers = |blocks: &[u32]| {
+        let mut bytes = vec![0xFF; layout.block_size as usize];
+        for (index, block) in blocks.iter().enumerate() {
+            put_u32(&mut bytes, index * 4, *block, layout.byte_order);
+        }
+        bytes
+    };
+    let mut open = Vec::new();
+    let mut roots = Vec::new();
+    for index in 0..lower {
+        let last = ((index + 1) * fan_out).min(leaves);
+        let children: Vec<_> = (index * fan_out..last)
+            .map(|leaf| first_leaf + leaf)
+            .collect();
+        open.push(u32::try_from(system.len()).expect("a small volume"));
+        system.push(pointers(&children));
+        if upper > 0 && (open.len() == fan_out as usize || index + 1 == lower) {
+            roots.push(u32::try_from(system.len()).expect("a small volume"));
+            system.push(pointers(&open));
+            open.clear();
+        }
+    }
+    if upper == 0 { (1, open) } else { (2, roots) }
+}
+
 /// Recalculate the checksum after a test mutates a synthetic superblock.
 ///
 /// # Panics

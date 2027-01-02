@@ -16,10 +16,6 @@ pub(crate) trait SectorDecryptor: Zeroize + ZeroizeOnDrop {
 
 /// Enum-based sector decryptor dispatch (avoids object safety issues).
 #[derive(Debug)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "decryptors remain inline so key-bearing cipher schedules are not separately allocated"
-)]
 pub enum Decryptor {
     /// AES-CBC sector decryption without the legacy diffuser.
     Cbc(cbc::AesCbcDecryptor),

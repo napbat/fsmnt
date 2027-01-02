@@ -3,10 +3,10 @@
 use fsmnt_parser_core::block_map::{ManagedVolume, Mapping, ParityLayout, Place};
 use nt_ldm::{DatabaseState, LdmError, Structure, VolumeKind, unsupported_volumes, volumes};
 
-use crate::support::{
-    GPT_DATA, Group, MBR_DATABASE, MBR_HEADERS, MIB, Part, at, component, component_in_state,
-    disk3, disk4, disk4_with_flags, group3, group4, guid, guid_text, member, put, segments, volume,
-    with_status,
+use crate::support::{at, member, segments};
+use fsmnt_testkit::ldm::{
+    GPT_DATA, Group, MBR_DATABASE, MBR_HEADERS, MIB, Part, component, component_in_state, disk3,
+    disk4, disk4_with_flags, group3, group4, guid, guid_text, put, volume, with_status,
 };
 
 const VOLUME: u64 = 10;
@@ -65,7 +65,7 @@ fn only_volume(records: Vec<Vec<u8>>, disks: &[u8]) -> ManagedVolume {
     let group = Group::new(records);
     let members: Vec<_> = disks
         .iter()
-        .map(|&seed| member(group.mbr_disk(seed)))
+        .map(|&seed| member(&group.mbr_disk(seed)))
         .collect();
     let [volume] = volumes(&members)
         .expect("a readable group")
@@ -77,7 +77,7 @@ fn only_volume(records: Vec<Vec<u8>>, disks: &[u8]) -> ManagedVolume {
 #[test]
 fn simple_volume_and_getters() {
     let group = Group::new(simple());
-    let disk = member(group.mbr_disk(2));
+    let disk = member(&group.mbr_disk(2));
     assert_eq!(disk.group(), guid(0xD6));
     assert_eq!(disk.group_name(), "TEST-Dg0");
     assert_eq!(disk.disk_guid(), guid(2));
@@ -114,7 +114,7 @@ fn spanned_volume_over_mbr_and_gpt_disks() {
         second.record(),
         part(14, 11, 2, 0, 600).record(),
     ]));
-    let members = [member(group.gpt_disk(3)), member(group.mbr_disk(2))];
+    let members = [member(&group.gpt_disk(3)), member(&group.mbr_disk(2))];
     assert_eq!(
         members[0].volumes().next().and_then(|volume| volume.kind),
         Some(VolumeKind::Spanned)
@@ -315,7 +315,7 @@ fn only_a_change_with_a_commit_applies() {
         (3, DatabaseState::Commit, 10, 2000),
         (4, DatabaseState::Abort, 9, 1000),
     ] {
-        let disk = member(resize(status).mbr_disk(2));
+        let disk = member(&resize(status).mbr_disk(2));
         assert_eq!((disk.state(), disk.sequence()), (state, sequence));
         let mapped = volumes(&[disk]).expect("a readable group");
         assert_eq!(mapped[0].map.length(), sectors * 512);
@@ -330,16 +330,16 @@ fn newest_database_wins() {
     let mut new = Group::new(records);
     new.sequences = [11, 11];
     let members = [
-        member(old.mbr_disk(2)),
-        member(new.mbr_disk(3)),
-        member(old.mbr_disk(4)),
+        member(&old.mbr_disk(2)),
+        member(&new.mbr_disk(3)),
+        member(&old.mbr_disk(4)),
     ];
     let mapped = volumes(&members).expect("a readable group");
     assert_eq!(segments(&mapped[0]), [(0, 900, Mapping::Linear(at(0, 65)))]);
 
     // A higher number does not help a database that says that it is stale.
     new.status = 6;
-    let members = [member(new.mbr_disk(3)), member(old.mbr_disk(2))];
+    let members = [member(&new.mbr_disk(3)), member(&old.mbr_disk(2))];
     let mapped = volumes(&members).expect("a readable group");
     assert_eq!(mapped[0].map.length(), 1000 * 512);
     assert!(matches!(
@@ -368,7 +368,7 @@ fn old_copies_are_not_used() {
     let old = Group::new(mirror());
     let mut new = old.clone();
     new.sequences = [10, 10];
-    let members = [member(old.mbr_disk(2)), member(new.mbr_disk(3))];
+    let members = [member(&old.mbr_disk(2)), member(&new.mbr_disk(3))];
     let mapped = volumes(&members).expect("a readable group");
     assert_eq!(
         segments(&mapped[0])[0].2,
@@ -380,7 +380,7 @@ fn old_copies_are_not_used() {
 fn backup_header_replaces_a_damaged_one() {
     let mut disk = Group::new(simple()).mbr_disk(2);
     put(&mut disk, MBR_HEADERS[0] + 0x30, b"damaged");
-    assert_eq!(member(disk).disk_name(), Some("Disk2"));
+    assert_eq!(member(&disk).disk_name(), Some("Disk2"));
 }
 
 #[test]
@@ -392,7 +392,7 @@ fn unsupported_volume_does_not_hide_the_others() {
         part(32, 31, 2, 0, 1000).record(),
     ]);
     let group = Group::new(records);
-    let members = [member(group.mbr_disk(2))];
+    let members = [member(&group.mbr_disk(2))];
     assert_eq!(volumes(&members).expect("a readable group").len(), 1);
     let refused = unsupported_volumes(&members).expect("a readable group");
     assert_eq!(refused.len(), 1);
@@ -410,7 +410,7 @@ fn incomplete_record_shows_in_the_count() {
         .expect("a record with two slots");
     put(&mut disk, long + 12, &[0; 4]);
     assert!(matches!(
-        crate::support::read(disk),
+        crate::support::read(&disk),
         Err(LdmError::RecordCount {
             structure: Structure::Disk,
             expected: 3,

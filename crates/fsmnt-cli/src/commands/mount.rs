@@ -64,6 +64,7 @@ pub(crate) fn check_options(
         source,
         &[
             ("--read-write", args.read_write, WRITABLE),
+            ("--repair", args.repair, &[SourceKind::Image]),
             ("--fstab", args.fstab.is_some(), MEDIA),
         ],
     )?;
@@ -214,7 +215,8 @@ fn mount_writable_image(
             .get(index)
             .ok_or_else(|| format!("{} has no partition {index}", path.display()))?,
     };
-    let volume = partition.open_writable()?;
+    let options = fsmnt::driver::FilesystemOpenOptions::new().with_repair(args.repair);
+    let volume = partition.open_writable_with_options(&options)?;
     ensure_unix_mountpoint(&args.mountpoint)?;
     let label = volume.format().map_or("unknown", fs_label);
     let layout = partition.layout();
@@ -388,6 +390,7 @@ pub(crate) fn fs_label(detected: fsmnt::device::DetectedBootSector) -> &'static 
         D::Ext => "extfs",
         D::Apfs => "apfs",
         D::Btrfs => "btrfs",
+        D::F2fs => "f2fs",
         D::Qnx6 => "qnx6",
         D::MbrPartitioned | D::GptPartitioned | D::Unknown => "unknown",
     }

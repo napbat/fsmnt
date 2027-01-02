@@ -1,7 +1,10 @@
 use super::{
     ExtError, ExtFile, ExtInode, INLINE_I_BLOCK_MAX, InlineDataState, InodeFlags, Read, Result,
-    Seek, SeekFrom, Vec, ea_inode_value_len, le_u32, validate_ea_inode_size, vec,
+    Seek, SeekFrom, Vec, ea_inode_value_len, le_u32, try_zeroed, validate_ea_inode_size,
 };
+use fsmnt_parser_core::memory::try_to_vec;
+
+use crate::file::Mapping;
 use crate::io::FsReadSeek;
 
 impl<'e> ExtInode<'e> {
@@ -217,7 +220,7 @@ impl<'e> ExtInode<'e> {
         )?;
         let mut stream = self.open_data_stream_unverified(stream_len)?;
         stream.seek(fs, crate::io::SeekFrom::Start(desc_pos))?;
-        let mut buf = vec![0u8; desc_size as usize];
+        let mut buf = try_zeroed(desc_size as usize)?;
         stream.read_exact(fs, &mut buf)?;
         let descriptor = crate::verity::VerityDescriptor::parse(self.number, &buf)?;
         Ok(Some(descriptor))
@@ -298,7 +301,7 @@ impl<'e> ExtInode<'e> {
         }
         let offset = self.xattr_block * u64::from(self.ext.block_size);
         fs.seek(SeekFrom::Start(offset))?;
-        let mut buf = vec![0u8; self.ext.block_size as usize];
+        let mut buf = try_zeroed(self.ext.block_size as usize)?;
         fs.read_exact(&mut buf)?;
 
         if let Some(seed) = self.ext.checksum_seed {
@@ -317,7 +320,9 @@ impl<'e> ExtInode<'e> {
     /// Read the symlink target as bytes.
     ///
     /// For unencrypted symlinks, three dispatch cases:
-    /// 1. `size <= 60`: short symlink — target is in `i_block[..size]`.
+    /// 1. `size < 60`: short symlink — target is in `i_block[..size]`. The
+    ///    kernel needs room for a zero after the target, so a target of 60
+    ///    bytes has a block.
     /// 2. `INLINE_DATA_FL` and `size > 60`: inline overflow symlink —
     ///    target is `i_block[0..60]` + overflow bytes from the
     ///    `system.data` xattr.
@@ -384,19 +389,21 @@ impl<'e> ExtInode<'e> {
 
         // Short symlink: target stored directly in i_block[..size].
         // Do NOT check EXTENTS_FL -- the 60 bytes are raw target data.
-        if size <= 60 {
-            return Ok(self.raw.i_block[..size].to_vec());
+        let is_inline = self.flags.contains(InodeFlags::INLINE_DATA_FL);
+        if size < 60 || (size == 60 && is_inline) {
+            return Ok(try_to_vec(&self.raw.i_block[..size])?);
         }
 
         // Inline overflow symlink: first 60 bytes in i_block, remainder
         // from the system.data xattr payload.
-        if self.flags.contains(InodeFlags::INLINE_DATA_FL) {
+        if is_inline {
             let overflow = self.inline_overflow()?;
             let overflow_needed = size - 60;
             if overflow.len() < overflow_needed {
                 return Err(ExtError::InvalidInlineData { inode: self.number });
             }
-            let mut target = Vec::with_capacity(size);
+            let mut target = Vec::new();
+            target.try_reserve_exact(size)?;
             target.extend_from_slice(&self.raw.i_block[..60]);
             target.extend_from_slice(&overflow[..overflow_needed]);
             return Ok(target);
@@ -415,15 +422,8 @@ impl<'e> ExtInode<'e> {
         // target verbatim in data blocks (encrypted symlinks store
         // `fscrypt_symlink_data` with len+ciphertext but the bytes
         // themselves are not XTS-encrypted on disk).
-        let mut file = ExtFile::new_mapped(
-            self.ext,
-            self.number,
-            self.raw.i_generation.get(),
-            self.size,
-            self.raw.i_block,
-            self.flags,
-        );
-        let mut buf = vec![0u8; size];
+        let mut file = ExtFile::new_mapped(self.ext, self.mapping(), self.size);
+        let mut buf = try_zeroed(size)?;
         file.read_exact(fs, &mut buf)?;
         Ok(buf)
     }
@@ -460,9 +460,19 @@ impl<'e> ExtInode<'e> {
             // errors propagate so a real failure is not masked as a no-key string.
             Err(ExtError::MissingFscryptKey { .. }) => {
                 let ct = crate::fscrypt::parse_symlink_ciphertext(self.number, &raw)?;
-                Ok(crate::fscrypt::encode_nokey_name([0, 0], ct))
+                Ok(crate::fscrypt::encode_nokey_name([0, 0], ct)?)
             }
             Err(other) => Err(other),
+        }
+    }
+
+    /// The parts that lead to the blocks of the inode.
+    pub(crate) fn mapping(&self) -> Mapping {
+        Mapping {
+            inode_number: self.number,
+            generation: self.raw.i_generation.get(),
+            i_block: self.raw.i_block,
+            flags: self.flags,
         }
     }
 
@@ -507,36 +517,23 @@ impl<'e> ExtInode<'e> {
             }
             return Ok(ExtFile::new_verity_mapped(
                 self.ext,
-                self.number,
-                self.raw.i_generation.get(),
+                self.mapping(),
                 self.size,
-                self.raw.i_block,
-                self.flags,
             ));
         }
         #[cfg(feature = "fscrypt")]
         if self.flags.contains(InodeFlags::ENCRYPT_FL) {
             return Ok(ExtFile::new_encrypted_mapped(
                 self.ext,
-                self.number,
-                self.raw.i_generation.get(),
+                self.mapping(),
                 self.size,
-                self.raw.i_block,
-                self.flags,
             ));
         }
         #[cfg(not(feature = "fscrypt"))]
         if self.flags.contains(InodeFlags::ENCRYPT_FL) {
             return Err(ExtError::EncryptedInode { inode: self.number });
         }
-        Ok(ExtFile::new_mapped(
-            self.ext,
-            self.number,
-            self.raw.i_generation.get(),
-            self.size,
-            self.raw.i_block,
-            self.flags,
-        ))
+        Ok(ExtFile::new_mapped(self.ext, self.mapping(), self.size))
     }
 
     /// Open an EA inode's data as a seekable reader.
@@ -550,14 +547,7 @@ impl<'e> ExtInode<'e> {
         if self.flags.contains(InodeFlags::INLINE_DATA_FL) {
             return self.open_inline_stream();
         }
-        Ok(ExtFile::new_mapped(
-            self.ext,
-            self.number,
-            self.raw.i_generation.get(),
-            self.size,
-            self.raw.i_block,
-            self.flags,
-        ))
+        Ok(ExtFile::new_mapped(self.ext, self.mapping(), self.size))
     }
 
     /// Read the xattr value stored in a separate EA inode.
@@ -588,7 +578,7 @@ impl<'e> ExtInode<'e> {
 
         let size = validate_ea_inode_size(ea_inum, ea_inode.size(), expected_size)?;
         let mut file = ea_inode.open_ea_data_stream()?;
-        let mut buf = vec![0u8; size];
+        let mut buf = try_zeroed(size)?;
         file.read_exact(fs, &mut buf)?;
 
         if let Some(seed) = self.ext.checksum_seed {
@@ -618,12 +608,17 @@ impl<'e> ExtInode<'e> {
                 return Err(ExtError::InvalidInlineData { inode: self.number });
             }
             Ok(ExtFile::new_inline_overflow(
+                self.ext,
                 self.raw.i_block,
                 overflow.into(),
                 self.size,
             ))
         } else {
-            Ok(ExtFile::new_inline_short(self.raw.i_block, self.size))
+            Ok(ExtFile::new_inline_short(
+                self.ext,
+                self.raw.i_block,
+                self.size,
+            ))
         }
     }
 
@@ -661,14 +656,7 @@ impl<'e> ExtInode<'e> {
         if self.flags.contains(InodeFlags::INLINE_DATA_FL) {
             return self.open_inline_stream();
         }
-        Ok(ExtFile::new_mapped(
-            self.ext,
-            self.number,
-            self.raw.i_generation.get(),
-            stream_len,
-            self.raw.i_block,
-            self.flags,
-        ))
+        Ok(ExtFile::new_mapped(self.ext, self.mapping(), stream_len))
     }
 
     /// Read the raw value bytes of this EA inode's data stream.
@@ -682,7 +670,7 @@ impl<'e> ExtInode<'e> {
     ) -> crate::error::Result<alloc::vec::Vec<u8>> {
         let size = ea_inode_value_len(self.number, self.size)?;
         let mut file = self.open_ea_data_stream()?;
-        let mut buf = alloc::vec![0u8; size];
+        let mut buf = try_zeroed(size)?;
         file.read_exact(fs, &mut buf)?;
         Ok(buf)
     }
@@ -707,6 +695,18 @@ impl<'e> ExtInode<'e> {
         }
         let refcount = le_u32(&block_buf, 4);
         Ok(Some(refcount))
+    }
+
+    /// Reads the external xattr block. Returns its reference count and its
+    /// entries.
+    pub(crate) fn xattr_block_entries<T: Read + Seek>(
+        &self,
+        fs: &mut T,
+    ) -> Result<(u32, Vec<crate::xattr::Xattr>)> {
+        let block = self.read_xattr_block(fs)?;
+        let mut entries = Vec::new();
+        crate::xattr::parse_block_entries(&block, self.number, &mut entries)?;
+        Ok((le_u32(&block, 4), entries))
     }
 
     /// Return the 48-bit `i_file_acl` block number stored in this inode

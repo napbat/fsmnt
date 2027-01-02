@@ -1,7 +1,7 @@
 //! Names, directories and moves.
 
 use fs_fat::{Fat, FatAttributeChange, FatAttributes, FatError, FatTime, FatWriter};
-use fsmnt_testkit::Cursor;
+use fsmnt_testkit::{Cursor, checked_locks};
 
 use crate::support::{FAT12, FAT16, FAT32, TIME, check, pattern};
 
@@ -16,7 +16,7 @@ fn names(fs: &mut Cursor<Vec<u8>>, path: &str) -> Vec<(String, String)> {
         let entry = entry.expect("read an entry");
         if !entry.is_dot_or_dotdot() {
             let short = String::from_utf8_lossy(entry.short_name()).into_owned();
-            names.push((entry.name(), short));
+            names.push((entry.name().expect("memory"), short));
         }
     }
     names
@@ -25,7 +25,7 @@ fn names(fs: &mut Cursor<Vec<u8>>, path: &str) -> Vec<(String, String)> {
 #[test]
 fn a_new_name_gets_a_unique_short_name() {
     let mut fs = Cursor::new(FAT16.build());
-    let mut volume = FatWriter::new(&mut fs).expect("open for writes");
+    let volume = FatWriter::new(&mut fs, checked_locks()).expect("open for writes");
     volume
         .create_directory(&mut fs, "names", TIME)
         .expect("create a directory");
@@ -69,7 +69,7 @@ fn a_new_name_gets_a_unique_short_name() {
 #[test]
 fn a_short_name_number_grows_into_the_base() {
     let mut fs = Cursor::new(FAT32.build());
-    let mut volume = FatWriter::new(&mut fs).expect("open for writes");
+    let volume = FatWriter::new(&mut fs, checked_locks()).expect("open for writes");
     for number in 0..120 {
         volume
             .create_file(&mut fs, &format!("/document number {number}"), TIME)
@@ -92,7 +92,7 @@ fn a_short_name_number_grows_into_the_base() {
 #[test]
 fn a_name_that_fat_cannot_store_is_an_error() {
     let mut fs = Cursor::new(FAT12.build());
-    let mut volume = FatWriter::new(&mut fs).expect("open for writes");
+    let volume = FatWriter::new(&mut fs, checked_locks()).expect("open for writes");
     let long = "x".repeat(256);
     for name in ["a:b", "a*", "tab\t", "dot.", "space ", &long] {
         let result = volume.create_file(&mut fs, name, TIME);
@@ -114,7 +114,7 @@ fn a_volume_label_is_not_a_file() {
     };
     image[root..root + 12].copy_from_slice(b"DATA       \x08");
     let mut fs = Cursor::new(image);
-    let mut volume = FatWriter::new(&mut fs).expect("open for writes");
+    let volume = FatWriter::new(&mut fs, checked_locks()).expect("open for writes");
     volume
         .create_directory(&mut fs, "DATA", TIME)
         .expect("create a directory with the name of the volume");
@@ -125,7 +125,7 @@ fn a_volume_label_is_not_a_file() {
 #[test]
 fn a_fixed_root_gets_full_but_still_renames() {
     let mut fs = Cursor::new(FAT12.build());
-    let mut volume = FatWriter::new(&mut fs).expect("open for writes");
+    let mut volume = FatWriter::new(&mut fs, checked_locks()).expect("open for writes");
     for number in 0..64 {
         volume
             .create_file(&mut fs, &format!("F{number}"), TIME)
@@ -152,7 +152,7 @@ fn a_fixed_root_gets_full_but_still_renames() {
 fn a_subdirectory_grows() {
     for layout in [FAT12, FAT16, FAT32] {
         let mut fs = Cursor::new(layout.build());
-        let mut volume = FatWriter::new(&mut fs).expect("open for writes");
+        let mut volume = FatWriter::new(&mut fs, checked_locks()).expect("open for writes");
         volume
             .create_directory(&mut fs, "sub", TIME)
             .expect("create a directory");
@@ -175,7 +175,7 @@ fn slots_after_the_end_of_a_directory_stay_hidden() {
     // A tool ended the directory with one 0, and left an old entry after it.
     image[root + 32..root + 44].copy_from_slice(b"OLD     TXT\x20");
     let mut fs = Cursor::new(image);
-    let mut volume = FatWriter::new(&mut fs).expect("open for writes");
+    let volume = FatWriter::new(&mut fs, checked_locks()).expect("open for writes");
     volume
         .create_file(&mut fs, "NEW", TIME)
         .expect("create a file");
@@ -186,7 +186,7 @@ fn slots_after_the_end_of_a_directory_stay_hidden() {
 fn rename_moves_replaces_and_changes_the_case() {
     for layout in [FAT12, FAT16, FAT32] {
         let mut fs = Cursor::new(layout.build());
-        let mut volume = FatWriter::new(&mut fs).expect("open for writes");
+        let mut volume = FatWriter::new(&mut fs, checked_locks()).expect("open for writes");
         for path in ["one", "one/two", "three", "empty"] {
             volume
                 .create_directory(&mut fs, path, TIME)
@@ -241,8 +241,8 @@ fn rename_moves_replaces_and_changes_the_case() {
 #[test]
 fn a_directory_goes_only_when_it_is_empty() {
     let mut fs = Cursor::new(FAT32.build());
-    let mut volume = FatWriter::new(&mut fs).expect("open for writes");
-    let free = volume.free_clusters(&mut fs).expect("count");
+    let volume = FatWriter::new(&mut fs, checked_locks()).expect("open for writes");
+    let free = volume.free_clusters();
     volume
         .create_directory(&mut fs, "sub", TIME)
         .expect("create a directory");
@@ -263,13 +263,13 @@ fn a_directory_goes_only_when_it_is_empty() {
     volume
         .remove_directory(&mut fs, "sub")
         .expect("remove the directory");
-    assert_eq!(volume.free_clusters(&mut fs).expect("count"), free);
+    assert_eq!(volume.free_clusters(), free);
 }
 
 #[test]
 fn attributes_and_times_change_alone() {
     let mut fs = Cursor::new(FAT16.build());
-    let mut volume = FatWriter::new(&mut fs).expect("open for writes");
+    let volume = FatWriter::new(&mut fs, checked_locks()).expect("open for writes");
     volume
         .create_file(&mut fs, "file", TIME)
         .expect("create a file");

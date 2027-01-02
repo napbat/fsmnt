@@ -1,5 +1,7 @@
 use fsmnt_parser_core::block_map::BlockMapError;
-use fsmnt_parser_core::io;
+use fsmnt_parser_core::io::{self, ErrorKind};
+use fsmnt_parser_core::io_error_kind;
+use fsmnt_parser_core::memory::OutOfMemory;
 
 /// The result of an operation of this crate.
 pub type Result<T, E = LdmError> = core::result::Result<T, E>;
@@ -121,7 +123,21 @@ pub enum LdmError {
 
     /// A read failed.
     #[error(transparent)]
-    Io(#[from] io::Error),
+    Io(io::Error),
+
+    /// The system has no memory for the metadata.
+    #[error("out of memory")]
+    OutOfMemory(#[from] OutOfMemory),
+}
+
+impl From<io::Error> for LdmError {
+    fn from(error: io::Error) -> Self {
+        if io_error_kind(&error) == ErrorKind::OutOfMemory {
+            Self::OutOfMemory(OutOfMemory)
+        } else {
+            Self::Io(error)
+        }
+    }
 }
 
 /// Makes the error for an impossible value.

@@ -62,7 +62,7 @@ fn mark_block_range_allocated_initializes_stale_uninit_block_bitmap() {
         0u8;
         usize::try_from(ext.block_size()).expect("the test block size fits in usize")
     ];
-    let mut mutator = Mutator::new(&ext, &sb_host_block);
+    let mut mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
 
     let changed = mutator
         .mark_block_range_allocated(&mut cursor, 9, 1)
@@ -101,7 +101,7 @@ fn mark_block_range_allocated_initializes_uninit_group_once_per_mutator() {
         0u8;
         usize::try_from(ext.block_size()).expect("the test block size fits in usize")
     ];
-    let mut mutator = Mutator::new(&ext, &sb_host_block);
+    let mut mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
 
     let first_changed = mutator
         .mark_block_range_allocated(&mut cursor, 9, 1)

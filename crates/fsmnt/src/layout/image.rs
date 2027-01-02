@@ -247,7 +247,7 @@ fn layout_at_sector_size(
     let image = ImageReader::open(path)?;
     let format = image.format();
     let size_bytes = image.len();
-    let mut disk = DiskReader::with_sector_size(image, sector_size).map_err(|source| {
+    let disk = DiskReader::with_sector_size(image, sector_size).map_err(|source| {
         OpenImageError::Layout {
             path: path.to_path_buf(),
             source,
@@ -258,7 +258,7 @@ fn layout_at_sector_size(
         origin,
         kind,
         partitions,
-    } = media::media_layout(&mut disk, Some(size_bytes));
+    } = media::media_layout(&disk, Some(size_bytes));
 
     Ok(ImageLayoutView {
         image: disk.into_inner(),

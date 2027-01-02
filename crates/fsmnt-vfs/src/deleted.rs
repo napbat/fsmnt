@@ -1,5 +1,6 @@
 //! Files that are deleted, but still described on the disk.
 
+use alloc::string::String;
 use chrono::{DateTime, Utc};
 
 use crate::FsMetadata;

@@ -1,6 +1,6 @@
 //! The table of contents (`TOCBLOCK`) of the private region.
 
-use fsmnt_parser_core::io::{Read, Seek};
+use fsmnt_parser_core::io::ReadAt;
 
 use crate::error::{LdmError, Result, Structure, malformed};
 use crate::field::{BLOCK, Block, be_u16, be_u64, check_sum, read_block, until_nul};
@@ -33,7 +33,11 @@ impl DatabaseRegion {
     /// Windows first writes a new table, and then the private header that points
     /// to it. So a table with the sequence number of the header is the current
     /// one. If there is none, the newest valid table is used.
-    pub(crate) fn read<R: Read + Seek>(reader: &mut R, header: &PrivateHeader) -> Result<Self> {
+    pub(crate) fn read(
+        source: &(impl ReadAt + ?Sized),
+        header: &PrivateHeader,
+        block: &mut Block,
+    ) -> Result<Self> {
         let sectors = header.private_sectors;
         let [first, second] = header.contents;
         let places = [
@@ -52,7 +56,8 @@ impl DatabaseRegion {
             }
             // `PrivateHeader` checked that the private region is on the disk.
             let offset = header.private_start + sector * header.sector_size;
-            let copy = read_block(reader, offset).and_then(|block| Self::parse(&block, header));
+            let copy =
+                read_block(source, offset, block).and_then(|block| Self::parse(block, header));
             match copy {
                 Ok(Some((sequence, region))) => {
                     if sequence == header.sequence {
@@ -63,6 +68,7 @@ impl DatabaseRegion {
                     }
                 }
                 Ok(None) => {}
+                Err(error @ LdmError::OutOfMemory(_)) => return Err(error),
                 Err(error) => {
                     failure.get_or_insert(error);
                 }

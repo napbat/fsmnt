@@ -10,6 +10,7 @@
 
 use alloc::vec::Vec;
 
+use fsmnt_parser_core::memory::OutOfMemory;
 use sha2::{Digest, Sha256};
 
 /// Length of the inline ciphertext slot inside `fscrypt_nokey_name`.
@@ -36,8 +37,9 @@ const BASE64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvw
 /// `fs/crypto/fname.c` lines 164-180: bytes are streamed MSB-first into
 /// a 32-bit accumulator and emitted as 6-bit groups; any trailing bits
 /// at the end (2 or 4) are left-aligned and emitted as one final char.
-fn base64url_encode(src: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(src.len().div_ceil(3) * 4);
+fn base64url_encode(src: &[u8]) -> Result<Vec<u8>, OutOfMemory> {
+    let mut out = Vec::new();
+    out.try_reserve_exact((src.len() * 4).div_ceil(3))?;
     let mut ac: u32 = 0;
     let mut bits: u32 = 0;
     for &b in src {
@@ -51,7 +53,7 @@ fn base64url_encode(src: &[u8]) -> Vec<u8> {
     if bits > 0 {
         out.push(BASE64URL[((ac << (6 - bits)) & 0x3f) as usize]);
     }
-    out
+    Ok(out)
 }
 
 /// Encode an encrypted name as `base64url(fscrypt_nokey_name)`.
@@ -66,8 +68,11 @@ fn base64url_encode(src: &[u8]) -> Vec<u8> {
 /// directories carry the dirhash inside each on-disk dirent — that
 /// extraction is filed as a follow-up; this encoder accepts whatever
 /// the caller supplies so future casefold support drops in cleanly.
-#[must_use]
-pub fn encode_nokey_name(dirhash: [u32; 2], ciphertext: &[u8]) -> Vec<u8> {
+///
+/// # Errors
+///
+/// Returns an error if the allocation of the name fails.
+pub fn encode_nokey_name(dirhash: [u32; 2], ciphertext: &[u8]) -> Result<Vec<u8>, OutOfMemory> {
     let mut wire = [0u8; NOKEY_NAME_MAX];
     wire[0..4].copy_from_slice(&dirhash[0].to_le_bytes());
     wire[4..8].copy_from_slice(&dirhash[1].to_le_bytes());
@@ -93,10 +98,10 @@ mod tests {
     /// Cross-checked against `base64.urlsafe_b64encode(b"Hi!").rstrip(b"=")`.
     #[test]
     fn base64url_short_inputs_match_python_reference() {
-        assert_eq!(base64url_encode(b""), b"");
-        assert_eq!(base64url_encode(b"Hi!"), b"SGkh");
+        assert_eq!(base64url_encode(b"").unwrap(), b"");
+        assert_eq!(base64url_encode(b"Hi!").unwrap(), b"SGkh");
         // 4-byte input → 6 chars, no `=` padding.
-        assert_eq!(base64url_encode(b"hell"), b"aGVsbA");
+        assert_eq!(base64url_encode(b"hell").unwrap(), b"aGVsbA");
     }
 
     /// Short ct path: `dirhash=zero || 16 bytes 0x00..0x0f`.
@@ -104,7 +109,7 @@ mod tests {
     #[test]
     fn nokey_short_matches_python_reference() {
         let ct: [u8; 16] = core::array::from_fn(|i| (i).to_le_bytes()[0]);
-        let encoded = encode_nokey_name([0, 0], &ct);
+        let encoded = encode_nokey_name([0, 0], &ct).unwrap();
         assert_eq!(&encoded, b"AAAAAAAAAAAAAQIDBAUGBwgJCgsMDQ4P");
     }
 
@@ -112,7 +117,7 @@ mod tests {
     #[test]
     fn nokey_at_inline_boundary_uses_inline_path() {
         let ct = [0xAAu8; NOKEY_INLINE_BYTES];
-        let encoded = encode_nokey_name([0, 0], &ct);
+        let encoded = encode_nokey_name([0, 0], &ct).unwrap();
         // ceil((8 + 149) * 4 / 3) = ceil(157 * 4 / 3) = 210 chars.
         assert_eq!(encoded.len(), 210);
     }
@@ -122,7 +127,7 @@ mod tests {
     #[test]
     fn nokey_long_uses_sha256_tail() {
         let ct: Vec<u8> = (0..200u32).map(|i| ((i * 7 + 13) & 0xFF) as u8).collect();
-        let encoded = encode_nokey_name([0, 0], &ct);
+        let encoded = encode_nokey_name([0, 0], &ct).unwrap();
         assert_eq!(encoded.len(), 252);
         let expected: &[u8] = b"AAAAAAAAAAANFBsiKTA3PkVMU1phaG92fYSLkpmgp661vMPK0djf5u30-wIJEBceJSwzOkFIT1ZdZGtyeYCHjpWco6qxuL_GzdTb4unw9_4FDBMaISgvNj1ES1JZYGdudXyDipGYn6attLvCydDX3uXs8_oBCA8WHSQrMjlAR05VXGNqcXh_ho2Um6KpsLe-xczT2uHo7_b9BAsSGZWHboiAOUMGEbyZBDckAUb-VTwC6QoDh7Q-LzSMfCKe";
         assert_eq!(encoded.as_slice(), expected);
@@ -134,7 +139,7 @@ mod tests {
     #[test]
     fn nokey_dirhash_emits_little_endian() {
         // dirhash=[0x01020304, 0x05060708] || empty ct → 8-byte struct.
-        let encoded = encode_nokey_name([0x0102_0304, 0x0506_0708], &[]);
+        let encoded = encode_nokey_name([0x0102_0304, 0x0506_0708], &[]).unwrap();
         // wire bytes: 04 03 02 01 08 07 06 05 → base64url:
         // 040302 = 0000 0100 0000 0011 0000 0010 = 1, 4, 0, 50 → BEDC … work it out
         // Easier: just pin against the Python reference.

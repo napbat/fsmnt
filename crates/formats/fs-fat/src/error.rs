@@ -1,4 +1,6 @@
 use fsmnt_parser_core::error::{self as fse, ParserError};
+use fsmnt_parser_core::memory::OutOfMemory;
+use fsmnt_parser_core::sync::LockError;
 use thiserror::Error;
 
 use crate::io;
@@ -172,9 +174,28 @@ pub enum FatError {
         reason: &'static str,
     },
 
+    /// The system has no memory for an allocation.
+    #[error("out of memory")]
+    OutOfMemory,
+
     /// Access to the underlying volume failed.
     #[error("I/O error: {0:?}")]
     Io(io::Error),
+}
+
+impl From<OutOfMemory> for FatError {
+    fn from(_: OutOfMemory) -> Self {
+        Self::OutOfMemory
+    }
+}
+
+impl From<LockError> for FatError {
+    fn from(error: LockError) -> Self {
+        match error {
+            LockError::OutOfMemory => Self::OutOfMemory,
+            LockError::NoSource => Self::Io(error.into()),
+        }
+    }
 }
 
 impl From<io::Error> for FatError {
@@ -203,6 +224,7 @@ impl From<FatError> for io::Error {
     fn from(error: FatError) -> Self {
         match error {
             FatError::Io(e) => e,
+            FatError::OutOfMemory => OutOfMemory.into(),
             #[cfg(feature = "std")]
             other => std::io::Error::other(other),
             #[cfg(not(feature = "std"))]
@@ -237,13 +259,7 @@ mod tests {
     fn into_io_error_wraps_non_io_variant() {
         let fat_err = FatError::NotFound;
         let converted: io::Error = fat_err.into();
-        // The `no_std` I/O error has no variant for other errors.
-        let expected = if cfg!(feature = "std") {
-            io::ErrorKind::Other
-        } else {
-            io::ErrorKind::InvalidData
-        };
-        assert_eq!(fse::io_error_kind(&converted), expected);
+        assert_eq!(fse::io_error_kind(&converted), io::ErrorKind::Other);
     }
 
     #[test]

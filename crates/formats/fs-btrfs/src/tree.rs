@@ -7,6 +7,7 @@ use crate::checksum::ChecksumType;
 use crate::item::{CHUNK_TREE_OBJECT_ID, FS_TREE_OBJECT_ID, ROOT_TREE_OBJECT_ID};
 use crate::key::{DiskKey, RawDiskKey};
 use crate::{BtrfsError, Result};
+use fsmnt_parser_core::memory::{try_push, try_to_vec};
 use zerocopy::{
     FromBytes, Immutable, IntoBytes, KnownLayout, LittleEndian as LE, U32, U64, Unaligned,
 };
@@ -61,37 +62,226 @@ pub(crate) struct TreeRoot {
     pub(crate) expected_generation: Option<u64>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub(crate) struct TreeItem {
     pub(crate) key: DiskKey,
     pub(crate) data: Vec<u8>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct NodePointer {
-    pub(crate) key: DiskKey,
-    pub(crate) logical: u64,
-    pub(crate) generation: u64,
+impl TreeItem {
+    pub(crate) fn try_clone(&self) -> Result<Self> {
+        ItemRef::from(self).to_item()
+    }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum TreeBlock {
-    Leaf {
+/// An item whose data is in a block.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ItemRef<'b> {
+    pub(crate) key: DiskKey,
+    pub(crate) data: &'b [u8],
+}
+
+impl ItemRef<'_> {
+    pub(crate) fn to_item(self) -> Result<TreeItem> {
+        Ok(TreeItem {
+            key: self.key,
+            data: try_to_vec(self.data)?,
+        })
+    }
+}
+
+impl<'b> From<&'b TreeItem> for ItemRef<'b> {
+    fn from(item: &'b TreeItem) -> Self {
+        Self {
+            key: item.key,
+            data: &item.data,
+        }
+    }
+}
+
+/// A block that a walk over a tree has to read, and what its parent knows of it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct BlockPointer {
+    pub(crate) logical: u64,
+    pub(crate) level: u8,
+    pub(crate) generation: Option<u64>,
+    /// `None` for the root of a tree.
+    pub(crate) first_key: Option<DiskKey>,
+}
+
+impl From<TreeRoot> for BlockPointer {
+    fn from(root: TreeRoot) -> Self {
+        Self {
+            logical: root.logical,
+            level: root.level,
+            generation: root.expected_generation,
+            first_key: None,
+        }
+    }
+}
+
+/// What a validated block tells about itself.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct BlockHeader {
+    logical: u64,
+    pub(crate) generation: u64,
+    pub(crate) owner: u64,
+    level: u8,
+    count: usize,
+}
+
+/// A validated block of a tree, with the bytes that it was read into.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct TreeBlock {
+    header: BlockHeader,
+    data: Vec<u8>,
+}
+
+/// The result of [`TreeBlock::find_predecessor`].
+pub(crate) enum Predecessor {
+    /// The item is below this child.
+    Below(BlockPointer),
+    Found(Option<TreeItem>),
+}
+
+impl BlockHeader {
+    /// Validates a complete block: the checksum, the identity, the order of the
+    /// keys, and the place of each item.
+    pub(crate) fn parse(
+        data: &[u8],
         logical: u64,
-        generation: u64,
-        owner: u64,
-        items: Vec<TreeItem>,
-    },
-    Node {
-        logical: u64,
-        generation: u64,
-        owner: u64,
-        level: u8,
-        pointers: Vec<NodePointer>,
-    },
+        expected_level: u8,
+        tree_uuids: &[[u8; 16]],
+        checksum_type: ChecksumType,
+        sector_size: u32,
+    ) -> Result<Self> {
+        let malformed = BtrfsError::MalformedTreeBlock { logical };
+        if data.len() < HEADER_SIZE {
+            return Err(malformed);
+        }
+        if !checksum_type.verify(&data[..32], &data[32..]) {
+            return Err(BtrfsError::InvalidChecksum {
+                structure: "tree block",
+                logical,
+            });
+        }
+        let Ok(raw) = RawTreeHeader::ref_from_bytes(&data[..HEADER_SIZE]) else {
+            return Err(malformed);
+        };
+        if !tree_uuids.contains(&raw.fsid)
+            || raw.logical.get() != logical
+            || raw.level != expected_level
+            || expected_level >= MAX_TREE_LEVEL
+            || raw.flags.get() & HEADER_FLAG_WRITTEN == 0
+            || raw.owner.get() == 0
+        {
+            return Err(malformed);
+        }
+        let header = Self {
+            logical,
+            generation: raw.generation.get(),
+            owner: raw.owner.get(),
+            level: expected_level,
+            count: usize::try_from(raw.item_count.get())
+                .map_err(|_| BtrfsError::IntegerOverflow)?,
+        };
+        if expected_level == 0 {
+            if header.count == 0 && requires_nonempty_leaf(header.owner) {
+                return Err(malformed);
+            }
+            header.validate_leaf(data)?;
+        } else {
+            header.validate_node(data, sector_size)?;
+        }
+        Ok(header)
+    }
+
+    const fn malformed(&self) -> BtrfsError {
+        BtrfsError::MalformedTreeBlock {
+            logical: self.logical,
+        }
+    }
+
+    /// The end of the table of `entry_size` records after the header.
+    fn table_end(&self, data: &[u8], entry_size: usize) -> Result<usize> {
+        let end = self
+            .count
+            .checked_mul(entry_size)
+            .and_then(|size| HEADER_SIZE.checked_add(size))
+            .ok_or(BtrfsError::IntegerOverflow)?;
+        if end > data.len() {
+            return Err(self.malformed());
+        }
+        Ok(end)
+    }
+
+    fn validate_leaf(&self, data: &[u8]) -> Result<()> {
+        let table_end = self.table_end(data, LEAF_ITEM_SIZE)?;
+        let mut expected_data_end = data.len() - HEADER_SIZE;
+        let mut previous = None;
+        for index in 0..self.count {
+            let raw = leaf_item(data, index).ok_or_else(|| self.malformed())?;
+            let offset =
+                usize::try_from(raw.data_offset.get()).map_err(|_| BtrfsError::IntegerOverflow)?;
+            let size =
+                usize::try_from(raw.data_size.get()).map_err(|_| BtrfsError::IntegerOverflow)?;
+            let end = offset
+                .checked_add(size)
+                .ok_or(BtrfsError::IntegerOverflow)?;
+            // The data of the items is packed from the end of the block.
+            if end != expected_data_end || offset < table_end - HEADER_SIZE {
+                return Err(self.malformed());
+            }
+            expected_data_end = offset;
+            self.validate_order(&mut previous, raw.key.to_disk_key())?;
+        }
+        Ok(())
+    }
+
+    fn validate_node(&self, data: &[u8], sector_size: u32) -> Result<()> {
+        self.table_end(data, NODE_POINTER_SIZE)?;
+        if self.count == 0 {
+            return Err(self.malformed());
+        }
+        let mut previous = None;
+        for index in 0..self.count {
+            let raw = node_pointer(data, index).ok_or_else(|| self.malformed())?;
+            let logical = raw.logical.get();
+            if logical == 0 || !logical.is_multiple_of(u64::from(sector_size)) {
+                return Err(self.malformed());
+            }
+            self.validate_order(&mut previous, raw.key.to_disk_key())?;
+        }
+        Ok(())
+    }
+
+    fn validate_order(&self, previous: &mut Option<DiskKey>, key: DiskKey) -> Result<()> {
+        if previous.is_some_and(|previous| previous >= key) {
+            return Err(self.malformed());
+        }
+        *previous = Some(key);
+        Ok(())
+    }
+
+    /// The key of the first record of the block that this header describes.
+    pub(crate) fn first_key(&self, data: &[u8]) -> Option<DiskKey> {
+        if self.count == 0 {
+            return None;
+        }
+        // Each record starts with its key.
+        let bytes = data.get(HEADER_SIZE..HEADER_SIZE + size_of::<RawDiskKey>())?;
+        RawDiskKey::ref_from_bytes(bytes)
+            .ok()
+            .map(|key| key.to_disk_key())
+    }
 }
 
 impl TreeBlock {
+    /// Joins a header and the bytes that it was made from.
+    pub(crate) const fn new(header: BlockHeader, data: Vec<u8>) -> Self {
+        Self { header, data }
+    }
+
     #[cfg(any(test, feature = "fuzzing"))]
     pub(crate) fn parse(
         data: &[u8],
@@ -101,173 +291,126 @@ impl TreeBlock {
         checksum_type: ChecksumType,
         sector_size: u32,
     ) -> Result<Self> {
-        Self::parse_with_uuids(
+        let header = BlockHeader::parse(
             data,
             logical,
             expected_level,
             core::slice::from_ref(tree_uuid),
             checksum_type,
             sector_size,
-        )
+        )?;
+        Ok(Self::new(header, try_to_vec(data)?))
     }
 
-    pub(crate) fn parse_with_uuids(
-        data: &[u8],
-        logical: u64,
-        expected_level: u8,
-        tree_uuids: &[[u8; 16]],
-        checksum_type: ChecksumType,
-        sector_size: u32,
-    ) -> Result<Self> {
-        if data.len() < HEADER_SIZE {
-            return Err(BtrfsError::MalformedTreeBlock { logical });
-        }
-        if !checksum_type.verify(&data[..32], &data[32..]) {
-            return Err(BtrfsError::InvalidChecksum {
-                structure: "tree block",
-                logical,
-            });
-        }
-        let header = RawTreeHeader::ref_from_bytes(&data[..HEADER_SIZE])
-            .map_err(|_| BtrfsError::MalformedTreeBlock { logical })?;
-        if !tree_uuids.contains(&header.fsid)
-            || header.logical.get() != logical
-            || header.level != expected_level
-            || expected_level >= MAX_TREE_LEVEL
-            || header.flags.get() & HEADER_FLAG_WRITTEN == 0
-            || header.owner.get() == 0
-        {
-            return Err(BtrfsError::MalformedTreeBlock { logical });
-        }
-
-        let generation = header.generation.get();
-        let owner = header.owner.get();
-        let item_count =
-            usize::try_from(header.item_count.get()).map_err(|_| BtrfsError::IntegerOverflow)?;
-        if expected_level == 0 {
-            if item_count == 0 && requires_nonempty_leaf(owner) {
-                return Err(BtrfsError::MalformedTreeBlock { logical });
-            }
-            Self::parse_leaf(data, logical, generation, owner, item_count)
-        } else {
-            Self::parse_node(
-                data,
-                logical,
-                generation,
-                owner,
-                expected_level,
-                item_count,
-                sector_size,
-            )
-        }
+    /// Gives the buffer back, for the next block.
+    pub(crate) fn into_data(self) -> Vec<u8> {
+        self.data
     }
 
-    fn parse_leaf(
-        data: &[u8],
-        logical: u64,
-        generation: u64,
-        owner: u64,
-        item_count: usize,
-    ) -> Result<Self> {
-        let table_size = item_count
-            .checked_mul(LEAF_ITEM_SIZE)
-            .and_then(|size| HEADER_SIZE.checked_add(size))
-            .ok_or(BtrfsError::IntegerOverflow)?;
-        if table_size > data.len() {
-            return Err(BtrfsError::MalformedTreeBlock { logical });
-        }
-
-        let mut expected_data_end = data.len() - HEADER_SIZE;
-        let mut items = Vec::with_capacity(item_count);
-        for index in 0..item_count {
-            let position = item_position(index, LEAF_ITEM_SIZE)?;
-            let raw = RawLeafItem::ref_from_bytes(slice(data, position, LEAF_ITEM_SIZE)?)
-                .map_err(|_| BtrfsError::MalformedTreeBlock { logical })?;
-            let key = raw.key.to_disk_key();
-            let relative_data_offset =
-                usize::try_from(raw.data_offset.get()).map_err(|_| BtrfsError::IntegerOverflow)?;
-            let data_offset = HEADER_SIZE
-                .checked_add(relative_data_offset)
-                .ok_or(BtrfsError::IntegerOverflow)?;
-            let data_size =
-                usize::try_from(raw.data_size.get()).map_err(|_| BtrfsError::IntegerOverflow)?;
-            let relative_item_end = relative_data_offset
-                .checked_add(data_size)
-                .ok_or(BtrfsError::IntegerOverflow)?;
-            let item_end = data_offset
-                .checked_add(data_size)
-                .ok_or(BtrfsError::IntegerOverflow)?;
-            if relative_item_end != expected_data_end
-                || data_offset < table_size
-                || item_end > data.len()
-            {
-                return Err(BtrfsError::MalformedTreeBlock { logical });
-            }
-            expected_data_end = relative_data_offset;
-            items.push(TreeItem {
-                key,
-                data: slice(data, data_offset, data_size)?.to_vec(),
-            });
-        }
-        validate_sorted_keys(items.iter().map(|item| item.key), logical)?;
-
-        Ok(Self::Leaf {
-            logical,
-            generation,
-            owner,
-            items,
-        })
+    pub(crate) const fn is_leaf(&self) -> bool {
+        self.header.level == 0
     }
 
-    fn parse_node(
-        data: &[u8],
-        logical: u64,
-        generation: u64,
-        owner: u64,
-        level: u8,
-        item_count: usize,
-        sector_size: u32,
-    ) -> Result<Self> {
-        let table_end = item_count
-            .checked_mul(NODE_POINTER_SIZE)
-            .and_then(|size| HEADER_SIZE.checked_add(size))
-            .ok_or(BtrfsError::IntegerOverflow)?;
-        if item_count == 0 || table_end > data.len() {
-            return Err(BtrfsError::MalformedTreeBlock { logical });
-        }
-
-        let mut pointers = Vec::with_capacity(item_count);
-        for index in 0..item_count {
-            let position = item_position(index, NODE_POINTER_SIZE)?;
-            let raw = RawNodePointer::ref_from_bytes(slice(data, position, NODE_POINTER_SIZE)?)
-                .map_err(|_| BtrfsError::MalformedTreeBlock { logical })?;
-            let pointer = NodePointer {
+    /// The items of a leaf. A node has none.
+    pub(crate) fn items(&self) -> impl DoubleEndedIterator<Item = ItemRef<'_>> {
+        let count = if self.is_leaf() { self.header.count } else { 0 };
+        (0..count).filter_map(|index| {
+            let raw = leaf_item(&self.data, index)?;
+            let start = HEADER_SIZE + usize::try_from(raw.data_offset.get()).ok()?;
+            let size = usize::try_from(raw.data_size.get()).ok()?;
+            Some(ItemRef {
                 key: raw.key.to_disk_key(),
-                logical: raw.logical.get(),
-                generation: raw.generation.get(),
-            };
-            if pointer.logical == 0 || !pointer.logical.is_multiple_of(u64::from(sector_size)) {
-                return Err(BtrfsError::MalformedTreeBlock { logical });
-            }
-            pointers.push(pointer);
-        }
-        validate_sorted_keys(pointers.iter().map(|pointer| pointer.key), logical)?;
-
-        Ok(Self::Node {
-            logical,
-            generation,
-            owner,
-            level,
-            pointers,
+                data: self.data.get(start..)?.get(..size)?,
+            })
         })
     }
 
-    pub(crate) fn first_key(&self) -> Option<DiskKey> {
-        match self {
-            Self::Leaf { items, .. } => items.first().map(|item| item.key),
-            Self::Node { pointers, .. } => pointers.first().map(|pointer| pointer.key),
-        }
+    /// The children of a node, with their first keys. A leaf has none.
+    pub(crate) fn children(&self) -> impl DoubleEndedIterator<Item = (DiskKey, BlockPointer)> {
+        let level = self.header.level.saturating_sub(1);
+        let count = if self.is_leaf() { 0 } else { self.header.count };
+        (0..count).filter_map(move |index| {
+            let raw = node_pointer(&self.data, index)?;
+            let key = raw.key.to_disk_key();
+            Some((
+                key,
+                BlockPointer {
+                    logical: raw.logical.get(),
+                    level,
+                    generation: Some(raw.generation.get()),
+                    first_key: Some(key),
+                },
+            ))
+        })
     }
+
+    /// Adds the items from `start` to `end` to `items`, and the children that can
+    /// hold such items to `pending`.
+    // Not inline, so its iterators are not on the stack while a walk reads a block.
+    #[inline(never)]
+    pub(crate) fn collect_range(
+        &self,
+        start: &DiskKey,
+        end: &DiskKey,
+        items: &mut Vec<TreeItem>,
+        pending: &mut Vec<BlockPointer>,
+    ) -> Result<()> {
+        for item in self.items() {
+            if item.key >= *start && item.key <= *end {
+                try_push(items, item.to_item()?)?;
+            }
+        }
+        for child in self.children_in(*start, *end) {
+            try_push(pending, child)?;
+        }
+        Ok(())
+    }
+
+    /// Looks for the item with the largest key that is not after `target`.
+    #[inline(never)]
+    pub(crate) fn find_predecessor(&self, target: &DiskKey) -> Result<Predecessor> {
+        if let Some((_, child)) = self.children().rev().find(|(key, _)| key <= target) {
+            return Ok(Predecessor::Below(child));
+        }
+        let item = self.items().rev().find(|item| item.key <= *target);
+        Ok(Predecessor::Found(item.map(ItemRef::to_item).transpose()?))
+    }
+
+    /// The children that can hold a key from `start` to `end`.
+    ///
+    /// The last one comes first, so a stack of blocks gives them in order.
+    pub(crate) fn children_in(
+        &self,
+        start: DiskKey,
+        end: DiskKey,
+    ) -> impl Iterator<Item = BlockPointer> {
+        let mut next = None;
+        self.children()
+            .rev()
+            .filter(move |(key, _)| {
+                let ends_before = next.is_some_and(|next| next <= start);
+                next = Some(*key);
+                *key <= end && !ends_before
+            })
+            .map(|(_, pointer)| pointer)
+    }
+}
+
+fn leaf_item(data: &[u8], index: usize) -> Option<&RawLeafItem> {
+    record(data, index, LEAF_ITEM_SIZE)
+}
+
+fn node_pointer(data: &[u8], index: usize) -> Option<&RawNodePointer> {
+    record(data, index, NODE_POINTER_SIZE)
+}
+
+fn record<T: FromBytes + Immutable + KnownLayout + Unaligned>(
+    data: &[u8],
+    index: usize,
+    size: usize,
+) -> Option<&T> {
+    let bytes = slice(data, item_position(index, size).ok()?, size).ok()?;
+    T::ref_from_bytes(bytes).ok()
 }
 
 const fn requires_nonempty_leaf(owner: u64) -> bool {
@@ -286,17 +429,6 @@ fn item_position(index: usize, item_size: usize) -> Result<usize> {
         .checked_mul(item_size)
         .and_then(|offset| HEADER_SIZE.checked_add(offset))
         .ok_or(BtrfsError::IntegerOverflow)
-}
-
-fn validate_sorted_keys(keys: impl IntoIterator<Item = DiskKey>, logical: u64) -> Result<()> {
-    let mut previous = None;
-    for key in keys {
-        if previous.is_some_and(|previous_key| previous_key >= key) {
-            return Err(BtrfsError::MalformedTreeBlock { logical });
-        }
-        previous = Some(key);
-    }
-    Ok(())
 }
 
 #[cfg(feature = "fuzzing")]
@@ -392,7 +524,7 @@ mod tests {
         data[..HEADER_SIZE].copy_from_slice(header.as_bytes());
     }
 
-    fn leaf_item(data: &mut [u8], index: usize, key: DiskKey, offset: u32, size: u32) {
+    fn write_item(data: &mut [u8], index: usize, key: DiskKey, offset: u32, size: u32) {
         let item = RawLeafItem {
             key: key.into(),
             data_offset: U32::new(offset),
@@ -402,7 +534,7 @@ mod tests {
         data[position..position + LEAF_ITEM_SIZE].copy_from_slice(item.as_bytes());
     }
 
-    fn node_pointer(data: &mut [u8], index: usize, key: DiskKey, logical: u64, generation: u64) {
+    fn write_pointer(data: &mut [u8], index: usize, key: DiskKey, logical: u64, generation: u64) {
         let pointer = RawNodePointer {
             key: key.into(),
             logical: U64::new(logical),
@@ -432,17 +564,15 @@ mod tests {
             item_type: 108,
             offset: 0,
         };
-        leaf_item(&mut data, 0, first, 3991, 4);
-        leaf_item(&mut data, 1, second, 3988, 3);
+        write_item(&mut data, 0, first, 3991, 4);
+        write_item(&mut data, 1, second, 3988, 3);
         data[4092..4096].copy_from_slice(b"meta");
         data[4089..4092].copy_from_slice(b"abc");
         checksum(&mut data);
 
         let block = TreeBlock::parse(&data, logical, 0, &UUID, ChecksumType::Crc32c, 4096)
             .expect("valid leaf");
-        let TreeBlock::Leaf { items, .. } = block else {
-            panic!("leaf expected");
-        };
+        let items: Vec<_> = block.items().collect();
         assert_eq!(items[0].key, first);
         assert_eq!(items[0].data, b"meta");
         assert_eq!(items[1].key, second);
@@ -464,8 +594,8 @@ mod tests {
             item_type: 1,
             offset: 0,
         };
-        leaf_item(&mut data, 0, later, 3994, 1);
-        leaf_item(&mut data, 1, earlier, 3993, 1);
+        write_item(&mut data, 0, later, 3994, 1);
+        write_item(&mut data, 1, earlier, 3993, 1);
         checksum(&mut data);
 
         assert!(matches!(
@@ -498,7 +628,7 @@ mod tests {
             item_type: 1,
             offset: 0,
         };
-        leaf_item(&mut data, 0, key, 3990, 4);
+        write_item(&mut data, 0, key, 3990, 4);
         checksum(&mut data);
         assert!(matches!(
             TreeBlock::parse(&data, logical, 0, &UUID, ChecksumType::Crc32c, 4096),
@@ -525,7 +655,7 @@ mod tests {
             item_type: 1,
             offset: 0,
         };
-        node_pointer(&mut data, 0, key, 0x30_0001, 7);
+        write_pointer(&mut data, 0, key, 0x30_0001, 7);
         checksum(&mut data);
 
         assert!(matches!(

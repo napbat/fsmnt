@@ -1,11 +1,11 @@
 //! Metadata that is damaged or that wants to do damage.
 
-use fsmnt_testkit::Cursor;
 use nt_ldm::{LdmError, Member, Structure, unsupported_volumes, volumes};
 
-use crate::support::{
-    Group, MBR_CONTENTS, MBR_DATABASE, MBR_HEADERS, Part, SECTOR, component, disk4, group3, member,
-    put, read, seal, volume,
+use crate::support::{member, read};
+use fsmnt_testkit::ldm::{
+    Group, MBR_CONTENTS, MBR_DATABASE, MBR_HEADERS, Part, SECTOR, component, disk4, group3, put,
+    seal, volume,
 };
 
 fn group_of(sectors: u64, layout: u8, stripe: Option<(u64, u64)>, part: Part) -> Group {
@@ -56,7 +56,7 @@ fn other_disks_are_not_dynamic() {
         ldm_type_only,
         gpt,
     ] {
-        assert!(read(disk).expect("no error").is_none());
+        assert!(read(&disk).expect("no error").is_none());
     }
 }
 
@@ -67,7 +67,7 @@ fn gpt_disk_without_its_private_header_is_damaged() {
         disk[(34 + sector) * SECTOR] = 0;
     }
     assert!(matches!(
-        read(disk),
+        read(&disk),
         Err(LdmError::Missing(Structure::PrivateHeader))
     ));
 }
@@ -76,7 +76,7 @@ fn gpt_disk_without_its_private_header_is_damaged() {
 fn sector_size_is_checked() {
     for size in [0, 500, 1000, 1 << 31] {
         assert!(matches!(
-            Member::read(&mut Cursor::new(disk()), 4 << 20, size),
+            Member::read(&disk(), 4 << 20, size),
             Err(LdmError::SectorSize(_))
         ));
     }
@@ -92,7 +92,7 @@ fn checksums_are_checked() {
         for &copy in copies {
             disk[copy + 0x1F0] ^= 1;
         }
-        match read(disk) {
+        match read(&disk) {
             Err(LdmError::Checksum(found)) => assert_eq!(found, structure),
             other => panic!("unexpected: {other:?}"),
         }
@@ -106,7 +106,7 @@ fn regions_outside_the_disk_are_refused() {
         let mut disk = disk();
         patch(&mut disk, &MBR_HEADERS, offset, &huge);
         assert!(matches!(
-            read(disk),
+            read(&disk),
             Err(LdmError::Malformed {
                 structure: Structure::PrivateHeader,
                 ..
@@ -117,7 +117,7 @@ fn regions_outside_the_disk_are_refused() {
         let mut disk = disk();
         patch(&mut disk, &MBR_CONTENTS, offset, &huge);
         assert!(matches!(
-            read(disk),
+            read(&disk),
             Err(LdmError::Malformed {
                 structure: Structure::Contents,
                 ..
@@ -127,7 +127,7 @@ fn regions_outside_the_disk_are_refused() {
     // The places of the tables are only a hint.
     let mut disk = disk();
     patch(&mut disk, &MBR_HEADERS, 0x13B, &huge);
-    assert!(read(disk).expect("valid metadata").is_some());
+    assert!(read(&disk).expect("valid metadata").is_some());
 }
 
 #[test]
@@ -145,7 +145,7 @@ fn impossible_sizes_of_the_database_are_refused() {
         put(&mut disk, MBR_DATABASE + offset, &value.to_be_bytes());
         assert!(
             matches!(
-                read(disk),
+                read(&disk),
                 Err(LdmError::Malformed {
                     structure: Structure::Database,
                     ..
@@ -165,18 +165,17 @@ fn a_flipped_bit_does_not_panic() {
     put(&mut clean, MBR_DATABASE + 0x04, &9_u32.to_be_bytes());
     let used = MBR_DATABASE..MBR_DATABASE + SECTOR + 5 * 128;
     let length = clean.len() as u64;
-    let mut reader = Cursor::new(clean);
     for byte in used {
         for bit in 0..8 {
-            reader.get_mut()[byte] ^= 1 << bit;
-            if let Ok(Some(member)) = Member::read(&mut reader, length, 512) {
+            clean[byte] ^= 1 << bit;
+            if let Ok(Some(member)) = Member::read(&clean, length, 512) {
                 let members = [member];
                 if let Ok(volumes) = volumes(&members) {
                     assert!(volumes.len() <= 1);
                 }
                 assert!(unsupported_volumes(&members).is_ok_and(|refused| refused.len() <= 1));
             }
-            reader.get_mut()[byte] ^= 1 << bit;
+            clean[byte] ^= 1 << bit;
         }
     }
 }
@@ -248,7 +247,7 @@ fn hostile_volumes_are_refused() {
             group_of(1000, 3, Some((128, 1)), part),
         ),
     ] {
-        let members = [member(group.mbr_disk(2))];
+        let members = [member(&group.mbr_disk(2))];
         assert!(volumes(&members).is_err(), "{name}");
         let refused = unsupported_volumes(&members).expect("a readable group");
         assert_eq!(refused.len(), 1, "{name}");
@@ -258,12 +257,12 @@ fn hostile_volumes_are_refused() {
 #[test]
 fn disks_of_two_groups_do_not_mix() {
     let mut other = disk();
-    let guid = crate::support::guid_text(0xAB);
+    let guid = fsmnt_testkit::ldm::guid_text(0xAB);
     patch(&mut other, &MBR_HEADERS, 0xB0, guid.as_bytes());
     put(&mut other, MBR_DATABASE + 0x35, guid.as_bytes());
     // The first record is the one of the group. Its GUID is after two names.
     let record = MBR_DATABASE + SECTOR + 16 + 8;
     put(&mut other, record + 2 + 9 + 1, guid.as_bytes());
-    let members = [member(disk()), member(other)];
+    let members = [member(&disk()), member(&other)];
     assert!(matches!(volumes(&members), Err(LdmError::MixedGroups)));
 }

@@ -16,7 +16,7 @@ fn discovers_and_reads_a_real_multi_device_btrfs_filesystem() {
     let options = PartitionOpenOptions::new().with_source(SourceSelection::Raw {
         additional_partitions: Vec::new(),
     });
-    let mut opened = open_device_partition_with_options::<HostDrives>(
+    let opened = open_device_partition_with_options::<HostDrives>(
         &HostDriveId::new(device),
         0,
         &drivers,
@@ -48,7 +48,7 @@ fn reads_a_real_zoned_btrfs_device() {
     let options = PartitionOpenOptions::new().with_source(SourceSelection::Raw {
         additional_partitions: Vec::new(),
     });
-    let mut opened = open_device_partition_with_options::<HostDrives>(
+    let opened = open_device_partition_with_options::<HostDrives>(
         &HostDriveId::new(device),
         0,
         &drivers,

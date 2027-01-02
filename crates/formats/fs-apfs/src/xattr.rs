@@ -12,6 +12,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use bitflags::bitflags;
+use fsmnt_parser_core::memory::{try_lossy_string, try_push, try_to_vec};
 
 use crate::catalog::{Catalog, J_KEY_SIZE, JObjType};
 use crate::error::{ApfsError, Result};
@@ -75,7 +76,7 @@ impl Xattr {
         let mut xattrs = Vec::new();
         catalog.visit_records_for(reader, obj_id, |header, key, value| {
             if header.kind == JObjType::Xattr {
-                xattrs.push(parse_xattr(key, value)?);
+                try_push(&mut xattrs, parse_xattr(key, value)?)?;
             }
             Ok(())
         })?;
@@ -119,7 +120,7 @@ impl Xattr {
         block_size: u32,
     ) -> Result<Vec<u8>> {
         match &self.value {
-            XattrValue::Embedded(bytes) => Ok(bytes.clone()),
+            XattrValue::Embedded(bytes) => Ok(try_to_vec(bytes)?),
             XattrValue::Stream {
                 xattr_obj_id,
                 dstream,
@@ -150,7 +151,7 @@ fn has_both_storage_flags(flags: XattrFlags) -> bool {
 
 /// Parses an `XATTR` record into an [`Xattr`].
 pub(crate) fn parse_xattr(key: &[u8], value: &[u8]) -> Result<Xattr> {
-    let name = String::from_utf8_lossy(parse_xattr_name(key)?).into_owned();
+    let name = try_lossy_string(parse_xattr_name(key)?)?;
 
     // Value: flags, xdata_len, then the embedded data or a j_xattr_dstream_t.
     if value.len() < J_XATTR_VAL_HEADER_SIZE {
@@ -193,7 +194,7 @@ pub(crate) fn parse_xattr(key: &[u8], value: &[u8]) -> Result<Xattr> {
             structure: "j_xattr_val_t",
             reason: "embedded value extends past the record",
         })?;
-        XattrValue::Embedded(data.to_vec())
+        XattrValue::Embedded(try_to_vec(data)?)
     } else {
         return Err(ApfsError::Malformed {
             structure: "j_xattr_val_t",

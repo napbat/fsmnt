@@ -1,7 +1,10 @@
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt;
 
 use aes::cipher::KeyInit;
+use fsmnt_parser_core::memory::try_box_with;
+use xts_mode::Xts128;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use super::SectorDecryptor;
@@ -18,13 +21,10 @@ pub struct AesXtsDecryptor {
     raw_key: Redacted<Vec<u8>>,
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "expanded XTS schedules remain inline to avoid heap allocation in sector decryption"
-)]
+/// The ciphers for the data and for the tweak.
 enum XtsInner {
-    Aes128(xts_mode::Xts128<aes::Aes128>),
-    Aes256(xts_mode::Xts128<aes::Aes256>),
+    Aes128([Box<aes::Aes128>; 2]),
+    Aes256([Box<aes::Aes256>; 2]),
 }
 
 impl fmt::Debug for XtsInner {
@@ -50,6 +50,13 @@ impl Drop for AesXtsDecryptor {
 
 impl ZeroizeOnDrop for AesXtsDecryptor {}
 
+/// Expands one of the two keys of XTS.
+// Not inline, because each schedule takes much of the stack.
+#[inline(never)]
+fn expand<C: KeyInit>(key: &[u8]) -> crate::Result<Box<C>> {
+    Ok(try_box_with(|| C::new(key.into()))?)
+}
+
 impl AesXtsDecryptor {
     /// Create a new AES-XTS decryptor.
     ///
@@ -60,16 +67,8 @@ impl AesXtsDecryptor {
     /// Returns `SectorLayoutError` if key is not 32 or 64 bytes.
     pub fn new(key: Vec<u8>) -> crate::Result<Self> {
         let inner = match key.len() {
-            32 => {
-                let c1 = aes::Aes128::new(key[..16].into());
-                let c2 = aes::Aes128::new(key[16..32].into());
-                XtsInner::Aes128(xts_mode::Xts128::new(c1, c2))
-            }
-            64 => {
-                let c1 = aes::Aes256::new(key[..32].into());
-                let c2 = aes::Aes256::new(key[32..64].into());
-                XtsInner::Aes256(xts_mode::Xts128::new(c1, c2))
-            }
+            32 => XtsInner::Aes128([expand(&key[..16])?, expand(&key[16..])?]),
+            64 => XtsInner::Aes256([expand(&key[..32])?, expand(&key[32..])?]),
             _ => {
                 return Err(crate::BitLockerError::SectorLayoutError {
                     detail: "AES-XTS key must be 32 or 64 bytes",
@@ -94,8 +93,12 @@ impl SectorDecryptor for AesXtsDecryptor {
     fn decrypt_sector_in_place(&self, sector_num: u64, data: &mut [u8]) {
         let tweak = Self::sector_tweak(sector_num);
         match &self.inner {
-            XtsInner::Aes128(xts) => xts.decrypt_sector(data, tweak),
-            XtsInner::Aes256(xts) => xts.decrypt_sector(data, tweak),
+            XtsInner::Aes128([first, second]) => {
+                Xts128::new(&**first, &**second).decrypt_sector(data, tweak);
+            }
+            XtsInner::Aes256([first, second]) => {
+                Xts128::new(&**first, &**second).decrypt_sector(data, tweak);
+            }
         }
     }
 }

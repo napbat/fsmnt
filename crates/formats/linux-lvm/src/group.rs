@@ -1,13 +1,12 @@
 //! The volume group that the metadata text describes.
 
-use alloc::borrow::ToOwned;
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use fsmnt_parser_core::block_map::{ParityLayout, SecondParity, Syndrome};
+use fsmnt_parser_core::memory::{OutOfMemory, try_collect, try_push, try_to_string};
 
-use crate::error::{TextError, TextFault};
+use crate::error::{LvmError, Result, TextError, TextFault};
 use crate::map::UnsupportedReason;
 use crate::text::{self, Section, Value};
 use crate::uuid::Uuid;
@@ -231,11 +230,12 @@ impl LogicalVolume {
     }
 }
 
-fn field(name: &'static str) -> TextError {
-    TextError {
-        line: 0,
-        fault: TextFault::Field(name),
-    }
+fn field(name: &'static str) -> LvmError {
+    fault(TextFault::Field(name))
+}
+
+fn fault(fault: TextFault) -> LvmError {
+    LvmError::Text(TextError { line: 0, fault })
 }
 
 /// Returns whether LVM accepts the name of a group or a volume.
@@ -252,7 +252,7 @@ fn has_flag(section: &Section<'_>, flag: &str) -> bool {
     })
 }
 
-fn uuid(section: &Section<'_>) -> Result<Uuid, TextError> {
+fn uuid(section: &Section<'_>) -> Result<Uuid> {
     let id = section.text("id").and_then(Uuid::parse);
     id.ok_or_else(|| field("id"))
 }
@@ -265,19 +265,16 @@ fn bounded(count: u64, size: u64) -> Option<u64> {
 }
 
 /// Parses the text of a metadata area.
-pub(crate) fn parse(bytes: &[u8]) -> Result<VolumeGroup, TextError> {
+pub(crate) fn parse(bytes: &[u8]) -> Result<VolumeGroup> {
     let root = text::parse(bytes)?;
-    let no_group = TextError {
-        line: 0,
-        fault: TextFault::NoGroup,
-    };
+    let no_group = || fault(TextFault::NoGroup);
     let contents = root.text("contents");
     if contents != Some("Text Format Volume Group") || root.number("version") != Some(1) {
-        return Err(no_group);
+        return Err(no_group());
     }
-    let (name, group) = root.sections().next().ok_or(no_group)?;
+    let (name, group) = root.sections().next().ok_or_else(no_group)?;
     if !valid_name(name) {
-        return Err(no_group);
+        return Err(no_group());
     }
     let extent_size = group
         .number("extent_size")
@@ -287,29 +284,25 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<VolumeGroup, TextError> {
 
     let sections = |name| group.section(name).into_iter().flat_map(Section::sections);
     let mut physical_volumes = Vec::new();
-    let mut physical_names = BTreeMap::new();
     for (name, section) in sections("physical_volumes") {
-        physical_names.insert(name, physical_volumes.len());
-        physical_volumes.push(physical_volume(name, section, extent_size)?);
+        let volume = physical_volume(name, section, extent_size)?;
+        try_push(&mut physical_volumes, volume)?;
     }
-    let logical_names: BTreeMap<&str, usize> = sections("logical_volumes")
-        .enumerate()
-        .map(|(index, (name, _))| (name, index))
-        .collect();
     let names = Names {
-        physical: physical_names,
-        logical: logical_names,
+        physical: Indexes::new(sections("physical_volumes").map(|(name, _)| name))?,
+        logical: Indexes::new(sections("logical_volumes").map(|(name, _)| name))?,
         extent_size,
     };
-    let mut logical_volumes = Vec::with_capacity(names.logical.len());
+    let mut logical_volumes = Vec::new();
     for (name, section) in sections("logical_volumes") {
-        logical_volumes.push(names.logical_volume(name, section)?);
+        let volume = names.logical_volume(name, section)?;
+        try_push(&mut logical_volumes, volume)?;
     }
     for (name, section) in sections("logical_volumes") {
         names.mark_snapshot(name, section, &mut logical_volumes);
     }
     Ok(VolumeGroup {
-        name: name.to_owned(),
+        name: try_to_string(name)?,
         uuid: uuid(group)?,
         sequence: group.number("seqno").ok_or_else(|| field("seqno"))?,
         extent_size,
@@ -318,11 +311,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<VolumeGroup, TextError> {
     })
 }
 
-fn physical_volume(
-    name: &str,
-    section: &Section<'_>,
-    extent_size: u64,
-) -> Result<PhysicalVolume, TextError> {
+fn physical_volume(name: &str, section: &Section<'_>, extent_size: u64) -> Result<PhysicalVolume> {
     let sectors = |name| {
         let number = section.number(name);
         number.and_then(|sectors| bounded(sectors, SECTOR))
@@ -334,30 +323,44 @@ fn physical_volume(
         .filter(|size| size + data_start <= i64::MAX.cast_unsigned())
         .ok_or_else(|| field("pe_count"))?;
     Ok(PhysicalVolume {
-        name: name.to_owned(),
+        name: try_to_string(name)?,
         uuid: uuid(section)?,
         data_start,
         data_size,
         size: sectors("dev_size"),
-        device: section.text("device").map(ToOwned::to_owned),
+        device: section.text("device").map(try_to_string).transpose()?,
         missing: has_flag(section, "MISSING"),
     })
 }
 
+/// The place of each name in a list. If a name is there more than one time, the
+/// last one wins.
+struct Indexes<'a>(Vec<(&'a str, usize)>);
+
+impl<'a> Indexes<'a> {
+    fn new(names: impl Iterator<Item = &'a str>) -> Result<Self, OutOfMemory> {
+        let mut indexes = try_collect(names.zip(0..))?;
+        indexes.sort_unstable();
+        Ok(Self(indexes))
+    }
+
+    fn get(&self, name: &str) -> Option<usize> {
+        let after = self.0.partition_point(|entry| entry.0 <= name);
+        let (found, index) = *self.0.get(after.checked_sub(1)?)?;
+        (found == name).then_some(index)
+    }
+}
+
 /// Finds the volumes that a segment names.
 struct Names<'a> {
-    physical: BTreeMap<&'a str, usize>,
-    logical: BTreeMap<&'a str, usize>,
+    physical: Indexes<'a>,
+    logical: Indexes<'a>,
     extent_size: u64,
 }
 
 impl Names<'_> {
     /// Reads a volume. Damage to its segments does not harm the other volumes.
-    fn logical_volume(
-        &self,
-        name: &str,
-        section: &Section<'_>,
-    ) -> Result<LogicalVolume, TextError> {
+    fn logical_volume(&self, name: &str, section: &Section<'_>) -> Result<LogicalVolume> {
         if !valid_name(name) {
             return Err(field("logical_volumes"));
         }
@@ -365,16 +368,16 @@ impl Names<'_> {
         let mut level = None;
         let mut fault = None;
         for (_, section) in section.sections() {
-            if let Some((segment, name)) = self.segment(section) {
+            if let Some((segment, name)) = self.segment(section)? {
                 if segment.start == 0 {
-                    level = Some(name.to_owned());
+                    level = Some(try_to_string(name)?);
                 }
-                segments.push(segment);
+                try_push(&mut segments, segment)?;
             } else {
                 fault = Some(UnsupportedReason::Damaged);
             }
         }
-        segments.sort_by_key(|segment| segment.start);
+        segments.sort_unstable_by_key(|segment| segment.start);
         let mut size = 0;
         for segment in &segments {
             // Both values fit an `i64`, so the sum fits.
@@ -393,7 +396,7 @@ impl Names<'_> {
             fault = fault.or(Some(UnsupportedReason::Reshape));
         }
         Ok(LogicalVolume {
-            name: name.to_owned(),
+            name: try_to_string(name)?,
             uuid: uuid(section)?,
             visible: has_flag(section, "VISIBLE"),
             level: level.unwrap_or_default(),
@@ -405,107 +408,140 @@ impl Names<'_> {
     }
 
     /// Reads a segment and the name of its type. `None` if it is damaged.
-    fn segment<'s>(&self, section: &'s Section<'_>) -> Option<(Segment, &'s str)> {
+    fn segment<'s>(&self, section: &'s Section<'_>) -> Result<Option<(Segment, &'s str)>> {
         // A flag for other versions of LVM can come after the type.
         let full_type = section.text("type").unwrap_or("striped");
         let (name, flags) = full_type.split_once('+').unwrap_or((full_type, ""));
+        let extents = |name| bounded(section.number(name)?, self.extent_size);
+        let length = extents("extent_count").filter(|&length| length != 0);
+        let (Some(start), Some(length)) = (extents("start_extent"), length) else {
+            return Ok(None);
+        };
+        let Some((kind, level)) = self.kind(section, name, flags)? else {
+            return Ok(None);
+        };
+        let segment = Segment {
+            start,
+            length,
+            kind,
+        };
+        Ok(Some((segment, level)))
+    }
+
+    /// Reads what is in a segment of the type `name`, and returns it with the name
+    /// that a person knows.
+    fn kind<'s>(
+        &self,
+        section: &Section<'_>,
+        name: &'s str,
+        flags: &str,
+    ) -> Result<Option<(Kind, &'s str)>> {
         let chunk = || bounded(section.number("stripe_size")?, SECTOR).filter(|&size| size != 0);
-        let mut level = name;
         let kind = match name {
             "striped" | "linear" => {
-                let areas = self.areas(section, "stripes", "stripe_count")?;
+                let Some(areas) = self.areas(section, "stripes", "stripe_count")? else {
+                    return Ok(None);
+                };
                 if areas.len() == 1 {
-                    level = "linear";
+                    return Ok(Some((Kind::Striped { chunk: 1, areas }, "linear")));
                 }
-                Kind::Striped {
-                    chunk: if areas.len() == 1 { 1 } else { chunk()? },
-                    areas,
-                }
+                chunk().map(|chunk| Kind::Striped { chunk, areas })
             }
-            "mirror" => Kind::Mirror {
-                areas: self.areas(section, "mirrors", "mirror_count")?,
-                moving: section.value("extents_moved").is_some(),
-            },
-            "zero" => Kind::Zero,
-            "error" => Kind::Error,
+            "mirror" => {
+                let moving = section.value("extents_moved").is_some();
+                let areas = self.areas(section, "mirrors", "mirror_count")?;
+                areas.map(|areas| Kind::Mirror { areas, moving })
+            }
+            "zero" => Some(Kind::Zero),
+            "error" => Some(Kind::Error),
             _ => match raid_layout(name, section) {
                 Some(_)
                     if section.value("reshape_count").is_some()
                         || section.value("data_offset").is_some()
                         || flags.contains("RESHAPE") =>
                 {
-                    Kind::Unsupported(UnsupportedReason::Reshape)
+                    Some(Kind::Unsupported(UnsupportedReason::Reshape))
                 }
-                Some(layout) => Kind::Raid {
-                    layout,
-                    chunk: if matches!(layout, Layout::Mirror) {
-                        1
+                Some(layout) => {
+                    let chunk = if matches!(layout, Layout::Mirror) {
+                        Some(1)
                     } else {
-                        chunk()?
-                    },
-                    images: self.images(section, name)?,
-                },
-                None => Kind::Unsupported(UnsupportedReason::of_type(name)),
+                        chunk()
+                    };
+                    let images = self.images(section, name)?;
+                    chunk.zip(images).map(|(chunk, images)| Kind::Raid {
+                        layout,
+                        chunk,
+                        images,
+                    })
+                }
+                None => Some(Kind::Unsupported(UnsupportedReason::of_type(name))),
             },
         };
-        let extents = |name| bounded(section.number(name)?, self.extent_size);
-        let segment = Segment {
-            start: extents("start_extent")?,
-            length: extents("extent_count").filter(|&length| length != 0)?,
-            kind,
-        };
-        Some((segment, level))
+        Ok(kind.map(|kind| (kind, name)))
     }
 
-    /// Reads a list of names and extents.
-    fn areas(&self, section: &Section<'_>, name: &str, count: &str) -> Option<Vec<Area>> {
-        let (pairs, rest) = section.list(name)?.as_chunks::<2>();
-        let count = section.number(count)?;
-        if pairs.is_empty() || !rest.is_empty() || usize::try_from(count) != Ok(pairs.len()) {
-            return None;
+    /// Reads a list of names and extents. `None` if it is damaged.
+    fn areas(&self, section: &Section<'_>, name: &str, count: &str) -> Result<Option<Vec<Area>>> {
+        let pairs = section.list(name).unwrap_or_default();
+        let (pairs, rest) = pairs.as_chunks::<2>();
+        let count = section.number(count).map(usize::try_from);
+        if pairs.is_empty() || !rest.is_empty() || count != Some(Ok(pairs.len())) {
+            return Ok(None);
         }
-        let area = |pair: &[Value<'_>; 2]| {
-            let [Value::Text(name), Value::Number(extent)] = pair else {
-                return None;
+        let mut areas = Vec::new();
+        for pair in pairs {
+            let Some(area) = self.area(pair) else {
+                return Ok(None);
             };
-            let name = name.as_ref();
-            let physical = self.physical.get(name).copied().map(Target::Physical);
-            let logical = || self.logical.get(name).copied().map(Target::Logical);
-            Some(Area {
-                target: physical.or_else(logical)?,
-                offset: bounded(u64::try_from(*extent).ok()?, self.extent_size)?,
-            })
+            try_push(&mut areas, area)?;
+        }
+        Ok(Some(areas))
+    }
+
+    fn area(&self, pair: &[Value<'_>; 2]) -> Option<Area> {
+        let [Value::Text(name), Value::Number(extent)] = pair else {
+            return None;
         };
-        pairs.iter().map(area).collect()
+        let physical = self.physical.get(name).map(Target::Physical);
+        let logical = || self.logical.get(name).map(Target::Logical);
+        Some(Area {
+            target: physical.or_else(logical)?,
+            offset: bounded(u64::try_from(*extent).ok()?, self.extent_size)?,
+        })
     }
 
     /// Reads the images of a RAID. The volume with the superblock comes before the
-    /// one with the data.
-    fn images(&self, section: &Section<'_>, level: &str) -> Option<Vec<Image>> {
+    /// one with the data. `None` if the list is damaged.
+    fn images(&self, section: &Section<'_>, level: &str) -> Result<Option<Vec<Image>>> {
         // LVM writes `raid0_lvs`, but it takes `raids` from older versions.
-        let values = match section.list("raid0_lvs") {
-            Some(values) if level == "raid0" => values,
-            _ => section.list("raids")?,
-        };
+        let values = section.list("raid0_lvs").filter(|_| level == "raid0");
+        let values = values.or_else(|| section.list("raids")).unwrap_or_default();
         let mut images = Vec::new();
         let mut superblock = None;
         for value in values {
             let Value::Text(name) = value else {
-                return None;
+                return Ok(None);
             };
-            let index = *self.logical.get(name.as_ref())?;
+            let Some(index) = self.logical.get(name) else {
+                return Ok(None);
+            };
             if superblock.is_none() && name.contains("_rmeta_") {
                 superblock = Some(index);
             } else {
-                images.push(Image {
+                let image = Image {
                     data: index,
                     superblock: superblock.take(),
-                });
+                };
+                try_push(&mut images, image)?;
             }
         }
         let count = section.number("device_count");
-        let count = count.or_else(|| section.number("stripe_count"))?;
-        (superblock.is_none() && usize::try_from(count) == Ok(images.len())).then_some(images)
+        let count = count.or_else(|| section.number("stripe_count"));
+        let is_complete = count.map(usize::try_from) == Some(Ok(images.len()));
+        // Without images there is no RAID, also if the list is not there.
+        let is_valid = superblock.is_none() && is_complete && !images.is_empty();
+        Ok(is_valid.then_some(images))
     }
 
     /// A snapshot is a volume `snapshotN` that names the origin and the store. A
@@ -523,7 +559,7 @@ impl Names<'_> {
         } else {
             "cow_store"
         };
-        let index = |name: Option<&str>| self.logical.get(name?).copied();
+        let index = |name: Option<&str>| self.logical.get(name?);
         if let Some(store) = index(segment.text(store)) {
             volumes[store].fault = Some(UnsupportedReason::Snapshot);
             volumes[store].visible = true;

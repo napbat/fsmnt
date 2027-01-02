@@ -1,16 +1,17 @@
 //! Shared decoded-media contract for disk-image containers.
 
-use fsmnt_device::DeviceReader;
+use fsmnt_parser_core::io::ReadAt;
 
-use super::format::ImageFormat;
+use crate::ImageFormat;
 
 /// Decoded logical-media interface implemented by every image container.
 ///
 /// Implementations expose the virtual disk's byte stream, not container
 /// headers, compression chunks, allocation tables, or sparse-block storage.
+/// Many threads can read one image at the same time.
 /// The trait is object-safe so callers can pass a detected image through the
 /// same device and filesystem layers as a raw block reader.
-pub trait ImageContainer: DeviceReader {
+pub trait ImageContainer: ReadAt {
     /// Container format used by this image.
     #[must_use]
     fn format(&self) -> ImageFormat;

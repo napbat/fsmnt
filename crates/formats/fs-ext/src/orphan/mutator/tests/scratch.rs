@@ -8,7 +8,7 @@ fn new_mutator_starts_with_empty_scratch() {
     let mut cursor = fsmnt_testkit::Cursor::new(bytes);
     let ext = Ext::new(&mut cursor).expect("open ext4.img");
     let sb_host_block = alloc::vec![0u8; ext.block_size() as usize];
-    let mutator = Mutator::new(&ext, &sb_host_block);
+    let mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
     assert!(mutator.blocks.is_empty());
     assert!(mutator.group_tallies.is_empty());
     assert_eq!(mutator.total_clusters_freed, 0);
@@ -23,7 +23,7 @@ fn patch_superblock_bytes_mutates_sb_host_scratch() {
     let ext = Ext::new(&mut cursor).expect("open ext4.img");
     let mut sb_host_block = alloc::vec![0u8; ext.block_size() as usize];
     sb_host_block[0x1C] = 0xAA;
-    let mut mutator = Mutator::new(&ext, &sb_host_block);
+    let mut mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
     mutator
         .patch_superblock_bytes(|buf| {
             buf[0x1C] = 0xBB;
@@ -39,7 +39,7 @@ fn patch_inode_scratch_seeds_from_overlay_and_records_mutation() {
     let mut cursor = fsmnt_testkit::Cursor::new(bytes);
     let ext = Ext::new(&mut cursor).expect("open ext4.img");
     let sb_host_block = alloc::vec![0u8; ext.block_size() as usize];
-    let mut mutator = Mutator::new(&ext, &sb_host_block);
+    let mut mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
 
     mutator
         .patch_inode_scratch(&mut cursor, 2, |inode_bytes| {
@@ -64,7 +64,7 @@ fn patch_inode_scratch_second_patch_sees_first_patch() {
     let mut cursor = fsmnt_testkit::Cursor::new(bytes);
     let ext = Ext::new(&mut cursor).expect("open ext4.img");
     let sb_host_block = alloc::vec![0u8; ext.block_size() as usize];
-    let mut mutator = Mutator::new(&ext, &sb_host_block);
+    let mut mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
 
     mutator
         .patch_inode_scratch(&mut cursor, 2, |bytes| {
@@ -90,7 +90,7 @@ fn patch_xattr_block_records_xattr_block_class() {
     let mut cursor = fsmnt_testkit::Cursor::new(bytes);
     let ext = Ext::new(&mut cursor).expect("open ext4.img");
     let sb_host_block = alloc::vec![0u8; ext.block_size() as usize];
-    let mut mutator = Mutator::new(&ext, &sb_host_block);
+    let mut mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
 
     // Pick any valid block — the mutator doesn't validate content here,
     // only seeds and records the class.
@@ -116,7 +116,7 @@ fn patch_directory_block_records_directory_block_class() {
     let dir_block = 8u64;
     let parent_inum = 2u32;
     let sb_host_block = read_sb_block(&ext, &mut cursor);
-    let mut mutator = Mutator::new(&ext, &sb_host_block);
+    let mut mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
     mutator
         .patch_directory_block(&mut cursor, dir_block, parent_inum, |buf| {
             let _ = buf;
@@ -140,7 +140,7 @@ fn patch_extent_block_records_owner_inum_and_generation() {
     let mut cursor = fsmnt_testkit::Cursor::new(bytes);
     let ext = Ext::new(&mut cursor).expect("open ext4.img");
     let sb_host_block = alloc::vec![0u8; ext.block_size() as usize];
-    let mut mutator = Mutator::new(&ext, &sb_host_block);
+    let mut mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
 
     let block: u64 = 200;
     mutator
@@ -169,7 +169,7 @@ fn patch_orphan_file_block_records_file_inum_and_generation() {
     let mut cursor = fsmnt_testkit::Cursor::new(bytes);
     let ext = Ext::new(&mut cursor).expect("open ext4.img");
     let sb_host_block = alloc::vec![0u8; usize::try_from(ext.block_size()).expect("the test block size fits in usize")];
-    let mut mutator = Mutator::new(&ext, &sb_host_block);
+    let mut mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
 
     let block: u64 = 300;
     mutator
@@ -208,7 +208,7 @@ fn finalize_produces_delta_with_sb_host_override_when_sb_was_patched() {
         .expect("seek sb host");
     cursor.read_exact(&mut sb_bytes).expect("read sb host");
 
-    let mut mutator = Mutator::new(&ext, &sb_bytes);
+    let mut mutator = Mutator::new(&ext, &sb_bytes).expect("the mutator");
     mutator
         .patch_superblock_bytes(|buf| {
             // Flip a harmless byte — triggers "sb was patched".
@@ -227,7 +227,7 @@ fn finalize_preserves_sb_host_override_absent_when_no_sb_patches() {
     let mut cursor = fsmnt_testkit::Cursor::new(bytes);
     let ext = Ext::new(&mut cursor).expect("open ext4.img");
     let sb_bytes = alloc::vec![0u8; usize::try_from(ext.block_size()).expect("the test block size fits in usize")];
-    let mutator = Mutator::new(&ext, &sb_bytes);
+    let mutator = Mutator::new(&ext, &sb_bytes).expect("the mutator");
     let delta = mutator.finalize(&mut cursor).expect("finalize");
     // No patches were made → override is None.
     assert!(delta.sb_host_override.is_none());

@@ -3,6 +3,7 @@
 use alloc::vec::Vec;
 
 use super::{ErrorKind, Read, Result, Seek, SeekFrom};
+use crate::memory::{OutOfMemory, try_resize};
 
 /// Caches the most recently read fixed-size block from a seekable byte source.
 ///
@@ -44,6 +45,15 @@ impl BlockCache {
         self.start = None;
     }
 
+    /// Allocates the block, so that a later read cannot fail for that reason.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the allocation fails.
+    pub fn reserve(&mut self) -> core::result::Result<(), OutOfMemory> {
+        try_resize(&mut self.bytes, self.block_size)
+    }
+
     /// Reads and caches the complete block beginning at `start`.
     ///
     /// A repeated call with the same `start` returns the cached bytes without
@@ -58,9 +68,7 @@ impl BlockCache {
         R: Read + Seek,
     {
         if self.start != Some(start) {
-            if self.bytes.len() != self.block_size {
-                self.bytes.resize(self.block_size, 0);
-            }
+            self.reserve()?;
             // Invalidate before I/O so a partial read can never be returned as
             // a hit for the block that previously occupied this allocation.
             self.start = None;

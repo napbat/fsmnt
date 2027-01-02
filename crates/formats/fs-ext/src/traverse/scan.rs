@@ -3,7 +3,6 @@
 mod map;
 
 use alloc::boxed::Box;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
 
@@ -11,6 +10,8 @@ use super::{
     DirIterCrypto, ExtDirectory, build_inline_dirent_buf, decrypt_name_into_buf,
     extract_dirhash_trailer,
 };
+use fsmnt_parser_core::memory::{try_box, try_collect, try_push, try_zeroed};
+
 use crate::ExtRawDirEntry;
 use crate::directory::{BlockOwner, DirEntryInfo, parse_next_entry, verify_block};
 use crate::error::{ExtError, Result};
@@ -57,9 +58,13 @@ impl core::fmt::Debug for DirectoryScan<'_> {
 
 impl<'e> DirectoryScan<'e> {
     /// Adds the directory `inode`. An inode of another kind has no effect.
-    pub fn add(&mut self, inode: ExtInode<'e>) {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an allocation fails.
+    pub fn add(&mut self, inode: ExtInode<'e>) -> Result<()> {
         if !inode.is_directory() {
-            return;
+            return Ok(());
         }
         let index = self.directories.len();
         let flags = inode.flags();
@@ -79,47 +84,58 @@ impl<'e> DirectoryScan<'e> {
         if directory.is_damaged {
             // It counts, but there is nothing to read.
         } else if is_inline {
-            match build_inline_dirent_buf(&inode) {
-                Ok(entries) => self.inline.push((index, entries)),
-                Err(_) => directory.is_damaged = true,
+            match unless_damaged(build_inline_dirent_buf(&inode))? {
+                Some(entries) => try_push(&mut self.inline, (index, entries))?,
+                None => directory.is_damaged = true,
             }
         } else if is_encrypted || Mapper::needs_reads(&inode) {
-            self.waiting.push((index, inode));
+            try_push(&mut self.waiting, (index, inode))?;
         } else {
             // The inode itself has the addresses, so there is nothing to read.
             let mut no_source = crate::io::Cursor::new(&[][..]);
-            directory.is_damaged = self
-                .mapper
-                .add(self.ext, &mut no_source, &inode, index)
-                .is_err();
+            let blocks = self.mapper.add(self.ext, &mut no_source, &inode, index);
+            directory.is_damaged = unless_damaged(blocks)?.is_none();
         }
-        self.directories.push(directory);
+        try_push(&mut self.directories, directory)?;
+        Ok(())
     }
 
     /// Finds the blocks of the directories.
     ///
     /// This needs a few reads, because the addresses of a large directory are
     /// not all in its inode.
-    pub fn locate<T: Read + Seek>(mut self, fs: &mut T) -> DirectoryBlocks<'e> {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an allocation fails.
+    pub fn locate<T: Read + Seek>(mut self, fs: &mut T) -> Result<DirectoryBlocks<'e>> {
         for (index, inode) in self.waiting {
             let directory = &mut self.directories[index];
             if inode.is_encrypted() {
-                let Ok(crypto) = name_crypto(self.ext, fs, &inode) else {
+                let Some(crypto) = unless_damaged(name_crypto(self.ext, fs, &inode))? else {
                     directory.is_damaged = true;
                     continue;
                 };
-                directory.crypto = Some(Box::new(crypto));
+                directory.crypto = Some(try_box(crypto)?);
             }
-            if self.mapper.add(self.ext, fs, &inode, index).is_err() {
-                directory.is_damaged = true;
-            }
+            let blocks = self.mapper.add(self.ext, fs, &inode, index);
+            directory.is_damaged |= unless_damaged(blocks)?.is_none();
         }
-        DirectoryBlocks {
+        Ok(DirectoryBlocks {
             ext: self.ext,
             directories: self.directories,
             inline: self.inline,
             runs: self.mapper.into_runs(),
-        }
+        })
+    }
+}
+
+/// Returns `None` for an error that only says that the volume is damaged.
+fn unless_damaged<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(ExtError::OutOfMemory) => Err(ExtError::OutOfMemory),
+        Err(_) => Ok(None),
     }
 }
 
@@ -195,7 +211,8 @@ impl DirectoryBlocks<'_> {
     ///
     /// # Errors
     ///
-    /// Returns [`ExtError::Cancelled`] if `progress` cancels.
+    /// Returns [`ExtError::Cancelled`] if `progress` cancels, or an error if an
+    /// allocation fails.
     pub fn for_each<T: Read + Seek>(
         mut self,
         fs: &mut T,
@@ -206,15 +223,14 @@ impl DirectoryBlocks<'_> {
         let mut names = Names::default();
         for (index, entries) in &self.inline {
             let directory = &mut self.directories[*index];
-            directory.is_damaged |= names
-                .visit(directory, has_filetype, entries, &mut visit)
-                .is_err();
+            let result = names.visit(directory, has_filetype, entries, &mut visit);
+            directory.is_damaged |= unless_damaged(result)?.is_none();
         }
 
         let block_size = u64::from(self.ext.block_size);
         let total = self.runs.iter().map(|run| u64::from(run.length)).sum();
         let mut done = 0;
-        let mut block = vec![0; self.ext.block_size as usize];
+        let mut block = try_zeroed(self.ext.block_size as usize)?;
         for run in &self.runs {
             let directory = &mut self.directories[run.directory];
             for step in 0..run.length {
@@ -229,23 +245,22 @@ impl DirectoryBlocks<'_> {
                 let result = fs
                     .seek(SeekFrom::Start(offset))
                     .and_then(|_| fs.read_exact(&mut block))
-                    .map_err(ExtError::Io)
+                    .map_err(ExtError::from)
                     .and_then(|()| verify_block(self.ext, directory.owner, before, &block))
                     .and_then(|()| {
                         names.visit(directory, has_filetype, &block[..length], &mut visit)
                     });
-                directory.is_damaged |= result.is_err();
+                directory.is_damaged |= unless_damaged(result)?.is_none();
             }
         }
         if !progress.report(done, total) {
             return Err(ExtError::Cancelled);
         }
-        Ok(self
+        let damaged = self
             .directories
             .iter()
-            .filter(|directory| directory.is_damaged)
-            .map(|directory| directory.owner.inode)
-            .collect())
+            .filter(|directory| directory.is_damaged);
+        Ok(try_collect(damaged.map(|directory| directory.owner.inode))?)
     }
 }
 
@@ -310,7 +325,7 @@ impl Names {
                 encrypted: crypto.is_encrypted,
                 dirhash,
             }
-            .name_nokey_encoded();
+            .name_nokey_encoded()?;
         }
         Ok(&self.buffer)
     }

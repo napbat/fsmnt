@@ -2,17 +2,18 @@
 
 use alloc::vec::Vec;
 
+use fsmnt_parser_core::io::BlockCache;
+use fsmnt_parser_core::memory::{try_push, try_resize};
 use zerocopy::FromBytes;
 
 use super::read_at;
-use super::table::Table;
 use crate::dir_entry::{
     DIR_ENTRY_DELETED, DIR_ENTRY_END, DIR_ENTRY_SIZE, DIR_MAX_SLOTS, DirFileEntryData,
     LFN_LAST_ENTRY, LfnEntryData, LongNameCollector,
 };
 use crate::error::{FatError, Result};
 use crate::fat::Fat;
-use crate::io::{Read, Seek, Write};
+use crate::io::{Read, Seek};
 
 /// The largest number of bytes to read at a time.
 const CHUNK: u32 = 4096;
@@ -47,9 +48,12 @@ enum Rest {
     Chain { cluster: u32, used: u32 },
 }
 
+/// A walk reads the FAT from the source, because it runs between two changes, when
+/// the table has nothing to write. So many walks can run at the same time.
 #[derive(Debug)]
 pub(super) struct SlotWalk {
     rest: Rest,
+    table: BlockCache,
     buffer: Vec<u8>,
     /// The offset in the volume of `buffer`, and the first index to return.
     buffer_start: u64,
@@ -71,6 +75,7 @@ impl SlotWalk {
                 },
                 Directory::Chain(cluster) => Rest::Chain { cluster, used: 0 },
             },
+            table: BlockCache::new(usize::from(fat.sector_size())),
             buffer: Vec::new(),
             buffer_start: 0,
             index: 0,
@@ -95,8 +100,8 @@ impl SlotWalk {
     }
 
     /// The slots of the long name of the entry that the walk just returned.
-    pub(super) fn long_slots(&self) -> &[(u64, u8)] {
-        &self.long_slots
+    pub(super) fn into_long_slots(self) -> Vec<(u64, u8)> {
+        self.long_slots
     }
 
     /// Whether `entry`, which the walk just returned, has this name.
@@ -113,13 +118,8 @@ impl SlotWalk {
     }
 
     /// Returns the next slot, or `None` at the end of the space.
-    pub(super) fn next<T: Read + Write + Seek>(
-        &mut self,
-        fat: &Fat,
-        table: &mut Table,
-        fs: &mut T,
-    ) -> Result<Option<Slot>> {
-        if self.index == self.buffer.len() && !self.fill(fat, table, fs)? {
+    pub(super) fn next<T: Read + Seek>(&mut self, fat: &Fat, fs: &mut T) -> Result<Option<Slot>> {
+        if self.index == self.buffer.len() && !self.fill(fat, fs)? {
             return Ok(None);
         }
         if self.count == DIR_MAX_SLOTS {
@@ -151,8 +151,8 @@ impl SlotWalk {
             if first & LFN_LAST_ENTRY != 0 {
                 self.long_slots.clear();
             }
-            if self.long_name.push(&long) {
-                self.long_slots.push((offset, first));
+            if self.long_name.push(&long)? {
+                try_push(&mut self.long_slots, (offset, first))?;
             }
             return Ok(Some(Slot::Long(offset)));
         }
@@ -163,12 +163,7 @@ impl SlotWalk {
     }
 
     /// Reads the next piece, and returns whether there is one.
-    fn fill<T: Read + Write + Seek>(
-        &mut self,
-        fat: &Fat,
-        table: &mut Table,
-        fs: &mut T,
-    ) -> Result<bool> {
+    fn fill<T: Read + Seek>(&mut self, fat: &Fat, fs: &mut T) -> Result<bool> {
         let size = match &mut self.rest {
             Rest::Fixed { offset, left } => {
                 let size = CHUNK.min(*left);
@@ -179,7 +174,7 @@ impl SlotWalk {
             }
             Rest::Chain { cluster, used } => {
                 if *used == fat.cluster_size() {
-                    let Some(next) = table.next(fs, *cluster)? else {
+                    let Some(next) = fat.next_cluster_cached(fs, *cluster, &mut self.table)? else {
                         return Ok(false);
                     };
                     *cluster = next;
@@ -192,7 +187,7 @@ impl SlotWalk {
             }
         };
         let size = usize::try_from(size).map_err(|_| FatError::BpbOverflow)?;
-        self.buffer.resize(size, 0);
+        try_resize(&mut self.buffer, size)?;
         self.index = 0;
         read_at(fs, self.buffer_start, &mut self.buffer)?;
         Ok(size > 0)

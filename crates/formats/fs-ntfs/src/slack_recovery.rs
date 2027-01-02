@@ -7,7 +7,7 @@
 
 use alloc::boxed::Box;
 
-use crate::error::Result;
+use crate::error::{NtfsError, Result};
 use crate::file::reference::NtfsFileReference;
 use crate::index::entry::NtfsIndexEntry;
 use crate::indexes::{NtfsIndexEntryHasFileReference, NtfsIndexEntryKey, NtfsIndexEntryType};
@@ -170,7 +170,7 @@ where
     pub fn file_name(&self) -> Option<Result<NtfsFileName>> {
         match self {
             Self::Active(entry) => entry.key(),
-            Self::Recovered(entry) => Some(Ok(entry.file_name().clone())),
+            Self::Recovered(entry) => Some(entry.file_name().try_clone()),
         }
     }
 }
@@ -202,6 +202,7 @@ where
 ///     parent_record,
 /// );
 /// for entry in scanner {
+///     let entry = entry.unwrap();
 ///     println!("Recovered: {} (score {})", entry.file_name().name(), entry.validation().score());
 /// }
 /// ```
@@ -249,7 +250,7 @@ impl<'s> NtfsSlackEntryScanner<'s> {
 
     /// Try to parse an entry at the current offset. Returns `Some(entry)` on success
     /// and the number of bytes to advance, or `None` with advance-by-4.
-    fn try_parse_at(&self, offset: usize) -> Option<(NtfsRecoveredEntry, usize)> {
+    fn try_parse_at(&self, offset: usize) -> Option<Result<(NtfsRecoveredEntry, usize)>> {
         let remaining = self.data.len() - offset;
         if remaining < MIN_ENTRY_SIZE {
             return None;
@@ -276,7 +277,7 @@ impl<'s> NtfsSlackEntryScanner<'s> {
         offset: usize,
         index_entry_length: usize,
         key_length: usize,
-    ) -> Option<(NtfsRecoveredEntry, usize)> {
+    ) -> Option<Result<(NtfsRecoveredEntry, usize)>> {
         let remaining = entry_data.len();
 
         // Validate index_entry_length
@@ -299,7 +300,7 @@ impl<'s> NtfsSlackEntryScanner<'s> {
         &self,
         entry_data: &[u8],
         offset: usize,
-    ) -> Option<(NtfsRecoveredEntry, usize)> {
+    ) -> Option<Result<(NtfsRecoveredEntry, usize)>> {
         let remaining = entry_data.len();
 
         // Offset 80 = INDEX_ENTRY_HEADER_SIZE(16) + FILE_NAME name_length offset(64)
@@ -334,7 +335,7 @@ impl<'s> NtfsSlackEntryScanner<'s> {
         offset: usize,
         entry_length: usize,
         key_length: usize,
-    ) -> Option<(NtfsRecoveredEntry, usize)> {
+    ) -> Option<Result<(NtfsRecoveredEntry, usize)>> {
         let key_start = INDEX_ENTRY_HEADER_SIZE;
         let key_end = key_start + key_length;
         if key_end > entry_data.len() {
@@ -345,7 +346,11 @@ impl<'s> NtfsSlackEntryScanner<'s> {
         let entry_position = self.position + offset;
         let key_position = entry_position + key_start;
 
-        let file_name = NtfsFileName::key_from_slice(key_slice, key_position).ok()?;
+        let file_name = match NtfsFileName::key_from_slice(key_slice, key_position) {
+            Ok(file_name) => file_name,
+            Err(NtfsError::OutOfMemory) => return Some(Err(NtfsError::OutOfMemory)),
+            Err(_) => return None,
+        };
         let file_ref_bytes: [u8; 8] = entry_data[..8].try_into().ok()?;
         let file_reference = NtfsFileReference::new(file_ref_bytes);
 
@@ -357,7 +362,7 @@ impl<'s> NtfsSlackEntryScanner<'s> {
             position: entry_position,
         };
 
-        Some((entry, entry_length))
+        Some(Ok((entry, entry_length)))
     }
 
     fn validate(
@@ -369,11 +374,11 @@ impl<'s> NtfsSlackEntryScanner<'s> {
         let namespace_valid = true;
 
         // name_valid: name_length > 0 and first UTF-16 char is nonzero
-        let name_valid = file_name.name_length() > 0 && {
-            let name = file_name.name();
-            let name_str = name.to_string_lossy();
-            !name_str.is_empty() && !name_str.starts_with('\0')
-        };
+        let name_valid = file_name
+            .name()
+            .u16_iter()
+            .next()
+            .is_some_and(|unit| unit != 0);
 
         // sizes_consistent: allocated_size >= data_size
         let sizes_consistent = file_name.allocated_size() >= file_name.data_size();
@@ -410,7 +415,7 @@ impl<'s> NtfsSlackEntryScanner<'s> {
 }
 
 impl Iterator for NtfsSlackEntryScanner<'_> {
-    type Item = NtfsRecoveredEntry;
+    type Item = Result<NtfsRecoveredEntry>;
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
@@ -418,9 +423,10 @@ impl Iterator for NtfsSlackEntryScanner<'_> {
                 return None;
             }
 
-            if let Some((entry, advance)) = self.try_parse_at(self.offset) {
+            if let Some(parsed) = self.try_parse_at(self.offset) {
+                let (entry, advance) = iter_try!(parsed);
                 self.offset += advance;
-                return Some(entry);
+                return Some(Ok(entry));
             }
 
             // Advance by 4 (NTFS alignment) and try again

@@ -50,14 +50,16 @@ The root `Cargo.toml` is only the workspace. From the lowest layer to the highes
   traversal interfaces, the detection of filesystems, the GPT and MBR structures, and the `BlockMap`
   of a volume over several disks.
 - `crates/formats/*`: one parser for each format, and the layers that they share (`nt-compression`,
-  `linux-fscrypt`). `fs-*` read a filesystem. `linux-md`, `linux-lvm` and `nt-ldm` read the metadata
-  of a volume manager. The directory is not a crate.
+  `linux-fscrypt`). `fs-*` read a filesystem. `linux-md`, `linux-lvm`, `nt-ldm` and
+  `nt-storage-spaces` read the metadata of a volume manager. The directory is not a crate.
 - `fsmnt-vfs`: the `TargetFilesystem` trait and its optional write side `WritableFilesystem`, the
   entries, the handles, the `FsTree`, the host-directory backend `DirFilesystem`, and the
   `MountConfig`.
 - `fsmnt-device`: the bytes of a disk. It holds the drive traits, the partition readers, the readers
   for damaged media, and `AssembledVolume` for a volume over several disks. It re-exports the
   device-facing parsing API of `fsmnt-parser-core`.
+- `fsmnt-hostfile`: `HostFile`, a file or a device of the host that many threads read at the same
+  time.
 - `fsmnt-image`: the readers and the writer of disk images.
 - `fsmnt-driver-api`: `FilesystemDriver` and `DriverRegistry`, the plug-in point for drivers.
 - `fsmnt-drivers`: the drivers for the formats of this repository.
@@ -70,6 +72,8 @@ The root `Cargo.toml` is only the workspace. From the lowest layer to the highes
   in `src/commands/`.
 - `fsmnt-testkit`: the test readers, the fixture helpers and the synthetic block devices.
 - `fsmnt-fuzz`: the libFuzzer targets.
+- `fsmnt-kernel-check`: a small kernel that opens volumes through `fsmnt-drivers`. On a host it is an
+  empty program.
 
 ## Layers
 
@@ -78,11 +82,15 @@ The root `Cargo.toml` is only the workspace. From the lowest layer to the highes
 - `fsmnt-parser-core` owns the byte parsing. It depends on no mount crate and no device crate.
 - A format crate depends only on `fsmnt-parser-core` and on other format crates. It exposes its own
   parser API and does not implement the mount traits.
-- `fsmnt-device` owns the device I/O. It knows no filesystem interface. Do not copy a parser into it. Re-export the item of
-  `fsmnt-parser-core`.
-- `fsmnt-drivers` is the `std` boundary. It translates the errors, paths, metadata and readers of a
-  parser. Only this crate and `fsmnt-fuzz` depend on a format crate.
-- Only `[dev-dependencies]` name `fsmnt-testkit`.
+- `fsmnt-device` owns the device I/O. It knows no filesystem interface. Do not copy a
+  parser into it. Re-export the item of `fsmnt-parser-core`.
+- `fsmnt-drivers` translates the errors, paths, metadata and readers of a parser. Only this crate and
+  `fsmnt-fuzz` depend on a format crate.
+- Each crate up to `fsmnt-drivers` and `fsmnt-image` also serves inside the driver of an operating
+  system, so it is `no_std` (see [Crates without std](#crates-without-std)). `fsmnt-hostfile`,
+  `fsmnt-proxy`, `fsmnt-host`, `fsmnt-mount`, `fsmnt` and `fsmnt-cli` need a host.
+- Only `[dev-dependencies]` name `fsmnt-testkit`. The one exception is the build script of
+  `fsmnt-kernel-check`, which makes its images.
 
 A platform crate compiles to an empty library on the other systems. Put its dependencies in
 `[target.'cfg(...)'.dependencies]` and its modules behind `#[cfg(...)]`. A workspace build then
@@ -98,22 +106,62 @@ The root `Cargo.toml` holds the shared configuration. The layer policy checks ea
 
 ## Format crates
 
-Most format crates are vendored from tracium. `fs-qnx6` is first-party. All of them follow all
-rules of this file. In a vendored crate, prefer a change that also fits upstream.
+Most format crates are vendored from tracium. `fs-f2fs` and `fs-qnx6` are first-party. All of them
+follow all rules of this file. In a vendored crate, prefer a change that also fits upstream.
 
-A format crate is `no_std` by default and must stay so. `scripts/check_formats_no_std.py` checks
-these rules. It also runs Clippy over the `no_std` feature sets, because a run over the workspace
-turns on `std` in each parser. It builds each crate for two targets that have no `std`, because a
-build for the host accepts a dependency that links `std`.
+## Crates without std
 
-- Keep `#![cfg_attr(not(feature = "std"), no_std)]`. `nt-compression` is always `#![no_std]`.
-- Take the I/O traits and `ErrorKind` from `fsmnt_parser_core::io`. The traits are those of `std::io`
-  with `std`, and those of `nostdio` without it. The `std` feature turns on `fsmnt-parser-core/std`.
+`fsmnt-parser-core`, each format crate, `fsmnt-vfs`, `fsmnt-device`, `fsmnt-image`,
+`fsmnt-driver-api` and `fsmnt-drivers` are `no_std` with `alloc` by default and must stay so.
+`scripts/check_no_std.py` checks these rules. It also runs Clippy over the `no_std` feature sets,
+because a run over the workspace turns on `std` in each crate. It builds each crate for two targets
+that have no `std`, because a build for the host accepts a dependency that links `std`. At the end it
+links `fsmnt-kernel-check`, and runs it if QEMU is installed (CI must have it): each allocation of an
+open, a list, a read and a change fails one time, a second request runs while the first one waits, and
+the stack has a limit. `python scripts/check_no_std.py --kernel` does only this step. Add a new format
+to the cases of the kernel.
+
+- Keep `#![cfg_attr(not(feature = "std"), no_std)]`. Above the parsers, the unit tests can use the
+  host: `#![cfg_attr(not(any(feature = "std", test)), no_std)]`. `nt-compression` is always
+  `#![no_std]`.
+- Put only what needs a host behind `std`: a path of the host, a thread, a clock. A function that
+  reads or writes a volume works without it.
+- In a parser, take the I/O traits and `ErrorKind` from `fsmnt_parser_core::io`. The traits are those
+  of `std::io` with `std`, and those of `nostdio` without it. The `std` feature turns on
+  `fsmnt-parser-core/std`.
 - Do not put `std` in the default features. Do not let another feature turn on `std`.
-- Set `default-features = false` for each format crate in `[workspace.dependencies]`. A consumer
+- Set `default-features = false` for each of these crates in `[workspace.dependencies]`. A consumer
   that needs `std` asks for it with `features = ["std"]`.
 - Put a dependency that links `std` behind the `std` feature or in `[dev-dependencies]`. The one
   exception is the feature `arbitrary`, which serves fuzz targets on a host.
+
+## Code inside a driver
+
+The crates without `std` can run in the kernel of an operating system. There, many requests use one
+volume at the same time, a stack has 12 to 24 KiB for all callers together, and an allocation can
+fail. These rules apply to the product code of those crates.
+
+- A read and a change take `&self`. A volume and an open file are `Send + Sync`.
+- A source of bytes is a `ReadAt` or a `WriteAt`, which has no position. A request that calls a
+  parser makes a `ReadCursor` of its own.
+- A volume that only reads holds no lock while it waits for a source. Keep a buffer or a cache in a
+  `fsmnt_parser_core::memory::Spare`. Each request takes one and puts it back.
+- A volume that changes uses `fsmnt_parser_core::sync::Lock`, which can sleep. Hold a `spin` lock only
+  for a few instructions, and never during I/O. Lock in the order of `LockRank`, and a
+  `spin` lock last. In a test, `checked_locks` and `DataSource` of `fsmnt-testkit` find a wrong order
+  and a lock of the metadata during I/O for data.
+  - Have the lock of the metadata alone only for the changes of the metadata. Write the data of a file
+    without it: reserve the space, write the data, then record the space and the size.
+  - Share the lock of an open file for a read and for a write of its data. Have it alone only to cut
+    the file or to change how it stores its data, so that no request uses space that is free again.
+- Put no array of more than 512 bytes in a local variable. Do not recurse to a depth that the media
+  decides. Put a larger value on the heap with `try_box_with`. Use `sort_unstable`, because `sort` and
+  a `BTreeMap` from an iterator need 4 KiB of stack.
+- Return an error if an allocation fails, for each size that comes from the media or from the
+  request, and for each allocation of a read of an open file. Use `try_reserve`, or the functions of
+  `fsmnt_parser_core::memory`. `vec![..]`, `Box::new` and `push` stop the system.
+- Before you choose a dependency, look at its license. A module of the Linux kernel is GPL-2.0-only,
+  so a crate with only Apache-2.0 needs a feature that leaves it out.
 
 ## Rust guidelines
 

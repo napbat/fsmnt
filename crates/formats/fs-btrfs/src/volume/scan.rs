@@ -3,14 +3,15 @@
 use alloc::vec::Vec;
 
 use fsmnt_parser_core::bytes::le_u64;
-use fsmnt_parser_core::io::{Progress, Read, Seek};
+use fsmnt_parser_core::io::{Progress, ReadAt};
+use fsmnt_parser_core::memory::try_push;
 
 use super::Btrfs;
 use crate::item::{
     BtrfsFileType, BtrfsInode, DIR_INDEX_KEY, FIRST_FREE_OBJECT_ID, INODE_ITEM_KEY,
     ROOT_BACKREF_KEY, ROOT_ITEM_KEY, parse_directory_entries,
 };
-use crate::tree::{TreeBlock, TreeItem};
+use crate::tree::{BlockPointer, ItemRef};
 use crate::{BtrfsDirEntry, BtrfsEntry, BtrfsError, DiskKey, Result};
 
 /// What [`Btrfs::scan_subvolume`] finds.
@@ -32,15 +33,7 @@ pub enum BtrfsRecord {
     },
 }
 
-/// A block of the tree that the scan still has to read.
-struct Pending {
-    logical: u64,
-    level: u8,
-    generation: Option<u64>,
-    first_key: Option<DiskKey>,
-}
-
-impl<R: Read + Seek> Btrfs<R> {
+impl<R: ReadAt> Btrfs<R> {
     /// Calls `visit` with each inode and each name of the subvolume `tree_id`.
     ///
     /// A lookup of each inode needs several blocks of the tree for each. The
@@ -59,59 +52,48 @@ impl<R: Read + Seek> Btrfs<R> {
     /// Returns an error if the volume has no such subvolume, and
     /// [`BtrfsError::Cancelled`] if `progress` cancels.
     pub fn scan_subvolume(
-        &mut self,
+        &self,
         tree_id: u64,
         progress: &mut dyn Progress,
         mut visit: impl FnMut(BtrfsRecord),
     ) -> Result<u64> {
-        self.initialize()?;
         let root = self.lookup_tree_root(tree_id)?;
-        let generation = self.active_generation;
+        let generation = self.state.active_generation;
         let mut unreadable = 0;
         let mut done = 0;
-        // The keys of a block must increase, and the first key of a child must
-        // be the one of its pointer. So no block can come two times.
-        let mut pending = alloc::vec![Pending {
-            logical: root.logical,
-            level: root.level,
-            generation: root.expected_generation,
-            first_key: None,
-        }];
+        // See `collect_items_raw`: no block can come two times.
+        let mut pending = Vec::new();
+        try_push(&mut pending, BlockPointer::from(root))?;
         while let Some(next) = pending.pop() {
             if !progress.report(done, 0) {
                 return Err(BtrfsError::Cancelled);
             }
             done += 1;
-            let block = self.read_tree_block(
-                next.logical,
-                next.level,
-                tree_id,
-                next.generation,
-                next.first_key,
-            );
-            match block {
-                Ok(TreeBlock::Leaf { items, .. }) => {
-                    for item in &items {
-                        if !self.log_overlay.replaces(tree_id, item.key)
-                            && visit_item(tree_id, item, generation, &mut visit).is_err()
-                        {
-                            unreadable += 1;
-                        }
-                    }
+            let block = match self.read_tree_block(&next, tree_id) {
+                Ok(block) => block,
+                Err(BtrfsError::OutOfMemory) => return Err(BtrfsError::OutOfMemory),
+                Err(_) => {
+                    unreadable += 1;
+                    continue;
                 }
-                Ok(TreeBlock::Node { pointers, .. }) => {
-                    pending.extend(pointers.iter().rev().map(|pointer| Pending {
-                        logical: pointer.logical,
-                        level: next.level - 1,
-                        generation: Some(pointer.generation),
-                        first_key: Some(pointer.key),
-                    }));
+            };
+            for item in block.items() {
+                if self.state.log_overlay.replaces(tree_id, item.key) {
+                    continue;
                 }
-                Err(_) => unreadable += 1,
+                match visit_item(tree_id, item, generation, &mut visit) {
+                    Ok(()) => {}
+                    Err(BtrfsError::OutOfMemory) => return Err(BtrfsError::OutOfMemory),
+                    Err(_) => unreadable += 1,
+                }
             }
+            for (_, child) in block.children().rev() {
+                try_push(&mut pending, child)?;
+            }
+            self.state.node_buffers.put(block.into_data());
         }
-        for item in self.log_overlay.logged_items(tree_id) {
-            if visit_item(tree_id, item, generation, &mut visit).is_err() {
+        for item in self.state.log_overlay.logged_items(tree_id) {
+            if visit_item(tree_id, item.into(), generation, &mut visit).is_err() {
                 unreadable += 1;
             }
         }
@@ -126,9 +108,8 @@ impl<R: Read + Seek> Btrfs<R> {
     /// # Errors
     ///
     /// Returns an error if the volume cannot be initialized.
-    pub fn has_tree_log(&mut self, tree_id: u64) -> Result<bool> {
-        self.initialize()?;
-        Ok(!self.log_overlay.logged_items(tree_id).is_empty())
+    pub fn has_tree_log(&self, tree_id: u64) -> Result<bool> {
+        Ok(!self.state.log_overlay.logged_items(tree_id).is_empty())
     }
 
     /// Whether the subvolume `tree_id` belongs in the directory `directory` of
@@ -143,13 +124,9 @@ impl<R: Read + Seek> Btrfs<R> {
     /// # Errors
     ///
     /// Returns an error if the root tree cannot be read.
-    pub fn is_subvolume_in(&mut self, tree_id: u64, parent: u64, directory: u64) -> Result<bool> {
-        self.initialize()?;
-        let root_tree = self.root_tree.ok_or(BtrfsError::TreeRootNotFound {
-            tree_id: crate::item::ROOT_TREE_OBJECT_ID,
-        })?;
+    pub fn is_subvolume_in(&self, tree_id: u64, parent: u64, directory: u64) -> Result<bool> {
         let references = self.collect_items(
-            root_tree,
+            self.root_tree()?,
             DiskKey::range_start(tree_id, ROOT_BACKREF_KEY),
             DiskKey::range_end(tree_id, ROOT_BACKREF_KEY),
         )?;
@@ -166,17 +143,17 @@ impl<R: Read + Seek> Btrfs<R> {
 /// Visits the records of an item. Most items of a tree have none.
 fn visit_item(
     tree_id: u64,
-    item: &TreeItem,
+    item: ItemRef<'_>,
     generation: u64,
     visit: &mut impl FnMut(BtrfsRecord),
 ) -> Result<()> {
     match item.key.item_type {
         INODE_ITEM_KEY => visit(BtrfsRecord::Inode {
             object_id: item.key.object_id,
-            inode: BtrfsInode::parse(item.key, &item.data, generation)?,
+            inode: BtrfsInode::parse(item.key, item.data, generation)?,
         }),
         DIR_INDEX_KEY => {
-            let entries: Vec<_> = parse_directory_entries(item.key, &item.data)?;
+            let entries = parse_directory_entries(item.key, item.data)?;
             for raw in entries {
                 let entry = match raw.location.item_type {
                     INODE_ITEM_KEY => BtrfsEntry {

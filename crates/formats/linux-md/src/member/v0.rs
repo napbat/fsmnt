@@ -3,6 +3,8 @@
 
 use alloc::string::String;
 
+use fsmnt_parser_core::memory::try_collect;
+
 use super::{Candidate, Layout, Level, MAGIC, Member, Role, SECTOR, Version, checksum};
 use crate::Result;
 
@@ -67,12 +69,10 @@ pub(super) fn parse(candidate: &Candidate<'_>) -> Result<Option<Member>> {
         return Err(candidate.field("size"));
     }
 
-    let roles = (0..DISKS)
-        .map(|index| {
-            let descriptor = DESCRIPTORS + index * DESCRIPTOR_WORDS;
-            role(word(descriptor + 3), word(descriptor + 4))
-        })
-        .collect::<alloc::vec::Vec<_>>();
+    let roles = try_collect((0..DISKS).map(|index| {
+        let descriptor = DESCRIPTORS + index * DESCRIPTOR_WORDS;
+        role(word(descriptor + 3), word(descriptor + 4))
+    }))?;
     let number = usize::try_from(word(THIS_DISK)).unwrap_or(usize::MAX);
     let is_clean = word(33) & 1 != 0;
     let mut group = [0; 16];

@@ -1,8 +1,8 @@
 use alloc::boxed::Box;
-use alloc::vec;
 use alloc::vec::Vec;
 use bitflags::bitflags;
 use fsmnt_parser_core::bytes::{le_u16, le_u32};
+use fsmnt_parser_core::memory::{try_to_vec, try_zeroed};
 use zerocopy::byteorder::{U16, U32};
 use zerocopy::{FromBytes, Immutable, KnownLayout, LittleEndian as LE, Unaligned};
 
@@ -261,6 +261,33 @@ impl ExtInode<'_> {
     #[must_use]
     pub fn mode(&self) -> u16 {
         self.raw.i_mode.get()
+    }
+
+    /// The user that owns the inode.
+    #[must_use]
+    pub fn uid(&self) -> u32 {
+        u32::from(self.raw.i_uid.get()) | (u32::from(le_u16(&self.raw.osd2, 4)) << 16)
+    }
+
+    /// The group that owns the inode.
+    #[must_use]
+    pub fn gid(&self) -> u32 {
+        u32::from(self.raw.i_gid.get()) | (u32::from(le_u16(&self.raw.osd2, 6)) << 16)
+    }
+
+    /// Whether `i_block` leads to the blocks of the inode.
+    ///
+    /// The other inodes have a device number, the target of a short symbolic
+    /// link, or data there.
+    pub(crate) fn maps_blocks(&self) -> bool {
+        !self.flags.contains(InodeFlags::INLINE_DATA_FL)
+            && (self.is_regular_file() || self.is_directory() || self.is_long_symlink())
+    }
+
+    /// Whether the target of a symbolic link is in a block. The kernel needs
+    /// one byte more than the target in the inode.
+    fn is_long_symlink(&self) -> bool {
+        self.is_symlink() && self.size >= INLINE_I_BLOCK_MAX
     }
 
     /// Logical file size in bytes (combined from lower and upper halves).
@@ -639,7 +666,7 @@ impl Ext {
         let offset = self.inode_offset(group, index)?;
 
         fs.seek(SeekFrom::Start(offset))?;
-        let mut inode_buf = vec![0u8; usize::from(self.inode_size)];
+        let mut inode_buf = try_zeroed(usize::from(self.inode_size))?;
         fs.read_exact(&mut inode_buf)?;
         self.parse_inode(ino, &inode_buf)
     }
@@ -665,7 +692,7 @@ impl Ext {
             if xattr_start + 4 <= inode_buf.len() {
                 let magic = le_u32(inode_buf, xattr_start);
                 if magic == 0xEA02_0000 {
-                    Some(inode_buf[xattr_start..].into())
+                    Some(try_to_vec(&inode_buf[xattr_start..])?.into_boxed_slice())
                 } else {
                     None
                 }

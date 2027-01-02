@@ -7,14 +7,25 @@ authors.workspace = true
 license.workspace = true
 
 [dependencies]
-fsmnt-device = { workspace = true, optional = true }
+aes = { workspace = true, optional = true }
+ccm = { workspace = true, optional = true }
+crc32fast = { workspace = true, optional = true }
+fsmnt-device = { workspace = true, features = ["std"], optional = true }
 fsmnt-parser-core = { workspace = true, default-features = false }
+fsmnt-vfs = { workspace = true, optional = true }
 libloading = { workspace = true, optional = true }
+xts-mode = { workspace = true, optional = true }
+zstd = { workspace = true, optional = true }
 
 [features]
 default = []
+bitlocker = ["dep:aes", "dep:ccm", "dep:crc32fast", "dep:xts-mode"]
 compression = ["dep:libloading"]
 device = ["dep:fsmnt-device"]
+# Checks for an implementation of `TargetFilesystem`.
+vfs = ["dep:fsmnt-vfs"]
+# Fixtures that Git has in compressed form.
+zstd = ["dep:zstd"]
 
 [lints]
 workspace = true

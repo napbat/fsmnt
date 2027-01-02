@@ -102,9 +102,9 @@ fn group_one_distances(limit: u64) -> Vec<u64> {
 ///
 /// # Errors
 ///
-/// Returns an error when a seek or read on the image fails.
+/// Returns an error when a read of the image fails.
 pub(crate) fn find_group_one_backup(
-    image: &mut ImageReader,
+    image: &ImageReader,
     offset: u64,
     size_bytes: u64,
 ) -> std::io::Result<Option<u64>> {

@@ -9,6 +9,8 @@
 
 use alloc::vec::Vec;
 
+use fsmnt_parser_core::memory::{try_push, try_to_vec};
+
 use super::{EfsAlgorithm, read_guid, read_u16, read_u32};
 use crate::error::{NtfsError, Result};
 use crate::guid::NtfsGuid;
@@ -161,20 +163,8 @@ fn container_prefix_len(datum_type: u16) -> Option<usize> {
     }
 }
 
-/// Parses a single EFSX datum starting at `offset` within `data`.
-fn parse_datum(
-    data: &[u8],
-    offset: usize,
-    depth: usize,
-    position: NtfsPosition,
-) -> Result<EfsxDatum> {
-    if depth > MAX_DATUM_DEPTH {
-        return Err(NtfsError::InvalidEfsMetadata {
-            position,
-            reason: "EFSX datum nesting exceeds the supported depth",
-        });
-    }
-
+/// Reads the datum at `offset`, without the datums in it.
+fn read_datum(data: &[u8], offset: usize, position: NtfsPosition) -> Result<EfsxDatum> {
     let structure_size = read_u16(data, offset, position)?;
     let structure_size_usize = usize::from(structure_size);
     if structure_size_usize < EFSX_HEADER_LEN {
@@ -198,64 +188,73 @@ fn parse_datum(
         .ok_or(NtfsError::InvalidEfsMetadata {
             position,
             reason: "EFSX datum extends past the metadata buffer",
-        })?
-        .to_vec();
-
-    // Only walk nested datums for container types: a Blob/Descriptor with
-    // a stray complex flag would otherwise be misparsed (§2.2.2.2.3).
-    let mut children = Vec::new();
-    if flags & EFSX_FLAG_COMPLEX != 0
-        && let Some(prefix) = container_prefix_len(datum_type)
-    {
-        children = parse_datum_list(&payload, prefix, depth + 1, position)?;
-    }
+        })?;
 
     Ok(EfsxDatum {
         structure_size,
         role,
         datum_type,
         flags,
-        payload,
-        children,
+        payload: try_to_vec(payload)?,
+        children: Vec::new(),
     })
 }
 
-/// Parses a run of sibling EFSX datums beginning at `start` within `data`.
+/// Returns whether `payload` has a nested datum at `cursor`.
+fn has_datum(payload: &[u8], cursor: usize, position: NtfsPosition) -> Result<bool> {
+    if cursor + EFSX_HEADER_LEN > payload.len() {
+        return Ok(false);
+    }
+    if usize::from(read_u16(payload, cursor, position)?) >= EFSX_HEADER_LEN {
+        return Ok(true);
+    }
+    if payload.len() - cursor > EFSX_HEADER_LEN {
+        return Err(NtfsError::InvalidEfsMetadata {
+            position,
+            reason: "EFSX datum has an invalid structure size",
+        });
+    }
+    Ok(false)
+}
+
+/// Parses the datum at `offset`, and all datums in it.
 ///
-/// MS-EFSR §2.2.2.1 permits a trailing unused area, but only one spanning
-/// at most 8 contiguous bytes. A sub-header-sized `StructureSize` is
-/// therefore benign padding only when it is the final ≤8-byte tail; a
-/// larger leftover region is corruption and is rejected so a malformed
-/// child header cannot silently truncate the datum subtree.
-fn parse_datum_list(
-    data: &[u8],
-    start: usize,
-    depth: usize,
-    position: NtfsPosition,
-) -> Result<Vec<EfsxDatum>> {
-    let mut out = Vec::new();
-    let mut cursor = start;
-    while cursor + EFSX_HEADER_LEN <= data.len() {
-        let structure_size = usize::from(read_u16(data, cursor, position)?);
-        if structure_size < EFSX_HEADER_LEN {
-            if data.len() - cursor > EFSX_HEADER_LEN {
+/// The metadata decides the depth of the tree, so the open datums are in a
+/// vector and not on the stack.
+fn parse_datum(data: &[u8], offset: usize, position: NtfsPosition) -> Result<EfsxDatum> {
+    // Only walk nested datums for container types: a Blob/Descriptor with
+    // a stray complex flag would otherwise be misparsed (§2.2.2.2.3).
+    let first_child = |datum: &EfsxDatum| {
+        container_prefix_len(datum.datum_type)
+            .filter(|_| datum.is_complex())
+            .unwrap_or(datum.payload.len())
+    };
+    // Each datum above `datum`, with the place after `datum` in its payload.
+    let mut parents: Vec<(EfsxDatum, usize)> = Vec::new();
+    let mut datum = read_datum(data, offset, position)?;
+    let mut cursor = first_child(&datum);
+    loop {
+        if has_datum(&datum.payload, cursor, position)? {
+            if parents.len() >= MAX_DATUM_DEPTH {
                 return Err(NtfsError::InvalidEfsMetadata {
                     position,
-                    reason: "EFSX datum has an invalid structure size",
+                    reason: "EFSX datum nesting exceeds the supported depth",
                 });
             }
-            break;
+            let child = read_datum(&datum.payload, cursor, position)?;
+            let after = cursor + usize::from(child.structure_size);
+            try_push(&mut parents, (datum, after))?;
+            cursor = first_child(&child);
+            datum = child;
+        } else {
+            let Some((mut parent, after)) = parents.pop() else {
+                return Ok(datum);
+            };
+            try_push(&mut parent.children, datum)?;
+            datum = parent;
+            cursor = after;
         }
-        let datum = parse_datum(data, cursor, depth, position)?;
-        cursor = cursor
-            .checked_add(structure_size)
-            .ok_or(NtfsError::InvalidEfsMetadata {
-                position,
-                reason: "EFSX datum list offset arithmetic overflowed",
-            })?;
-        out.push(datum);
     }
-    Ok(out)
 }
 
 /// Parses a DDF or DRF protector list (§2.2.2.2.1) at `offset`.
@@ -290,7 +289,7 @@ fn parse_protector_list(
     let mut entries = Vec::new();
     let mut cursor = offset + PROTECTOR_LIST_HEADER_LEN;
     for _ in 0..count {
-        let datum = parse_datum(data, cursor, 0, position)?;
+        let datum = parse_datum(data, cursor, position)?;
         cursor = cursor
             .checked_add(usize::from(datum.structure_size))
             .ok_or(NtfsError::InvalidEfsMetadata {
@@ -303,7 +302,7 @@ fn parse_protector_list(
                 reason: "protector list entry extends past the list",
             });
         }
-        entries.push(datum);
+        try_push(&mut entries, datum)?;
     }
     Ok(entries)
 }
@@ -337,7 +336,7 @@ impl EfsMetadataV2 {
         let recovery_offset =
             usize_from_u32(read_u32(data, DRF_OFFSET_FIELD, position)?, position)?;
 
-        let fek_info = parse_datum(data, FEK_INFO_OFFSET, 0, position)?;
+        let fek_info = parse_datum(data, FEK_INFO_OFFSET, position)?;
         // The FekInfo container prefix is the 4-byte AlgorithmID (§2.2.2.2.8).
         let fek_algorithm = match fek_info.payload.get(0..4) {
             Some(b) => EfsAlgorithm::from_alg_id(u32::from_le_bytes([b[0], b[1], b[2], b[3]])),
@@ -427,6 +426,12 @@ impl EfsMetadataV2 {
 mod tests {
     use super::*;
     use crate::structured_values::NtfsEfsMetadata;
+
+    /// Parses `data` as the datums in a container without a prefix.
+    fn parse_datum_list(data: &[u8]) -> Result<Vec<EfsxDatum>> {
+        let raw = datum(0, TYPE_PROTECTOR_INFO, EFSX_FLAG_COMPLEX, data);
+        parse_datum(&raw, 0, NtfsPosition::none()).map(|container| container.children)
+    }
 
     /// Builds an EFSX datum: 8-byte header + `payload`.
     fn datum(role: u16, datum_type: u16, flags: u16, payload: &[u8]) -> Vec<u8> {
@@ -518,7 +523,7 @@ mod tests {
     #[test]
     fn datum_smaller_than_header_is_rejected() {
         let data = [0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
-        assert!(parse_datum(&data, 0, 0, NtfsPosition::none()).is_err());
+        assert!(parse_datum(&data, 0, NtfsPosition::none()).is_err());
     }
 
     #[test]
@@ -527,14 +532,14 @@ mod tests {
         let data = datum(0, TYPE_BLOB, 0, &[]);
         let mut data = data;
         data[0..2].copy_from_slice(&64u16.to_le_bytes());
-        assert!(parse_datum(&data, 0, 0, NtfsPosition::none()).is_err());
+        assert!(parse_datum(&data, 0, NtfsPosition::none()).is_err());
     }
 
     #[test]
     fn datum_list_stops_at_trailing_padding() {
         let mut buf = blob(ROLE_FILE_IV, &[0x01, 0x02]);
         buf.extend_from_slice(&[0u8; 4]); // < 8 bytes of trailing padding
-        let list = parse_datum_list(&buf, 0, 0, NtfsPosition::none()).unwrap();
+        let list = parse_datum_list(&buf).unwrap();
         assert_eq!(list.len(), 1);
     }
 
@@ -545,7 +550,7 @@ mod tests {
         // than silently truncating the datum subtree.
         let mut buf = blob(ROLE_FILE_IV, &[0x01, 0x02]);
         buf.extend_from_slice(&[0u8; 12]);
-        assert!(parse_datum_list(&buf, 0, 0, NtfsPosition::none()).is_err());
+        assert!(parse_datum_list(&buf).is_err());
     }
 
     #[test]
@@ -565,7 +570,6 @@ mod tests {
         let payload = [0u8; 8];
         let non_blob = parse_datum(
             &datum(0, TYPE_PROTECTOR_INFO, 0, &payload),
-            0,
             0,
             NtfsPosition::none(),
         )
@@ -599,7 +603,7 @@ mod tests {
         // return the genuine value, not 0/1/empty.
         let payload = [0xDE, 0xAD, 0xBE, 0xEF];
         let raw = datum(ROLE_FILE_IV, TYPE_BLOB, 0, &payload);
-        let parsed = parse_datum(&raw, 0, 0, NtfsPosition::none()).unwrap();
+        let parsed = parse_datum(&raw, 0, NtfsPosition::none()).unwrap();
 
         assert_eq!(parsed.role(), ROLE_FILE_IV);
         assert_eq!(parsed.datum_type(), TYPE_BLOB);
@@ -616,7 +620,7 @@ mod tests {
         // children vector must be non-empty. Pins the `& EFSX_FLAG_COMPLEX != 0`
         // bit test (vs |/^) and the children accessor.
         let raw = fek_info_datum(0x6610, &[0xAA; 8], &[0xBB; 8]);
-        let parsed = parse_datum(&raw, 0, 0, NtfsPosition::none()).unwrap();
+        let parsed = parse_datum(&raw, 0, NtfsPosition::none()).unwrap();
 
         assert!(parsed.is_complex());
         assert_eq!(parsed.flags() & EFSX_FLAG_COMPLEX, EFSX_FLAG_COMPLEX);
@@ -637,7 +641,7 @@ mod tests {
         payload.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]); // ProtectorType + Flags prefix
         payload.extend_from_slice(&blob(ROLE_FILE_IV, &[0x01, 0x02])); // would-be child
         let raw = datum(0x0001, TYPE_KEY_PROTECTOR, 0, &payload);
-        let parsed = parse_datum(&raw, 0, 0, NtfsPosition::none()).unwrap();
+        let parsed = parse_datum(&raw, 0, NtfsPosition::none()).unwrap();
         assert!(!parsed.is_complex());
         assert!(
             parsed.children().is_empty(),
@@ -661,28 +665,18 @@ mod tests {
 
     #[test]
     fn nesting_at_depth_limit_is_accepted() {
-        // MAX_DATUM_DEPTH is 16. With 16 nested containers the innermost
-        // parse_datum call receives depth == 16; `16 > 16` is false, so the
-        // original ACCEPTS it. A `> -> >=`/`> -> ==` mutant rejects at depth 16,
-        // so accepting this fixture kills both boundary mutants at line 155.
-        // It also requires `depth + 1` to actually advance (a `* 1` mutation
-        // would keep depth at 0 and also accept — but the deeper-nest test
-        // below catches that).
+        // The innermost datum has MAX_DATUM_DEPTH (16) datums above it.
         let leaf = blob(ROLE_FILE_IV, &[0x07, 0x08]);
         let raw = nested_protectors(16, &leaf);
-        let parsed = parse_datum(&raw, 0, 0, NtfsPosition::none()).unwrap();
+        let parsed = parse_datum(&raw, 0, NtfsPosition::none()).unwrap();
         assert!(parsed.find_by_role(ROLE_FILE_IV).is_some());
     }
 
     #[test]
     fn nesting_beyond_depth_limit_is_rejected() {
-        // A nest deeper than MAX_DATUM_DEPTH (16) must be rejected by the
-        // `depth > MAX_DATUM_DEPTH` guard. 20 levels overflows it. This kills
-        // `depth + 1 -> depth * 1` (which would keep depth at 0 forever and
-        // never trip the guard, wrongly accepting).
         let leaf = blob(ROLE_FILE_IV, &[0x07, 0x08]);
         let raw = nested_protectors(20, &leaf);
-        let err = parse_datum(&raw, 0, 0, NtfsPosition::none());
+        let err = parse_datum(&raw, 0, NtfsPosition::none());
         assert!(matches!(
             err,
             Err(NtfsError::InvalidEfsMetadata { reason, .. })
@@ -699,7 +693,7 @@ mod tests {
         // u16) — use 10 trailing bytes so the leftover is 10 > 8.
         let mut buf = blob(ROLE_FILE_IV, &[0x01, 0x02]);
         buf.extend_from_slice(&[0u8; 10]); // structure_size reads 0 (< 8), 10 > 8 leftover
-        assert!(parse_datum_list(&buf, 0, 0, NtfsPosition::none()).is_err());
+        assert!(parse_datum_list(&buf).is_err());
     }
 
     #[test]
@@ -712,7 +706,7 @@ mod tests {
         let mut buf = Vec::new();
         buf.extend_from_slice(&datum(0x0001, TYPE_BLOB, 0, &[])); // size == 8
         buf.extend_from_slice(&datum(0x0002, TYPE_BLOB, 0, &[0xAA, 0xBB])); // size == 10
-        let list = parse_datum_list(&buf, 0, 0, NtfsPosition::none()).unwrap();
+        let list = parse_datum_list(&buf).unwrap();
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].role(), 0x0001);
         assert_eq!(list[0].payload(), []);
@@ -728,7 +722,7 @@ mod tests {
         // and reject).
         let mut buf = blob(ROLE_FILE_IV, &[0x01, 0x02]);
         buf.extend_from_slice(&[0u8; 8]); // exactly 8 trailing bytes
-        let list = parse_datum_list(&buf, 0, 0, NtfsPosition::none()).unwrap();
+        let list = parse_datum_list(&buf).unwrap();
         assert_eq!(list.len(), 1);
     }
 
@@ -837,12 +831,12 @@ mod tests {
         payload.extend_from_slice(&0x1234u16.to_le_bytes()); // ProtectorType
         payload.extend_from_slice(&0u16.to_le_bytes()); // ProtectorFlags
         let raw = datum(0, TYPE_KEY_PROTECTOR, 0, &payload);
-        let parsed = parse_datum(&raw, 0, 0, NtfsPosition::none()).unwrap();
+        let parsed = parse_datum(&raw, 0, NtfsPosition::none()).unwrap();
         assert_eq!(parsed.protector_type(), Some(0x1234));
 
         // A non-protector type returns None even with a >= 2-byte payload.
         let other = datum(0, TYPE_BLOB, 0, &payload);
-        let other = parse_datum(&other, 0, 0, NtfsPosition::none()).unwrap();
+        let other = parse_datum(&other, 0, NtfsPosition::none()).unwrap();
         assert_eq!(other.protector_type(), None);
     }
 
@@ -852,7 +846,7 @@ mod tests {
         // `payload.len() >= 2` half of the `&&` must reject. If `&&` became
         // `||` this would wrongly index the payload.
         let raw = datum(0, TYPE_KEY_PROTECTOR, 0, &[0x07]);
-        let parsed = parse_datum(&raw, 0, 0, NtfsPosition::none()).unwrap();
+        let parsed = parse_datum(&raw, 0, NtfsPosition::none()).unwrap();
         assert_eq!(parsed.protector_type(), None);
     }
 
@@ -866,7 +860,7 @@ mod tests {
         payload.extend_from_slice(&0xABCDu16.to_le_bytes()); // KeyAgmtFlags prefix (2 bytes)
         payload.extend_from_slice(&child);
         let raw = datum(0, TYPE_KEY_AGMT_DATA, EFSX_FLAG_COMPLEX, &payload);
-        let parsed = parse_datum(&raw, 0, 0, NtfsPosition::none()).unwrap();
+        let parsed = parse_datum(&raw, 0, NtfsPosition::none()).unwrap();
         assert_eq!(parsed.children().len(), 1);
         assert_eq!(parsed.children()[0].role(), ROLE_FILE_IV);
     }
@@ -877,7 +871,7 @@ mod tests {
         // begin immediately. Pins the `TYPE_PROTECTOR_INFO => Some(0)` arm.
         let child = blob(ROLE_FILE_IV, &[0x09, 0x0A]);
         let raw = datum(0, TYPE_PROTECTOR_INFO, EFSX_FLAG_COMPLEX, &child);
-        let parsed = parse_datum(&raw, 0, 0, NtfsPosition::none()).unwrap();
+        let parsed = parse_datum(&raw, 0, NtfsPosition::none()).unwrap();
         assert_eq!(parsed.children().len(), 1);
         assert_eq!(parsed.children()[0].role(), ROLE_FILE_IV);
     }
@@ -917,7 +911,7 @@ mod tests {
         // (boundary for `structure_size < EFSX_HEADER_LEN`). Payload is empty.
         let raw = datum(ROLE_FILE_IV, TYPE_BLOB, 0, &[]);
         assert_eq!(raw.len(), EFSX_HEADER_LEN);
-        let parsed = parse_datum(&raw, 0, 0, NtfsPosition::none()).unwrap();
+        let parsed = parse_datum(&raw, 0, NtfsPosition::none()).unwrap();
         assert_eq!(parsed.role(), ROLE_FILE_IV);
         assert_eq!(parsed.payload(), []);
     }
@@ -929,7 +923,7 @@ mod tests {
         let mut buf = Vec::new();
         buf.extend_from_slice(&datum(0x0001, TYPE_BLOB, 0, &[0x01, 0x02, 0x03, 0x04]));
         buf.extend_from_slice(&datum(0x0002, TYPE_BLOB, 0, &[0x05, 0x06]));
-        let list = parse_datum_list(&buf, 0, 0, NtfsPosition::none()).unwrap();
+        let list = parse_datum_list(&buf).unwrap();
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].role(), 0x0001);
         assert_eq!(list[1].role(), 0x0002);

@@ -7,16 +7,29 @@
 //!
 //! This crate has no driver. `fsmnt-drivers` has the ones for the formats that
 //! `fsmnt` knows, and a program can use its own ones without that crate.
+//!
+//! # Without the standard library
+//!
+//! The crate needs only `core` and `alloc`. The feature `std` adds the clock of
+//! the system as the default [`Clock`], and the key files of [`FscryptKeySpec`].
+#![cfg_attr(not(any(feature = "std", test)), no_std)]
 
+extern crate alloc;
+
+mod clock;
 mod driver;
+mod error;
 mod fscrypt;
 mod options;
 mod registry;
 
+pub use clock::Clock;
 pub use driver::{
     FilesystemDriver, FilesystemMemberDiscovery, FilesystemMemberId, ResolvedFilesystem,
-    ResolvedMemberDiscovery, reject_unsupported_recovery,
+    ResolvedMemberDiscovery, reject_unsupported_recovery, reject_unsupported_repair,
+    reject_unsupported_root,
 };
-pub use fscrypt::{FscryptKeySpec, FscryptKeySpecParseError};
+pub use error::OpenError;
+pub use fscrypt::{FscryptKeyRef, FscryptKeySpec, FscryptKeySpecParseError, MissingFscryptKey};
 pub use options::{FilesystemOpenOptions, FilesystemRoot, FilesystemRootParseError};
 pub use registry::DriverRegistry;

@@ -4,18 +4,18 @@ pub(crate) mod record;
 use core::cmp::Ordering;
 use core::marker::PhantomData;
 
-use alloc::vec;
 use alloc::vec::Vec;
 
 use fsmnt_parser_core::error::ErrorKind;
 use fsmnt_parser_core::iter::{FsTryIterator, FsTryIteratorType};
+use fsmnt_parser_core::memory::{try_push, try_zeroed};
 
 use crate::attribute::{NtfsAttributeItem, NtfsAttributeType};
 use crate::data_run_map::DataRunMap;
 use crate::error::{NtfsError, Result};
 use crate::file::reference::NtfsFileReference;
 use crate::index::entry::{
-    IndexEntryRange, IndexNodeEntryRanges, NtfsDirEntry, NtfsIndexEntry, NtfsIndexEntryFlags,
+    IndexEntryRange, IndexNodeCursor, NtfsDirEntry, NtfsIndexEntry, NtfsIndexEntryFlags,
 };
 use crate::index::record::{NtfsIndexRecord, validate_index_record_size};
 use crate::indexes::{NtfsIndexEntryKey, NtfsIndexEntryType};
@@ -57,7 +57,10 @@ where
 {
     ntfs: &'n Ntfs,
     index_record_size: u32,
-    index_root_entry_ranges: IndexNodeEntryRanges<E>,
+    /// The entries of the Index Root.
+    root_data: Vec<u8>,
+    /// The place of the first entry in `root_data`.
+    root_cursor: IndexNodeCursor<E>,
     index_root_position: NtfsPosition,
     index_allocation: Option<IndexAllocationInfo>,
     entry_type: PhantomData<E>,
@@ -118,13 +121,14 @@ where
             None
         };
 
-        let index_root_entry_ranges = index_root.entry_ranges();
+        let (root_data, root_cursor) = index_root.to_parts()?;
         let index_root_position = index_root.position();
 
         Ok(Self {
             ntfs,
             index_record_size,
-            index_root_entry_ranges,
+            root_data,
+            root_cursor,
             index_root_position,
             index_allocation,
             entry_type: PhantomData,
@@ -179,12 +183,16 @@ where
     }
 
     /// Reads the subnode index record at the given VCN from the index
-    /// allocation, using the owned `DataRunMap`.
+    /// allocation into `buffer`, and returns a cursor over its entries.
+    ///
+    /// The allocation of `buffer` is used again. Its content is not valid after
+    /// an error.
     fn read_subnode<T: Read + Seek>(
         &self,
         fs: &mut T,
         vcn: crate::types::Vcn,
-    ) -> Result<NtfsIndexRecord> {
+        buffer: &mut Vec<u8>,
+    ) -> Result<IndexNodeCursor<E>> {
         let alloc = self
             .index_allocation
             .as_ref()
@@ -192,11 +200,10 @@ where
                 position: self.index_root_position,
             })?;
 
-        let vcn_byte_offset = u64::try_from(vcn.offset(self.ntfs)?).map_err(|_| {
-            NtfsError::VcnOutOfBoundsInIndexAllocation {
-                position: alloc.data_position,
-                vcn,
-            }
+        let vcn_byte_offset = u64::try_from(vcn.index_offset(self.ntfs, self.index_record_size)?)
+            .map_err(|_| NtfsError::VcnOutOfBoundsInIndexAllocation {
+            position: alloc.data_position,
+            vcn,
         })?;
         if vcn_byte_offset >= alloc.total_size {
             return Err(NtfsError::VcnOutOfBoundsInIndexAllocation {
@@ -207,10 +214,13 @@ where
 
         let index_record_size =
             usize::try_from(self.index_record_size).map_err(|_| ErrorKind::InvalidInput)?;
-        let mut buf = vec![0u8; index_record_size];
-        let position = alloc.data_run_map.read_at(fs, vcn_byte_offset, &mut buf)?;
+        let mut data = core::mem::take(buffer);
+        if data.len() != index_record_size {
+            data = try_zeroed(index_record_size)?;
+        }
+        let position = alloc.data_run_map.read_at(fs, vcn_byte_offset, &mut data)?;
 
-        let record = NtfsIndexRecord::from_raw_data(buf, position)?;
+        let record = NtfsIndexRecord::from_raw_data(data, position)?;
 
         if record.vcn() != vcn {
             return Err(NtfsError::VcnMismatchInIndexAllocation {
@@ -220,116 +230,138 @@ where
             });
         }
 
-        Ok(record)
+        let (data, cursor) = record.into_parts();
+        *buffer = data;
+        Ok(cursor)
     }
 }
 
-/// Shared B-tree in-order walk used by both [`NtfsIndexEntries`] (borrowing)
-/// and [`NtfsOwnedIndexEntries`] (owning).
+/// The state of an in-order walk through the B-tree of an index.
 ///
-/// Returns the next entry from the in-order traversal.  The returned
-/// [`NtfsIndexEntry`] borrows from data owned by `inner_iterators`.
-fn btree_walk_next<'a, E, T>(
-    index: &NtfsIndex<'_, E>,
-    inner_iterators: &'a mut Vec<IndexNodeEntryRanges<E>>,
-    following_entries: &mut Vec<Option<IndexEntryRange<E>>>,
-    fs: &mut T,
-) -> Option<Result<NtfsIndexEntry<'a, E>>>
+/// The walk begins in the Index Root, whose bytes the [`NtfsIndex`] has. Each
+/// node below it has a level of its own.
+#[derive(Clone, Debug)]
+struct TreeWalk<E>
 where
     E: NtfsIndexEntryType,
-    T: Read + Seek,
 {
-    // NTFS B-tree indexes are composed out of nodes, with multiple entries per node.
-    // Each entry may have a reference to a subnode.
-    // If that is the case, the subnode entries comes before the parent entry lexicographically.
-    //
-    // An example for an unbalanced, but otherwise valid and sorted tree:
-    //
-    //                                   -------------
-    // INDEX ROOT NODE:                  | 4 | 5 | 6 |
-    //                                   -------------
-    //                                     |
-    //                                 ---------
-    // INDEX ALLOCATION SUBNODE:       | 1 | 3 |
-    //                                 ---------
-    //                                       |
-    //                                     -----
-    // INDEX ALLOCATION SUBNODE:           | 2 |
-    //                                     -----
-    //
-    let entry_range = loop {
-        // Get the iterator from the current node level, if any.
-        let iter = inner_iterators.last_mut()?;
+    root: IndexNodeCursor<E>,
+    levels: Vec<TreeLevel<E>>,
+    /// The memory of a node that the walk left, for the next one.
+    spare: Vec<u8>,
+}
 
-        // Get the next `IndexEntryRange` from it.
-        if let Some(entry_range) = iter.next() {
-            let entry_range = iter_try!(entry_range);
+/// A node below the Index Root.
+#[derive(Clone, Debug)]
+struct TreeLevel<E>
+where
+    E: NtfsIndexEntryType,
+{
+    data: Vec<u8>,
+    cursor: IndexNodeCursor<E>,
+    /// The entry of the level above that comes after this node.
+    following: Option<IndexEntryRange<E>>,
+}
 
-            // Convert that `IndexEntryRange` to a (lifetime-bound) `NtfsIndexEntry`.
-            let entry = iter_try!(entry_range.to_entry(iter.data()));
-            let is_last_entry = entry.flags().contains(NtfsIndexEntryFlags::LAST_ENTRY);
-            // Entries with key_length == 0 on non-last positions are
-            // corruption; skip them so lending iterators that borrow
-            // from the yielded entry don't need a sentinel-skip loop
-            // (which would conflict with the borrow checker).
-            let has_key = entry.key_length() > 0;
-
-            // Does this entry have a subnode that needs to be iterated first?
-            if let Some(subnode_vcn) = entry.subnode_vcn() {
-                let subnode_vcn = iter_try!(subnode_vcn);
-
-                let subnode = iter_try!(index.read_subnode(fs, subnode_vcn));
-                let subnode_iter = subnode.into_entry_ranges();
-
-                let following_entry = if !is_last_entry && has_key {
-                    // This entry comes after the subnode lexicographically, so save it.
-                    // We'll pick it up again after the subnode iterator has been fully iterated.
-                    Some(entry_range)
-                } else {
-                    None
-                };
-
-                // Save this subnode's iterator and any following entry.
-                // We'll pick up the iterator through `inner_iterators.last_mut()` in the next loop iteration.
-                if inner_iterators.len() >= MAX_INDEX_DEPTH {
-                    return Some(Err(NtfsError::IndexBTreeTooDeep {
-                        position: index.index_root_position,
-                        max_depth: MAX_INDEX_DEPTH,
-                    }));
-                }
-                inner_iterators.push(subnode_iter);
-                following_entries.push(following_entry);
-            } else if !is_last_entry && has_key {
-                // There is no subnode, this is not the empty "last entry",
-                // and the entry has a valid key — yield it.
-                break entry_range;
-            }
-        } else {
-            // The iterator for this subnode level has been fully iterated.
-            // Drop it.
-            inner_iterators.pop();
-
-            // The entry, whose subnode we just fully iterated, may have been saved in `following_entries`.
-            // This depends on its `is_last_entry` flag:
-            //   * If it was not the last entry, it contains an entry that comes next lexicographically,
-            //     and has therefore been saved in `following_entries`.
-            //   * If it was the last entry, it contains no further information.
-            //     `None` has been saved in `following_entries`, so that `following_entries.len()` always
-            //     matches `inner_iterators.len() - 1`.
-            //
-            // If we just finished iterating the root-level node, `following_entries` is empty and we are done.
-            // Otherwise, we can be sure that `inner_iterators.last()` is the matching iterator for converting
-            // `IndexEntryRange` to a (lifetime-bound) `NtfsIndexEntry`.
-            if let Some(entry_range) = following_entries.pop()? {
-                break entry_range;
-            }
+impl<E> TreeWalk<E>
+where
+    E: NtfsIndexEntryType,
+{
+    fn new(index: &NtfsIndex<'_, E>) -> Self {
+        Self {
+            root: index.root_cursor.clone(),
+            levels: Vec::new(),
+            spare: Vec::new(),
         }
-    };
+    }
 
-    let iter = inner_iterators.last().unwrap();
-    let entry = iter_try!(entry_range.to_entry(iter.data()));
+    /// Returns the next entry of `index`, which is the same for each call.
+    fn next<'a, T>(
+        &'a mut self,
+        index: &'a NtfsIndex<'_, E>,
+        fs: &mut T,
+    ) -> Option<Result<NtfsIndexEntry<'a, E>>>
+    where
+        T: Read + Seek,
+    {
+        // NTFS B-tree indexes are composed out of nodes, with multiple entries per node.
+        // Each entry may have a reference to a subnode.
+        // If that is the case, the subnode entries comes before the parent entry lexicographically.
+        //
+        // An example for an unbalanced, but otherwise valid and sorted tree:
+        //
+        //                                   -------------
+        // INDEX ROOT NODE:                  | 4 | 5 | 6 |
+        //                                   -------------
+        //                                     |
+        //                                 ---------
+        // INDEX ALLOCATION SUBNODE:       | 1 | 3 |
+        //                                 ---------
+        //                                       |
+        //                                     -----
+        // INDEX ALLOCATION SUBNODE:           | 2 |
+        //                                     -----
+        //
+        let entry_range = loop {
+            // Get the current node level.
+            let (cursor, data) = match self.levels.last_mut() {
+                Some(level) => (&mut level.cursor, &level.data),
+                None => (&mut self.root, &index.root_data),
+            };
 
-    Some(Ok(entry))
+            if let Some(entry_range) = cursor.next(data) {
+                let entry_range = iter_try!(entry_range);
+                let entry = iter_try!(entry_range.to_entry(data));
+                let is_last_entry = entry.flags().contains(NtfsIndexEntryFlags::LAST_ENTRY);
+                // Entries with key_length == 0 on non-last positions are
+                // corruption; skip them so lending iterators that borrow
+                // from the yielded entry don't need a sentinel-skip loop
+                // (which would conflict with the borrow checker).
+                let has_key = !is_last_entry && entry.key_length() > 0;
+
+                // Does this entry have a subnode that needs to be iterated first?
+                if let Some(subnode_vcn) = entry.subnode_vcn() {
+                    let subnode_vcn = iter_try!(subnode_vcn);
+                    // The Index Root is a level, too.
+                    if self.levels.len() + 1 >= MAX_INDEX_DEPTH {
+                        return Some(Err(NtfsError::IndexBTreeTooDeep {
+                            position: index.index_root_position,
+                            max_depth: MAX_INDEX_DEPTH,
+                        }));
+                    }
+
+                    let mut data = core::mem::take(&mut self.spare);
+                    let cursor = iter_try!(index.read_subnode(fs, subnode_vcn, &mut data));
+                    let level = TreeLevel {
+                        data,
+                        cursor,
+                        // This entry comes after the subnode lexicographically.
+                        following: has_key.then_some(entry_range),
+                    };
+                    iter_try!(try_push(&mut self.levels, level));
+                } else if has_key {
+                    // There is no subnode, this is not the empty "last entry",
+                    // and the entry has a valid key — yield it.
+                    break entry_range;
+                }
+            } else {
+                // This node has no more entries. The walk ends if it is the Index
+                // Root. Otherwise, go on in the level above with the entry that
+                // comes after the node.
+                let level = self.levels.pop()?;
+                self.spare = level.data;
+                if let Some(entry_range) = level.following {
+                    break entry_range;
+                }
+            }
+        };
+
+        let data = match self.levels.last() {
+            Some(level) => &level.data,
+            None => &index.root_data,
+        };
+        Some(entry_range.to_entry(data))
+    }
 }
 
 /// Iterator over
@@ -346,8 +378,7 @@ where
     E: NtfsIndexEntryType,
 {
     index: &'i NtfsIndex<'n, E>,
-    inner_iterators: Vec<IndexNodeEntryRanges<E>>,
-    following_entries: Vec<Option<IndexEntryRange<E>>>,
+    walk: TreeWalk<E>,
 }
 
 impl<'n, 'i, E> NtfsIndexEntries<'n, 'i, E>
@@ -355,14 +386,9 @@ where
     E: NtfsIndexEntryType,
 {
     fn new(index: &'i NtfsIndex<'n, E>) -> Self {
-        let inner_iterators = vec![index.index_root_entry_ranges.clone()];
-        let following_entries = Vec::new();
+        let walk = TreeWalk::new(index);
 
-        Self {
-            index,
-            inner_iterators,
-            following_entries,
-        }
+        Self { index, walk }
     }
 
     /// See [`Iterator::next`].
@@ -370,12 +396,7 @@ where
     where
         T: Read + Seek,
     {
-        btree_walk_next(
-            self.index,
-            &mut self.inner_iterators,
-            &mut self.following_entries,
-            fs,
-        )
+        self.walk.next(self.index, fs)
     }
 }
 
@@ -395,8 +416,7 @@ where
     E: NtfsIndexEntryType,
 {
     index: NtfsIndex<'n, E>,
-    inner_iterators: Vec<IndexNodeEntryRanges<E>>,
-    following_entries: Vec<Option<IndexEntryRange<E>>>,
+    walk: TreeWalk<E>,
 }
 
 impl<'n, E> NtfsOwnedIndexEntries<'n, E>
@@ -404,14 +424,9 @@ where
     E: NtfsIndexEntryType,
 {
     fn new(index: NtfsIndex<'n, E>) -> Self {
-        let inner_iterators = vec![index.index_root_entry_ranges.clone()];
-        let following_entries = Vec::new();
+        let walk = TreeWalk::new(&index);
 
-        Self {
-            index,
-            inner_iterators,
-            following_entries,
-        }
+        Self { index, walk }
     }
 
     /// See [`Iterator::next`].
@@ -419,12 +434,7 @@ where
     where
         T: Read + Seek,
     {
-        btree_walk_next(
-            &self.index,
-            &mut self.inner_iterators,
-            &mut self.following_entries,
-            fs,
-        )
+        self.walk.next(&self.index, fs)
     }
 }
 
@@ -554,7 +564,8 @@ where
     E: NtfsIndexEntryType,
 {
     index: &'i NtfsIndex<'n, E>,
-    inner_iterator: IndexNodeEntryRanges<E>,
+    /// The bytes of the last node that the search read.
+    node: Vec<u8>,
 }
 
 impl<E> core::fmt::Debug for NtfsIndexFinder<'_, '_, E>
@@ -571,12 +582,9 @@ where
     E: NtfsIndexEntryType,
 {
     fn new(index: &'i NtfsIndex<'n, E>) -> Self {
-        // This is superfluous and done again in `find`, but doesn't justify using an `Option` here.
-        let inner_iterator = index.index_root_entry_ranges.clone();
-
         Self {
             index,
-            inner_iterator,
+            node: Vec::new(),
         }
     }
 
@@ -594,7 +602,7 @@ where
         F: for<'k> Fn(&<E::KeyType as NtfsIndexEntryKey>::Ref<'k>) -> Ordering,
     {
         // Always (re)start by iterating through the Index Root entry ranges.
-        self.inner_iterator = self.index.index_root_entry_ranges.clone();
+        let mut cursor = self.index.root_cursor.clone();
         let mut depth: usize = 0;
 
         loop {
@@ -602,8 +610,13 @@ where
             //
             // A textbook B-tree search algorithm would get the middle entry and perform binary search.
             // But we can't do that here, as we are dealing with variable-length entries.
-            let entry_range = iter_try!(self.inner_iterator.next()?);
-            let entry = iter_try!(entry_range.to_entry(self.inner_iterator.data()));
+            let data = if depth == 0 {
+                &self.index.root_data
+            } else {
+                &self.node
+            };
+            let entry_range = iter_try!(cursor.next(data)?);
+            let entry = iter_try!(entry_range.to_entry(data));
 
             // Check if this entry has a key.
             if let Some(key_ref) = entry.key_ref() {
@@ -613,9 +626,12 @@ where
                 match cmp(&key_ref) {
                     Ordering::Equal => {
                         // We found what we were looking for!
-                        // Recreate `entry` from the last `self.inner_iterator` to please the borrow checker.
-                        let entry = iter_try!(entry_range.to_entry(self.inner_iterator.data()));
-                        return Some(Ok(entry));
+                        // Recreate `entry` to please the borrow checker.
+                        return Some(entry_range.to_entry(if depth == 0 {
+                            &self.index.root_data
+                        } else {
+                            &self.node
+                        }));
                     }
                     Ordering::Less => {
                         // What we are looking for comes BEFORE this entry.
@@ -642,8 +658,7 @@ where
                 }));
             }
 
-            let subnode = iter_try!(self.index.read_subnode(fs, subnode_vcn));
-            self.inner_iterator = subnode.into_entry_ranges();
+            cursor = iter_try!(self.index.read_subnode(fs, subnode_vcn, &mut self.node));
         }
     }
 }

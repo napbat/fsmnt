@@ -12,6 +12,7 @@ use alloc::vec::Vec;
 use crate::catalog::{Catalog, J_KEY_SIZE, JObjType};
 use crate::error::{ApfsError, Result};
 use crate::io::{Read, Seek};
+use fsmnt_parser_core::memory::{try_lossy_string, try_push};
 
 /// One hard link of an inode (`j_sibling_link` record).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,7 +42,7 @@ impl SiblingLink {
         let mut links = Vec::new();
         catalog.visit_records_for(reader, inode_id, |header, key, value| {
             if header.kind == JObjType::SiblingLink {
-                links.push(parse_sibling_link(key, value)?);
+                try_push(&mut links, parse_sibling_link(key, value)?)?;
             }
             Ok(())
         })?;
@@ -108,7 +109,7 @@ fn parse_sibling_link(key: &[u8], value: &[u8]) -> Result<SiblingLink> {
     Ok(SiblingLink {
         sibling_id,
         parent_id,
-        name: String::from_utf8_lossy(&name_raw[..name_end]).into_owned(),
+        name: try_lossy_string(&name_raw[..name_end])?,
     })
 }
 

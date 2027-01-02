@@ -1,13 +1,15 @@
 //! Makes a tree from the listing of each directory.
 
-use std::collections::HashSet;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use chrono::{DateTime, Utc};
+use fsmnt_parser_core::memory::{OutOfMemory, TryMap, try_format, try_push, try_to_string};
 use nostdio::Progress;
 
 use super::{FsTree, FsTreeBuilder, MAX_DEPTH, TreeMetadata};
 use crate::filter::filter_entries;
-use crate::{FsEntry, FsEntryFlags, FsError, FsResult, TargetFilesystem};
+use crate::{FsEntry, FsEntryFlags, FsError, FsErrorKind, FsResult, TargetFilesystem};
 
 /// The identifier of the root. The other directories count from here.
 const ROOT: u64 = 0;
@@ -17,20 +19,19 @@ const ROOT: u64 = 0;
 /// The filesystems do not all tell which files have hard links. The file number
 /// alone is not enough: each subvolume of Btrfs has its own numbers.
 #[derive(Default)]
-struct HardLinks(HashSet<(u64, u64, Option<DateTime<Utc>>)>);
+struct HardLinks(TryMap<(u64, u64, Option<DateTime<Utc>>), ()>);
 
 impl HardLinks {
-    fn flags(&mut self, entry: &FsEntry) -> FsEntryFlags {
+    fn flags(&mut self, entry: &FsEntry) -> Result<FsEntryFlags, OutOfMemory> {
         let mut flags = entry.flags;
         if let Some(id) = entry.file_id
             && !entry.metadata.is_dir
         {
-            let is_new = self
-                .0
-                .insert((id, entry.metadata.size, entry.metadata.modified));
+            let key = (id, entry.metadata.size, entry.metadata.modified);
+            let is_new = self.0.insert(key, ())?;
             flags.set(FsEntryFlags::HARD_LINK, !is_new);
         }
-        flags
+        Ok(flags)
     }
 }
 
@@ -41,10 +42,7 @@ impl HardLinks {
 ///
 /// Returns an error if the root cannot be listed, or if `progress` cancels.
 /// Another directory that cannot be listed counts as unreadable.
-pub(crate) fn read_directories<F>(
-    filesystem: &mut F,
-    progress: &mut dyn Progress,
-) -> FsResult<FsTree>
+pub fn read_directories<F>(filesystem: &F, progress: &mut dyn Progress) -> FsResult<FsTree>
 where
     F: TargetFilesystem + ?Sized,
 {
@@ -52,7 +50,8 @@ where
     let mut last_id = ROOT;
     let mut links = HardLinks::default();
     let mut done = 0;
-    let mut waiting = vec![(ROOT, String::new(), 0)];
+    let mut waiting = Vec::new();
+    try_push(&mut waiting, (ROOT, String::new(), 0))?;
     while let Some((directory, path, depth)) = waiting.pop() {
         if !progress.report(done, 0) {
             return Err(FsError::Cancelled);
@@ -60,13 +59,16 @@ where
         done += 1;
         let entries = match filesystem.read_dir(&path) {
             Ok(entries) => entries,
-            Err(error) if directory == ROOT => return Err(error),
+            // No memory for one directory says nothing about it.
+            Err(error) if directory == ROOT || error.kind() == FsErrorKind::OutOfMemory => {
+                return Err(error);
+            }
             Err(_) => {
                 builder.add_unreadable(1);
                 continue;
             }
         };
-        for entry in filter_entries(&entries) {
+        for entry in filter_entries(&entries)? {
             last_id += 1;
             builder.add(
                 last_id,
@@ -78,7 +80,7 @@ where
                     size: entry.metadata.size,
                     allocated: entry.metadata.allocated,
                     modified: entry.metadata.modified,
-                    flags: links.flags(entry),
+                    flags: links.flags(entry)?,
                 },
             );
             if !entry.metadata.is_dir {
@@ -90,12 +92,12 @@ where
                 continue;
             }
             let below = if path.is_empty() {
-                entry.name.clone()
+                try_to_string(&entry.name)?
             } else {
-                format!("{path}/{}", entry.name)
+                try_format(format_args!("{path}/{}", entry.name))?
             };
-            waiting.push((last_id, below, depth + 1));
+            try_push(&mut waiting, (last_id, below, depth + 1))?;
         }
     }
-    Ok(builder.finish())
+    builder.finish()
 }

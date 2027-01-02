@@ -8,26 +8,28 @@ license.workspace = true
 
 [dependencies]
 blake2 = { workspace = true }
-flate2 = { workspace = true, optional = true }
 fsmnt-parser-core = { workspace = true, default-features = false }
-lzokay = { workspace = true, optional = true }
+lzokay = { workspace = true }
+miniz_oxide = { workspace = true }
 sha2 = { workspace = true }
+structured-zstd = { workspace = true, optional = true, features = ["caller-workspace", "hash", "kernel-scalar"] }
 thiserror = { workspace = true }
 xxhash-rust = { workspace = true }
-zstd = { workspace = true, optional = true }
 zerocopy = { workspace = true }
 
 [dev-dependencies]
 divan = { workspace = true }
 fsmnt-testkit = { workspace = true }
+lzokay = { workspace = true, features = ["compress"] }
+miniz_oxide = { workspace = true, features = ["with-alloc"] }
+zstd = { workspace = true }
 
 [features]
 default = []
 fuzzing = []
+# Reads zstd extents. The decoder has the license Apache-2.0 only.
+zstd = ["dep:structured-zstd"]
 std = [
-    "dep:flate2",
-    "dep:lzokay",
-    "dep:zstd",
     "fsmnt-parser-core/std",
     "thiserror/std",
 ]

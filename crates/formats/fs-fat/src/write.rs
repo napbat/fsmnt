@@ -12,14 +12,26 @@
 //! - `file` reads and writes the data of open files.
 //! - `tree` creates, removes and moves files and directories.
 //!
+//! # Locks
+//!
+//! A request locks in this order: the open file, its growth, the metadata. It
+//! reads and writes the data of files without the lock of the metadata, and it
+//! follows the chain of a file on the source. This is safe, because a change only
+//! adds clusters after the end that the request knows. To cut a file, a request has
+//! the lock of the file alone.
+//!
 //! # Order of the writes
 //!
 //! Each operation writes in an order that never gives one cluster to two
-//! files. New clusters and data come before the entry that uses them, and an
-//! entry goes before its clusters become free. A crash can leave clusters that
-//! no entry uses. The dirty bits tell a checker to look for them.
+//! files. A file that grows gets its clusters as a chain of their own. Then come
+//! the data, the link to that chain, and the entry with the new size. An entry goes
+//! before its clusters become free. A crash can leave clusters that no entry uses.
+//! The dirty bits tell a checker to look for them.
 
-use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use fsmnt_parser_core::open_files::{FilesOwner, OpenFiles};
+use fsmnt_parser_core::sync::{Lock, LockRank, Locks};
 
 use crate::error::{FatError, Result};
 use crate::fat::Fat;
@@ -45,15 +57,41 @@ use table::Table;
 ///
 /// Call [`finish`](Self::finish) at the end. It marks the volume as clean.
 ///
-/// While a `FatWriter` exists, nothing else can write to the volume. Another
-/// reader sees the result of each finished operation.
+/// While a `FatWriter` exists, nothing else can write to the volume.
+///
+/// # Many requests at the same time
+///
+/// Each thread gives its own `fs`. Requests wait for each other only for the
+/// changes of the FAT and the directories, and not for the data of a file:
+///
+/// - Reads and writes of files run at the same time, also in one file.
+/// - Writes that make the same file longer run one after the other. So its size
+///   never includes bytes that nobody wrote.
+/// - To cut a file, a request waits for the other requests of that file.
 #[derive(Debug)]
 pub struct FatWriter {
+    fat: Fat,
+    was_dirty: bool,
+    metadata: Lock<Metadata>,
+    /// Recognizes the handles without the lock.
+    owner: FilesOwner,
+    /// Whether the volume is surely marked as dirty.
+    is_marked: AtomicBool,
+}
+
+/// The tables and the directories, which one request changes at a time.
+///
+/// Between two changes, the source has all of it. So a request that reads a
+/// directory only shares the lock.
+#[derive(Debug)]
+struct Metadata {
     fat: Fat,
     table: Table,
     marks: Marks,
     /// The open files and directories.
-    nodes: Vec<Node>,
+    files: OpenFiles<Node>,
+    /// How to make the locks of an open file.
+    locks: Locks,
 }
 
 impl FatWriter {
@@ -62,18 +100,30 @@ impl FatWriter {
     ///
     /// # Errors
     ///
-    /// Returns the errors of [`Fat::new`], and [`FatError::NotWritable`] if the
-    /// layout is not safe to change.
-    pub fn new<T: Read + Write + Seek>(fs: &mut T) -> Result<Self> {
+    /// Returns the errors of [`Fat::new`], [`FatError::NotWritable`] if the
+    /// layout is not safe to change, and an error if `locks` gives no lock.
+    pub fn new<T: Read + Write + Seek>(fs: &mut T, locks: Locks) -> Result<Self> {
         let fat = Fat::new(fs)?;
         check_layout(&fat, fs)?;
-        let mut table = Table::new(&fat, fat.free_clusters(fs)?);
+        let mut table = Table::new(&fat, fat.free_clusters(fs)?)?;
         let marks = Marks::read(&fat, &mut table, fs)?;
+        let files = OpenFiles::new()?;
         Ok(Self {
+            was_dirty: marks.was_dirty(),
+            owner: files.owner(),
+            is_marked: AtomicBool::new(false),
+            metadata: Lock::new(
+                locks,
+                LockRank::Metadata,
+                Metadata {
+                    fat: fat.clone(),
+                    table,
+                    marks,
+                    files,
+                    locks,
+                },
+            )?,
             fat,
-            table,
-            marks,
-            nodes: Vec::new(),
         })
     }
 
@@ -88,21 +138,32 @@ impl FatWriter {
     /// Such a volume stays dirty, because only a checker can repair it.
     #[must_use]
     pub fn was_dirty(&self) -> bool {
-        self.marks.was_dirty()
+        self.was_dirty
+    }
+
+    /// Calls `read` while no directory and no table changes. So `read` can use
+    /// [`Fat`] on the same source.
+    ///
+    /// `read` must not use this writer, because a thread cannot lock two times.
+    pub fn without_changes<R>(&self, read: impl FnOnce() -> R) -> R {
+        let _metadata = self.metadata.share();
+        read()
     }
 
     /// Returns the number of free clusters.
     ///
-    /// It first frees the clusters of removed files that no handle uses.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the FAT cannot be changed.
-    pub fn free_clusters<T: Read + Write + Seek>(&mut self, fs: &mut T) -> Result<u32> {
-        if self.nodes.iter().any(Node::is_leftover) {
-            self.change(fs, |_, _| Ok(()))?;
-        }
-        Ok(self.table.free_count())
+    /// This includes the clusters of removed files that no handle uses. The next
+    /// change frees them.
+    #[must_use]
+    pub fn free_clusters(&self) -> u32 {
+        let metadata = self.metadata.share();
+        let mut free = metadata.table.free_count();
+        metadata.files.for_each(|node, is_open| {
+            if !is_open {
+                free += node.removed_clusters();
+            }
+        });
+        free
     }
 
     /// Writes the `FSInfo` structure and flushes the source.
@@ -110,11 +171,9 @@ impl FatWriter {
     /// # Errors
     ///
     /// Returns an error if a write fails.
-    pub fn flush<T: Read + Write + Seek>(&mut self, fs: &mut T) -> Result<()> {
-        self.table.flush(fs)?;
-        self.marks.write_info(&self.table, fs)?;
-        fs.flush()?;
-        Ok(())
+    pub fn flush<T: Read + Write + Seek>(&self, fs: &mut T) -> Result<()> {
+        self.metadata.lock().flush(fs)?;
+        Ok(fs.flush()?)
     }
 
     /// Ends the changes: it frees the clusters of all removed files, and marks
@@ -127,11 +186,31 @@ impl FatWriter {
     ///
     /// Returns an error if a write fails.
     pub fn finish<T: Read + Write + Seek>(&mut self, fs: &mut T) -> Result<()> {
-        self.free_removed(fs, |_| true);
-        self.flush(fs)?;
-        self.marks.clear(&mut self.table, fs)?;
+        *self.is_marked.get_mut() = false;
+        let metadata = self.metadata.get_mut();
+        metadata.free_removed(fs, true);
+        metadata.flush(fs)?;
+        fs.flush()?;
+        metadata.marks.clear(&mut metadata.table, fs)?;
         fs.flush()?;
         Ok(())
+    }
+
+    /// Marks the volume as dirty before its first change.
+    fn mark<T: Read + Write + Seek>(&self, fs: &mut T) -> Result<()> {
+        if !self.is_marked.load(Ordering::Acquire) {
+            let metadata = &mut *self.metadata.lock();
+            metadata.marks.set(&mut metadata.table, fs)?;
+            self.is_marked.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+}
+
+impl Metadata {
+    fn flush<T: Write + Seek>(&mut self, fs: &mut T) -> Result<()> {
+        self.table.flush(fs)?;
+        self.marks.write_info(&self.table, fs)
     }
 
     /// Runs one operation that changes the volume.
@@ -140,30 +219,51 @@ impl FatWriter {
         fs: &mut T,
         operation: impl FnOnce(&mut Self, &mut T) -> Result<R>,
     ) -> Result<R> {
+        self.prepare(fs, |metadata, fs| {
+            let result = operation(metadata, fs);
+            match metadata.table.flush(fs) {
+                Ok(()) => result,
+                Err(error) => result.and(Err(error)),
+            }
+        })
+    }
+
+    /// Runs the first part of an operation. Its changes of the FAT can stay in
+    /// memory until the next change, so `operation` must write the ones that somebody
+    /// reads before.
+    fn prepare<T: Read + Write + Seek, R>(
+        &mut self,
+        fs: &mut T,
+        operation: impl FnOnce(&mut Self, &mut T) -> Result<R>,
+    ) -> Result<R> {
         self.marks.set(&mut self.table, fs)?;
-        self.free_removed(fs, Node::is_leftover);
+        self.free_removed(fs, false);
         let result = operation(self, fs);
-        let result = match self.table.flush(fs) {
-            Ok(()) => result,
-            Err(error) => result.and(Err(error)),
-        };
-        // A failed write can leave an operation half done.
-        if matches!(result, Err(FatError::Io(_))) {
-            self.marks.keep_dirty();
-        }
+        self.note_damage(&result);
         result
     }
 
-    /// Frees the clusters of the removed files that `select` accepts.
-    fn free_removed<T: Read + Write + Seek>(&mut self, fs: &mut T, select: impl Fn(&Node) -> bool) {
+    /// Leaves the volume dirty after a failed write, which can leave an operation
+    /// half done.
+    fn note_damage<R>(&mut self, result: &Result<R>) {
+        if matches!(result, Err(FatError::Io(_))) {
+            self.marks.keep_dirty();
+        }
+    }
+
+    /// Frees the clusters of the removed files without a handle, or of all
+    /// removed files. The handles of a file without clusters are invalid.
+    fn free_removed<T: Read + Write + Seek>(&mut self, fs: &mut T, all: bool) {
         let (table, marks) = (&mut self.table, &mut self.marks);
-        self.nodes.retain_mut(|node| {
-            let free = node.is_removed() && select(node);
-            if free && node.chain.cut(table, fs, 0).is_err() {
+        self.files.retain(|node, is_open| {
+            if !node.is_removed() || is_open && !all {
+                return true;
+            }
+            if node.close().cut(table, fs, 0).is_err() {
                 // The rest of the clusters is lost until a checker frees them.
                 marks.keep_dirty();
             }
-            !free
+            false
         });
     }
 }

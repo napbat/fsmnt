@@ -133,14 +133,9 @@ fn parses_pending_tree_log_metadata() {
 
 #[test]
 fn opens_volume_at_primary_superblock_offset() {
-    let volume = Btrfs::new(Cursor::new(valid_image())).expect("open Btrfs volume");
+    let volume = BtrfsMembers::new(Cursor::new(valid_image())).expect("open Btrfs volume");
 
     assert_eq!(volume.superblock().generation(), 42);
-    assert_eq!(volume.reader().position(), PRIMARY_SUPERBLOCK_OFFSET + 4096);
-    assert_eq!(
-        volume.into_inner().into_inner().len(),
-        usize::try_from(PRIMARY_SUPERBLOCK_OFFSET).expect("offset fits usize") + SUPERBLOCK_SIZE
-    );
 }
 
 #[test]
@@ -155,18 +150,13 @@ fn recovers_from_backup_and_selects_the_newest_valid_mirror() {
     image[primary_offset..primary_offset + SUPERBLOCK_SIZE].copy_from_slice(&corrupt_primary);
     image[backup_offset..].copy_from_slice(&valid_superblock_at(backup_address, 43));
 
-    let recovered = Btrfs::new(Cursor::new(image)).expect("recover from backup mirror");
+    let recovered = BtrfsMembers::new(image.as_slice()).expect("recover from backup mirror");
     assert_eq!(recovered.superblock().physical_address(), backup_address);
     assert_eq!(recovered.superblock().generation(), 43);
-    assert_eq!(
-        recovered.reader().position(),
-        backup_address + u64::try_from(SUPERBLOCK_SIZE).expect("superblock size fits u64")
-    );
 
-    let mut image = recovered.into_inner().into_inner();
     image[primary_offset..primary_offset + SUPERBLOCK_SIZE]
         .copy_from_slice(&valid_superblock_at(PRIMARY_SUPERBLOCK_OFFSET, 44));
-    let newest = Btrfs::new(Cursor::new(image)).expect("select newest primary mirror");
+    let newest = BtrfsMembers::new(Cursor::new(image)).expect("select newest primary mirror");
     assert_eq!(
         newest.superblock().physical_address(),
         PRIMARY_SUPERBLOCK_OFFSET
@@ -214,15 +204,11 @@ fn zoned_superblock_uses_log_position_and_conventional_mirror_identity() {
     let zoned_device = BtrfsZonedDevice::new(zone_size, zone_report).expect("valid zone report");
     let source = BtrfsDeviceSource::new(Cursor::new(image)).with_zoned_device(zoned_device);
 
-    let volume = Btrfs::from_device_sources(vec![source]).expect("open zoned Btrfs member");
+    let volume = BtrfsMembers::from_device_sources(vec![source]).expect("open zoned Btrfs member");
     assert_eq!(volume.superblock().generation(), 51);
     assert_eq!(
         volume.superblock().physical_address(),
         PRIMARY_SUPERBLOCK_OFFSET
-    );
-    assert_eq!(
-        volume.reader().position(),
-        record + u64::try_from(SUPERBLOCK_SIZE).expect("superblock size fits u64")
     );
 }
 
@@ -258,12 +244,8 @@ fn zoned_both_full_pair_selects_newest_valid_generation() {
     let zoned_device = BtrfsZonedDevice::new(zone_size, zone_report).expect("valid full zone pair");
     let source = BtrfsDeviceSource::new(Cursor::new(image)).with_zoned_device(zoned_device);
 
-    let volume = Btrfs::from_device_sources(vec![source]).expect("open newest zoned record");
+    let volume = BtrfsMembers::from_device_sources(vec![source]).expect("open newest zoned record");
     assert_eq!(volume.superblock().generation(), 71);
-    assert_eq!(
-        volume.reader().position(),
-        second_record + u64::try_from(SUPERBLOCK_SIZE).expect("size fits u64")
-    );
 }
 
 #[test]
@@ -291,13 +273,13 @@ fn empty_zoned_log_pair_reports_no_superblock() {
         BtrfsZonedDevice::new(zone_size, zone_report).expect("valid empty zone pair");
     let source = BtrfsDeviceSource::new(Cursor::new(Vec::new())).with_zoned_device(zoned_device);
     assert!(matches!(
-        Btrfs::from_device_sources(vec![source]),
+        BtrfsMembers::from_device_sources(vec![source]),
         Err(BtrfsError::ZonedSuperblockNotFound)
     ));
 }
 
 #[test]
-fn zoned_probe_restores_reader_position() {
+fn zoned_probe_finds_the_newest_record() {
     let zone_size = MIN_ZONE_SIZE;
     let record = 4096;
     let mut image =
@@ -324,17 +306,14 @@ fn zoned_probe_restores_reader_position() {
         ),
     ];
     let zoned_device = BtrfsZonedDevice::new(zone_size, zone_report).expect("valid zone report");
-    let mut reader = Cursor::new(image);
-    reader.set_position(123);
-    assert!(probe_zoned_superblock(&mut reader, &zoned_device).expect("probe zoned superblock"));
-    assert_eq!(reader.position(), 123);
+    assert!(probe_zoned_superblock(&image, &zoned_device).expect("probe zoned superblock"));
 }
 
 #[test]
 fn multi_device_constructor_requires_at_least_one_reader() {
     let readers: Vec<Cursor<Vec<u8>>> = Vec::new();
     assert!(matches!(
-        Btrfs::from_devices(readers),
+        BtrfsMembers::from_devices(readers),
         Err(BtrfsError::NoDevices)
     ));
 }

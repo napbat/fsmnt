@@ -83,16 +83,26 @@ pub(crate) fn open_with_keys() -> (Cursor<Vec<u8>>, Ext) {
         key_from_string(V1_ADIANTUM_KEY_LABEL),
     )
     .expect("v1 Adiantum 64-byte key passes validation");
-    ext.add_fscrypt_v2_key(key_from_string(V2_KEY_LABEL));
-    ext.add_fscrypt_v2_key(key_from_string(V2_CF_KEY_LABEL));
-    ext.add_fscrypt_v2_key(key_from_string(V2_ADIANTUM_KEY_LABEL));
-    ext.add_fscrypt_v2_key(key_from_string(V2_IV64_KEY_LABEL));
-    ext.add_fscrypt_v2_key(key_from_string(V2_IV32_KEY_LABEL));
-    ext.add_fscrypt_v2_key(key_from_string(V2_DUS512_KEY_LABEL));
-    ext.add_fscrypt_v2_key(key_from_string(V2_DIRECT_KEY_KEY_LABEL));
-    ext.add_fscrypt_v2_key(key_from_string(V2_AES128_KEY_LABEL));
-    ext.add_fscrypt_v2_key(key_from_string(V2_SM4_KEY_LABEL));
-    ext.add_fscrypt_v2_key(key_from_string(V2_HCTR2_KEY_LABEL));
+    ext.add_fscrypt_v2_key(key_from_string(V2_KEY_LABEL))
+        .unwrap();
+    ext.add_fscrypt_v2_key(key_from_string(V2_CF_KEY_LABEL))
+        .unwrap();
+    ext.add_fscrypt_v2_key(key_from_string(V2_ADIANTUM_KEY_LABEL))
+        .unwrap();
+    ext.add_fscrypt_v2_key(key_from_string(V2_IV64_KEY_LABEL))
+        .unwrap();
+    ext.add_fscrypt_v2_key(key_from_string(V2_IV32_KEY_LABEL))
+        .unwrap();
+    ext.add_fscrypt_v2_key(key_from_string(V2_DUS512_KEY_LABEL))
+        .unwrap();
+    ext.add_fscrypt_v2_key(key_from_string(V2_DIRECT_KEY_KEY_LABEL))
+        .unwrap();
+    ext.add_fscrypt_v2_key(key_from_string(V2_AES128_KEY_LABEL))
+        .unwrap();
+    ext.add_fscrypt_v2_key(key_from_string(V2_SM4_KEY_LABEL))
+        .unwrap();
+    ext.add_fscrypt_v2_key(key_from_string(V2_HCTR2_KEY_LABEL))
+        .unwrap();
     (cursor, ext)
 }
 

@@ -156,7 +156,7 @@ impl<'n> FsTryIteratorType for NtfsDirectoryIter<'n> {
 
 impl<'n, R: Read + Seek> FsTryIterator<R> for NtfsDirectoryIter<'n> {
     fn try_next(&mut self, r: &mut R) -> Result<Option<NtfsTraversalEntry<'n, '_>>> {
-        // Keyless sentinel entries are filtered by btree_walk_next,
+        // Keyless sentinel entries are filtered by the index walk,
         // so every entry yielded here has a valid key.
         let Some(entry) = self.inner.try_next(r)? else {
             return Ok(None);
@@ -165,7 +165,7 @@ impl<'n, R: Read + Seek> FsTryIterator<R> for NtfsDirectoryIter<'n> {
         let file_ref = entry.file_reference();
         let key_ref = entry
             .key_ref()
-            .expect("btree_walk_next filters keyless entries")?;
+            .expect("the index walk filters keyless entries")?;
         Ok(Some(NtfsTraversalEntry {
             ntfs: self.ntfs,
             name: key_ref.name_bytes(),
@@ -253,9 +253,8 @@ impl<'n, R: Read + Seek> FsDirEntry<R> for NtfsTraversalEntry<'n, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::collections::BTreeSet;
     use alloc::vec::Vec;
-    use fsmnt_parser_core::traverse::walk_dir;
+    use fsmnt_parser_core::traverse::{FsIdSet, walk_dir};
 
     /// Verify that the trait bounds required by `walk_dir` are
     /// satisfied for our types. Compile-time check only.
@@ -428,7 +427,7 @@ mod tests {
         let root_dir = ntfs.root_directory(&mut testfs1).unwrap();
 
         let mut dir = NtfsDirectory::new(&ntfs, root_dir.file_record_number());
-        let mut seen = BTreeSet::new();
+        let mut seen = FsIdSet::new();
         let mut visited = Vec::new();
 
         walk_dir(

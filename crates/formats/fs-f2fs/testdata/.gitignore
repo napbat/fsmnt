@@ -1,0 +1,6 @@
+# The manifests of the images that only `gen-fixtures.sh --large` makes.
+/block-16k-packed.tsv.zst
+/large*.tsv.zst
+/plain.tsv.zst
+/unclean-plain.tsv.zst
+/zoned.tsv.zst

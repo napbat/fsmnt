@@ -198,7 +198,7 @@ fn journal_block_host_fs_block<T: Read + Seek>(
 fn fast_commit_plan_returns_none_when_not_constructed() {
     let overlay = BlockOverlay {
         block_size: 4096,
-        blocks: BTreeMap::new(),
+        blocks: SortedMap::new(),
         sb_host_block: 0,
         sb_host_block_content: alloc::vec![0u8; 1024].into_boxed_slice(),
     };

@@ -1,4 +1,5 @@
 use alloc::vec::Vec;
+use fsmnt_parser_core::memory::try_box_with;
 use zerocopy::FromBytes;
 
 use crate::block_group::{GdtLayout, GroupDescriptor, read_group_descriptors};
@@ -13,6 +14,7 @@ use crate::superblock::{
     ExtSuperblockForensics, RawSuperblock, SUPERBLOCK_MAGIC, SUPERBLOCK_OFFSET,
 };
 
+mod fscrypt;
 #[cfg(test)]
 mod test_helpers;
 
@@ -35,6 +37,9 @@ fn size_from(block_size: u32, blocks_count: u64) -> u64 {
 fn free_bytes_from(block_size: u32, free_blocks: u64) -> u64 {
     u64::from(block_size).saturating_mul(free_blocks)
 }
+
+/// `EXT2_FLAGS_UNSIGNED_HASH` of `s_flags`.
+const FLAG_UNSIGNED_HASH: u32 = 0x0002;
 
 #[derive(Clone, Copy)]
 struct ParsedFeatures {
@@ -277,6 +282,10 @@ pub struct Ext {
     pub(crate) is_64bit: bool,
     pub(crate) uuid: [u8; 16],
     pub(crate) hash_seed: [u32; 4],
+    /// The hash version of a new index (`s_def_hash_version`).
+    pub(crate) default_hash_version: u8,
+    /// Whether the hash takes the bytes of a name as unsigned numbers.
+    pub(crate) unsigned_hash: bool,
     pub(crate) group_descs: Vec<GroupDescriptor>,
     pub(crate) checksum_seed: Option<u32>,
     pub(crate) superblock_checksum: ChecksumState,
@@ -340,6 +349,8 @@ fn ext_from_open_parts(parts: OpenParts<'_>) -> Ext {
             sb.s_hash_seed[2].get(),
             sb.s_hash_seed[3].get(),
         ],
+        default_hash_version: sb.s_def_hash_version,
+        unsigned_hash: sb.s_flags.get() & FLAG_UNSIGNED_HASH != 0,
         group_descs: parts.group_descs,
         checksum_seed: parts.checksum.seed,
         superblock_checksum: parts.checksum.state,
@@ -431,9 +442,9 @@ impl Ext {
         permit_journal_dev: bool,
     ) -> Result<Self> {
         fs.seek(SeekFrom::Start(SUPERBLOCK_OFFSET))?;
-        let mut buf = [0u8; 1024];
-        fs.read_exact(&mut buf)?;
-        let sb = RawSuperblock::ref_from_bytes(&buf).map_err(|_| ExtError::UnexpectedEof {
+        let mut buf = try_box_with(|| [0u8; 1024])?;
+        fs.read_exact(&mut *buf)?;
+        let sb = RawSuperblock::ref_from_bytes(&*buf).map_err(|_| ExtError::UnexpectedEof {
             context: "superblock too short",
             offset: SUPERBLOCK_OFFSET,
         })?;
@@ -503,6 +514,15 @@ impl Ext {
         self.group_descs
             .iter()
             .map(|g| u64::from(g.free_blocks_count))
+            .sum()
+    }
+
+    /// Number of free inodes in all block groups.
+    #[must_use]
+    pub fn free_inodes(&self) -> u64 {
+        self.group_descs
+            .iter()
+            .map(|group| u64::from(group.free_inodes_count))
             .sum()
     }
 
@@ -741,8 +761,8 @@ impl Ext {
                 block: self.mmp_block,
             })?;
         fs.seek(SeekFrom::Start(byte_offset))?;
-        let mut block = [0u8; 1024];
-        fs.read_exact(&mut block)?;
+        let mut block = try_box_with(|| [0u8; 1024])?;
+        fs.read_exact(&mut *block)?;
         let parsed = crate::mmp::parse_mmp_block(&block, self.checksum_seed)?;
         Ok(Some(parsed))
     }
@@ -809,6 +829,11 @@ impl Ext {
         self.ro_compat.contains(RoCompatFeatures::HUGE_FILE)
     }
 
+    /// Whether an inode can hold the value of an extended attribute.
+    pub(crate) fn has_ea_inodes(&self) -> bool {
+        self.incompat.contains(IncompatFeatures::EA_INODE)
+    }
+
     /// Whether directory entries include a file type byte.
     pub(crate) fn has_filetype(&self) -> bool {
         self.incompat.contains(IncompatFeatures::FILETYPE)
@@ -820,6 +845,10 @@ impl Ext {
     }
 
     /// Whether the filesystem supports 3-level htree directories.
+    pub(crate) fn has_extents(&self) -> bool {
+        self.incompat.contains(IncompatFeatures::EXTENTS)
+    }
+
     pub(crate) fn has_largedir(&self) -> bool {
         self.incompat.contains(IncompatFeatures::LARGEDIR)
     }
@@ -827,6 +856,28 @@ impl Ext {
     /// HTREE hash seed from the superblock (4 x u32).
     pub(crate) fn hash_seed(&self) -> &[u32; 4] {
         &self.hash_seed
+    }
+
+    /// The hash function for the version that an index states.
+    ///
+    /// The versions 0 to 2 do not say how to take the bytes of a name. The
+    /// superblock says it for the volume (`s_hash_unsigned` of the kernel).
+    pub(crate) fn dx_hash_version(&self, version: u8) -> u8 {
+        if version <= 2 && self.unsigned_hash {
+            version + 3
+        } else {
+            version
+        }
+    }
+
+    /// The block that has the superblock, and the offset of the superblock in
+    /// it.
+    pub(crate) fn superblock_host(&self) -> (u64, usize) {
+        if self.block_size > 1024 {
+            (0, 1024)
+        } else {
+            (1, 0)
+        }
     }
 
     /// Filename character encoding (`s_encoding`).
@@ -857,115 +908,6 @@ impl Ext {
     pub fn has_strict_encoding(&self) -> bool {
         // include/linux/fs.h:1265 — SB_ENC_STRICT_MODE_FL = (1 << 0).
         self.encoding_flags & 0x0001 != 0
-    }
-
-    /// Whether the filesystem was formatted for fscrypt
-    /// (`INCOMPAT_ENCRYPT`).
-    ///
-    /// The bit says the *filesystem* may carry encrypted objects, not that
-    /// any given inode is one — `ExtInode::is_encrypted` answers that. It
-    /// is what a consumer checks to decide whether missing master keys are
-    /// worth reporting at all.
-    #[must_use]
-    pub fn has_fscrypt(&self) -> bool {
-        self.incompat.contains(IncompatFeatures::ENCRYPT)
-    }
-
-    /// Superblock `s_encrypt_pw_salt` (16 bytes; zero when fscrypt unused).
-    #[must_use]
-    pub fn s_encrypt_pw_salt(&self) -> [u8; 16] {
-        self.s_encrypt_pw_salt
-    }
-
-    /// Superblock `s_encrypt_algos` (4 bytes; zero when fscrypt unused).
-    #[must_use]
-    pub fn s_encrypt_algos(&self) -> [u8; 4] {
-        self.s_encrypt_algos
-    }
-
-    /// Register a v1 master key under the operator-supplied descriptor.
-    ///
-    /// We only support AES-256-XTS content + AES-256-CTS filenames on
-    /// v1 policies, both of which require derived keys at least 32 and
-    /// 64 bytes respectively. The kernel `derive_key_aes` slices the
-    /// master key down to `derived_keysize` bytes, so a master key
-    /// shorter than 64 bytes would surface a latent runtime error at
-    /// the first content read. Reject undersized keys here so the
-    /// caller gets a clear error at registration time instead.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ExtError::InvalidFscryptPolicy`] when the key is too short
-    /// for every v1 algorithm supported by this crate.
-    #[cfg(feature = "fscrypt")]
-    pub fn add_fscrypt_v1_key(
-        &mut self,
-        descriptor: crate::fscrypt::FscryptKeyDescriptor,
-        key: crate::fscrypt::FscryptMasterKey,
-    ) -> crate::error::Result<()> {
-        if key.as_bytes().len() < 64 {
-            return Err(crate::error::ExtError::InvalidFscryptPolicy {
-                inode: 0,
-                reason: "v1 master keys must be at least 64 bytes for AES-256-XTS",
-            });
-        }
-        self.fscrypt_keys.add_v1(descriptor, key);
-        Ok(())
-    }
-
-    /// Register a v2 master key. Returns its identifier (HKDF-derived).
-    #[cfg(feature = "fscrypt")]
-    pub fn add_fscrypt_v2_key(
-        &mut self,
-        key: crate::fscrypt::FscryptMasterKey,
-    ) -> crate::fscrypt::FscryptKeyIdentifier {
-        self.fscrypt_keys.add_v2(key)
-    }
-
-    /// Register a hardware-wrapped v2 master-key blob plus an explicit
-    /// unwrap callback.
-    ///
-    /// Use this when the operator's TEE / Keymaster / Keymint adapter
-    /// holds the master key in wrapped form (Android 12+ hardware-bound
-    /// fscrypt keys) and the unwrapped bytes can only be reconstructed
-    /// via that adapter.
-    ///
-    /// `identifier` must match the v2 identifier the kernel derives
-    /// from the unwrapped key (HKDF-SHA512 context `KEY_IDENTIFIER`) —
-    /// the keystore verifies this on the first lookup and returns
-    /// [`crate::error::ExtError::FscryptKeyUnwrapFailed`] on mismatch.
-    /// Operators typically know `identifier` from the device's keystore
-    /// export.
-    ///
-    /// `unwrap_key` is invoked at most once per registered key per
-    /// session — the keystore caches the unwrapped bytes after the
-    /// first lookup. The wrapped blob and any cached unwrapped bytes
-    /// zeroize when the keystore drops.
-    #[cfg(feature = "fscrypt")]
-    pub fn add_fscrypt_v2_wrapped_key(
-        &mut self,
-        identifier: crate::fscrypt::FscryptKeyIdentifier,
-        wrapped_blob: alloc::vec::Vec<u8>,
-        unwrapper: alloc::boxed::Box<dyn crate::fscrypt::FscryptKeyUnwrapper>,
-    ) {
-        self.fscrypt_keys
-            .add_v2_wrapped(identifier, wrapped_blob, unwrapper);
-    }
-
-    /// Iterate registered v1 descriptors.
-    #[cfg(feature = "fscrypt")]
-    pub fn fscrypt_v1_descriptors(
-        &self,
-    ) -> impl Iterator<Item = crate::fscrypt::FscryptKeyDescriptor> + '_ {
-        self.fscrypt_keys.iter_v1()
-    }
-
-    /// Iterate registered v2 identifiers.
-    #[cfg(feature = "fscrypt")]
-    pub fn fscrypt_v2_identifiers(
-        &self,
-    ) -> impl Iterator<Item = crate::fscrypt::FscryptKeyIdentifier> + '_ {
-        self.fscrypt_keys.iter_v2()
     }
 }
 

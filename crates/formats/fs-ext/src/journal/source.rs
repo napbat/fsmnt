@@ -4,6 +4,10 @@
 //! The jbd2 superblock lives at block 0 of that file; other journal blocks are
 //! addressed by absolute journal block number.
 
+use alloc::boxed::Box;
+
+use fsmnt_parser_core::memory::{try_box, try_box_with, try_zeroed};
+
 use super::superblock::{JournalSource, parse_journal_superblock};
 use crate::block_map::resolve_block_map;
 use crate::error::{ExtError, Result};
@@ -93,7 +97,7 @@ pub(crate) struct JournalFile<'e> {
 }
 
 enum JournalFileBackend<'e> {
-    Inode(ExtFile<'e>),
+    Inode(Box<ExtFile<'e>>),
     SuperblockBackup {
         ext: &'e Ext,
         i_block: [u8; 60],
@@ -170,7 +174,7 @@ impl JournalFile<'_> {
             usize::try_from(self.block_size).map_err(|_| ExtError::InvalidJournalSuperblock {
                 reason: "journal block size exceeds addressable memory",
             })?;
-        let mut scratch = alloc::vec![0u8; block_size];
+        let mut scratch = try_zeroed(block_size)?;
         let mut done = 0usize;
         while done < buf.len() {
             let absolute = offset
@@ -201,7 +205,7 @@ impl JournalFile<'_> {
 fn read_journal_source_from_inode<T: Read + Seek>(ext: &Ext, fs: &mut T) -> Result<JournalSource> {
     let inode = ext.inode(fs, ext.journal_inum())?;
     let mut file = inode.open_file()?;
-    let mut sb_buf = [0u8; 1024];
+    let mut sb_buf = try_box_with(|| [0u8; 1024])?;
     let mut read = 0usize;
     while read < sb_buf.len() {
         let n = file.read(fs, &mut sb_buf[read..])?;
@@ -229,8 +233,8 @@ fn read_journal_source_from_backup<T: Read + Seek>(
         },
         block_size: ext.block_size(),
     };
-    let mut sb_buf = [0u8; 1024];
-    file.read_exact_at(fs, 0, &mut sb_buf)?;
+    let mut sb_buf = try_box_with(|| [0u8; 1024])?;
+    file.read_exact_at(fs, 0, &mut *sb_buf)?;
     validate_journal_source(ext, &sb_buf)
 }
 
@@ -265,8 +269,8 @@ pub(crate) fn open_external_journal_source<J: Read + Seek>(
     let block_size = ext.block_size();
     let base = external_journal_base_block(block_size);
     journal.seek(SeekFrom::Start(base * u64::from(block_size)))?;
-    let mut sb_buf = [0u8; 1024];
-    journal.read_exact(&mut sb_buf)?;
+    let mut sb_buf = try_box_with(|| [0u8; 1024])?;
+    journal.read_exact(&mut *sb_buf)?;
     let source = validate_journal_source(ext, &sb_buf)?;
 
     // The filesystem records the journal device's UUID in
@@ -376,8 +380,7 @@ pub(crate) fn open_journal_file<'e, T: Read + Seek>(
     let backend = match locator {
         JournalLocator::Inode => {
             let inode = ext.inode(fs, ext.journal_inum())?;
-            let file = inode.open_file()?;
-            JournalFileBackend::Inode(file)
+            JournalFileBackend::Inode(try_box(inode.open_file()?)?)
         }
         JournalLocator::SuperblockBackup { i_block, mapping } => {
             JournalFileBackend::SuperblockBackup {

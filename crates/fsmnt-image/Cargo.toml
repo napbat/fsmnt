@@ -1,6 +1,6 @@
 [package]
 name = "fsmnt-image"
-description = "Readers for raw, EWF, VHD and VHDX disk images, and a writer for raw images and fixed VHD files"
+description = "Readers and writers for raw, VHD and VHDX disk images, and a reader for EWF"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,18 +9,36 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-ewf = { workspace = true }
+ewf = { workspace = true, optional = true }
 fsmnt-device = { workspace = true }
-fsmnt-parser-core = { workspace = true, features = ["std"] }
-nostdio = { workspace = true, features = ["std"] }
-sha2 = { workspace = true }
+fsmnt-hostfile = { workspace = true, optional = true }
+fsmnt-parser-core = { workspace = true }
+sha2 = { workspace = true, optional = true }
+# The locks around the tables in memory.
+spin = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true }
+windows-sys = { workspace = true, optional = true }
+
+[features]
+default = []
+# What needs a host: images by path, with their parent files and locks, the EWF
+# format, `ImageWriter`, and `copy_media` with its thread.
+std = [
+    "dep:ewf",
+    "dep:fsmnt-hostfile",
+    "dep:sha2",
+    "dep:windows-sys",
+    "fsmnt-device/std",
+    "fsmnt-parser-core/std",
+    "thiserror/std",
+    "tracing/std",
+]
 
 [dev-dependencies]
+fsmnt-testkit = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

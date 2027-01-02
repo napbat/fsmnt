@@ -1,5 +1,7 @@
 //! Fixed-storage canonical decoding for small Huffman alphabets.
 
+use zerocopy::FromZeros;
+
 use crate::bitstream::BitReader;
 use crate::{Error, Result};
 
@@ -9,12 +11,15 @@ use super::{MAX_CODE_LEN, count_per_length, validate_code_space, validate_length
 ///
 /// It trades a short cold-path scan over possible code lengths for avoiding a
 /// heap-backed direct table. `SYMBOLS` is the maximum alphabet size.
+#[derive(FromZeros)]
 pub(crate) struct SmallHuffmanTable<const SYMBOLS: usize> {
     counts: [u16; MAX_CODE_LEN + 1],
     first_code: [u32; MAX_CODE_LEN + 1],
     first_symbol: [u16; MAX_CODE_LEN + 1],
     symbols: [u16; SYMBOLS],
-    fallback: Option<(u16, u8)>,
+    fallback_symbol: u16,
+    /// The length of the code of `fallback_symbol`. Zero without a symbol.
+    fallback_length: u8,
 }
 
 impl<const SYMBOLS: usize> SmallHuffmanTable<SYMBOLS> {
@@ -25,7 +30,8 @@ impl<const SYMBOLS: usize> SmallHuffmanTable<SYMBOLS> {
             first_code: [0; MAX_CODE_LEN + 1],
             first_symbol: [0; MAX_CODE_LEN + 1],
             symbols: [0; SYMBOLS],
-            fallback: None,
+            fallback_symbol: 0,
+            fallback_length: 0,
         }
     }
 
@@ -44,7 +50,7 @@ impl<const SYMBOLS: usize> SmallHuffmanTable<SYMBOLS> {
         self.first_code.fill(0);
         self.first_symbol.fill(0);
         self.symbols.fill(0);
-        self.fallback = None;
+        self.fallback_length = 0;
 
         let mut code = 0_u32;
         let mut symbol_offset = 0_u16;
@@ -65,7 +71,10 @@ impl<const SYMBOLS: usize> SmallHuffmanTable<SYMBOLS> {
             }
             let symbol =
                 u16::try_from(symbol).expect("a small Huffman table has at most u16::MAX symbols");
-            self.fallback.get_or_insert((symbol, length));
+            if self.fallback_length == 0 {
+                self.fallback_symbol = symbol;
+                self.fallback_length = length;
+            }
             let position = usize::from(positions[index]);
             self.symbols[position] = symbol;
             positions[index] += 1;
@@ -96,12 +105,14 @@ impl<const SYMBOLS: usize> SmallHuffmanTable<SYMBOLS> {
             return Ok(self.symbols[symbol_index]);
         }
 
-        let (symbol, length) = self.fallback.ok_or(Error::InvalidHuffmanTable {
-            reason: "small Huffman table has no fallback symbol",
-        })?;
-        reader.ensure_bits(u32::from(length))?;
-        reader.consume_bits(u32::from(length));
-        Ok(symbol)
+        if self.fallback_length == 0 {
+            return Err(Error::InvalidHuffmanTable {
+                reason: "small Huffman table has no fallback symbol",
+            });
+        }
+        reader.ensure_bits(u32::from(self.fallback_length))?;
+        reader.consume_bits(u32::from(self.fallback_length));
+        Ok(self.fallback_symbol)
     }
 }
 

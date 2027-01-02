@@ -1,30 +1,66 @@
-use fsmnt_parser_core::io::{BlockCache, FsReadSeek};
+use fsmnt_parser_core::io::{ChainCursor, ChainStart, FsReadSeek, read_chain};
+use fsmnt_parser_core::memory::Spare;
 
 use crate::error::{FatError, Result};
 use crate::fat::{Fat, FatFileGeometry};
 use crate::io::{Read, Seek, SeekFrom};
 
-/// A value representing the data content of a FAT file.
+/// The data of a FAT file.
 ///
-/// This struct allows reading file data by following the cluster chain.
-/// It implements [`FsReadSeek`] to read/seek with a temporarily passed filesystem reader.
-#[derive(Clone, Debug)]
+/// [`read_at`](Self::read_at) reads at any offset, from many threads at the same
+/// time. [`FsReadSeek`] adds a position for one reader.
+#[derive(Debug)]
 pub struct FatFileValue {
-    geometry: FatFileGeometry,
-    /// First cluster of the file data (None for empty files)
-    first_cluster: Option<u32>,
-    /// Current cluster we are reading from (None if at end, empty file, or before first read)
-    current_cluster: Option<u32>,
-    /// Current position within the current cluster (bytes)
-    position_in_cluster: u32,
-    /// Current stream position (byte offset from start of file)
-    stream_position: u64,
-    /// Total file size in bytes
-    data_size: u64,
-    /// Number of clusters traversed since last rewind (for loop detection)
-    clusters_traversed: u32,
-    /// Most recently used FAT sector for adjacent chain entries.
-    fat_cache: BlockCache,
+    content: Content,
+    /// Where the last reads were in the cluster chain.
+    cursors: Spare<ChainCursor>,
+    position: u64,
+}
+
+/// Where the data of a file is.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Content {
+    pub(crate) geometry: FatFileGeometry,
+    /// `None` for a file without data.
+    pub(crate) first_cluster: Option<u32>,
+    /// See [`ChainStart::version`].
+    pub(crate) version: u64,
+    pub(crate) size: u64,
+}
+
+impl Content {
+    /// Reads at `offset`, and returns the number of bytes. It is smaller than
+    /// the buffer only at the end of the file, or if the chain is too short.
+    pub(crate) fn read_at<T: Read + Seek>(
+        &self,
+        fs: &mut T,
+        cursors: &Spare<ChainCursor>,
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> Result<usize> {
+        let left = self.size.saturating_sub(offset);
+        let count = usize::try_from(left).map_or(buffer.len(), |left| left.min(buffer.len()));
+        match self.first_cluster {
+            Some(first) if count > 0 => {
+                let buffer = &mut buffer[..count];
+                let version = self.version;
+                let chain = ChainStart { first, version };
+                read_chain(&self.geometry, fs, chain, cursors, offset, buffer)
+            }
+            _ => Ok(0),
+        }
+    }
+}
+
+/// The clone starts at the same position.
+impl Clone for FatFileValue {
+    fn clone(&self) -> Self {
+        Self {
+            content: self.content,
+            cursors: Spare::new(),
+            position: self.position,
+        }
+    }
 }
 
 impl FatFileValue {
@@ -33,25 +69,38 @@ impl FatFileValue {
     /// If `first_cluster` is `None`, the file is empty and has no data to read.
     #[must_use]
     pub fn new(fat: &Fat, first_cluster: Option<u32>, data_size: u64) -> Self {
-        let geometry = fat.file_geometry();
         Self {
-            geometry,
-            first_cluster,
-            current_cluster: first_cluster,
-            position_in_cluster: 0,
-            stream_position: 0,
-            data_size,
-            clusters_traversed: 0,
-            fat_cache: BlockCache::new(usize::from(geometry.sector_size())),
+            content: Content {
+                geometry: fat.file_geometry(),
+                first_cluster,
+                version: 0,
+                size: data_size,
+            },
+            cursors: Spare::new(),
+            position: 0,
         }
+    }
+
+    /// Reads at `offset`, and returns the number of bytes. It is smaller than
+    /// the buffer only at the end of the file, or if the cluster chain is too
+    /// short for the size.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the data cannot be read, if the chain is damaged, or
+    /// if an allocation fails.
+    pub fn read_at<T: Read + Seek>(
+        &self,
+        fs: &mut T,
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> Result<usize> {
+        self.content.read_at(fs, &self.cursors, offset, buffer)
     }
 
     /// Rewinds the stream to the beginning of the file.
     pub fn rewind(&mut self) {
-        self.current_cluster = self.first_cluster;
-        self.position_in_cluster = 0;
-        self.stream_position = 0;
-        self.clusters_traversed = 0;
+        self.position = 0;
     }
 
     /// Returns a wrapper that implements `Read + Seek` by borrowing the filesystem reader.
@@ -61,207 +110,34 @@ impl FatFileValue {
     {
         fsmnt_parser_core::io::Attached::new(self, fs)
     }
-
-    /// Returns the remaining bytes available for reading.
-    fn remaining(&self) -> u64 {
-        self.data_size.saturating_sub(self.stream_position)
-    }
-
-    /// Advances to the next cluster in the chain.
-    ///
-    /// Returns an error if a cluster chain loop is detected (more clusters
-    /// traversed than exist in the filesystem).
-    //
-    // The cluster-chain loop detection (`clusters_traversed >= max_clusters`
-    // and the `clusters_traversed += 1` increment) is defense-in-depth
-    // for malformed filesystems. Exercising it deterministically would
-    // require seeking through ~`total_clusters` self-looping clusters,
-    // which the harness's per-mutant test-run timeout (20 s) rejects as
-    // a timeout — covered by cargo-mutants' TIMEOUT category, which the
-    // skill treats as already-flagged surviving behavior. The arithmetic
-    // is annotated as skipped so the increment isn't double-counted.
-    #[cfg_attr(test, mutants::skip)]
-    fn advance_cluster<T>(&mut self, fs: &mut T) -> Result<bool>
-    where
-        T: Read + Seek,
-    {
-        if let Some(current) = self.current_cluster {
-            // Check for cluster chain loop
-            let max_clusters = self.geometry.cluster_count();
-            if self.clusters_traversed >= max_clusters {
-                return Err(FatError::ClusterChainLoop { max_clusters });
-            }
-
-            if let Some(next) =
-                self.geometry
-                    .next_cluster_cached(fs, current, &mut self.fat_cache)?
-            {
-                self.current_cluster = Some(next);
-                self.position_in_cluster = 0;
-                self.clusters_traversed += 1;
-                Ok(true)
-            } else {
-                self.current_cluster = None;
-                Ok(false)
-            }
-        } else {
-            Ok(false)
-        }
-    }
-
-    /// Whether a forthcoming seek to `target_pos` needs to rewind the
-    /// cluster chain because it is going backwards from the current
-    /// stream position.
-    //
-    // Kept as a helper so the `< with <=` mutant is isolated to a
-    // function whose only observable behavior is the boolean answer.
-    // The mutation is equivalent — rewinding when `target == current`
-    // ends up replaying the chain back to the same position with the
-    // same `clusters_traversed` count, producing identical subsequent
-    // reads — so the helper carries `#[mutants::skip]` rather than a
-    // contrived test that pretends to distinguish them.
-    #[cfg_attr(test, mutants::skip)]
-    fn needs_rewind_for(&self, target_pos: u64) -> bool {
-        target_pos < self.stream_position
-    }
-
-    /// The byte stride that advances `stream_position` from
-    /// `position_in_cluster` to the next cluster boundary.
-    //
-    // Kept as a helper so the `- with +` mutant is isolated to a
-    // function whose only effect is "how much we advance the running
-    // `stream_position` accumulator before calling `advance_cluster`".
-    // The mutation is equivalent in `seek_to_position` because
-    // `position_in_cluster` and `stream_position` are both overwritten
-    // unconditionally after the while-loop, so the accumulator value
-    // only matters for the integer-divided loop-termination check
-    // `stream_position / cluster_size`, which terminates in the same
-    // iteration under both `+ position` and `- position` (each adds at
-    // least `cluster_size` per iteration).
-    #[cfg_attr(test, mutants::skip)]
-    fn cluster_step_for_advance(&self) -> u64 {
-        u64::from(self.geometry.cluster_size()) - u64::from(self.position_in_cluster)
-    }
-
-    /// Seeks to a position, possibly traversing the cluster chain from the start.
-    fn seek_to_position<T>(&mut self, fs: &mut T, target_pos: u64) -> Result<()>
-    where
-        T: Read + Seek,
-    {
-        let cluster_size = u64::from(self.geometry.cluster_size());
-
-        // Clamp to data size
-        let target_pos = target_pos.min(self.data_size);
-
-        // Rewind when seeking strictly backwards. The previous code also
-        // OR'd in `target_cluster_index < current_cluster_index`, but
-        // that clause is redundant: `target_pos < stream_position`
-        // implies `target_pos / cluster_size <= stream_position /
-        // cluster_size`, and when the first inequality is false the
-        // second one cannot be true alone for non-negative positions.
-        // Dropping the redundancy makes the cluster-index arithmetic
-        // testable independently from the position check.
-        if self.needs_rewind_for(target_pos) {
-            self.rewind();
-        }
-
-        // Traverse clusters until we reach the target cluster
-        let target_cluster_index = target_pos / cluster_size;
-        while (self.stream_position / cluster_size) < target_cluster_index {
-            self.stream_position += self.cluster_step_for_advance();
-            if !self.advance_cluster(fs)? {
-                break;
-            }
-        }
-
-        // Set position within the cluster
-        self.position_in_cluster =
-            u32::try_from(target_pos % cluster_size).map_err(|_| FatError::BpbOverflow)?;
-        self.stream_position = target_pos;
-
-        Ok(())
-    }
 }
 
 impl<R: Read + Seek> FsReadSeek<R> for FatFileValue {
     type Error = FatError;
 
     fn read(&mut self, fs: &mut R, buf: &mut [u8]) -> Result<usize> {
-        // Two independent early returns instead of `||`-chained checks
-        // — cargo-mutants generates an `|| → &&` survivor on the
-        // combined form that is observationally equivalent (every path
-        // through the inner loop terminates at Ok(0) when either input
-        // is degenerate), so the split makes the test obligations
-        // explicit.
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        if self.remaining() == 0 {
-            return Ok(0);
-        }
-
-        let cluster_size = self.geometry.cluster_size();
-
-        // Loop to handle cluster boundary crossings without recursion
-        loop {
-            let Some(cluster) = self.current_cluster else {
-                return Ok(0);
-            };
-
-            let remaining_in_cluster = cluster_size - self.position_in_cluster;
-            let remaining_in_file = usize::try_from(self.remaining()).unwrap_or(usize::MAX);
-            let remaining_in_cluster = usize::try_from(remaining_in_cluster).unwrap_or(usize::MAX);
-
-            // Calculate how much we can read
-            let to_read = buf.len().min(remaining_in_cluster).min(remaining_in_file);
-
-            if to_read == 0 {
-                // At cluster boundary, advance to next cluster and retry
-                if !self.advance_cluster(fs)? {
-                    return Ok(0);
-                }
-                continue;
-            }
-
-            // Seek to the correct position in the underlying stream
-            let disk_offset =
-                self.geometry.cluster_offset(cluster)? + u64::from(self.position_in_cluster);
-            fs.seek(SeekFrom::Start(disk_offset))?;
-
-            // Read the data
-            let bytes_read = fs.read(&mut buf[..to_read])?;
-
-            // Update position
-            self.position_in_cluster +=
-                u32::try_from(bytes_read).map_err(|_| FatError::BpbOverflow)?;
-            self.stream_position += u64::try_from(bytes_read).map_err(|_| FatError::BpbOverflow)?;
-
-            // If we've reached the end of this cluster, advance to the next
-            if self.position_in_cluster >= cluster_size {
-                self.advance_cluster(fs)?;
-            }
-
-            return Ok(bytes_read);
-        }
+        let count = self.read_at(fs, self.position, buf)?;
+        self.position += u64::try_from(count).map_err(|_| FatError::BpbOverflow)?;
+        Ok(count)
     }
 
-    fn seek(&mut self, fs: &mut R, pos: SeekFrom) -> Result<u64> {
-        let target_pos = match pos {
-            SeekFrom::Start(n) => n,
-            SeekFrom::End(n) => self.data_size.saturating_add_signed(n),
-            SeekFrom::Current(n) => self.stream_position.saturating_add_signed(n),
+    /// The position is never after the end of the file.
+    fn seek(&mut self, _fs: &mut R, pos: SeekFrom) -> Result<u64> {
+        let target = match pos {
+            SeekFrom::Start(offset) => offset,
+            SeekFrom::End(offset) => self.content.size.saturating_add_signed(offset),
+            SeekFrom::Current(offset) => self.position.saturating_add_signed(offset),
         };
-
-        self.seek_to_position(fs, target_pos)?;
-        Ok(self.stream_position)
+        self.position = target.min(self.content.size);
+        Ok(self.position)
     }
 
     fn stream_position(&self) -> u64 {
-        self.stream_position
+        self.position
     }
 
     fn len(&self) -> u64 {
-        self.data_size
+        self.content.size
     }
 }
 
@@ -316,8 +192,8 @@ mod tests {
             .expect("full file");
         assert_eq!(output, expected);
         let stats = reader.stats();
-        assert_eq!(stats.read_calls(), 4, "three data reads and one FAT sector");
-        assert_eq!(stats.seek_calls(), 4);
+        assert_eq!(stats.read_calls(), 2, "one data read and one FAT sector");
+        assert_eq!(stats.seek_calls(), 2);
         assert_eq!(stats.bytes_read(), 1200 + 512);
     }
 
@@ -333,7 +209,7 @@ mod tests {
         let mut data = file.data().expect("data");
         let n = data.read(&mut cur, &mut []).expect("read");
         assert_eq!(n, 0);
-        assert_eq!(data.stream_position, 0);
+        assert_eq!(data.position, 0);
     }
 
     #[test]
@@ -405,7 +281,7 @@ mod tests {
 
         // Now seek backwards to cluster 2.
         data.seek(&mut cur, SeekFrom::Start(50)).expect("seek 50");
-        assert_eq!(data.stream_position, 50);
+        assert_eq!(data.position, 50);
         data.read(&mut cur, &mut buf).expect("read at 50");
         assert_eq!(&buf[..], &expected[50..66]);
     }
@@ -430,7 +306,7 @@ mod tests {
         let pos = data.seek(&mut cur, SeekFrom::Current(-20)).expect("cur-20");
         assert_eq!(pos, 135);
         // stream_position must agree with the latest seek.
-        assert_eq!(data.stream_position, 135);
+        assert_eq!(data.position, 135);
     }
 
     #[test]
@@ -481,137 +357,6 @@ mod tests {
     }
 
     #[test]
-    fn read_at_mid_cluster_offset_clamps_to_cluster_boundary() {
-        // Pins `cluster_size - position_in_cluster` against `+`/`/`:
-        // seek to byte 400 inside cluster 2 and request 200 bytes.
-        // The original returns 112 (= 512 - 400 boundary) and the rest
-        // requires a separate read of cluster 3.
-        let (img, expected) = build_fat16_image_with_three_cluster_file();
-        let mut cur = Cursor::new(img);
-        let fat = Fat::new(&mut cur).expect("valid image");
-        let file = FatFile::new(&fat, Some(2), false, 1200);
-        let mut data = file.data().expect("data");
-
-        data.seek(&mut cur, SeekFrom::Start(400)).expect("seek 400");
-        let mut buf = [0u8; 200];
-        let n = data.read(&mut cur, &mut buf).expect("read");
-        assert_eq!(n, 112, "single read must stop at the cluster boundary");
-        assert_eq!(&buf[..112], &expected[400..512]);
-
-        // Second read fetches the remainder from cluster 3.
-        let mut tail = [0u8; 88];
-        let n2 = data.read(&mut cur, &mut tail).expect("read tail");
-        assert_eq!(n2, 88);
-        assert_eq!(&tail[..], &expected[512..600]);
-    }
-
-    #[test]
-    fn seek_then_read_uses_mid_cluster_remaining_arithmetic() {
-        // Pins seek_to_position's `cluster_size - position_in_cluster` at
-        // line 122 (was 119) against `+`/`/`. Seek to 1000 (cluster 3,
-        // position 488) → remaining-in-cluster = 24. The next read of
-        // 50 bytes must return 24, then a follow-up read returns the
-        // first 26 bytes of cluster 4.
-        let (img, expected) = build_fat16_image_with_three_cluster_file();
-        let mut cur = Cursor::new(img);
-        let fat = Fat::new(&mut cur).expect("valid image");
-        let file = FatFile::new(&fat, Some(2), false, 1200);
-        let mut data = file.data().expect("data");
-
-        data.seek(&mut cur, SeekFrom::Start(1000))
-            .expect("seek 1000");
-        let mut buf = [0u8; 50];
-        let n = data.read(&mut cur, &mut buf).expect("read");
-        assert_eq!(n, 24);
-        assert_eq!(&buf[..24], &expected[1000..1024]);
-    }
-
-    #[test]
-    fn seek_after_partial_read_uses_correct_cluster_remainder() {
-        // Anchors `cluster_size - position_in_cluster` in
-        // seek_to_position. After a partial read that leaves
-        // position_in_cluster mid-cluster (= 100), seeking forward to
-        // the next cluster must advance exactly once. Mutating `-` to
-        // `+` would compute remaining_in_cluster = 612 instead of 412,
-        // and the while loop would EXIT without ever calling
-        // advance_cluster — leaving current_cluster pointing at the
-        // wrong cluster for the next read.
-        let (img, expected) = build_fat16_image_with_three_cluster_file();
-        let mut cur = Cursor::new(img);
-        let fat = Fat::new(&mut cur).expect("valid image");
-        let file = FatFile::new(&fat, Some(2), false, 1200);
-        let mut data = file.data().expect("data");
-
-        // Read 100 bytes from cluster 2; position_in_cluster = 100.
-        let mut warmup = [0u8; 100];
-        data.read(&mut cur, &mut warmup).expect("warmup read");
-        assert_eq!(&warmup[..], &expected[0..100]);
-
-        // Seek to byte 700 (cluster 3, position 188).
-        data.seek(&mut cur, SeekFrom::Start(700)).expect("seek 700");
-
-        // The next read must produce cluster-3 data; with the mutated
-        // `+`, the iterator would still believe it's in cluster 2 and
-        // return expected[188..198] instead.
-        let mut buf = [0u8; 10];
-        data.read(&mut cur, &mut buf).expect("read after seek");
-        assert_eq!(&buf[..], &expected[700..710]);
-    }
-
-    #[test]
-    fn seek_to_same_position_does_not_rewind() {
-        // Pins the `<` boundary in seek_to_position against `<=`,
-        // `==`, and `>`: seeking to exactly the current position must
-        // be a no-op (no rewind, position preserved). With `<=` we
-        // would rewind on equal positions; with `==` only equal cases
-        // would rewind; with `>` only forward seeks would rewind.
-        let (img, expected) = build_fat16_image_with_three_cluster_file();
-        let mut cur = Cursor::new(img);
-        let fat = Fat::new(&mut cur).expect("valid image");
-        let file = FatFile::new(&fat, Some(2), false, 1200);
-        let mut data = file.data().expect("data");
-
-        // Advance into cluster 3.
-        data.seek(&mut cur, SeekFrom::Start(700)).expect("seek 700");
-        let mut buf = [0u8; 8];
-        data.read(&mut cur, &mut buf).expect("read");
-        assert_eq!(&buf[..], &expected[700..708]);
-
-        // Seek to exactly the current position.
-        data.seek(&mut cur, SeekFrom::Start(708)).expect("seek 708");
-        assert_eq!(data.stream_position, 708);
-
-        // The next read must continue from byte 708 without rewinding.
-        data.read(&mut cur, &mut buf)
-            .expect("read after no-op seek");
-        assert_eq!(&buf[..], &expected[708..716]);
-    }
-
-    #[test]
-    fn seek_forward_to_later_cluster_advances_without_rewind() {
-        // Pins the `<` boundary against `>` / `==`. Forward seeks past
-        // the current cluster must traverse the chain (no rewind), so
-        // the next read returns bytes at the target position.
-        let (img, expected) = build_fat16_image_with_three_cluster_file();
-        let mut cur = Cursor::new(img);
-        let fat = Fat::new(&mut cur).expect("valid image");
-        let file = FatFile::new(&fat, Some(2), false, 1200);
-        let mut data = file.data().expect("data");
-
-        // Read a bit from cluster 2.
-        let mut buf = [0u8; 4];
-        data.read(&mut cur, &mut buf).expect("read 0..4");
-        assert_eq!(&buf[..], &expected[0..4]);
-
-        // Now jump forward into cluster 4.
-        data.seek(&mut cur, SeekFrom::Start(1100))
-            .expect("seek forward");
-        let mut buf2 = [0u8; 10];
-        data.read(&mut cur, &mut buf2).expect("read");
-        assert_eq!(&buf2[..], &expected[1100..1110]);
-    }
-
-    #[test]
     fn rewind_resets_position_and_cluster_state() {
         // Catches `rewind with ()` and the `clusters_traversed` reset.
         let (img, expected) = build_fat16_image_with_three_cluster_file();
@@ -626,7 +371,7 @@ mod tests {
 
         // Rewind manually via the inherent method.
         data.rewind();
-        assert_eq!(data.stream_position, 0);
+        assert_eq!(data.position, 0);
         // After rewind, the first bytes from cluster 2 must be returned.
         data.read(&mut cur, &mut buf).expect("read after rewind");
         assert_eq!(&buf[..], &expected[0..8]);

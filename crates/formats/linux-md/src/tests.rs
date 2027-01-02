@@ -3,6 +3,7 @@
 
 mod hostile;
 mod kernel;
+mod memory;
 mod real;
 mod states;
 mod support;

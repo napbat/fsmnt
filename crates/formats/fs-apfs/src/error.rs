@@ -1,6 +1,9 @@
 //! Error and result types for `fs-apfs`.
 
+use alloc::collections::TryReserveError;
+
 use fsmnt_parser_core::error::{self as fse, ParserError};
+use fsmnt_parser_core::memory::OutOfMemory;
 use thiserror::Error;
 
 use crate::io;
@@ -61,6 +64,10 @@ pub enum ApfsError {
         what: &'static str,
     },
 
+    /// The system has no memory for the operation.
+    #[error("out of memory")]
+    OutOfMemory,
+
     /// An I/O error surfaced from the underlying reader.
     #[error("I/O error: {0:?}")]
     Io(io::Error),
@@ -72,12 +79,25 @@ impl From<io::Error> for ApfsError {
     }
 }
 
+impl From<OutOfMemory> for ApfsError {
+    fn from(_: OutOfMemory) -> Self {
+        Self::OutOfMemory
+    }
+}
+
+impl From<TryReserveError> for ApfsError {
+    fn from(_: TryReserveError) -> Self {
+        Self::OutOfMemory
+    }
+}
+
 impl ParserError for ApfsError {
     fn io_kind(&self) -> Option<fse::ErrorKind> {
-        let Self::Io(error) = self else {
-            return None;
-        };
-        Some(fse::io_error_kind(error))
+        match self {
+            Self::Io(error) => Some(fse::io_error_kind(error)),
+            Self::OutOfMemory => Some(fse::ErrorKind::OutOfMemory),
+            _ => None,
+        }
     }
 
     fn byte_offset(&self) -> Option<u64> {
@@ -89,6 +109,7 @@ impl From<ApfsError> for io::Error {
     fn from(error: ApfsError) -> Self {
         match error {
             ApfsError::Io(error) => error,
+            ApfsError::OutOfMemory => OutOfMemory.into(),
             #[cfg(feature = "std")]
             other => std::io::Error::other(other),
             #[cfg(not(feature = "std"))]
@@ -123,13 +144,7 @@ mod tests {
     #[test]
     fn into_io_error_wraps_non_io_variant() {
         let converted: io::Error = ApfsError::Unsupported("fusion drives").into();
-        // The `no_std` I/O error has no variant for other errors.
-        let expected = if cfg!(feature = "std") {
-            io::ErrorKind::Other
-        } else {
-            io::ErrorKind::InvalidData
-        };
-        assert_eq!(fse::io_error_kind(&converted), expected);
+        assert_eq!(fse::io_error_kind(&converted), io::ErrorKind::Other);
     }
 
     #[test]

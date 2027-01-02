@@ -55,7 +55,7 @@ fn test_index_entry_view_valid_no_subnode() {
     assert!(view.subnode_vcn().is_none());
     assert_eq!(view.key_data().unwrap(), &key);
     let fields = view.parse_file_name().unwrap().unwrap();
-    assert_eq!(fields.name_string(), "hello.txt");
+    assert_eq!(fields.name_string().unwrap(), "hello.txt");
 }
 
 #[test]
@@ -164,7 +164,7 @@ fn test_index_entry_view_ok_add_root() {
     let view = record.index_entry_view().unwrap().unwrap();
     assert_eq!(view.mft_record_number(), 10);
     let fields = view.parse_file_name().unwrap().unwrap();
-    assert_eq!(fields.name_string(), "root.txt");
+    assert_eq!(fields.name_string().unwrap(), "root.txt");
 }
 
 #[test]

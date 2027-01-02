@@ -2,8 +2,6 @@
 
 use alloc::vec;
 
-use fsmnt_parser_core::io::Cursor;
-
 use super::support::{Superblock, members, read};
 use crate::{MdError, Member, volumes};
 
@@ -46,13 +44,13 @@ fn a_damaged_superblock_is_an_error() {
 #[test]
 fn a_short_source_is_a_read_error() {
     let image = Superblock::new(5, 2, 3, 0, 4).image();
-    let result = Member::read(&mut Cursor::new(&image), 1 << 30, 512);
+    let result = Member::read(&image, 1 << 30, 512);
     assert!(matches!(result, Err(MdError::Io(_))));
     for size in [0, 1, 256, 1000, 1 << 20] {
-        let result = Member::read(&mut Cursor::new(&image), 1 << 20, size);
+        let result = Member::read(&image, 1 << 20, size);
         assert!(matches!(result, Err(MdError::SectorSize(it)) if it == size));
     }
-    let result = Member::read(&mut Cursor::new(&image), 1 << 20, 4096);
+    let result = Member::read(&image, 1 << 20, 4096);
     assert!(result.expect("no error").is_some());
 }
 

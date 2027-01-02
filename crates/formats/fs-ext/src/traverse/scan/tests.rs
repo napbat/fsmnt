@@ -52,11 +52,14 @@ fn scan(ext: &Ext, disk: Vec<u8>, record: &[u8], times: usize) -> (Vec<u32>, usi
     let mut fs = Cursor::new(disk);
     let mut directories = ext.directory_scan(length);
     for _ in 0..times {
-        directories.add(ext.parse_inode(DIRECTORY, record).expect("an inode"));
+        directories
+            .add(ext.parse_inode(DIRECTORY, record).expect("an inode"))
+            .expect("memory");
     }
     let mut found = Vec::new();
     let damaged = directories
         .locate(&mut fs)
+        .expect("memory")
         .for_each(&mut fs, &mut NoProgress, |entry| {
             assert_eq!((entry.directory, entry.name), (DIRECTORY, &b"f"[..]));
             found.push(entry.inode_number);
@@ -149,10 +152,11 @@ fn the_scan_finds_the_names_of_each_directory() {
         let mut directories = ext.directory_scan(length);
         let unreadable = ext
             .inode_scan(length)
+            .expect("memory")
             .for_each(&mut fs, &mut NoProgress, |inode| {
                 if inode.is_directory() {
                     numbers.push(inode.inode_number());
-                    directories.add(inode);
+                    directories.add(inode).expect("memory");
                 }
             })
             .expect("a scan");
@@ -161,6 +165,7 @@ fn the_scan_finds_the_names_of_each_directory() {
         let mut found: BTreeMap<u32, Vec<Vec<u8>>> = BTreeMap::new();
         let damaged = directories
             .locate(&mut fs)
+            .expect("memory")
             .for_each(&mut fs, &mut NoProgress, |entry| {
                 found
                     .entry(entry.directory)
@@ -175,7 +180,7 @@ fn the_scan_finds_the_names_of_each_directory() {
             let mut directory = ext.directory_at(number);
             let mut entries = directory.raw_entries(&mut fs).expect("a directory");
             while let Some(entry) = entries.try_next(&mut fs).expect("an entry") {
-                expected.push(entry.name_nokey_encoded());
+                expected.push(entry.name_nokey_encoded().expect("memory"));
             }
             expected.sort();
             let mut names = found.remove(&number).unwrap_or_default();

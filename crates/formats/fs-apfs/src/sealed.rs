@@ -6,10 +6,10 @@
 //!
 //! Apple File System Reference, `15-sealed-volumes.md`.
 
-use alloc::vec;
 use alloc::vec::Vec;
 
 use bitflags::bitflags;
+use fsmnt_parser_core::memory::{try_push, try_to_vec, try_zeroed};
 use sha2::{Digest, Sha256, Sha384, Sha512, Sha512_256};
 
 use crate::catalog::{Catalog, J_KEY_SIZE, JObjType};
@@ -88,10 +88,10 @@ impl ApfsHashType {
     /// Returns [`ApfsError::Unsupported`] for an unknown hash type.
     pub fn digest(self, data: &[u8]) -> Result<Vec<u8>> {
         let hash = match self {
-            Self::Sha256 => Sha256::digest(data).to_vec(),
-            Self::Sha512_256 => Sha512_256::digest(data).to_vec(),
-            Self::Sha384 => Sha384::digest(data).to_vec(),
-            Self::Sha512 => Sha512::digest(data).to_vec(),
+            Self::Sha256 => try_to_vec(&Sha256::digest(data))?,
+            Self::Sha512_256 => try_to_vec(&Sha512_256::digest(data))?,
+            Self::Sha384 => try_to_vec(&Sha384::digest(data))?,
+            Self::Sha512 => try_to_vec(&Sha512::digest(data))?,
             Self::Unknown(_) => {
                 return Err(ApfsError::Unsupported("unrecognized integrity hash type"));
             }
@@ -162,15 +162,14 @@ impl IntegrityMeta {
             .ok_or(ApfsError::Malformed {
                 structure: "integrity_meta_phys_t",
                 reason: "root-hash offset is out of range",
-            })?
-            .to_vec();
+            })?;
 
         Ok(Self {
             version,
             flags,
             hash_type,
             broken_xid,
-            root_hash,
+            root_hash: try_to_vec(root_hash)?,
         })
     }
 
@@ -214,7 +213,7 @@ impl FileDataHash {
         })?;
         Ok(Self {
             hashed_len,
-            hash: hash.to_vec(),
+            hash: try_to_vec(hash)?,
         })
     }
 
@@ -326,25 +325,26 @@ pub fn verify_file_hashes<T: Read + Seek>(
 
         let offset = lba.saturating_mul(u64::from(block_size));
         let length = u64::from(file_hash.hashed_len).saturating_mul(u64::from(block_size));
-        let file = File::from_extents(
-            offset.saturating_add(length),
-            extents_by_id.get(&obj_id).cloned().unwrap_or_default(),
-        );
+        let extents = extents_by_id
+            .binary_search_by_key(&obj_id, |(id, _)| *id)
+            .map_or(&[][..], |index| &extents_by_id[index].1);
+        let file = File::from_extents(offset.saturating_add(length), try_to_vec(extents)?);
         let segment_len = usize::try_from(length).map_err(|_| ApfsError::Malformed {
             structure: "j_file_data_hash_val_t",
             reason: "hashed segment length exceeds the addressable range",
         })?;
-        let mut segment = vec![0u8; segment_len];
+        let mut segment = try_zeroed(segment_len)?;
         let read = file.read_at(reader, block_size, offset, &mut segment)?;
         segment.truncate(read);
 
         report.segments_verified += 1;
         if !file_hash.verify(integrity.hash_type, &segment)? {
-            report.mismatches.push(HashMismatch {
+            let mismatch = HashMismatch {
                 obj_id,
                 offset,
                 length,
-            });
+            };
+            try_push(&mut report.mismatches, mismatch)?;
         }
     }
     Ok(report)
@@ -608,5 +608,19 @@ mod tests {
             ),
             Err(ApfsError::Unsupported(_))
         ));
+    }
+
+    #[test]
+    fn a_seal_check_without_memory_is_an_error() {
+        let content = vec![0xA5u8; BLK];
+        let integrity = IntegrityMeta::parse(&integrity_meta(1)).unwrap();
+        fsmnt_testkit::fail_each_allocation(
+            || sealed_volume(&content),
+            |(catalog, fext, mut reader)| {
+                let block_size = u32::try_from(BLK).expect("the test fixture value fits in u32");
+                verify_file_hashes(&catalog, &fext, &mut reader, &integrity, block_size)
+            },
+            |error| matches!(error, ApfsError::OutOfMemory),
+        );
     }
 }

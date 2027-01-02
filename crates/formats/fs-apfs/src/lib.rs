@@ -60,6 +60,11 @@
 
 extern crate alloc;
 
+/// Lets the tests make an allocation fail.
+#[cfg(test)]
+#[global_allocator]
+static ALLOCATOR: fsmnt_testkit::FailingAllocator = fsmnt_testkit::FailingAllocator;
+
 pub mod apfs;
 pub mod btree;
 pub mod catalog;
@@ -85,6 +90,7 @@ pub mod recovery;
 pub mod sealed;
 pub mod sibling;
 pub mod snapshot;
+mod sorted;
 pub mod space_manager;
 #[cfg(test)]
 mod test_image;

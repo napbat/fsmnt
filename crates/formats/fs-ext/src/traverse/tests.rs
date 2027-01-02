@@ -77,7 +77,7 @@ fn name_nokey_encoded_passes_through_dot_entries_in_encrypted_dirs() {
             dirhash: [0, 0],
         };
         assert_eq!(
-            entry.name_nokey_encoded(),
+            entry.name_nokey_encoded().unwrap(),
             dot,
             "{:?} entry must pass through unchanged in encrypted dir",
             core::str::from_utf8(dot).unwrap(),

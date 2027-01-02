@@ -9,14 +9,13 @@ mod partition;
 mod system;
 mod volume;
 
-use std::io::SeekFrom;
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::{fmt, io};
 
 use fsmnt_device::{
-    DeviceMember, DeviceReader, DeviceWriter, HostDriveEnumerator as _, HostDriveId, HostDriveInfo,
-    SectorReader, SourceMemberId, SourceSelection,
+    DeviceMember, HostDriveEnumerator as _, HostDriveId, HostDriveInfo, ReadAt, SectorReader,
+    SourceMemberId, SourceSelection, WriteAt,
 };
 use fsmnt_driver_api::DriverRegistry;
 use fsmnt_image::{ImageReader, ImageWriter};
@@ -194,12 +193,12 @@ impl Disk {
     ///
     /// Returns an error if the disk cannot be opened, or if the system does not
     /// tell the length of a drive.
-    pub fn reader(&self) -> Result<Box<dyn DeviceReader>, DiskError> {
+    pub fn reader(&self) -> Result<Box<dyn ReadAt>, DiskError> {
         match &self.source {
             Source::Drive(id) => {
                 let info = HostDrives::get_drive_info(id)?;
-                let length = info.size_bytes.ok_or_else(|| {
-                    io::Error::other(format!("the length of {self} is not known"))
+                let length = info.size_bytes.ok_or_else(|| DiskError::UnknownLength {
+                    disk: self.to_string(),
                 })?;
                 let sector_size = info
                     .sector_size
@@ -212,13 +211,17 @@ impl Disk {
     }
 
     /// Opens all bytes of an image for reading and for changes. See
-    /// [`ImageWriter`] for the formats, and for new images.
+    /// [`ImageWriter`] for the formats, and for new images. Changes of a differencing
+    /// image go only to its top file.
+    ///
+    /// Call `flush` to make the changes durable. The drop closes the image cleanly, but it
+    /// cannot tell about an error.
     ///
     /// # Errors
     ///
     /// Returns [`DiskError::ReadOnlyDrive`] for a drive, and another error if
     /// the image cannot be written.
-    pub fn writer(&self) -> Result<Box<dyn DeviceWriter>, DiskError> {
+    pub fn writer(&self) -> Result<Box<dyn WriteAt>, DiskError> {
         match &self.source {
             Source::Drive(_) => Err(DiskError::ReadOnlyDrive {
                 disk: self.to_string(),
@@ -242,8 +245,8 @@ impl Disk {
 
     /// Opens the whole disk as one member of a volume on several disks.
     fn member(&self) -> Result<DeviceMember, DiskError> {
-        let mut reader = self.reader()?;
-        let length = reader.seek(SeekFrom::End(0))?;
+        let reader = self.reader()?;
+        let length = reader.size()?;
         let identity = SourceMemberId::Synthetic(self.to_string());
         let sector_size = self.sector_size()?;
         Ok(DeviceMember::new(identity, reader, length, sector_size)?)

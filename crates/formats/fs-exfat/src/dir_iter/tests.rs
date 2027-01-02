@@ -88,7 +88,7 @@ fn iter_file_entry_basic() {
 
     match iter.next(&mut cursor) {
         Some(Ok(ExFatDirItem::FileEntry(es))) => {
-            assert_eq!(es.name_string(), "test.txt");
+            assert_eq!(es.name_string().expect("memory"), "test.txt");
             assert!(es.checksum_valid());
             assert_eq!(es.secondary_count(), 2);
             assert_eq!(es.first_cluster(), 5);
@@ -165,7 +165,7 @@ fn iter_skips_bitmap_upcase() {
 
     match iter.next(&mut cursor) {
         Some(Ok(ExFatDirItem::FileEntry(es))) => {
-            assert_eq!(es.name_string(), "hello.dat");
+            assert_eq!(es.name_string().expect("memory"), "hello.dat");
         }
         other => panic!("Expected FileEntry, got: {other:?}"),
     }
@@ -196,7 +196,7 @@ fn iter_skips_unused_entries() {
 
     match iter.next(&mut cursor) {
         Some(Ok(ExFatDirItem::FileEntry(es))) => {
-            assert_eq!(es.name_string(), "file.bin");
+            assert_eq!(es.name_string().expect("memory"), "file.bin");
         }
         other => panic!("Expected FileEntry, got: {other:?}"),
     }
@@ -247,7 +247,7 @@ fn iter_unknown_benign_skipped() {
 
     match iter.next(&mut cursor) {
         Some(Ok(ExFatDirItem::FileEntry(es))) => {
-            assert_eq!(es.name_string(), "ok.txt");
+            assert_eq!(es.name_string().expect("memory"), "ok.txt");
         }
         other => panic!("Expected FileEntry, got: {other:?}"),
     }
@@ -274,7 +274,7 @@ fn iter_checksum_mismatch_still_yields() {
 
     match iter.next(&mut cursor) {
         Some(Ok(ExFatDirItem::FileEntry(es))) => {
-            assert_eq!(es.name_string(), "bad.txt");
+            assert_eq!(es.name_string().expect("memory"), "bad.txt");
             assert!(!es.checksum_valid(), "checksum should be invalid");
         }
         other => panic!(
@@ -434,7 +434,7 @@ fn iter_entry_set_spans_cluster_boundary() {
 
     match iter.next(&mut cursor) {
         Some(Ok(ExFatDirItem::FileEntry(es))) => {
-            assert_eq!(es.name_string(), "span.txt");
+            assert_eq!(es.name_string().expect("memory"), "span.txt");
             assert!(es.checksum_valid());
         }
         other => panic!("Expected FileEntry spanning clusters, got: {other:?}"),
@@ -655,7 +655,7 @@ fn iter_deleted_entries_mixed_with_active() {
     // Second: active file
     match iter.next(&mut cursor) {
         Some(Ok(ExFatDirItem::FileEntry(es))) => {
-            assert_eq!(es.name_string(), "active.txt");
+            assert_eq!(es.name_string().expect("memory"), "active.txt");
         }
         other => panic!("Expected FileEntry, got: {other:?}"),
     }

@@ -2,43 +2,51 @@
 
 mod tree;
 
-use std::io::SeekFrom;
-use std::path::Path;
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
 
 use chrono::{DateTime, Utc};
 use fs_btrfs::{
-    Btrfs, BtrfsDeviceSource, BtrfsDirEntry, BtrfsEntry, BtrfsError, BtrfsFile, BtrfsFileType,
-    BtrfsInode, BtrfsTimestamp, BtrfsZone, BtrfsZoneCondition, BtrfsZoneType, BtrfsZonedDevice,
+    Btrfs, BtrfsDeviceSource, BtrfsEntry, BtrfsError, BtrfsFile, BtrfsFileType, BtrfsInode,
+    BtrfsMembers, BtrfsTimestamp, BtrfsZone, BtrfsZoneCondition, BtrfsZoneType, BtrfsZonedDevice,
     ZONED_SUPERBLOCK_LOG_OFFSETS, probe_zoned_superblock,
 };
 use fsmnt_device::{
-    BlockZone, BlockZoneCondition, BlockZoneType, DetectedBootSector, DeviceMember, DeviceReader,
-    DeviceSet,
+    BlockZone, BlockZoneCondition, BlockZoneType, DetectedBootSector, DeviceMember, DeviceSet,
 };
 use fsmnt_driver_api::{
     FilesystemDriver, FilesystemMemberDiscovery, FilesystemMemberId, FilesystemOpenOptions,
-    FilesystemRoot, reject_unsupported_recovery,
+    FilesystemRoot, OpenError, reject_unsupported_recovery,
 };
+use fsmnt_parser_core::io::ReadAt;
+use fsmnt_parser_core::memory::{OutOfMemory, try_push};
 use fsmnt_vfs::{
-    FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, FsTree, OpenedDirectory, OpenedFile,
-    OpenedTarget, Progress, TargetFilesystem,
+    FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, FsTree, Progress, TargetFilesystem,
 };
 use tracing::debug;
 
 use crate::adapter::{
-    CachedTarget, TargetCache, found, found_and, posix_components, read_link_target,
-    string_from_bytes,
+    AtPath, Format, FormatError, FormatFilesystem, NodeKind, link_flags, posix_components,
+    read_link_target, string_from_bytes,
 };
 use crate::identity;
 
-fn map_btrfs_error(error: BtrfsError, path: &str) -> FsError {
-    match error {
-        BtrfsError::Io(error) => FsError::Io(error),
-        BtrfsError::NotFound => FsError::NotFound(path.to_string()),
-        BtrfsError::NotADirectory => FsError::NotADirectory(path.to_string()),
-        BtrfsError::NotAFile => FsError::NotAFile(path.to_string()),
-        BtrfsError::Cancelled => FsError::Cancelled,
-        other => FsError::Filesystem(other.to_string()),
+/// The name of the driver.
+const NAME: &str = "btrfs";
+
+impl FormatError for BtrfsError {
+    fn at(self, path: &str) -> FsError {
+        match self {
+            Self::Io(error) => FsError::Io(error),
+            Self::NotFound => FsError::with_path(FsError::NotFound, path),
+            Self::NotADirectory => FsError::with_path(FsError::NotADirectory, path),
+            Self::NotAFile => FsError::with_path(FsError::NotAFile, path),
+            Self::Cancelled => FsError::Cancelled,
+            Self::OutOfMemory => FsError::OutOfMemory,
+            error => FsError::format(error),
+        }
     }
 }
 
@@ -49,30 +57,29 @@ fn btrfs_zoned_device(member: &DeviceMember) -> FsResult<Option<BtrfsZonedDevice
     let zone_size = reporter.zone_size();
     let pair_size = zone_size
         .checked_mul(2)
-        .ok_or_else(|| FsError::Filesystem("Btrfs zone-pair size overflowed".to_string()))?;
+        .ok_or(BtrfsError::IntegerOverflow)
+        .at("/")?;
     let mut zones = Vec::new();
     for log_start in ZONED_SUPERBLOCK_LOG_OFFSETS {
         let pair_end = log_start
             .checked_add(pair_size)
-            .ok_or_else(|| FsError::Filesystem("Btrfs zone-pair offset overflowed".to_string()))?;
+            .ok_or(BtrfsError::IntegerOverflow)
+            .at("/")?;
         if member.length() != u64::MAX && pair_end > member.length() {
             continue;
         }
-        let zone_entries = reporter.report_zones(log_start, 2).map_err(FsError::Io)?;
+        let zone_entries = reporter.report_zones(log_start, 2)?;
         if zone_entries.is_empty() && log_start != 0 {
             continue;
         }
         if zone_entries.len() != 2 {
-            return Err(FsError::Filesystem(format!(
-                "Btrfs superblock log at {log_start:#x} requires two zones, got {}",
-                zone_entries.len()
-            )));
+            return Err(BtrfsError::InvalidZoneGeometry { start: log_start }.at("/"));
         }
-        zones.extend(zone_entries.into_iter().map(convert_zone));
+        for zone in zone_entries {
+            try_push(&mut zones, convert_zone(zone))?;
+        }
     }
-    BtrfsZonedDevice::new(zone_size, zones)
-        .map(Some)
-        .map_err(|error| map_btrfs_error(error, "<zones>"))
+    BtrfsZonedDevice::new(zone_size, zones).map(Some).at("/")
 }
 
 fn convert_zone(zone: BlockZone) -> BtrfsZone {
@@ -100,11 +107,13 @@ fn convert_zone(zone: BlockZone) -> BtrfsZone {
     )
 }
 
-fn btrfs_device_sources(
-    devices: DeviceSet,
-) -> FsResult<Vec<BtrfsDeviceSource<Box<dyn DeviceReader>>>> {
-    let mut sources = Vec::with_capacity(devices.len());
-    for member in devices.into_members() {
+fn btrfs_device_sources(devices: DeviceSet) -> FsResult<Vec<BtrfsDeviceSource<Box<dyn ReadAt>>>> {
+    let members = devices.into_members()?;
+    let mut sources = Vec::new();
+    sources
+        .try_reserve_exact(members.len())
+        .map_err(OutOfMemory::from)?;
+    for member in members {
         let zoned = btrfs_zoned_device(&member)?;
         let mut source = BtrfsDeviceSource::new(member.into_reader());
         if let Some(zoned) = zoned {
@@ -115,50 +124,40 @@ fn btrfs_device_sources(
     Ok(sources)
 }
 
-fn btrfs_member_id(device_id: u64, device_uuid: &[u8; 16]) -> FilesystemMemberId {
-    let mut bytes = Vec::with_capacity(24);
+fn btrfs_member_id(
+    device_id: u64,
+    device_uuid: &[u8; 16],
+) -> Result<FilesystemMemberId, OutOfMemory> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(24)?;
     bytes.extend_from_slice(&device_id.to_le_bytes());
     bytes.extend_from_slice(device_uuid);
-    FilesystemMemberId::new(bytes)
+    Ok(FilesystemMemberId::new(bytes))
 }
 
 fn inspect_btrfs_member(
-    member: &mut DeviceMember,
+    member: &DeviceMember,
     zoned: Option<BtrfsZonedDevice>,
 ) -> FsResult<FilesystemMemberDiscovery> {
-    let original_position = member.reader_mut().stream_position()?;
-    let parsed = {
-        let mut source = BtrfsDeviceSource::new(member.reader_mut());
-        if let Some(zoned) = zoned {
-            source = source.with_zoned_device(zoned);
-        }
-        let mut volume = Btrfs::from_device_sources(vec![source])
-            .map_err(|error| map_btrfs_error(error, "<member discovery>"))?;
-        let inspected = btrfs_member_id(
-            volume.superblock().device_id(),
-            volume.superblock().device_uuid(),
-        );
-        let required = volume
-            .discover_device_identities()
-            .map_err(|error| map_btrfs_error(error, "<member discovery>"))?
-            .into_iter()
-            .map(|identity| btrfs_member_id(identity.device_id(), &identity.device_uuid()))
-            .collect();
-        Ok(FilesystemMemberDiscovery::new(
-            DetectedBootSector::Btrfs,
-            inspected,
-            required,
-        ))
-    };
-    let restored = member
-        .reader_mut()
-        .seek(SeekFrom::Start(original_position))
-        .map(|_| ())
-        .map_err(FsError::Io);
-    match (parsed, restored) {
-        (Ok(discovery), Ok(())) => Ok(discovery),
-        (Err(error), _) | (Ok(_), Err(error)) => Err(error),
+    let mut source = BtrfsDeviceSource::new(member);
+    if let Some(zoned) = zoned {
+        source = source.with_zoned_device(zoned);
     }
+    let mut sources = Vec::new();
+    try_push(&mut sources, source)?;
+    let mut members = BtrfsMembers::from_device_sources(sources).at("/")?;
+    let superblock = members.superblock();
+    let inspected = btrfs_member_id(superblock.device_id(), superblock.device_uuid())?;
+    let mut required = Vec::new();
+    for identity in members.discover_device_identities().at("/")? {
+        let id = btrfs_member_id(identity.device_id(), &identity.device_uuid())?;
+        try_push(&mut required, id)?;
+    }
+    Ok(FilesystemMemberDiscovery::new(
+        DetectedBootSector::Btrfs,
+        inspected,
+        required,
+    ))
 }
 
 fn timestamp_to_utc(timestamp: BtrfsTimestamp) -> Option<DateTime<Utc>> {
@@ -185,38 +184,31 @@ fn metadata_of(inode: &BtrfsInode, sector_size: u32) -> FsMetadata {
 }
 
 fn entry_flags(file_type: BtrfsFileType, inode: &BtrfsInode) -> FsEntryFlags {
-    let mut flags = FsEntryFlags::empty();
-    if file_type.is_symbolic_link() {
-        flags.insert(FsEntryFlags::REPARSE_POINT);
-    }
+    let mut flags = link_flags(file_type.is_symbolic_link());
     if inode.link_count() > 1 {
         flags.insert(FsEntryFlags::HARD_LINK);
     }
     flags
 }
 
-/// A raw Btrfs volume exposed through [`TargetFilesystem`].
-pub struct BtrfsFilesystem<R: fs_btrfs::io::Read + fs_btrfs::io::Seek> {
+/// The Btrfs part of a [`BtrfsFilesystem`].
+pub struct BtrfsFormat<R: ReadAt> {
     volume: Btrfs<R>,
     root: BtrfsEntry,
-    resolved: TargetCache<BtrfsNode, BtrfsFile>,
 }
 
-impl<R: fs_btrfs::io::Read + fs_btrfs::io::Seek> std::fmt::Debug for BtrfsFilesystem<R> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BtrfsFilesystem")
+impl<R: ReadAt> fmt::Debug for BtrfsFormat<R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BtrfsFormat")
             .field("volume", &self.volume)
             .finish_non_exhaustive()
     }
 }
 
-/// The entry that a path names, with its inode once a caller needs it.
-struct BtrfsNode {
-    entry: BtrfsEntry,
-    inode: Option<BtrfsInode>,
-}
+/// A raw Btrfs volume exposed through [`TargetFilesystem`].
+pub type BtrfsFilesystem<R> = FormatFilesystem<BtrfsFormat<R>>;
 
-impl<R: fs_btrfs::io::Read + fs_btrfs::io::Seek> BtrfsFilesystem<R> {
+impl<R: ReadAt> FormatFilesystem<BtrfsFormat<R>> {
     /// Open and fully bootstrap one Btrfs device.
     ///
     /// # Errors
@@ -234,10 +226,7 @@ impl<R: fs_btrfs::io::Read + fs_btrfs::io::Seek> BtrfsFilesystem<R> {
     /// Returns an error when the volume cannot be bootstrapped or the selected
     /// root does not exist or is not meaningful for Btrfs.
     pub fn new_with_root(reader: R, root: &FilesystemRoot) -> FsResult<Self> {
-        Self::from_volume(
-            Btrfs::new(reader).map_err(|error| map_btrfs_error(error, "<open>"))?,
-            root,
-        )
+        Self::from_volume(Btrfs::new(reader).at("/")?, root)
     }
 
     /// Open and fully bootstrap every member of a Btrfs filesystem.
@@ -257,10 +246,7 @@ impl<R: fs_btrfs::io::Read + fs_btrfs::io::Seek> BtrfsFilesystem<R> {
     /// Returns an error for invalid members, bootstrap failures, or an absent
     /// or incompatible root selection.
     pub fn from_devices_with_root(readers: Vec<R>, root: &FilesystemRoot) -> FsResult<Self> {
-        Self::from_volume(
-            Btrfs::from_devices(readers).map_err(|error| map_btrfs_error(error, "<open>"))?,
-            root,
-        )
+        Self::from_volume(Btrfs::from_devices(readers).at("/")?, root)
     }
 
     /// Open Btrfs members carrying explicit conventional or zoned geometry.
@@ -283,17 +269,10 @@ impl<R: fs_btrfs::io::Read + fs_btrfs::io::Seek> BtrfsFilesystem<R> {
         sources: Vec<BtrfsDeviceSource<R>>,
         root: &FilesystemRoot,
     ) -> FsResult<Self> {
-        Self::from_volume(
-            Btrfs::from_device_sources(sources)
-                .map_err(|error| map_btrfs_error(error, "<open>"))?,
-            root,
-        )
+        Self::from_volume(Btrfs::from_device_sources(sources).at("/")?, root)
     }
 
-    fn from_volume(mut volume: Btrfs<R>, root: &FilesystemRoot) -> FsResult<Self> {
-        volume
-            .initialize()
-            .map_err(|error| map_btrfs_error(error, "<bootstrap>"))?;
+    fn from_volume(volume: Btrfs<R>, root: &FilesystemRoot) -> FsResult<Self> {
         if let Some(recovery) = volume.recovery() {
             debug!(
                 backup_slot = recovery.backup_slot(),
@@ -307,16 +286,18 @@ impl<R: fs_btrfs::io::Read + fs_btrfs::io::Seek> BtrfsFilesystem<R> {
             FilesystemRoot::TopLevel => volume.top_level_root(),
             FilesystemRoot::Id(tree_id) => volume.subvolume_root(*tree_id),
             FilesystemRoot::Path(path) => {
-                let components = posix_components(path);
+                let components = posix_components(path)?;
                 volume.subvolume_at_path(components.iter().map(|component| component.as_bytes()))
             }
             FilesystemRoot::Index(_) | FilesystemRoot::Name(_) | FilesystemRoot::Role(_) => {
-                return Err(FsError::Filesystem(format!(
-                    "Btrfs does not support root selector {root:?}"
-                )));
+                return Err(OpenError::UnsupportedRoot {
+                    driver: NAME,
+                    root: root.clone(),
+                }
+                .into());
             }
         }
-        .map_err(|error| map_btrfs_error(error, "<subvolume>"))?;
+        .at("/")?;
         debug!(
             selector = ?root,
             tree_id = entry.tree_id(),
@@ -327,175 +308,95 @@ impl<R: fs_btrfs::io::Read + fs_btrfs::io::Seek> BtrfsFilesystem<R> {
             size_bytes = volume.superblock().total_bytes(),
             "opened a Btrfs volume"
         );
-        Ok(Self {
+        Self::from_format(BtrfsFormat {
             volume,
             root: entry,
-            resolved: TargetCache::new("Btrfs"),
         })
     }
 
     /// Access the format parser.
     #[must_use]
-    pub const fn volume(&self) -> &Btrfs<R> {
-        &self.volume
+    pub fn volume(&self) -> &Btrfs<R> {
+        &self.format.volume
     }
 
     /// Root selected for this mounted view.
     #[must_use]
-    pub const fn selected_root(&self) -> BtrfsEntry {
-        self.root
-    }
-
-    fn resolve(&mut self, path: &str) -> FsResult<BtrfsEntry> {
-        if let Some(cached) = self.resolved.get(path) {
-            return Ok(cached.node.entry);
-        }
-        let components = posix_components(path);
-        let entry = self
-            .volume
-            .resolve_path_from(
-                self.root,
-                components.iter().map(|component| component.as_bytes()),
-            )
-            .map_err(|error| map_btrfs_error(error, path))?;
-        let node = BtrfsNode { entry, inode: None };
-        self.resolved.insert(path, CachedTarget::new(node));
-        Ok(entry)
-    }
-
-    fn inode_at(&mut self, path: &str) -> FsResult<&BtrfsInode> {
-        let entry = self.resolve(path)?;
-        match &mut self.resolved.active(path)?.node.inode {
-            Some(inode) => Ok(inode),
-            slot @ None => {
-                let inode = self
-                    .volume
-                    .inode(entry)
-                    .map_err(|error| map_btrfs_error(error, path))?;
-                Ok(slot.insert(inode))
-            }
-        }
-    }
-
-    fn cache_file(&mut self, path: &str) -> FsResult<()> {
-        if self.resolved.has_file(path) {
-            return Ok(());
-        }
-        let entry = self.resolve(path)?;
-        let file = self
-            .volume
-            .open_file(entry)
-            .map_err(|error| map_btrfs_error(error, path))?;
-        self.resolved.active(path)?.file = Some(file);
-        Ok(())
-    }
-
-    fn directory_entry(
-        &mut self,
-        parent: &Path,
-        raw: BtrfsDirEntry,
-        source_path: &str,
-    ) -> FsResult<FsEntry> {
-        let entry = raw.entry();
-        let inode = self
-            .volume
-            .inode(entry)
-            .map_err(|error| map_btrfs_error(error, source_path))?;
-        let name = string_from_bytes(raw.into_name());
-        Ok(FsEntry {
-            path: parent.join(&name),
-            name,
-            flags: entry_flags(inode.file_type(), &inode),
-            file_id: Some(entry.object_id()),
-            metadata: metadata_of(&inode, self.volume.superblock().sector_size()),
-        })
-    }
-
-    fn read_directory_entry(
-        &mut self,
-        path: &str,
-        directory: BtrfsEntry,
-    ) -> FsResult<Vec<FsEntry>> {
-        let raw_entries = self
-            .volume
-            .read_dir(directory)
-            .map_err(|error| map_btrfs_error(error, path))?;
-        let normalized = posix_components(path).join("/");
-        let parent = Path::new(if normalized.is_empty() {
-            "/"
-        } else {
-            &normalized
-        });
-        raw_entries
-            .into_iter()
-            .map(|entry| self.directory_entry(parent, entry, path))
-            .collect()
+    pub fn selected_root(&self) -> BtrfsEntry {
+        self.format.root
     }
 }
 
-impl<R: fs_btrfs::io::Read + fs_btrfs::io::Seek + Send> TargetFilesystem for BtrfsFilesystem<R> {
-    fn open(&mut self, path: &str) -> FsResult<OpenedTarget> {
-        let metadata = self.metadata(path)?;
-        if !metadata.is_dir {
-            self.cache_file(path)?;
-        }
-        self.resolved.open(path, metadata)
+impl<R: ReadAt> Format for BtrfsFormat<R> {
+    type Node = BtrfsEntry;
+    type Stream = BtrfsFile;
+    type Error = BtrfsError;
+
+    fn resolve(&self, path: &str) -> FsResult<BtrfsEntry> {
+        let components = posix_components(path)?;
+        let components = components.iter().map(|component| component.as_bytes());
+        self.volume
+            .resolve_path_from(self.root, components)
+            .at(path)
     }
 
-    fn read_open_file(
-        &mut self,
-        file: &mut OpenedFile,
+    fn kind(&self, node: &BtrfsEntry, path: &str) -> FsResult<NodeKind> {
+        let file_type = self.volume.inode(*node).at(path)?.file_type();
+        Ok(NodeKind::directory_or_file(file_type.is_directory()))
+    }
+
+    fn metadata(&self, node: &BtrfsEntry, path: &str) -> FsResult<FsMetadata> {
+        let sector_size = self.volume.superblock().sector_size();
+        Ok(metadata_of(
+            &self.volume.inode(*node).at(path)?,
+            sector_size,
+        ))
+    }
+
+    fn list(&self, node: &BtrfsEntry, path: &str) -> FsResult<Vec<FsEntry>> {
+        let sector_size = self.volume.superblock().sector_size();
+        let raw = self.volume.read_dir(*node).at(path)?;
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(raw.len())
+            .map_err(OutOfMemory::from)?;
+        for raw in raw {
+            let entry = raw.entry();
+            let inode = self.volume.inode(entry).at(path)?;
+            entries.push(FsEntry {
+                name: string_from_bytes(raw.into_name())?,
+                flags: entry_flags(inode.file_type(), &inode),
+                file_id: Some(entry.object_id()),
+                metadata: metadata_of(&inode, sector_size),
+            });
+        }
+        Ok(entries)
+    }
+
+    fn open_stream(&self, node: &BtrfsEntry, path: &str) -> FsResult<BtrfsFile> {
+        self.volume.open_file(*node).at(path)
+    }
+
+    fn length(_node: &BtrfsEntry, stream: &BtrfsFile) -> u64 {
+        stream.len()
+    }
+
+    fn read_at(
+        &self,
+        _node: &BtrfsEntry,
+        stream: &BtrfsFile,
         offset: u64,
         buffer: &mut [u8],
-    ) -> FsResult<usize> {
-        self.resolved
-            .opened_file(file)?
-            .read_at(&mut self.volume, offset, buffer)
-            .map_err(|error| map_btrfs_error(error, file.path()))
+    ) -> Result<usize, BtrfsError> {
+        stream.read_at(&self.volume, offset, buffer)
     }
 
-    fn load_open_directory(&mut self, directory: &mut OpenedDirectory) -> FsResult<Vec<FsEntry>> {
-        let entry = self.resolved.directory_context(directory)?.node.entry;
-        self.read_directory_entry(directory.path(), entry)
-    }
-
-    fn read(&mut self, path: &str) -> FsResult<Vec<u8>> {
-        self.cache_file(path)?;
-        self.resolved
-            .file(path)?
-            .read_all(&mut self.volume)
-            .map_err(|error| map_btrfs_error(error, path))
-    }
-
-    fn read_at(&mut self, path: &str, offset: u64, buffer: &mut [u8]) -> FsResult<usize> {
-        self.cache_file(path)?;
-        self.resolved
-            .file(path)?
-            .read_at(&mut self.volume, offset, buffer)
-            .map_err(|error| map_btrfs_error(error, path))
-    }
-
-    fn try_exists(&mut self, path: &str) -> FsResult<bool> {
-        found(self.resolve(path))
-    }
-
-    fn try_is_dir(&mut self, path: &str) -> FsResult<bool> {
-        found_and(self.metadata(path), |metadata| metadata.is_dir)
-    }
-
-    fn try_is_file(&mut self, path: &str) -> FsResult<bool> {
-        found_and(self.metadata(path), |metadata| !metadata.is_dir)
-    }
-
-    fn metadata(&mut self, path: &str) -> FsResult<FsMetadata> {
-        let sector_size = self.volume.superblock().sector_size();
-        self.inode_at(path)
-            .map(|inode| metadata_of(inode, sector_size))
-    }
-
-    fn read_dir(&mut self, path: &str) -> FsResult<Vec<FsEntry>> {
-        let directory = self.resolve(path)?;
-        self.read_directory_entry(path, directory)
+    fn read_link(&self, node: &BtrfsEntry, path: &str) -> FsResult<Vec<u8>> {
+        let inode = self.volume.inode(*node).at(path)?;
+        let is_link = inode.file_type().is_symbolic_link();
+        read_link_target(path, is_link, inode.size(), |offset, buffer| {
+            self.volume.read_file_range(*node, offset, buffer)
+        })
     }
 
     /// Reads the tree of each subvolume one time. The progress is the number of
@@ -504,26 +405,15 @@ impl<R: fs_btrfs::io::Read + fs_btrfs::io::Seek + Send> TargetFilesystem for Btr
     /// A snapshot has the names of the subvolumes below its source, but not
     /// their content. Such a directory is empty here, as on Linux. A file
     /// without a name is an orphan.
-    fn tree_with_progress(&mut self, progress: &mut dyn Progress) -> FsResult<FsTree> {
-        tree::read(&mut self.volume, self.root, progress)
-    }
-
-    fn read_link(&mut self, path: &str) -> FsResult<Vec<u8>> {
-        let entry = self.resolve(path)?;
-        let inode = self.inode_at(path)?;
-        let (is_link, size) = (inode.file_type().is_symbolic_link(), inode.size());
-        read_link_target(path, is_link, size, |offset, buffer| {
-            self.volume
-                .read_file_range(entry, offset, buffer)
-                .map_err(|error| map_btrfs_error(error, path))
-        })
+    fn tree(&self, progress: &mut dyn Progress) -> Option<FsResult<FsTree>> {
+        Some(tree::read(&self.volume, self.root, progress))
     }
 
     fn total_size(&self) -> Option<u64> {
         Some(self.volume.superblock().total_bytes())
     }
 
-    fn free_space(&mut self) -> Option<u64> {
+    fn free_space(&self) -> Option<u64> {
         Some(
             self.volume
                 .superblock()
@@ -533,7 +423,7 @@ impl<R: fs_btrfs::io::Read + fs_btrfs::io::Seek + Send> TargetFilesystem for Btr
     }
 
     fn volume_uuid(&self) -> Option<String> {
-        Some(identity::uuid(self.volume.superblock().fsid()))
+        identity::uuid(self.volume.superblock().fsid()).ok()
     }
 }
 
@@ -543,7 +433,7 @@ pub struct BtrfsDriver;
 
 impl FilesystemDriver for BtrfsDriver {
     fn name(&self) -> &'static str {
-        "btrfs"
+        NAME
     }
 
     fn supports(&self, detected: DetectedBootSector) -> bool {
@@ -552,7 +442,7 @@ impl FilesystemDriver for BtrfsDriver {
 
     fn probe_devices(
         &self,
-        devices: &mut DeviceSet,
+        devices: &DeviceSet,
         detected: DetectedBootSector,
     ) -> FsResult<Option<DetectedBootSector>> {
         if self.supports(detected) {
@@ -564,16 +454,16 @@ impl FilesystemDriver for BtrfsDriver {
         let Some(zoned) = btrfs_zoned_device(devices.primary())? else {
             return Ok(None);
         };
-        match probe_zoned_superblock(devices.primary_mut().reader_mut(), &zoned) {
+        match probe_zoned_superblock(devices.primary(), &zoned) {
             Ok(true) => Ok(Some(DetectedBootSector::Btrfs)),
             Ok(false) | Err(BtrfsError::ZonedSuperblockNotFound) => Ok(None),
-            Err(error) => Err(map_btrfs_error(error, "<probe>")),
+            Err(error) => Err(error.at("/")),
         }
     }
 
     fn discover_members(
         &self,
-        member: &mut DeviceMember,
+        member: &DeviceMember,
         detected: DetectedBootSector,
     ) -> FsResult<Option<FilesystemMemberDiscovery>> {
         if detected != DetectedBootSector::Btrfs && detected != DetectedBootSector::Unknown {
@@ -584,10 +474,10 @@ impl FilesystemDriver for BtrfsDriver {
             let Some(zoned_device) = zoned.as_ref() else {
                 return Ok(None);
             };
-            match probe_zoned_superblock(member.reader_mut(), zoned_device) {
+            match probe_zoned_superblock(member, zoned_device) {
                 Ok(true) => {}
                 Ok(false) | Err(BtrfsError::ZonedSuperblockNotFound) => return Ok(None),
-                Err(error) => return Err(map_btrfs_error(error, "<member discovery>")),
+                Err(error) => return Err(error.at("/")),
             }
         }
         inspect_btrfs_member(member, zoned).map(Some)
@@ -595,23 +485,20 @@ impl FilesystemDriver for BtrfsDriver {
 
     fn open(
         &self,
-        reader: Box<dyn DeviceReader>,
+        reader: Box<dyn ReadAt>,
         _detected: DetectedBootSector,
     ) -> FsResult<Box<dyn TargetFilesystem>> {
-        Ok(Box::new(BtrfsFilesystem::new(reader)?))
+        BtrfsFilesystem::new(reader)?.boxed()
     }
 
     fn open_with_options(
         &self,
-        reader: Box<dyn DeviceReader>,
+        reader: Box<dyn ReadAt>,
         _detected: DetectedBootSector,
         options: &FilesystemOpenOptions,
     ) -> FsResult<Box<dyn TargetFilesystem>> {
         reject_unsupported_recovery(self.name(), options)?;
-        Ok(Box::new(BtrfsFilesystem::new_with_root(
-            reader,
-            options.root(),
-        )?))
+        BtrfsFilesystem::new_with_root(reader, options.root())?.boxed()
     }
 
     fn open_devices(
@@ -619,9 +506,7 @@ impl FilesystemDriver for BtrfsDriver {
         devices: DeviceSet,
         _detected: DetectedBootSector,
     ) -> FsResult<Box<dyn TargetFilesystem>> {
-        Ok(Box::new(BtrfsFilesystem::from_device_sources(
-            btrfs_device_sources(devices)?,
-        )?))
+        BtrfsFilesystem::from_device_sources(btrfs_device_sources(devices)?)?.boxed()
     }
 
     fn open_devices_with_options(
@@ -631,18 +516,18 @@ impl FilesystemDriver for BtrfsDriver {
         options: &FilesystemOpenOptions,
     ) -> FsResult<Box<dyn TargetFilesystem>> {
         reject_unsupported_recovery(self.name(), options)?;
-        Ok(Box::new(BtrfsFilesystem::from_device_sources_with_root(
-            btrfs_device_sources(devices)?,
-            options.root(),
-        )?))
+        let sources = btrfs_device_sources(devices)?;
+        BtrfsFilesystem::from_device_sources_with_root(sources, options.root())?.boxed()
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "all"))]
 mod tests {
-    use std::io;
+    use alloc::string::ToString;
+    use alloc::vec;
 
-    use fsmnt_testkit::{CountingReader, Cursor, read_optional_fixture};
+    use fsmnt_parser_core::io::{self, Cursor};
+    use fsmnt_testkit::{CountingReader, read_optional_fixture};
 
     use super::*;
 
@@ -690,12 +575,10 @@ mod tests {
         };
         DeviceMember::new(
             fsmnt_device::SourceMemberId::Synthetic("zoned".to_string()),
-            Box::new(std::io::Cursor::new(vec![
+            Box::new(Cursor::new(vec![
                 0_u8;
                 usize::try_from(2 * zone_size)
-                    .expect(
-                        "test image size fits usize"
-                    )
+                    .expect("test image size fits usize")
             ])),
             2 * zone_size,
             4096,
@@ -706,62 +589,37 @@ mod tests {
 
     #[test]
     fn invalid_superblock_is_reported_before_bootstrap() {
-        let reader = Box::new(std::io::Cursor::new(vec![0_u8; 0x1_1000]));
-        let Err(error) = BtrfsDriver.open(reader, DetectedBootSector::Btrfs) else {
+        let reader = Box::new(Cursor::new(vec![0_u8; 0x1_1000]));
+        let Err(FsError::Format(error)) = BtrfsDriver.open(reader, DetectedBootSector::Btrfs)
+        else {
             panic!("zeroed superblock must fail");
         };
-
-        assert!(error.to_string().contains("invalid Btrfs magic"), "{error}");
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(BtrfsError::InvalidMagic { .. })
+        ));
     }
 
     #[test]
-    fn adjacent_positioned_reads_reuse_the_extent_map() {
+    fn a_handle_reuses_the_extent_map() {
         let Some(image) = read_optional_fixture(
             env!("CARGO_MANIFEST_DIR"),
             "../formats/fs-btrfs/testdata/btrfs-basic.img",
         ) else {
             return;
         };
-        let reader = CountingReader::new(Cursor::new(image));
-        let mut filesystem = BtrfsFilesystem::new(reader).expect("tracked Btrfs fixture must open");
-        filesystem.volume.reader_mut().reset_stats();
-
-        let mut first = [0_u8; 5];
-        filesystem
-            .read_at("hello.txt", 0, &mut first)
-            .expect("opening read");
-        let opening = filesystem.volume.reader().stats();
-
-        filesystem.volume.reader_mut().reset_stats();
-        let mut second = [0_u8; 5];
-        filesystem
-            .read_at("hello.txt", 5, &mut second)
-            .expect("adjacent read");
-        let cached = filesystem.volume.reader().stats();
-
-        assert_eq!(&first, b"hello");
-        assert_eq!(&second, b" from");
-        assert!(opening.read_calls() > cached.read_calls());
-        assert_eq!(cached.read_calls(), 0, "the inline extent stays detached");
-        assert_eq!(cached.seek_calls(), 0, "the tree is not walked again");
-    }
-
-    #[test]
-    fn open_handles_keep_independent_extent_state() {
-        let Some(image) = read_optional_fixture(
-            env!("CARGO_MANIFEST_DIR"),
-            "../formats/fs-btrfs/testdata/btrfs-basic.img",
-        ) else {
-            return;
-        };
-        let mut filesystem =
-            BtrfsFilesystem::new(Cursor::new(image)).expect("tracked Btrfs fixture must open");
-        crate::test_support::assert_open_handles_are_independent(
-            &mut filesystem,
-            "hello.txt",
-            (5, b" from"),
-            (0, b"hello"),
-        );
+        let fs = BtrfsFilesystem::new(CountingReader::new(image)).expect("open the volume");
+        let file = fs.open("hello.txt").expect("open").into_file();
+        let file = file.expect("a file");
+        fs.format.volume.reader().reset_stats();
+        let mut content = [0_u8; 5];
+        for (offset, expected) in [(0, b"hello"), (5, b" from")] {
+            fs.read_open_file(&file, offset, &mut content)
+                .expect("read");
+            assert_eq!(&content, expected);
+        }
+        let stats = fs.format.volume.reader().stats();
+        assert_eq!(stats.read_calls(), 0, "the handle has the inline extent");
     }
 
     #[test]
@@ -781,10 +639,10 @@ mod tests {
 
     #[test]
     fn empty_zoned_log_does_not_claim_an_unknown_device() {
-        let mut devices = DeviceSet::new(empty_zoned_member());
+        let devices = DeviceSet::new(empty_zoned_member());
         assert!(
             BtrfsDriver
-                .probe_devices(&mut devices, DetectedBootSector::Unknown)
+                .probe_devices(&devices, DetectedBootSector::Unknown)
                 .expect("probe empty zoned source")
                 .is_none()
         );

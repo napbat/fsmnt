@@ -14,7 +14,7 @@ fn dir_entry_has_long_name_distinguishes_empty_buffer() {
     let lfn_chars: [u16; 3] = [0x0048, 0x0069, 0x0021]; // "Hi!"
     let mut data = DirFileEntryData::read_from_bytes(&[0u8; DIR_ENTRY_SIZE]).unwrap();
     data.name = *b"TEST    TXT";
-    let with_lfn = FatDirEntry::with_lfn(data, &lfn_chars, lfn_chars.len());
+    let with_lfn = FatDirEntry::with_lfn(data, &lfn_chars).expect("memory");
     assert!(with_lfn.has_long_name());
 }
 
@@ -26,7 +26,7 @@ fn dir_entry_long_name_utf16_returns_buffer_contents() {
     let lfn_chars: [u16; 5] = [0x0044, 0x0065, 0x0073, 0x006B, 0x0021]; // "Desk!"
     let mut data = DirFileEntryData::read_from_bytes(&[0u8; DIR_ENTRY_SIZE]).unwrap();
     data.name = *b"DESK    TXT";
-    let entry = FatDirEntry::with_lfn(data, &lfn_chars, lfn_chars.len());
+    let entry = FatDirEntry::with_lfn(data, &lfn_chars).expect("memory");
     assert_eq!(entry.long_name_utf16(), &lfn_chars[..]);
 
     // Empty buffer when there's no LFN.
@@ -114,11 +114,14 @@ fn dir_entry_long_name_string_returns_none_when_buffer_empty() {
     let lfn: [u16; 5] = [0x0048, 0x0065, 0x006C, 0x006C, 0x006F]; // "Hello"
     let mut data = DirFileEntryData::read_from_bytes(&[0u8; DIR_ENTRY_SIZE]).unwrap();
     data.name = *b"HELLO   TXT";
-    let with_lfn = FatDirEntry::with_lfn(data, &lfn, lfn.len());
-    assert_eq!(with_lfn.long_name_string(), Some(String::from("Hello")));
+    let with_lfn = FatDirEntry::with_lfn(data, &lfn).expect("memory");
+    assert_eq!(
+        with_lfn.long_name_string().expect("memory"),
+        Some(String::from("Hello"))
+    );
 
     let no_lfn = build_dir_entry(b"NOLFN   TXT", 0x20, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0);
-    assert_eq!(no_lfn.long_name_string(), None);
+    assert_eq!(no_lfn.long_name_string().expect("memory"), None);
 }
 
 #[test]
@@ -132,12 +135,12 @@ fn dir_entry_name_prefers_long_over_short() {
     ]; // "MyFile.t"
     let mut data = DirFileEntryData::read_from_bytes(&[0u8; DIR_ENTRY_SIZE]).unwrap();
     data.name = *b"MYFILE  TXT";
-    let with_lfn = FatDirEntry::with_lfn(data, &lfn, lfn.len());
-    assert_eq!(with_lfn.name(), "MyFile.t");
+    let with_lfn = FatDirEntry::with_lfn(data, &lfn).expect("memory");
+    assert_eq!(with_lfn.name().expect("memory"), "MyFile.t");
 
     // No LFN → falls back to short-name string.
     let no_lfn = build_dir_entry(b"README  TXT", 0x20, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0);
-    assert_eq!(no_lfn.name(), "README.TXT");
+    assert_eq!(no_lfn.name().expect("memory"), "README.TXT");
 }
 
 #[test]

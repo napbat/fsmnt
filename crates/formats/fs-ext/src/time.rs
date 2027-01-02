@@ -1,5 +1,5 @@
 /// Decoded ext timestamp: seconds + optional nanoseconds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ExtTimestamp {
     /// Seconds since the Unix epoch (1970-01-01 00:00:00 UTC).
     ///

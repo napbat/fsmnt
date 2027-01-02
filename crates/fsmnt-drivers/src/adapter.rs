@@ -1,31 +1,99 @@
 //! Mechanics shared by the format-specific adapters.
 
-mod cache;
+mod error;
+mod filesystem;
 mod read;
+#[cfg(any(feature = "ext", feature = "ntfs"))]
 mod read_ahead;
+#[cfg(any(feature = "exfat", feature = "fat"))]
+mod writable;
 
-pub(crate) use cache::{CachedTarget, PathCache, TargetCache};
-pub(crate) use read::{
-    read_all_through, read_at_through, read_available, read_link_target, read_up_to,
-};
-pub(crate) use read_ahead::{with_planned_reads, with_read_ahead};
+pub(crate) use error::{AtPath, FormatError};
+pub use filesystem::FormatFilesystem;
+#[cfg(any(feature = "exfat", feature = "fat"))]
+pub(crate) use filesystem::root_metadata;
+pub(crate) use filesystem::{Format, NodeKind};
+#[cfg(any(feature = "exfat", feature = "ext", feature = "fat", feature = "ntfs"))]
+pub(crate) use read::read_available;
+#[cfg(any(feature = "ext", feature = "ntfs"))]
+pub(crate) use read::read_full_at;
+#[cfg(any(feature = "btrfs", feature = "qnx6"))]
+pub(crate) use read::read_link_target;
+#[cfg(feature = "ext")]
+pub(crate) use read_ahead::with_planned_reads;
+#[cfg(feature = "ntfs")]
+pub(crate) use read_ahead::with_read_ahead;
+#[cfg(any(feature = "exfat", feature = "fat"))]
+pub use writable::WritableVolume;
+#[cfg(any(feature = "exfat", feature = "fat"))]
+pub(crate) use writable::{VolumeWriter, WritableFormat, fat_error, open_writable, volume_writer};
 
-use fsmnt_vfs::{FsError, FsResult};
+#[cfg(any(feature = "btrfs", feature = "ext", feature = "f2fs", feature = "qnx6"))]
+use alloc::{string::String, vec::Vec};
 
-/// Convert a lookup result into the `TargetFilesystem::try_exists` contract.
-pub(crate) fn found<T>(result: FsResult<T>) -> FsResult<bool> {
-    found_and(result, |_| true)
+#[cfg(any(feature = "btrfs", feature = "ext", feature = "f2fs"))]
+use fsmnt_parser_core::memory::try_path_names;
+#[cfg(any(feature = "btrfs", feature = "ext", feature = "f2fs", feature = "qnx6"))]
+use fsmnt_parser_core::memory::{OutOfMemory, try_lossy_string};
+#[cfg(any(
+    feature = "apfs",
+    feature = "btrfs",
+    feature = "ext",
+    feature = "f2fs",
+    feature = "ntfs",
+    feature = "qnx6",
+))]
+use fsmnt_vfs::FsEntryFlags;
+#[cfg(any(feature = "btrfs", feature = "ext", feature = "f2fs"))]
+use fsmnt_vfs::{FsMetadata, FsTreeBuilder, TreeMetadata};
+
+/// The flags of an entry that only differ for a symbolic link.
+#[cfg(any(
+    feature = "apfs",
+    feature = "btrfs",
+    feature = "ext",
+    feature = "f2fs",
+    feature = "ntfs",
+    feature = "qnx6",
+))]
+pub(crate) fn link_flags(is_link: bool) -> FsEntryFlags {
+    let mut flags = FsEntryFlags::empty();
+    flags.set(FsEntryFlags::REPARSE_POINT, is_link);
+    flags
 }
 
-/// Convert a successful lookup with a predicate into a `try_is_*` result.
-pub(crate) fn found_and<T>(
-    result: FsResult<T>,
-    predicate: impl FnOnce(T) -> bool,
-) -> FsResult<bool> {
-    match result {
-        Ok(value) => Ok(predicate(value)),
-        Err(FsError::NotFound(_)) => Ok(false),
-        Err(error) => Err(error),
+/// Adds an entry whose name is in the bytes of the volume.
+#[cfg(any(feature = "btrfs", feature = "ext", feature = "f2fs"))]
+pub(crate) fn add_to_tree(
+    builder: &mut FsTreeBuilder,
+    id: u64,
+    parent: u64,
+    name: &[u8],
+    metadata: TreeMetadata,
+) -> Result<(), OutOfMemory> {
+    if let Ok(name) = str::from_utf8(name) {
+        builder.add(id, parent, name, metadata);
+    } else {
+        let name = try_lossy_string(name)?;
+        builder.add(id, parent, &name, metadata);
+    }
+    Ok(())
+}
+
+/// What a tree needs from the metadata of the file `file_id`.
+#[cfg(any(feature = "btrfs", feature = "ext", feature = "f2fs"))]
+pub(crate) fn tree_metadata(
+    file_id: u64,
+    metadata: &FsMetadata,
+    flags: FsEntryFlags,
+) -> TreeMetadata {
+    TreeMetadata {
+        file_id: Some(file_id),
+        is_dir: metadata.is_dir,
+        size: metadata.size,
+        allocated: metadata.allocated,
+        modified: metadata.modified,
+        flags,
     }
 }
 
@@ -35,18 +103,9 @@ pub(crate) fn found_and<T>(
 /// Unlike [`fsmnt_vfs::normalize_path`], every non-`/` byte is preserved
 /// verbatim: ext and Btrfs permit `\` and `:` in filenames, so rewriting them
 /// would make those entries unopenable.
-pub(crate) fn posix_components(path: &str) -> Vec<&str> {
-    let mut components = Vec::new();
-    for component in path.split('/') {
-        match component {
-            "" | "." => {}
-            ".." => {
-                components.pop();
-            }
-            name => components.push(name),
-        }
-    }
-    components
+#[cfg(any(feature = "btrfs", feature = "ext", feature = "f2fs"))]
+pub(crate) fn posix_components(path: &str) -> Result<Vec<&str>, OutOfMemory> {
+    try_path_names(path, &['/'])
 }
 
 /// Decode owned UTF-8 bytes without reallocating the common valid case.
@@ -54,81 +113,66 @@ pub(crate) fn posix_components(path: &str) -> Vec<&str> {
 /// Filesystems that permit arbitrary or damaged names still receive lossy
 /// replacement characters, while conforming UTF-8 names transfer their
 /// existing allocation directly into the returned string.
-pub(crate) fn string_from_bytes(bytes: Vec<u8>) -> String {
-    String::from_utf8(bytes)
-        .unwrap_or_else(|invalid| String::from_utf8_lossy(invalid.as_bytes()).into_owned())
+#[cfg(any(feature = "btrfs", feature = "ext", feature = "f2fs", feature = "qnx6"))]
+pub(crate) fn string_from_bytes(bytes: Vec<u8>) -> Result<String, OutOfMemory> {
+    String::from_utf8(bytes).or_else(|invalid| try_lossy_string(invalid.as_bytes()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "all"))]
 mod tests {
     use super::*;
 
-    #[test]
-    fn found_distinguishes_absence_from_other_errors() {
-        assert!(found(Ok(())).expect("successful lookup"));
-        assert!(!found::<()>(Err(FsError::NotFound("/missing".to_string()))).expect("not found"));
-        assert!(matches!(
-            found::<()>(Err(FsError::NotAFile("/directory".to_string()))),
-            Err(FsError::NotAFile(_))
-        ));
-    }
-
-    #[test]
-    fn found_and_applies_the_predicate_only_to_present_values() {
-        assert!(found_and(Ok(2_u8), |value| value.is_multiple_of(2)).expect("present value"));
-        assert!(
-            !found_and::<u8>(
-                Err(FsError::NotFound("/missing".to_string())),
-                |_| unreachable!("missing values do not reach the predicate"),
-            )
-            .expect("not found")
-        );
+    fn components(path: &str) -> Vec<&str> {
+        posix_components(path).expect("memory")
     }
 
     #[test]
     fn posix_components_handle_root_and_empty_paths() {
-        assert_eq!(posix_components(""), [] as [&str; 0]);
-        assert_eq!(posix_components("/"), [] as [&str; 0]);
+        assert_eq!(components(""), [] as [&str; 0]);
+        assert_eq!(components("/"), [] as [&str; 0]);
     }
 
     #[test]
     fn posix_components_collapse_separators() {
-        assert_eq!(posix_components("/foo/bar"), ["foo", "bar"]);
-        assert_eq!(posix_components("foo/bar"), ["foo", "bar"]);
-        assert_eq!(posix_components("//foo///bar//"), ["foo", "bar"]);
+        assert_eq!(components("/foo/bar"), ["foo", "bar"]);
+        assert_eq!(components("foo/bar"), ["foo", "bar"]);
+        assert_eq!(components("//foo///bar//"), ["foo", "bar"]);
     }
 
     #[test]
     fn posix_components_preserve_backslash_and_colon() {
         // Both are legal filename bytes on ext and Btrfs; the
         // Windows-oriented normalisation must not be applied here.
-        assert_eq!(posix_components("/a\\b"), ["a\\b"]);
-        assert_eq!(posix_components("/C:literal"), ["C:literal"]);
-        assert_eq!(posix_components("/foo/a:b:c"), ["foo", "a:b:c"]);
+        assert_eq!(components("/a\\b"), ["a\\b"]);
+        assert_eq!(components("/C:literal"), ["C:literal"]);
+        assert_eq!(components("/foo/a:b:c"), ["foo", "a:b:c"]);
         assert_eq!(
-            posix_components("/a\\b/C:literal/./child/../tail"),
+            components("/a\\b/C:literal/./child/../tail"),
             ["a\\b", "C:literal", "tail"]
         );
     }
 
     #[test]
     fn posix_components_resolve_dot_and_dotdot() {
-        assert_eq!(posix_components("/./foo"), ["foo"]);
-        assert_eq!(posix_components("/foo/./bar"), ["foo", "bar"]);
-        assert_eq!(posix_components("/foo/../bar"), ["bar"]);
-        assert_eq!(posix_components("/foo/bar/.."), ["foo"]);
+        assert_eq!(components("/./foo"), ["foo"]);
+        assert_eq!(components("/foo/./bar"), ["foo", "bar"]);
+        assert_eq!(components("/foo/../bar"), ["bar"]);
+        assert_eq!(components("/foo/bar/.."), ["foo"]);
         // `..` beyond the root is clamped rather than escaping it.
-        assert_eq!(posix_components("/../../foo"), ["foo"]);
+        assert_eq!(components("/../../foo"), ["foo"]);
     }
 
     #[test]
     fn owned_utf8_decoder_reuses_valid_storage_and_repairs_invalid_names() {
         let bytes = b"hello".to_vec();
         let allocation = bytes.as_ptr();
-        let decoded = string_from_bytes(bytes);
+        let decoded = string_from_bytes(bytes).expect("memory");
         assert_eq!(decoded, "hello");
         assert_eq!(decoded.as_ptr(), allocation);
 
-        assert_eq!(string_from_bytes(vec![b'a', 0xff, b'b']), "a\u{fffd}b");
+        assert_eq!(
+            string_from_bytes(vec![b'a', 0xff, b'b']).expect("memory"),
+            "a\u{fffd}b"
+        );
     }
 }

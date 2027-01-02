@@ -7,7 +7,8 @@ The script checks these rules:
 2. A format crate (`crates/formats/`) depends only on `fsmnt-parser-core` and
    on other format crates.
 3. Only the crates of `FORMAT_CONSUMERS` depend on a format crate.
-4. `fsmnt-testkit` is only in `[dev-dependencies]`.
+4. `fsmnt-testkit` is only in `[dev-dependencies]`, and in the
+   `[build-dependencies]` of `fsmnt-kernel-check`.
 5. Each package inherits `version`, `edition`, `rust-version` and the lints of
    the workspace, and takes each dependency from `[workspace.dependencies]`.
 6. The root `Cargo.toml` keeps each lint of `REQUIRED_LINTS` at `deny`.
@@ -41,14 +42,17 @@ FORMAT_DIRECTORY = "crates/formats/"
 FORMAT_CONSUMERS = frozenset({"fsmnt-drivers", "fsmnt-fuzz"})
 PARSER_CORE = "fsmnt-parser-core"
 TESTKIT = "fsmnt-testkit"
+# Its build script makes the images of the test volumes.
+KERNEL_CHECK = "fsmnt-kernel-check"
 FOUNDATION_DEPENDENCIES: dict[str, frozenset[str]] = {
-    "fsmnt-vfs": frozenset(),
+    "fsmnt-vfs": frozenset({"fsmnt-hostfile", PARSER_CORE}),
     PARSER_CORE: frozenset(),
     "fsmnt-device": frozenset({PARSER_CORE}),
-    "fsmnt-image": frozenset({"fsmnt-device", PARSER_CORE}),
-    "fsmnt-driver-api": frozenset({"fsmnt-device", "fsmnt-vfs"}),
+    "fsmnt-hostfile": frozenset({PARSER_CORE}),
+    "fsmnt-image": frozenset({"fsmnt-device", "fsmnt-hostfile", PARSER_CORE}),
+    "fsmnt-driver-api": frozenset({"fsmnt-device", "fsmnt-vfs", PARSER_CORE}),
     "fsmnt-proxy": frozenset(),
-    "fsmnt-host": frozenset({"fsmnt-device", "fsmnt-proxy"}),
+    "fsmnt-host": frozenset({"fsmnt-device", "fsmnt-hostfile", "fsmnt-proxy"}),
     "fsmnt-mount": frozenset({"fsmnt-vfs"}),
     "fsmnt-cli": frozenset({"fsmnt"}),
 }
@@ -179,7 +183,8 @@ def check_layers(packages: list[Package]) -> Iterator[str]:
             edge = f"{package.path}: `{package.name}` depends on `{name}`"
             allowed = FOUNDATION_DEPENDENCIES.get(package.name)
             if name == TESTKIT:
-                yield f"{edge} outside [dev-dependencies]"
+                if (package.name, table) != (KERNEL_CHECK, "build-dependencies"):
+                    yield f"{edge} outside [dev-dependencies]"
             elif allowed is not None and name not in allowed:
                 yield f"{edge}, which is not below this foundation crate"
             elif package.is_format:
@@ -257,6 +262,11 @@ def self_test() -> int:
             **{"dev-dependencies": {TESTKIT: inherited}},
         ),
         planted("fsmnt", "", dependencies={"fs-a": inherited, TESTKIT: inherited}),
+        planted(
+            KERNEL_CHECK,
+            "crates/fsmnt-kernel-check/",
+            **{"build-dependencies": {TESTKIT: inherited}},
+        ),
         Package("bare", "crates/bare/", {"dependencies": {"libc": "0.2"}}),
     ]
     lints = {table: dict.fromkeys(names, "deny") for table, names in REQUIRED_LINTS.items()}

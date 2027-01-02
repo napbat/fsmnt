@@ -1,7 +1,6 @@
 //! What a filesystem tells about a file or a directory.
 
-use std::path::PathBuf;
-
+use alloc::string::String;
 use chrono::{DateTime, Utc};
 
 /// Metadata about a file or directory.
@@ -73,6 +72,10 @@ bitflags::bitflags! {
         const VOLUME_LABEL     = 0x0020;
         /// OS/filesystem metadata file (e.g. NTFS `$MFT`, `$Volume`).
         const SYSTEM_FILE      = 0x0040;
+        /// The short name of a file that also has a long name in this directory. A listing
+        /// of a whole directory can find that out later, but one that gives its entries
+        /// one after the other must say it. Such an entry has `SHORT_NAME` too.
+        const SHORT_ALIAS      = 0x0080;
     }
 }
 
@@ -89,8 +92,6 @@ bitflags::bitflags! {
 pub struct FsEntry {
     /// Entry name within its parent directory.
     pub name: String,
-    /// Full path of the entry as reported by the backend.
-    pub path: PathBuf,
     /// Special properties of this entry.  Empty for normal files/dirs.
     pub flags: FsEntryFlags,
     /// Filesystem-level file identifier (NTFS file record number, ext4

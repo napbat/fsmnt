@@ -115,7 +115,7 @@ fn the_tree_has_the_reserved_inodes() {
     let Some(bytes) = image("ext4-quota.img") else {
         return;
     };
-    let mut filesystem = ExtFilesystem::new(Cursor::new(bytes)).expect("open");
+    let filesystem = ExtFilesystem::new(Cursor::new(bytes)).expect("open");
     let tree = filesystem.tree().expect("a tree");
     for name in ["<journal 8>", "<user quota 3>", "<group quota 4>"] {
         let entry = tree.find(name).unwrap_or_else(|| panic!("no {name}"));
@@ -131,7 +131,7 @@ fn only_the_first_name_of_a_file_is_not_a_hard_link() {
         let Ok(source) = fs::read(&path).map(Cursor::new) else {
             continue;
         };
-        let Ok(mut filesystem) = ExtFilesystem::new(source) else {
+        let Ok(filesystem) = ExtFilesystem::new(source) else {
             continue;
         };
         let tree = filesystem.tree().expect("a tree");
@@ -166,7 +166,7 @@ fn a_file_without_a_name_is_an_orphan_or_in_the_salvage_directory() {
     let orphan = format!("inode-{number}");
 
     let tree = ExtFilesystem::new(Cursor::new(bytes.clone()))
-        .and_then(|mut filesystem| filesystem.tree())
+        .and_then(|filesystem| filesystem.tree())
         .expect("a tree");
     assert!(tree.find("subdir/nested.txt").is_none());
     assert_eq!(tree.unreadable(), 1);
@@ -176,7 +176,7 @@ fn a_file_without_a_name_is_an_orphan_or_in_the_salvage_directory() {
         .expect("the file");
     assert_eq!(found.metadata().size, 12);
 
-    let mut salvage = ExtFilesystem::new_salvaging(Cursor::new(bytes), true).expect("open");
+    let salvage = ExtFilesystem::new_salvaging(Cursor::new(bytes), true).expect("open");
     let tree = salvage.tree().expect("a tree");
     let path = format!(".fsmnt-salvage/{orphan}");
     assert!(tree.find(&path).is_some(), "{path}");
@@ -188,7 +188,7 @@ fn the_progress_grows_to_the_total_and_can_cancel() {
     let Some(bytes) = image("ext4.img") else {
         return;
     };
-    let mut filesystem = ExtFilesystem::new(Cursor::new(bytes)).expect("open");
+    let filesystem = ExtFilesystem::new(Cursor::new(bytes)).expect("open");
     let mut reports = Vec::new();
     filesystem
         .tree_with_progress(&mut |done: u64, total: u64| {
@@ -216,11 +216,10 @@ fn the_tree_takes_few_reads() {
     let Some(bytes) = image("ext4.img") else {
         return;
     };
-    let mut source = CountingReader::new(Cursor::new(bytes));
-    let mut filesystem = ExtFilesystem::new(&mut source).expect("open");
+    let source = CountingReader::new(bytes);
+    let filesystem = ExtFilesystem::new(&source).expect("open");
     let tree = filesystem.tree().expect("a tree");
     assert!(tree.len() > 500);
-    drop(filesystem);
     let reads = source.stats().read_calls();
     assert!(reads < 60, "{reads} reads for {} files", tree.len());
 }
@@ -230,7 +229,7 @@ fn a_symbolic_link_tells_its_target_and_is_no_file() {
     let Some(image) = image("ext4.img") else {
         return;
     };
-    let mut filesystem = ExtFilesystem::new(Cursor::new(image)).expect("open the image");
+    let filesystem = ExtFilesystem::new(Cursor::new(image)).expect("open the image");
     for name in ["short_link", "long_link"] {
         let metadata = filesystem.metadata(name).expect("metadata");
         assert!(metadata.is_symlink && !metadata.is_dir, "{name}");

@@ -5,11 +5,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 
 use super::Access;
-use crate::ProxyClient;
 use crate::windows::security::PipeSecurity;
 use crate::windows::server::{
     PipeStream, connect_pipe, create_pipe_instance, handle_client, serve,
 };
+use crate::{ProxyClient, ProxyError};
 
 static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -50,6 +50,6 @@ pub(super) fn start_test_server(endpoint: &str, access: Access) -> JoinHandle<()
 }
 
 /// The test server is not elevated, so `ProxyClient::connect` refuses it.
-pub(super) fn connect(endpoint: &str) -> std::io::Result<ProxyClient> {
+pub(super) fn connect(endpoint: &str) -> Result<ProxyClient, ProxyError> {
     ProxyClient::connect_unverified(endpoint)
 }

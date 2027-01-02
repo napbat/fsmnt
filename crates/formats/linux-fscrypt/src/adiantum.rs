@@ -10,8 +10,15 @@
 //! [`AdiantumCipher::new`] + [`AdiantumCipher::decrypt_in_place`]. All
 //! NH / Poly1305 wrapping and subkey types stay private.
 
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use alloc::boxed::Box;
 
+use aes::Aes256;
+use aes::cipher::BlockDecrypt;
+use aes::cipher::generic_array::GenericArray;
+use fsmnt_parser_core::memory::{OutOfMemory, try_box_with};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+use crate::cipher::schedule;
 use crate::error::{FscryptError, Result};
 
 // === Constants ===========================================================
@@ -34,64 +41,14 @@ const POLY1305_R_SIZE: usize = 16;
 /// 1024 bytes is the chunk size).
 const NH_KEY_SIZE: usize = 1072;
 
-/// Total subkey material derived from one `XChaCha12` keystream run on
-/// the 32-byte master key with a fixed IV.
-const SUBKEY_BYTES: usize = AES_KEY_SIZE + POLY1305_R_SIZE + POLY1305_R_SIZE + NH_KEY_SIZE;
-// 32 + 16 + 16 + 1072 == 1136
-
 // === Subkey schedule =====================================================
 
-/// Cached subkeys derived once per [`AdiantumCipher`] instance via
-/// `XChaCha12`. Order matches kernel `adiantum_setkey` (see §4.3 of the
-/// design doc).
+/// The subkeys of the hash `H`.
 #[derive(Zeroize, ZeroizeOnDrop)]
-struct Subkeys {
-    aes: [u8; AES_KEY_SIZE],
+struct HashKeys {
     header_poly: [u8; POLY1305_R_SIZE],
     msg_poly: [u8; POLY1305_R_SIZE],
     nh: [u8; NH_KEY_SIZE],
-}
-
-impl Subkeys {
-    fn derive(stream_key: &[u8; ADIANTUM_KEY_SIZE]) -> Self {
-        use chacha20::XChaCha12;
-        use chacha20::cipher::{KeyIvInit, StreamCipher};
-
-        // Kernel adiantum_setkey IV: data->iv[0] = cpu_to_le32(1); rest zero.
-        // RustCrypto XChaCha nonce is 24 bytes; counter starts at 0.
-        let mut nonce = [0u8; 24];
-        nonce[0..4].copy_from_slice(&1u32.to_le_bytes());
-
-        let mut stream = XChaCha12::new(stream_key.into(), (&nonce).into());
-
-        let mut buf = [0u8; SUBKEY_BYTES];
-        stream.apply_keystream(&mut buf);
-
-        let mut aes = [0u8; AES_KEY_SIZE];
-        let mut header_poly = [0u8; POLY1305_R_SIZE];
-        let mut msg_poly = [0u8; POLY1305_R_SIZE];
-        let mut nh = [0u8; NH_KEY_SIZE];
-
-        // Order: K_E (32) || K_HEADER_POLY (16) || K_MSG_POLY (16) || K_NH (1072)
-        let (a, rest) = buf.split_at(AES_KEY_SIZE);
-        aes.copy_from_slice(a);
-        let (h, rest) = rest.split_at(POLY1305_R_SIZE);
-        header_poly.copy_from_slice(h);
-        let (m, n) = rest.split_at(POLY1305_R_SIZE);
-        msg_poly.copy_from_slice(m);
-        nh.copy_from_slice(n);
-
-        // Scrub the keystream scratch buffer — it contained derived key
-        // material in plaintext.
-        buf.zeroize();
-
-        Self {
-            aes,
-            header_poly,
-            msg_poly,
-            nh,
-        }
-    }
 }
 
 // === Public API ==========================================================
@@ -100,26 +57,52 @@ impl Subkeys {
 /// Subkeys are derived eagerly and cached for reuse across many
 /// `decrypt_in_place` calls (typical for content blocks within one
 /// open file, or directory entries within one open directory).
-#[derive(Zeroize, ZeroizeOnDrop)]
 pub(crate) struct AdiantumCipher {
-    /// `XChaCha12` stream key `K_S`. Stored separately from the subkey
-    /// schedule because the stream phase of `decrypt_in_place` needs
-    /// it directly.
-    stream_key: [u8; ADIANTUM_KEY_SIZE],
-    subkeys: Subkeys,
+    /// `XChaCha12` stream key `K_S`, which the stream phase of
+    /// `decrypt_in_place` needs directly.
+    stream_key: Zeroizing<[u8; ADIANTUM_KEY_SIZE]>,
+    /// The schedule of the subkey `K_E`.
+    aes: Box<Aes256>,
+    hash: Box<HashKeys>,
 }
 
 impl AdiantumCipher {
     /// Build a cipher instance from a 32-byte master key.
     ///
-    /// The 1136-byte subkey schedule is derived once here; subsequent
-    /// `decrypt_in_place` calls reuse it.
-    pub(crate) fn new(key: &[u8; ADIANTUM_KEY_SIZE]) -> Self {
-        let subkeys = Subkeys::derive(key);
-        Self {
-            stream_key: *key,
-            subkeys,
-        }
+    /// The subkeys are derived once here; subsequent `decrypt_in_place`
+    /// calls reuse them.
+    pub(crate) fn new(key: &[u8]) -> Result<Self, OutOfMemory> {
+        use chacha20::XChaCha12;
+        use chacha20::cipher::{KeyIvInit, StreamCipher};
+
+        let mut stream_key = Zeroizing::new([0; ADIANTUM_KEY_SIZE]);
+        stream_key.copy_from_slice(key);
+
+        // Kernel adiantum_setkey IV: data->iv[0] = cpu_to_le32(1); rest zero.
+        // RustCrypto XChaCha nonce is 24 bytes; counter starts at 0.
+        let mut nonce = [0u8; 24];
+        nonce[0..4].copy_from_slice(&1u32.to_le_bytes());
+        let mut stream = XChaCha12::new((&*stream_key).into(), (&nonce).into());
+
+        // The keystream gives the subkeys in the order of the kernel:
+        // K_E (32) || K_HEADER_POLY (16) || K_MSG_POLY (16) || K_NH (1072)
+        let mut aes_key = Zeroizing::new([0; AES_KEY_SIZE]);
+        stream.apply_keystream(&mut *aes_key);
+        let aes = schedule(&*aes_key)?;
+        let mut hash = try_box_with(|| HashKeys {
+            header_poly: [0; POLY1305_R_SIZE],
+            msg_poly: [0; POLY1305_R_SIZE],
+            nh: [0; NH_KEY_SIZE],
+        })?;
+        stream.apply_keystream(&mut hash.header_poly);
+        stream.apply_keystream(&mut hash.msg_poly);
+        stream.apply_keystream(&mut hash.nh);
+
+        Ok(Self {
+            stream_key,
+            aes,
+            hash,
+        })
     }
 
     /// Decrypt one Adiantum ciphertext block in place. `buf` must be at
@@ -156,37 +139,25 @@ impl AdiantumCipher {
         // Step 1: C_M = C_R + H(T, C_L) mod 2^128
         // Read C_R (the tail 16 bytes) before the stream cipher touches C_L.
         let c_r_bytes: [u8; 16] = buf[n - 16..].try_into().expect("16-byte tail");
-        let ciphertext_hash = hash_h(
-            &self.subkeys.header_poly,
-            &self.subkeys.msg_poly,
-            &self.subkeys.nh,
-            tweak,
-            m_l_bits,
-            &buf[..n - 16],
-        );
+        let ciphertext_hash = hash_h(&self.hash, tweak, m_l_bits, &buf[..n - 16]);
         let c_m_u128 =
             u128::from_le_bytes(c_r_bytes).wrapping_add(u128::from_le_bytes(ciphertext_hash));
         let c_m = c_m_u128.to_le_bytes();
 
         // Step 2: P_L = C_L ⊕ S(K_S, C_M) — XChaCha12 stream over buf[..n-16].
         let nonce = stream_iv(&c_m);
-        let mut stream = XChaCha12::new((&self.stream_key).into(), (&nonce).into());
+        let mut stream = XChaCha12::new((&*self.stream_key).into(), (&nonce).into());
         stream.apply_keystream(&mut buf[..n - 16]);
         // buf[..n-16] now holds P_L.
 
         // Step 3: P_M = AES_256^{-1}(K_E, C_M)
-        let p_m = aes256_decrypt_block(&self.subkeys.aes, &c_m);
+        let mut p_m = c_m;
+        self.aes
+            .decrypt_block(GenericArray::from_mut_slice(&mut p_m));
 
         // Step 4: P_R = P_M − H(T, P_L) mod 2^128
         // This second hash runs over buf[..n-16] which is now P_L (after step 2).
-        let plaintext_hash = hash_h(
-            &self.subkeys.header_poly,
-            &self.subkeys.msg_poly,
-            &self.subkeys.nh,
-            tweak,
-            m_l_bits,
-            &buf[..n - 16],
-        );
+        let plaintext_hash = hash_h(&self.hash, tweak, m_l_bits, &buf[..n - 16]);
         let p_r_u128 = u128::from_le_bytes(p_m).wrapping_sub(u128::from_le_bytes(plaintext_hash));
         buf[n - 16..].copy_from_slice(&p_r_u128.to_le_bytes());
 
@@ -391,35 +362,6 @@ fn stream_iv(c_m: &[u8; 16]) -> [u8; 24] {
     nonce
 }
 
-// === AES-256 single block ================================================
-//
-// One-shot single-block AES-256 decrypt for the inner block cipher step.
-// The encrypt counterpart is only used by the round-trip test below, so it
-// is gated with `#[cfg(test)]`, and other builds have no dead code.
-
-#[cfg(test)]
-fn aes256_encrypt_block(key: &[u8; AES_KEY_SIZE], block: &[u8; 16]) -> [u8; 16] {
-    use aes::Aes256;
-    use aes::cipher::generic_array::GenericArray;
-    use aes::cipher::{BlockEncrypt, KeyInit};
-
-    let cipher = Aes256::new(GenericArray::from_slice(key));
-    let mut buf = *block;
-    cipher.encrypt_block(GenericArray::from_mut_slice(&mut buf));
-    buf
-}
-
-fn aes256_decrypt_block(key: &[u8; AES_KEY_SIZE], block: &[u8; 16]) -> [u8; 16] {
-    use aes::Aes256;
-    use aes::cipher::generic_array::GenericArray;
-    use aes::cipher::{BlockDecrypt, KeyInit};
-
-    let cipher = Aes256::new(GenericArray::from_slice(key));
-    let mut buf = *block;
-    cipher.decrypt_block(GenericArray::from_mut_slice(&mut buf));
-    buf
-}
-
 // === Full hash H_K(T, M_L) ===============================================
 //
 // HeaderHash + MessageHash, mod 2^128 (little-endian). Returns 16 bytes.
@@ -432,9 +374,7 @@ fn aes256_decrypt_block(key: &[u8; AES_KEY_SIZE], block: &[u8; 16]) -> [u8; 16] 
 // Per Adiantum paper §4.5 and kernel adiantum.c `adiantum_hash`.
 
 fn hash_h(
-    header_poly: &[u8; POLY1305_R_SIZE],
-    msg_poly: &[u8; POLY1305_R_SIZE],
-    nh_key: &[u8; NH_KEY_SIZE],
+    keys: &HashKeys,
     tweak: &[u8; ADIANTUM_TWEAK_SIZE],
     m_l_bits: u64,
     m_l: &[u8],
@@ -445,9 +385,9 @@ fn hash_h(
     // header[8..16] stays zero (8-byte zero pad in block_0).
     header[16..32].copy_from_slice(&tweak[..16]);
     header[32..48].copy_from_slice(&tweak[16..]);
-    let header_tag = poly1305_eval(header_poly, &header);
+    let header_tag = poly1305_eval(&keys.header_poly, &header);
 
-    let msg_tag = nhpoly1305(nh_key, msg_poly, m_l);
+    let msg_tag = nhpoly1305(&keys.nh, &keys.msg_poly, m_l);
 
     // (header_tag + msg_tag) mod 2^128, little-endian.
     let h = u128::from_le_bytes(header_tag).wrapping_add(u128::from_le_bytes(msg_tag));
@@ -457,25 +397,6 @@ fn hash_h(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn subkeys_derive_deterministically() {
-        let key = [0xABu8; ADIANTUM_KEY_SIZE];
-        let a = Subkeys::derive(&key);
-        let b = Subkeys::derive(&key);
-        assert_eq!(a.aes, b.aes);
-        assert_eq!(a.header_poly, b.header_poly);
-        assert_eq!(a.msg_poly, b.msg_poly);
-        // Compare 1072-byte arrays via slice.
-        assert_eq!(&a.nh[..], &b.nh[..]);
-    }
-
-    #[test]
-    fn subkeys_are_key_dependent() {
-        let a = Subkeys::derive(&[0u8; ADIANTUM_KEY_SIZE]);
-        let b = Subkeys::derive(&[1u8; ADIANTUM_KEY_SIZE]);
-        assert_ne!(a.aes, b.aes);
-    }
 
     #[test]
     fn nh_empty_input_returns_zero() {
@@ -607,16 +528,6 @@ mod tests {
     }
 
     #[test]
-    fn aes256_single_block_round_trip() {
-        let key = [0x42u8; 32];
-        let pt = [0xFFu8; 16];
-        let ct = aes256_encrypt_block(&key, &pt);
-        let back = aes256_decrypt_block(&key, &ct);
-        assert_eq!(back, pt);
-        assert_ne!(ct, pt);
-    }
-
-    #[test]
     fn adiantum_decrypt_kat_short() {
         // Linux kernel testmgr.h `adiantum_xchacha12_aes_tv_template[0]`
         // klen=32, ilen=16. n=16 means m_l is empty (0 bytes), so the
@@ -643,7 +554,7 @@ mod tests {
         ];
 
         assert_eq!(PT.len(), CT.len(), "Adiantum is length-preserving");
-        let cipher = AdiantumCipher::new(&KEY);
+        let cipher = AdiantumCipher::new(&KEY).expect("memory");
         let mut buf = CT.to_vec();
         cipher.decrypt_in_place(&IV, &mut buf).unwrap();
         assert_eq!(buf, PT);
@@ -870,7 +781,7 @@ mod tests {
         fn decrypts_multichunk_vector() {
             assert_eq!(PT.len(), CT.len(), "Adiantum is length-preserving");
             assert!(PT.len() >= 1024, "multichunk KAT requires >=1024 bytes");
-            let cipher = AdiantumCipher::new(&KEY);
+            let cipher = AdiantumCipher::new(&KEY).expect("memory");
             let mut buf = CT.to_vec();
             cipher.decrypt_in_place(&IV, &mut buf).unwrap();
             assert_eq!(buf, PT);
@@ -937,7 +848,7 @@ mod tests {
             0x6d, 0x32, 0x86, 0x18, 0x67, 0x86, 0x0f, 0x3f, 0x96, 0x7c, 0x9d, 0x28, 0x0d, 0x53, 0xec, 0x9f,
         ];
 
-        let cipher = AdiantumCipher::new(&KEY);
+        let cipher = AdiantumCipher::new(&KEY).expect("memory");
         let mut buf = CT.to_vec();
         cipher
             .decrypt_in_place(&IV, &mut buf)

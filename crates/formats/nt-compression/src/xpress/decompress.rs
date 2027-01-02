@@ -10,8 +10,6 @@
 //! extended matches alternate between low and high nibbles of a shared
 //! byte from the input stream.
 
-use alloc::format;
-
 use crate::{Error, LenientResult, Result};
 
 /// Number of items (literal or match) governed by each flag DWORD.
@@ -265,11 +263,7 @@ impl<'a> DecompressState<'a> {
         if offset > self.out_pos {
             return Err(Error::InvalidData {
                 offset: self.in_pos - 2,
-                reason: format!(
-                    "XPRESS match offset {offset} exceeds \
-                     output position {}",
-                    self.out_pos
-                ),
+                reason: "XPRESS match offset is before the start of the output",
             });
         }
 

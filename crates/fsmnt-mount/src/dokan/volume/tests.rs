@@ -1,12 +1,11 @@
 //! Unit tests for the reads of a volume.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use fsmnt_vfs::{
     FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, MountConfig, OpenedTarget,
-    TargetFilesystem, filter_entries,
+    TargetFilesystem,
 };
 
 use super::DokanFs;
@@ -22,23 +21,23 @@ struct CountingFilesystem {
 }
 
 impl TargetFilesystem for CountingFilesystem {
-    fn read(&mut self, path: &str) -> FsResult<Vec<u8>> {
+    fn read(&self, path: &str) -> FsResult<Vec<u8>> {
         Err(FsError::NotAFile(path.to_string()))
     }
 
-    fn try_exists(&mut self, path: &str) -> FsResult<bool> {
+    fn try_exists(&self, path: &str) -> FsResult<bool> {
         Ok(matches!(path, "file.txt" | "folder"))
     }
 
-    fn try_is_dir(&mut self, path: &str) -> FsResult<bool> {
+    fn try_is_dir(&self, path: &str) -> FsResult<bool> {
         Ok(path == "folder")
     }
 
-    fn try_is_file(&mut self, path: &str) -> FsResult<bool> {
+    fn try_is_file(&self, path: &str) -> FsResult<bool> {
         Ok(path == "file.txt")
     }
 
-    fn metadata(&mut self, path: &str) -> FsResult<FsMetadata> {
+    fn metadata(&self, path: &str) -> FsResult<FsMetadata> {
         self.calls.metadata.fetch_add(1, Ordering::Relaxed);
         match path {
             "file.txt" => Ok(FsMetadata {
@@ -57,7 +56,7 @@ impl TargetFilesystem for CountingFilesystem {
         }
     }
 
-    fn read_dir(&mut self, path: &str) -> FsResult<Vec<FsEntry>> {
+    fn read_dir(&self, path: &str) -> FsResult<Vec<FsEntry>> {
         self.calls.read_dir.fetch_add(1, Ordering::Relaxed);
         if path != "folder" {
             return Err(FsError::NotADirectory(path.to_string()));
@@ -74,7 +73,7 @@ impl TargetFilesystem for CountingFilesystem {
         Some(1_024)
     }
 
-    fn free_space(&mut self) -> Option<u64> {
+    fn free_space(&self) -> Option<u64> {
         Some(512)
     }
 }
@@ -82,7 +81,6 @@ impl TargetFilesystem for CountingFilesystem {
 fn entry(name: &str, flags: FsEntryFlags, file_id: Option<u64>, size: u64) -> FsEntry {
     FsEntry {
         name: name.to_string(),
-        path: PathBuf::from(name),
         flags,
         file_id,
         metadata: FsMetadata {
@@ -134,42 +132,18 @@ fn missing_shell_probes_are_resolved_only_once() {
 fn directory_handles_load_their_listing_once() {
     let (filesystem, calls) = filesystem();
     let opened = filesystem.open_path("folder".into()).expect("folder opens");
-    let mut node = opened.context.node.lock();
-    let Some(OpenedTarget::Directory(directory)) = &mut node.target else {
-        panic!("folder must open as a directory");
-    };
-
-    let (first_allocation, names, entries) = {
-        let mut backend = filesystem.fs.lock().expect("filesystem lock");
-        let entries = backend
-            .opened_directory_entries(directory)
-            .expect("first listing");
-        (
-            entries.as_ptr(),
-            entries
-                .iter()
-                .map(|entry| entry.name.clone())
-                .collect::<Vec<_>>(),
-            entries.to_vec(),
-        )
-    };
-    assert_eq!(
-        names,
-        ["visible.txt", "LongFileName.txt", "LONGFI~1.TXT", "$MFT"]
-    );
-
-    let second_allocation = {
-        let mut backend = filesystem.fs.lock().expect("filesystem lock");
-        backend
-            .opened_directory_entries(directory)
-            .expect("cached listing")
-            .as_ptr()
-    };
-    assert_eq!(second_allocation, first_allocation);
+    for _ in 0..2 {
+        let mut names = Vec::new();
+        filesystem
+            .list(&opened.context, |entry| {
+                names.push(entry.name.clone());
+                true
+            })
+            .expect("list the directory");
+        assert_eq!(names, ["visible.txt", "LongFileName.txt"]);
+    }
     assert_eq!(calls.read_dir.load(Ordering::Relaxed), 1);
 
-    filesystem.cache_directory_entries("folder", filter_entries(&entries));
-    drop(node);
     let child = filesystem
         .open_path("folder/visible.txt".into())
         .expect("listed child opens from cached metadata");
@@ -177,11 +151,7 @@ fn directory_handles_load_their_listing_once() {
     assert!(child.context.node.lock().target.is_none());
     assert_eq!(calls.metadata.load(Ordering::Relaxed), 1);
 
-    let mut backend = filesystem.fs();
-    let mut child_node = child.context.node.lock();
-    assert!(matches!(
-        filesystem.ensure_target(&mut backend, &mut child_node),
-        Ok(OpenedTarget::File(_))
-    ));
+    let target = filesystem.target(&child.context.node);
+    assert!(matches!(target.as_deref(), Ok(OpenedTarget::File(_))));
     assert_eq!(calls.metadata.load(Ordering::Relaxed), 2);
 }

@@ -1,7 +1,9 @@
 //! Apply phase: preflight classification + per-inode / per-source mutation.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use crate::sorted_map::{SortedMap, SortedSet};
 use alloc::vec::Vec;
+
+use fsmnt_parser_core::memory::try_push;
 
 use crate::error::Result;
 use crate::ext::Ext;
@@ -16,13 +18,15 @@ use crate::orphan::shared_xattr::{
 use crate::checksum::compute_inode_csum;
 #[cfg(test)]
 use alloc::boxed::Box;
+#[cfg(test)]
+use alloc::collections::{BTreeMap, BTreeSet};
 
 /// Summary of classified apply work. When `stop` is `None`, the caller may
 /// proceed to the Unlinked/TruncateDeferred mutation passes.
 #[derive(Debug)]
 pub(crate) struct ClassifiedApply {
-    pub unique_unlinked: BTreeSet<u32>,
-    pub unique_truncate: BTreeSet<u32>,
+    pub unique_unlinked: SortedSet<u32>,
+    pub unique_truncate: SortedSet<u32>,
     /// EA inode cascade plan produced during classification.
     pub ea_plan: EaInodePlan,
     /// Xattr block plan produced during classification.
@@ -30,24 +34,24 @@ pub(crate) struct ClassifiedApply {
     /// EA inode references harvested from all Unlinked hosts.
     /// Only consulted by tests; the mutation phase uses `ea_plan` directly.
     #[cfg_attr(not(test), expect(dead_code, reason = "read in tests only"))]
-    pub ea_refs: BTreeMap<u32, Vec<EaRef>>,
+    pub ea_refs: SortedMap<u32, Vec<EaRef>>,
     /// Xattr block references harvested from all Unlinked hosts.
-    pub xattr_refs: BTreeMap<u64, Vec<u32>>,
+    pub xattr_refs: SortedMap<u64, Vec<u32>>,
 }
 
 impl Default for ClassifiedApply {
     fn default() -> Self {
         Self {
-            unique_unlinked: BTreeSet::new(),
-            unique_truncate: BTreeSet::new(),
+            unique_unlinked: SortedSet::new(),
+            unique_truncate: SortedSet::new(),
             ea_plan: EaInodePlan {
-                actions: BTreeMap::new(),
+                actions: SortedMap::new(),
             },
             xattr_plan: SharedXattrPlan {
-                actions: BTreeMap::new(),
+                actions: SortedMap::new(),
             },
-            ea_refs: BTreeMap::new(),
-            xattr_refs: BTreeMap::new(),
+            ea_refs: SortedMap::new(),
+            xattr_refs: SortedMap::new(),
         }
     }
 }
@@ -93,29 +97,29 @@ pub(crate) fn classify_apply<T: Read + Seek>(
     overlay: &mut T,
     plan: &mut OrphanPlan,
 ) -> Result<ClassifiedApply> {
-    let mut unique_unlinked: BTreeSet<u32> = BTreeSet::new();
-    let mut unique_truncate: BTreeSet<u32> = BTreeSet::new();
-    let mut ea_refs: BTreeMap<u32, Vec<EaRef>> = BTreeMap::new();
-    let mut xattr_refs: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
+    let mut unique_unlinked: SortedSet<u32> = SortedSet::new();
+    let mut unique_truncate: SortedSet<u32> = SortedSet::new();
+    let mut ea_refs: SortedMap<u32, Vec<EaRef>> = SortedMap::new();
+    let mut xattr_refs: SortedMap<u64, Vec<u32>> = SortedMap::new();
 
     // Collect unique inode sets from both sources.
     for entry in &plan.legacy {
         match entry.disposition {
             OrphanDisposition::Unlinked => {
-                unique_unlinked.insert(entry.inode);
+                unique_unlinked.insert(entry.inode)?;
             }
             OrphanDisposition::TruncateDeferred => {
-                unique_truncate.insert(entry.inode);
+                unique_truncate.insert(entry.inode)?;
             }
         }
     }
     for entry in &plan.orphan_file {
         match entry.disposition {
             OrphanDisposition::Unlinked => {
-                unique_unlinked.insert(entry.inode);
+                unique_unlinked.insert(entry.inode)?;
             }
             OrphanDisposition::TruncateDeferred => {
-                unique_truncate.insert(entry.inode);
+                unique_truncate.insert(entry.inode)?;
             }
         }
     }
@@ -130,10 +134,13 @@ pub(crate) fn classify_apply<T: Read + Seek>(
             crate::xattr::parse_ibody_entries(ibody, inode_num, &mut xattrs)?;
             for xattr in xattrs {
                 if let Some(ea_inum) = xattr.ea_inode() {
-                    ea_refs.entry(ea_inum).or_default().push(EaRef {
-                        host_inode: inode_num,
-                        value_size: u64::from(xattr.ea_value_size()),
-                    });
+                    ea_refs.push(
+                        ea_inum,
+                        EaRef {
+                            host_inode: inode_num,
+                            value_size: u64::from(xattr.ea_value_size()),
+                        },
+                    )?;
                 }
             }
         }
@@ -141,7 +148,25 @@ pub(crate) fn classify_apply<T: Read + Seek>(
         // Record xattr block reference (any block, shared or exclusive).
         let xattr_block = inode.xattr_block_number();
         if xattr_block != 0 {
-            xattr_refs.entry(xattr_block).or_default().push(inode_num);
+            let hosts = xattr_refs.get_or_insert_with(xattr_block, Vec::new)?;
+            try_push(hosts, inode_num)?;
+            // The last host frees the block, and the block its EA inodes.
+            if ext.has_ea_inodes() {
+                let (refcount, xattrs) = inode.xattr_block_entries(overlay)?;
+                if u32::try_from(hosts.len()) == Ok(refcount) {
+                    for xattr in xattrs {
+                        if let Some(ea_inum) = xattr.ea_inode() {
+                            ea_refs.push(
+                                ea_inum,
+                                EaRef {
+                                    host_inode: inode_num,
+                                    value_size: u64::from(xattr.ea_value_size()),
+                                },
+                            )?;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -366,8 +391,6 @@ pub(crate) fn finalize_group_descriptors<T: Read + Seek>(
     overlay: &mut T,
     scratch: &mut OrphanApplyScratch,
 ) -> Result<()> {
-    use alloc::collections::BTreeSet;
-
     let groups: BTreeSet<u32> = scratch
         .inodes_freed_by_group
         .keys()

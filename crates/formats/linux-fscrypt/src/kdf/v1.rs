@@ -4,49 +4,40 @@
 //! the file nonce, used to encrypt the master-key bytes block-by-block.
 
 use aes::Aes128;
+use aes::cipher::BlockEncrypt;
 use aes::cipher::generic_array::GenericArray;
-use aes::cipher::{BlockEncrypt, KeyInit};
 
 use crate::error::{FscryptError, Result};
 use crate::types::FscryptMasterKey;
 
-/// Derive `out_len` bytes per the kernel v1 KDF.
+/// Derive `out.len()` bytes per the kernel v1 KDF.
 ///
-/// `out_len` must be a positive multiple of 16, ≤ `master_key` length.
+/// The length must be a positive multiple of 16, ≤ `master_key` length.
 ///
 /// # Errors
 ///
-/// Returns [`FscryptError::InvalidPolicy`] when `out_len` is zero, not a
-/// multiple of the AES block size, or longer than the master key.
-///
-/// # Panics
-///
-/// Never: the nonce is 16 bytes by type, which is exactly an AES-128
-/// key, so the cipher construction below cannot fail.
-pub fn derive(
-    master_key: &FscryptMasterKey,
-    nonce: &[u8; 16],
-    out_len: usize,
-) -> Result<alloc::vec::Vec<u8>> {
-    if out_len == 0 || !out_len.is_multiple_of(16) {
+/// Returns [`FscryptError::InvalidPolicy`] when the length of `out` is zero,
+/// not a multiple of the AES block size, or longer than the master key, and
+/// [`FscryptError::OutOfMemory`] when there is no memory for the key schedule.
+pub fn derive(master_key: &FscryptMasterKey, nonce: &[u8; 16], out: &mut [u8]) -> Result<()> {
+    if out.is_empty() || !out.len().is_multiple_of(16) {
         return Err(FscryptError::InvalidPolicy {
             inode: 0,
             reason: "v1 KDF output length must be a positive multiple of 16",
         });
     }
-    if out_len > master_key.as_bytes().len() {
+    let Some(key) = master_key.as_bytes().get(..out.len()) else {
         return Err(FscryptError::InvalidPolicy {
             inode: 0,
             reason: "v1 KDF output length exceeds master key length",
         });
-    }
-    let cipher = Aes128::new_from_slice(nonce).expect("16-byte nonce is a valid AES-128 key");
-    let mut out = master_key.as_bytes()[..out_len].to_vec();
+    };
+    let cipher = crate::cipher::schedule::<Aes128>(nonce)?;
+    out.copy_from_slice(key);
     for chunk in out.as_chunks_mut::<16>().0 {
-        let block = GenericArray::from_mut_slice(chunk);
-        cipher.encrypt_block(block);
+        cipher.encrypt_block(GenericArray::from_mut_slice(chunk));
     }
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -75,25 +66,26 @@ mod tests {
             }
         }
         let mk = FscryptMasterKey::from_array(mk_bytes);
-        let out = derive(&mk, &nonce, 64).unwrap();
-        assert_eq!(out, hex_to_bytes(KERNEL_V1_PFK_HEX));
+        let mut out = [0; 64];
+        derive(&mk, &nonce, &mut out).unwrap();
+        assert_eq!(out.to_vec(), hex_to_bytes(KERNEL_V1_PFK_HEX));
     }
 
     #[test]
     fn derive_rejects_zero_length() {
         let mk = FscryptMasterKey::from_array([0u8; 64]);
-        assert!(derive(&mk, &[0u8; 16], 0).is_err());
+        assert!(derive(&mk, &[0u8; 16], &mut [0; 0]).is_err());
     }
 
     #[test]
     fn derive_rejects_non_multiple_of_16() {
         let mk = FscryptMasterKey::from_array([0u8; 64]);
-        assert!(derive(&mk, &[0u8; 16], 31).is_err());
+        assert!(derive(&mk, &[0u8; 16], &mut [0; 31]).is_err());
     }
 
     #[test]
     fn derive_rejects_oversize() {
         let mk = FscryptMasterKey::from_bytes(&[0u8; 32]).unwrap();
-        assert!(derive(&mk, &[0u8; 16], 64).is_err());
+        assert!(derive(&mk, &[0u8; 16], &mut [0; 64]).is_err());
     }
 }

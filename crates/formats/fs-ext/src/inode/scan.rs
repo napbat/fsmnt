@@ -1,10 +1,10 @@
 //! Reads the inode tables of all block groups in one pass.
 
-use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
 
 use fsmnt_parser_core::bytes::{le_u16, le_u32};
+use fsmnt_parser_core::memory::{try_push, try_zeroed};
 
 use super::ExtInode;
 use crate::checksum::ChecksumState;
@@ -45,7 +45,7 @@ impl core::fmt::Debug for InodeScan<'_> {
 }
 
 impl<'e> InodeScan<'e> {
-    fn new(ext: &'e Ext, source_length: u64) -> Self {
+    fn new(ext: &'e Ext, source_length: u64) -> Result<Self> {
         let inode_size = u64::from(ext.inode_size);
         let mut scan = Self {
             ext,
@@ -85,15 +85,16 @@ impl<'e> InodeScan<'e> {
             if count > 0 {
                 readable -= u64::from(count);
                 scan.inode_count += u64::from(count);
-                scan.tables.push(InodeTable {
+                let table = InodeTable {
                     offset,
                     first_inode: before + 1,
                     count,
-                });
+                };
+                try_push(&mut scan.tables, table)?;
             }
         }
         scan.tables.sort_unstable_by_key(|table| table.offset);
-        scan
+        Ok(scan)
     }
 
     /// The number of inodes that the scan reads.
@@ -123,7 +124,8 @@ impl<'e> InodeScan<'e> {
     ///
     /// # Errors
     ///
-    /// Returns [`ExtError::Cancelled`] if `progress` cancels.
+    /// Returns [`ExtError::Cancelled`] if `progress` cancels, or an error if an
+    /// allocation fails.
     pub fn for_each<T: Read + Seek>(
         &self,
         fs: &mut T,
@@ -131,7 +133,7 @@ impl<'e> InodeScan<'e> {
         mut visit: impl FnMut(ExtInode<'e>),
     ) -> Result<u64> {
         let inode_size = usize::from(self.ext.inode_size);
-        let mut block = vec![0; self.ext.block_size as usize];
+        let mut block = try_zeroed(self.ext.block_size as usize)?;
         let per_block = self.ext.block_size / u32::from(self.ext.inode_size);
         let mut unreadable = self.missing;
         let mut done = 0;
@@ -157,6 +159,7 @@ impl<'e> InodeScan<'e> {
                         }
                         match self.ext.parse_inode(number, record) {
                             Ok(inode) => visit(inode),
+                            Err(ExtError::OutOfMemory) => return Err(ExtError::OutOfMemory),
                             Err(_) => unreadable += 1,
                         }
                     }
@@ -190,8 +193,11 @@ impl Ext {
     ///
     /// `source_length` is the number of bytes that the source of the volume
     /// has. It limits the scan if the volume is damaged or cut off.
-    #[must_use]
-    pub fn inode_scan(&self, source_length: u64) -> InodeScan<'_> {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an allocation fails.
+    pub fn inode_scan(&self, source_length: u64) -> Result<InodeScan<'_>> {
         InodeScan::new(self, source_length)
     }
 

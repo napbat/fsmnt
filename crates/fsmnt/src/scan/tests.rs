@@ -2,7 +2,6 @@ use super::{
     DetectedBootSector, ExtBackupSuperblock, ScanHitKind, ScanOptions, ext_superblock_info,
     scan_media,
 };
-use std::io::Cursor;
 
 const IMAGE_SIZE: usize = 16 << 20;
 const FAT_OFFSET: u64 = 1 << 20;
@@ -221,7 +220,7 @@ fn a_filesystem_and_its_backup_superblocks_are_found_and_folded() {
     let backup = ext.write(&mut media, start, 1);
 
     let length = u64::try_from(media.len()).expect("length");
-    let hits = scan_media(&mut Cursor::new(media), length, ScanOptions::new()).expect("scan");
+    let hits = scan_media(&media, length, ScanOptions::new()).expect("scan");
 
     assert_eq!(hits.len(), 2, "{hits:#?}");
     assert_eq!(hits[0].offset, FAT_OFFSET);
@@ -263,7 +262,7 @@ fn a_backup_on_a_large_block_filesystem_is_found_at_its_own_offset() {
     assert_eq!(backup % 4096, 0, "the copy is stride-aligned itself");
 
     let length = u64::try_from(media.len()).expect("length");
-    let hits = scan_media(&mut Cursor::new(media), length, ScanOptions::new()).expect("scan");
+    let hits = scan_media(&media, length, ScanOptions::new()).expect("scan");
 
     assert_eq!(hits.len(), 1, "{hits:#?}");
     assert_eq!(hits[0].offset, start);
@@ -284,7 +283,7 @@ fn a_backup_without_its_primary_names_the_start_it_implies() {
     let backup = ext.write(&mut media, start, 1);
 
     let length = u64::try_from(media.len()).expect("length");
-    let hits = scan_media(&mut Cursor::new(media), length, ScanOptions::new()).expect("scan");
+    let hits = scan_media(&media, length, ScanOptions::new()).expect("scan");
 
     assert_eq!(hits.len(), 1, "{hits:#?}");
     assert_eq!(hits[0].offset, backup);
@@ -317,7 +316,7 @@ fn backups_of_a_filesystem_that_begins_before_the_medium_are_one_hit() {
     );
 
     let length = u64::try_from(media.len()).expect("length");
-    let hits = scan_media(&mut Cursor::new(media), length, ScanOptions::new()).expect("scan");
+    let hits = scan_media(&media, length, ScanOptions::new()).expect("scan");
 
     assert_eq!(hits.len(), 1, "{hits:#?}");
     assert_eq!(hits[0].offset, first);
@@ -355,7 +354,7 @@ fn journalled_copies_of_a_primary_inside_its_filesystem_are_dropped() {
     }
 
     let length = u64::try_from(media.len()).expect("length");
-    let hits = scan_media(&mut Cursor::new(media), length, ScanOptions::new()).expect("scan");
+    let hits = scan_media(&media, length, ScanOptions::new()).expect("scan");
 
     assert_eq!(hits.len(), 1, "{hits:#?}");
     assert_eq!(
@@ -387,7 +386,7 @@ fn copies_of_a_primary_outside_any_known_filesystem_are_folded_into_one_run() {
     );
 
     let length = u64::try_from(media.len()).expect("length");
-    let hits = scan_media(&mut Cursor::new(media), length, ScanOptions::new()).expect("scan");
+    let hits = scan_media(&media, length, ScanOptions::new()).expect("scan");
 
     assert_eq!(hits.len(), 2, "{hits:#?}");
     assert_eq!(hits[1].offset, copies[0]);
@@ -418,7 +417,7 @@ fn a_backup_naming_an_unconfirmed_primary_makes_it_mountable() {
     ext.write_superblock(&mut media, backup, 1);
 
     let length = u64::try_from(media.len()).expect("length");
-    let hits = scan_media(&mut Cursor::new(media), length, ScanOptions::new()).expect("scan");
+    let hits = scan_media(&media, length, ScanOptions::new()).expect("scan");
 
     assert_eq!(hits.len(), 1, "{hits:#?}");
     assert_eq!(hits[0].offset, start);
@@ -466,7 +465,7 @@ fn a_journalled_pair_of_blocks_is_a_copy_however_well_its_table_reads() {
     );
 
     let length = u64::try_from(media.len()).expect("length");
-    let hits = scan_media(&mut Cursor::new(media), length, ScanOptions::new()).expect("scan");
+    let hits = scan_media(&media, length, ScanOptions::new()).expect("scan");
 
     assert_eq!(hits.len(), 3, "{hits:#?}");
     assert_eq!(
@@ -508,7 +507,7 @@ fn a_root_inode_past_the_end_of_the_medium_decides_nothing() {
         ext.root_inode_offset_for(far) > length,
         "the root inode has to fall past the bytes the medium holds",
     );
-    let hits = scan_media(&mut Cursor::new(media), length, ScanOptions::new()).expect("scan");
+    let hits = scan_media(&media, length, ScanOptions::new()).expect("scan");
 
     assert_eq!(hits.len(), 1, "{hits:#?}");
     assert_eq!(hits[0].offset, 0);
@@ -535,7 +534,7 @@ fn a_backup_outranks_a_root_inode_that_reads_wrong() {
     let backup = ext.write(&mut media, start, 1);
 
     let length = u64::try_from(media.len()).expect("length");
-    let hits = scan_media(&mut Cursor::new(media), length, ScanOptions::new()).expect("scan");
+    let hits = scan_media(&media, length, ScanOptions::new()).expect("scan");
 
     assert_eq!(hits.len(), 1, "{hits:#?}");
     assert_eq!(hits[0].offset, start);
@@ -560,7 +559,7 @@ fn a_boot_signature_over_random_entries_is_not_a_partition_table() {
     write_mbr(&mut media, 1 << 20, 0x27, 2048, 4096);
 
     let length = u64::try_from(media.len()).expect("length");
-    let hits = scan_media(&mut Cursor::new(media), length, ScanOptions::new()).expect("scan");
+    let hits = scan_media(&media, length, ScanOptions::new()).expect("scan");
 
     assert!(hits.is_empty(), "{hits:#?}");
 }
@@ -571,7 +570,7 @@ fn a_partition_table_whose_entries_hold_up_is_still_reported() {
     write_mbr(&mut media, 1 << 20, 0x80, 2048, 4096);
 
     let length = u64::try_from(media.len()).expect("length");
-    let hits = scan_media(&mut Cursor::new(media), length, ScanOptions::new()).expect("scan");
+    let hits = scan_media(&media, length, ScanOptions::new()).expect("scan");
 
     assert_eq!(hits.len(), 1, "{hits:#?}");
     assert_eq!(
@@ -591,7 +590,7 @@ fn a_finer_stride_does_not_report_the_same_superblock_twice() {
 
     let length = u64::try_from(media.len()).expect("length");
     let options = ScanOptions::new().with_stride(512);
-    let hits = scan_media(&mut Cursor::new(media), length, options).expect("scan");
+    let hits = scan_media(&media, length, options).expect("scan");
 
     assert_eq!(hits.len(), 1, "{hits:#?}");
     assert_eq!(hits[0].backup_superblocks.len(), 1, "{hits:#?}");
@@ -612,7 +611,7 @@ fn boot_sectors_inside_a_sized_filesystem_are_not_reported() {
     write_fat(&mut media, 8 << 20);
 
     let length = u64::try_from(media.len()).expect("length");
-    let hits = scan_media(&mut Cursor::new(media), length, ScanOptions::new()).expect("scan");
+    let hits = scan_media(&media, length, ScanOptions::new()).expect("scan");
 
     assert_eq!(hits.len(), 1, "{hits:#?}");
     assert_eq!(
@@ -625,13 +624,13 @@ fn boot_sectors_inside_a_sized_filesystem_are_not_reported() {
 #[test]
 fn a_zero_stride_is_refused_rather_than_looping() {
     let options = ScanOptions::new().with_stride(0);
-    let result = scan_media(&mut Cursor::new(vec![0_u8; 4096]), 4096, options);
+    let result = scan_media(&vec![0_u8; 4096], 4096, options);
     assert!(result.is_err());
 }
 
 #[test]
 fn empty_media_produces_no_hits() {
-    let hits = scan_media(&mut Cursor::new(Vec::new()), 0, ScanOptions::new()).expect("empty scan");
+    let hits = scan_media(&Vec::new(), 0, ScanOptions::new()).expect("empty scan");
     assert_eq!(hits, [] as [crate::scan::hit::ScanHit; 0]);
 }
 

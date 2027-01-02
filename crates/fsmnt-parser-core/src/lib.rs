@@ -9,11 +9,13 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 extern crate alloc;
-#[cfg(test)]
+#[cfg(any(test, feature = "std"))]
 extern crate std;
 
 pub mod block_map;
 pub mod bytes;
+#[cfg(feature = "unicode-casefold")]
+pub mod casefold;
 mod checksum;
 /// Error types shared by filesystem parsers.
 pub mod error;
@@ -22,8 +24,11 @@ pub mod io;
 pub mod iter;
 
 pub mod boot_sector;
+pub mod memory;
+pub mod open_files;
 pub mod partition;
 pub mod simd;
+pub mod sync;
 pub mod traverse;
 
 pub use boot_sector::{

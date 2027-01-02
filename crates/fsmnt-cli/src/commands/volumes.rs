@@ -29,9 +29,9 @@ struct VolumeRow {
     size_bytes: u64,
     /// The filesystem, if it opens.
     filesystem: Option<String>,
-    /// Whether a disk of the volume is missing.
+    /// Whether a disk of the volume is missing or has old data.
     degraded: bool,
-    /// Whether other volumes are on this one, so that it has no filesystem.
+    /// Whether other volumes or partitions are on this one, so that it has no filesystem.
     holds_volumes: bool,
     /// Why the volume does not open.
     error: Option<String>,
@@ -74,10 +74,13 @@ pub(crate) fn handle_volumes(
         .volumes
         .iter()
         .map(|volume| {
-            let (filesystem, error) = match volume.open() {
-                _ if volume.holds_volumes() => (None, None),
-                Ok(opened) => (opened.format().map(|format| format.to_string()), None),
-                Err(error) => (None, Some(error.to_string())),
+            let (filesystem, error) = if volume.holds_volumes() {
+                (None, None)
+            } else {
+                match volume.open() {
+                    Ok(opened) => (opened.format().map(|format| format.to_string()), None),
+                    Err(error) => (None, Some(error.to_string())),
+                }
             };
             VolumeRow {
                 manager: volume.manager().to_string(),
@@ -97,7 +100,7 @@ pub(crate) fn handle_volumes(
         .map(|volume| UnreadableRow {
             manager: volume.manager.to_string(),
             name: volume.name,
-            reason: volume.reason,
+            reason: volume.reason.to_string(),
         })
         .collect();
     output.emit(&VolumesDocument {
@@ -133,7 +136,7 @@ impl Report for VolumesDocument {
         for volume in &self.volumes {
             let mut state = match (&volume.error, volume.degraded) {
                 (Some(error), _) => error.clone(),
-                (None, true) => "a disk is missing".to_string(),
+                (None, true) => "a disk is missing or has old data".to_string(),
                 (None, false) => "ok".to_string(),
             };
             if volume.holds_volumes {

@@ -9,23 +9,16 @@
 //! system's block view, including decrypted data from an unlocked
 //! `BitLocker` volume, without assuming one volume has only one extent.
 
-use std::ffi::c_void;
-use std::os::windows::io::AsRawHandle;
-
-use tracing::debug;
-use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
     FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetVolumePathNamesForVolumeNameW,
     IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
 };
-use windows::Win32::System::IO::DeviceIoControl;
 use windows::core::PCWSTR;
 
 use fsmnt_device::{HostDriveId, PhysicalExtent};
 
-use crate::windows::drives::{
-    get_disk_sector_size, get_disk_size, ioctl_len, open_device, read_i64_le, read_u32_le,
-};
+use super::ioctl::{self, read_i64_le, read_u32_le};
+use crate::common::open_device;
 
 /// Byte offset of `NumberOfDiskExtents` within `VOLUME_DISK_EXTENTS`.
 const VDE_NUMBER_OF_EXTENTS: usize = 0;
@@ -129,7 +122,7 @@ pub fn enumerate_volumes() -> Vec<VolumeInfo> {
 /// lookup deliberately returns every candidate.
 #[must_use]
 pub fn find_volumes_for_extent(extent: &PhysicalExtent) -> Vec<VolumeInfo> {
-    let candidates: Vec<VolumeInfo> = enumerate_volumes()
+    enumerate_volumes()
         .into_iter()
         .filter(|volume| {
             volume
@@ -137,59 +130,21 @@ pub fn find_volumes_for_extent(extent: &PhysicalExtent) -> Vec<VolumeInfo> {
                 .iter()
                 .any(|candidate| candidate.has_same_start(extent))
         })
-        .collect();
-
-    debug!(
-        drive = %extent.drive(),
-        offset = extent.offset(),
-        count = candidates.len(),
-        "logical-volume candidates for extent"
-    );
-    for candidate in &candidates {
-        debug!(
-            volume = %candidate.volume_guid_path,
-            mount_points = ?candidate.mount_points,
-            "logical-volume candidate"
-        );
-    }
-
-    candidates
+        .collect()
 }
 
 /// Query one volume's disk extent and mount points.
 ///
 /// Returns `None` if the volume cannot be opened, its extents cannot be
 /// queried, or it has no extents.
-#[expect(unsafe_code, reason = "`DeviceIoControl` is a raw Win32 call")]
 fn query_volume(vol_path: &str) -> Option<VolumeInfo> {
     // Open the volume (strip the trailing backslash for CreateFile).
     let device_path = vol_path.trim_end_matches('\\');
     let file = open_device(device_path).ok()?;
 
     let mut buffer = vec![0_u8; VOLUME_EXTENT_BUFFER_SIZE];
-    let mut bytes_returned: u32 = 0;
-
-    let handle = HANDLE(file.as_raw_handle());
-
-    // SAFETY: `handle` is a valid volume handle owned by `file` for the
-    // duration of the call; the output pointer/length describe `buffer`,
-    // and `bytes_returned` is a valid out pointer.
-    let result = unsafe {
-        DeviceIoControl(
-            handle,
-            IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
-            None,
-            0,
-            Some(buffer.as_mut_ptr().cast::<c_void>()),
-            ioctl_len(buffer.len()),
-            Some(&raw mut bytes_returned),
-            None,
-        )
-    };
-    result.ok()?;
-
-    let returned = usize::try_from(bytes_returned).ok()?.min(buffer.len());
-    let extents = parse_extents(&buffer[..returned])?;
+    let request = IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS;
+    let extents = parse_extents(ioctl::query(&file, request, &[], &mut buffer)?)?;
     if extents.is_empty() {
         return None;
     }
@@ -198,8 +153,8 @@ fn query_volume(vol_path: &str) -> Option<VolumeInfo> {
         volume_guid_path: vol_path.to_string(),
         extents,
         mount_points: get_volume_mount_points(vol_path),
-        length: get_disk_size(&file),
-        sector_size: get_disk_sector_size(&file),
+        length: ioctl::length(&file),
+        sector_size: ioctl::sector_size(&file),
     })
 }
 

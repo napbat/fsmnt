@@ -24,18 +24,19 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 # Internal crates
 fsmnt = { path = "crates/fsmnt" }
-fsmnt-device = { path = "crates/fsmnt-device" }
-fsmnt-driver-api = { path = "crates/fsmnt-driver-api" }
-fsmnt-drivers = { path = "crates/fsmnt-drivers" }
+fsmnt-device = { path = "crates/fsmnt-device", default-features = false }
+fsmnt-driver-api = { path = "crates/fsmnt-driver-api", default-features = false }
+fsmnt-drivers = { path = "crates/fsmnt-drivers", default-features = false }
 fsmnt-host = { path = "crates/fsmnt-host" }
-fsmnt-image = { path = "crates/fsmnt-image" }
+fsmnt-hostfile = { path = "crates/fsmnt-hostfile" }
+fsmnt-image = { path = "crates/fsmnt-image", default-features = false }
 fsmnt-mount = { path = "crates/fsmnt-mount" }
 fsmnt-parser-core = { path = "crates/fsmnt-parser-core", default-features = false }
 fsmnt-proxy = { path = "crates/fsmnt-proxy" }
 fsmnt-testkit = { path = "crates/fsmnt-testkit" }
-fsmnt-vfs = { path = "crates/fsmnt-vfs" }
-# Version 0.2.1 is not on crates.io until the audit of the crate is complete.
-nostdio = { git = "https://github.com/coconutbird/nostdio", rev = "c847bb91b9910a800f50d3832c1c30f2ca1d787c", default-features = false }
+fsmnt-vfs = { path = "crates/fsmnt-vfs", default-features = false }
+# Version 0.3.0 is not on crates.io until the audit of the crate is complete.
+nostdio = { git = "https://github.com/coconutbird/nostdio", rev = "c702596885d8837ac07637902b68360f7461b1ff", default-features = false }
 
 # Vendored filesystem-format crates (crates/formats/). Their manifests
 # reference these entries with `<name> = { workspace = true }`.
@@ -49,6 +50,7 @@ fs-apfs = { path = "crates/formats/fs-apfs", default-features = false }
 fs-btrfs = { path = "crates/formats/fs-btrfs", default-features = false }
 fs-exfat = { path = "crates/formats/fs-exfat", default-features = false }
 fs-ext = { path = "crates/formats/fs-ext", default-features = false }
+fs-f2fs = { path = "crates/formats/fs-f2fs", default-features = false }
 fs-qnx6 = { path = "crates/formats/fs-qnx6", default-features = false }
 # Format-neutral Linux fscrypt (file-based encryption). Shared by every
 # filesystem the kernel wires it into — ext4 today, f2fs/ubifs/ceph next —
@@ -57,6 +59,7 @@ linux-fscrypt = { path = "crates/formats/linux-fscrypt", default-features = fals
 linux-md = { path = "crates/formats/linux-md", default-features = false }
 linux-lvm = { path = "crates/formats/linux-lvm", default-features = false }
 nt-ldm = { path = "crates/formats/nt-ldm", default-features = false }
+nt-storage-spaces = { path = "crates/formats/nt-storage-spaces", default-features = false }
 nt-compression = { path = "crates/formats/nt-compression", default-features = false }
 nt-bitlocker = { path = "crates/formats/nt-bitlocker", default-features = false }
 
@@ -69,6 +72,8 @@ clap = { version = "4", features = ["derive"] }
 ewf = { version = "0.4", default-features = false }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 lzokay = { version = "2", default-features = false, features = ["alloc", "decompress"] }
+# The version that `flate2` uses.
+miniz_oxide = { version = "0.8", default-features = false }
 # The CLI's `--json` reports. Only the binary serializes anything: the
 # library types stay free of serde so the wire format can outlive their
 # field names.
@@ -78,10 +83,7 @@ tempfile = "3"
 thiserror = { version = "2", default-features = false }
 time = { version = "0.3", default-features = false }
 # Structured diagnostics: libraries emit events, binaries subscribe.
-tracing = { version = "0.1", default-features = false, features = [
-    "std",
-    "attributes",
-] }
+tracing = { version = "0.1", default-features = false, features = ["attributes"] }
 # Subscriber side (binaries only); `tracing-log` also catches fuser's and ewf's `log` records.
 # `json` is what `--json` puts on stderr, so a program driving the CLI reads
 # one object per event instead of `level: message` prose.
@@ -121,11 +123,15 @@ strum_macros = "0.28"
 unicode-normalization = { version = "0.1", default-features = false }
 unicode-casefold = "0.2"
 xxhash-rust = { version = "0.8", default-features = false, features = ["xxh64"] }
+# Decodes zstd in memory of the caller, so a failed allocation is an error. The
+# `kernel-*` features for SIMD stay off: a kernel does not save those registers.
+structured-zstd = { version = "0.5.0", default-features = false }
+# The C library: only the encoder in tests.
 zstd = { version = "0.13", default-features = false }
 
 # Crypto stack (ext4 fscrypt, BitLocker). The majors below are pinned and
 # must be bumped in lockstep — see the individual comments.
-aes = { version = "0.8", default-features = false }
+aes = { version = "0.8", default-features = false, features = ["zeroize"] }
 ccm = { version = "0.5", default-features = false }
 chacha20 = { version = "0.9", default-features = false, features = ["zeroize"] }
 hkdf = { version = "0.12", default-features = false }
@@ -135,7 +141,7 @@ poly1305 = { version = "0.8", default-features = false, features = ["zeroize"] }
 # generation, which conflicts with the project's pinned aes 0.8 / sha2
 # 0.10 (see the sha2 comment below). Bump in lockstep with the sha2 /
 # aes ecosystem.
-polyval = { version = "0.6", default-features = false }
+polyval = { version = "0.6", default-features = false, features = ["zeroize"] }
 # Pinned to 0.10 — sha2 0.11 returns `hybrid_array::Array` from
 # `digest`, which doesn't satisfy the `GenericArray`-based traits in
 # the aes 0.8 / cipher 0.4 ecosystem that nt-bitlocker still depends
@@ -146,7 +152,13 @@ sha2 = { version = "0.10", default-features = false }
 siphasher = { version = "1.0", default-features = false }
 # Pinned to 0.5 — sm4 0.6 requires Rust 1.85 and the cipher 0.5 / digest
 # 0.11 generation, same conflict.
-sm4 = { version = "0.5", default-features = false }
+sm4 = { version = "0.5", default-features = false, features = ["zeroize"] }
+# Without `std` there is no lock in the standard library.
+# `race::OnceBox`, a cell that never makes a thread wait.
+once_cell = { version = "1.21", default-features = false, features = ["alloc", "race"] }
+# The locks of a program for `fsmnt_parser_core::sync`.
+parking_lot = "0.13"
+spin = { version = "0.12", default-features = false, features = ["rwlock", "spin_mutex"] }
 subtle = { version = "2.5", default-features = false }
 xts-mode = { version = "0.5", default-features = false }
 zeroize = { version = "1.7", default-features = false, features = [
@@ -163,6 +175,7 @@ ctrlc = { version = "3.5", features = ["termination"] }
 fs4 = "1"
 fuser = "0.17"
 libc = "0.2"
+rustix = { version = "1.1", default-features = false, features = ["fs", "std"] }
 linux-raw-sys = { version = "0.12", default-features = false }
 
 # Windows mount backend (Dokan)

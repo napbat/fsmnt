@@ -26,16 +26,17 @@ pub(crate) struct Cli {
 #[derive(Args, Clone, Debug, Default)]
 pub(crate) struct FilesystemMountOptions {
     /// Filesystem-owned root to mount (Btrfs and APFS only — the
-    /// single-root formats NTFS, FAT, exFAT, ext, QNX6 and `BitLocker`
-    /// accept just `default`): default, top-level, path:PATH, id:NUMBER,
-    /// index:NUMBER, name:NAME, or role:ROLE.
+    /// single-root formats NTFS, FAT, exFAT, ext, F2FS, QNX6 and
+    /// `BitLocker` accept just `default`): default, top-level, path:PATH,
+    /// id:NUMBER, index:NUMBER, name:NAME, or role:ROLE.
     #[arg(long, value_name = "SELECTOR")]
     pub(crate) fs_root: Option<fsmnt::driver::FilesystemRoot>,
 
     /// Present the volume exactly as it sits on disk: skip ext journal and
-    /// orphan replay. Replay only ever builds an in-memory overlay — the
-    /// source is never written either way — so this selects the raw view
-    /// over the recovered one, e.g. to compare against carving results.
+    /// orphan replay, and show the last checkpoint of F2FS. Replay only ever
+    /// builds an in-memory overlay — the source is never written either way —
+    /// so this selects the raw view over the recovered one, e.g. to compare
+    /// against carving results.
     #[arg(long)]
     pub(crate) no_journal_replay: bool,
 
@@ -55,8 +56,8 @@ pub(crate) struct FilesystemMountOptions {
 
     /// fscrypt master key to unlock encrypted files and filenames with.
     /// Repeatable; applies to every fscrypt-capable filesystem the drivers
-    /// support (today ext4, which is what Android's file-based encryption
-    /// runs on).
+    /// support (ext4 and F2FS, which Android uses with its file-based
+    /// encryption).
     ///
     /// Spelled `<HEX>` or `v2:<HEX>` for a v2 key (16–64 bytes as 32–128
     /// hex digits), `v1:<DESCRIPTOR>:<HEX>` for a v1 key (the descriptor is
@@ -135,8 +136,8 @@ pub(crate) enum Commands {
     /// List the partitions of a drive or a disk image.
     Partitions(PartitionsArgs),
 
-    /// List the volumes of LVM, of Linux software RAID and of Windows dynamic
-    /// disks, also the ones over several disks.
+    /// List the volumes of LVM, of Linux software RAID, of Windows dynamic disks
+    /// and of Storage Spaces, also the ones over several disks.
     Volumes(VolumesArgs),
 
     /// Search a drive or a disk image for filesystems, wherever they sit.
@@ -268,10 +269,10 @@ pub(crate) struct MediaOptions {
     #[arg(long, value_name = "DRIVE:PARTITION", requires = "raw")]
     pub(crate) member: Vec<String>,
 
-    /// Open this volume of LVM, of a RAID or of dynamic disks instead of a
-    /// partition: the name or the
-    /// identifier that `fsmnt volumes` prints. Name the other disks of the
-    /// volume with `--with`.
+    /// Open this volume of LVM, of a RAID, of dynamic disks or of Storage Spaces
+    /// instead of a partition: the name or the identifier that `fsmnt volumes`
+    /// prints. `NAME/0` is the first partition of a volume with a partition
+    /// table. Name the other disks of the volume with `--with`.
     #[arg(
         long,
         value_name = "NAME",
@@ -303,8 +304,13 @@ pub(crate) struct ImageArgs {
     pub(crate) source: String,
 
     /// The new image. The command never replaces a file. A name that ends with
-    /// `.vhd` makes a fixed VHD, and another name a raw image.
+    /// `.vhdx` or `.vhd` makes a virtual disk that grows with its content, and another
+    /// name a raw image.
     pub(crate) output: PathBuf,
+
+    /// Give a VHD its whole size at once.
+    #[arg(long)]
+    pub(crate) fixed: bool,
 
     /// Copy only this partition, as `fsmnt partitions SOURCE` counts them. An
     /// encrypted partition stays encrypted.
@@ -473,8 +479,8 @@ pub(crate) struct MountArgs {
     pub(crate) fstab: Option<String>,
 
     /// Let programs change the files of SOURCE through the volume. SOURCE is
-    /// a directory, or a raw image or a fixed VHD with FAT or exFAT. No
-    /// other program must use the image at the same time.
+    /// a directory, or a raw image or a fixed VHD with a filesystem that fsmnt
+    /// can write. No other program must use the image at the same time.
     #[arg(
         long,
         conflicts_with_all = [
@@ -484,6 +490,12 @@ pub(crate) struct MountArgs {
         ]
     )]
     pub(crate) read_write: bool,
+
+    /// Repair the filesystem before the first change, if it needs that: replay its
+    /// journal, or replace a damaged superblock with its copy. This changes the
+    /// image. Without the option, such a volume does not mount with --read-write.
+    #[arg(long, requires = "read_write")]
+    pub(crate) repair: bool,
 
     /// Volume label shown in the OS file manager. Defaults to the directory
     /// name, the image file stem, or the drive model.

@@ -1,12 +1,29 @@
 //! The allocation of clusters.
 
-use alloc::vec;
 use alloc::vec::Vec;
+
+use fsmnt_parser_core::memory::try_zeroed;
 
 use super::{read_at, write_at};
 use crate::error::{FatError, Result};
 use crate::fat::{Fat, FatType};
 use crate::io::{Read, Seek, Write};
+
+/// A chain that belongs to no file yet.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct NewClusters {
+    pub(super) first: u32,
+    pub(super) last: u32,
+    pub(super) count: u32,
+}
+
+impl NewClusters {
+    /// Whether the clusters follow each other in the volume. The search goes up, and
+    /// starts again at the front at most one time, so the two ends show it.
+    pub(super) fn is_contiguous(&self) -> bool {
+        self.last.checked_sub(self.first) == Some(self.count - 1)
+    }
+}
 
 /// The FAT with its copies.
 ///
@@ -32,8 +49,8 @@ pub(super) struct Table {
 }
 
 impl Table {
-    pub(super) fn new(fat: &Fat, free: u32) -> Self {
-        Self {
+    pub(super) fn new(fat: &Fat, free: u32) -> Result<Self> {
+        Ok(Self {
             kind: fat.fat_type(),
             clusters: fat.total_clusters(),
             start: fat.table_offset(),
@@ -43,12 +60,12 @@ impl Table {
             } else {
                 fat.fat_count()
             },
-            block: vec![0; usize::from(fat.sector_size())],
+            block: try_zeroed(usize::from(fat.sector_size()))?,
             block_start: None,
             block_changed: false,
             free,
             next: 2,
-        }
+        })
     }
 
     pub(super) const fn free_count(&self) -> u32 {
@@ -187,14 +204,14 @@ impl Table {
         Ok((count, last))
     }
 
-    /// Makes a chain of `count` free clusters, and returns its ends.
+    /// Makes a chain of `count` free clusters.
     ///
     /// The chain belongs to nothing yet. A failure allocates nothing.
     pub(super) fn allocate<T: Read + Write + Seek>(
         &mut self,
         fs: &mut T,
         count: u32,
-    ) -> Result<(u32, u32)> {
+    ) -> Result<NewClusters> {
         if count == 0 || count > self.free {
             return Err(FatError::DiskFull);
         }
@@ -214,7 +231,7 @@ impl Table {
                 }
             }
         }
-        Ok((first, last))
+        Ok(NewClusters { first, last, count })
     }
 
     /// Takes the next free cluster, as a chain of one.

@@ -7,21 +7,25 @@
 //! CBC. For inputs with a partial trailing block (length > 16, length
 //! mod 16 != 0), the ciphertext layout is:
 //!
-//!   `head_ct || c_partial (tail_len bytes) || c_last_full (16 bytes)`
+//!   `head_ct || c_last_full (16 bytes) || c_partial (tail_len bytes)`
 //!
 //! where `c_partial` equals the first `tail_len` bytes of the AES-ECB
 //! encryption of the (XOR-with-prev) last full plaintext block, and
 //! `c_last_full` is the AES-ECB encryption of the zero-padded partial
 //! block `XORed` with that same intermediate. See `fs/crypto/fname.c`
-//! `__fname_encrypt` for the kernel's call into `cts(cbc(aes))`.
+//! `__fname_encrypt` for the kernel's call into `cts(cbc(aes))`. CS1, the default of
+//! OpenSSL, has the partial block first instead.
 //!
 //! Generic over the underlying AES variant: AES-256-CBC-CTS for
 //! `FSCRYPT_MODE_AES_256_CTS` (32-byte key) and AES-128-CBC-CTS for
 //! `FSCRYPT_MODE_AES_128_CTS` (16-byte key) share this implementation.
 
+#[cfg(test)]
+use aes::cipher::KeyInit;
 use aes::cipher::consts::U16;
 use aes::cipher::generic_array::GenericArray;
-use aes::cipher::{BlockDecrypt, BlockSizeUser, KeyInit, KeySizeUser};
+use aes::cipher::{BlockDecrypt, BlockSizeUser};
+use fsmnt_parser_core::memory::OutOfMemory;
 
 use crate::error::{FscryptError, Result};
 
@@ -34,31 +38,31 @@ use crate::error::{FscryptError, Result};
 #[cfg(test)]
 pub fn decrypt_cs3<C>(key: &[u8], iv: &[u8; 16], ct: &[u8]) -> Result<alloc::vec::Vec<u8>>
 where
-    C: BlockDecrypt + KeyInit + BlockSizeUser<BlockSize = U16> + KeySizeUser,
+    C: BlockDecrypt + KeyInit + BlockSizeUser<BlockSize = U16>,
 {
-    let mut out = alloc::vec::Vec::with_capacity(ct.len());
-    decrypt_cs3_into::<C>(key, iv, ct, &mut out)?;
+    let cipher = crate::cipher::schedule::<C>(key)?;
+    let mut out = alloc::vec::Vec::new();
+    decrypt_cs3_into(&*cipher, iv, ct, &mut out)?;
     Ok(out)
 }
 
 /// Decrypt `ct` with AES-CBC-CTS (CS3) into reusable storage.
 ///
 /// The output buffer is cleared before use and retains its allocation between
-/// calls. It contains the plaintext on success and is empty when input or key
-/// validation fails.
+/// calls. It contains the plaintext on success and is empty on an error.
 ///
 /// # Errors
 ///
 /// Returns [`FscryptError::InvalidPolicy`] when `ct` is shorter than one AES
-/// block or `key` does not match the selected cipher's key size.
+/// block, and [`FscryptError::OutOfMemory`] when `out` cannot grow.
 pub(crate) fn decrypt_cs3_into<C>(
-    key: &[u8],
+    cipher: &C,
     iv: &[u8; 16],
     ct: &[u8],
     out: &mut alloc::vec::Vec<u8>,
 ) -> Result<()>
 where
-    C: BlockDecrypt + KeyInit + BlockSizeUser<BlockSize = U16> + KeySizeUser,
+    C: BlockDecrypt + BlockSizeUser<BlockSize = U16>,
 {
     out.clear();
     if ct.len() < 16 {
@@ -67,16 +71,13 @@ where
             reason: "CS3 ciphertext shorter than one AES block",
         });
     }
-    let cipher = C::new_from_slice(key).map_err(|_| FscryptError::InvalidPolicy {
-        inode: 0,
-        reason: "AES-CBC-CTS key length does not match the cipher",
-    })?;
+    out.try_reserve(ct.len()).map_err(OutOfMemory::from)?;
     out.extend_from_slice(ct);
 
     let n = ct.len();
     if n == 16 {
         // Single block: degenerate to plain CBC.
-        cbc_decrypt_full_in_place(&cipher, iv, out);
+        cbc_decrypt_full_in_place(cipher, iv, out);
         return Ok(());
     }
     if n.is_multiple_of(16) {
@@ -87,10 +88,10 @@ where
         for i in 0..16 {
             out.swap(tail + i, tail + 16 + i);
         }
-        cbc_decrypt_full_in_place(&cipher, iv, out);
+        cbc_decrypt_full_in_place(cipher, iv, out);
         return Ok(());
     }
-    decrypt_cs3_partial(&cipher, iv, ct, out);
+    decrypt_cs3_partial(cipher, iv, ct, out);
     Ok(())
 }
 
@@ -113,7 +114,7 @@ fn decrypt_cs3_partial<C>(cipher: &C, iv: &[u8; 16], ct: &[u8], out: &mut [u8])
 where
     C: BlockDecrypt + BlockSizeUser<BlockSize = U16>,
 {
-    // Layout: head_ct (multiple of 16) || c_partial (tail_len) || c_last_full (16)
+    // Layout: head_ct (multiple of 16) || c_last_full (16) || c_partial (tail_len)
     let n = ct.len();
     let tail_len = n % 16;
     let head_end = n - tail_len - 16;
@@ -133,8 +134,7 @@ where
         }
     }
 
-    let c_partial = &ct[head_end..head_end + tail_len];
-    let c_last_full = &ct[head_end + tail_len..];
+    let (c_last_full, c_partial) = ct[head_end..].split_at(16);
 
     // 2) AES-ECB-decrypt c_last_full to obtain `d_last_full = p_pad XOR e_last`,
     //    where p_pad = tail || zero-pad(16 - tail_len) and e_last is the
@@ -177,11 +177,11 @@ mod tests {
         "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
     const REFERENCE_IV_HEX: &str = "00000000000000000000000000000000";
 
-    /// 34-byte plaintext (partial-block path; matches openssl
-    /// `aes-256-cbc-cts` and pycryptodome CS3 reconstruction).
+    /// 34-byte plaintext (partial-block path). The ciphertexts of AES come from
+    /// `cts(cbc(aes))` of Linux 6.12, through `AF_ALG`.
     const REFERENCE_PT_PARTIAL: &[u8] = b"the quick brown fox jumps over....";
     const REFERENCE_CT_PARTIAL_HEX: &str =
-        "0a0e7bd98cd0ed18cf725a18dc2e0d93157dad9ab65d30822fbca2f56770b1cacc50";
+        "0a0e7bd98cd0ed18cf725a18dc2e0d93ad9ab65d30822fbca2f56770b1cacc50157d";
 
     /// 32-byte plaintext (full-block path; CS3 swap of the two trailing
     /// CBC blocks).
@@ -189,24 +189,19 @@ mod tests {
     const REFERENCE_CT_FULL_HEX: &str =
         "3e064f3e60b3417b527f8202f9c45ef80b0bfa882c3df2f57aff3fd9601ef4ce";
 
-    /// AES-128-CBC-CTS (CS3) reference vectors, computed via
-    /// `cryptography` AES-128-CBC of the zero-padded plaintext under
-    /// key = (0..16) and IV = 0, then applying the same CS3
-    /// reconstruction (swap last two CT blocks, truncate to PT length).
+    /// AES-128-CBC-CTS (CS3) reference vectors. The partial one comes from Linux,
+    /// and the full one from `cryptography`, with the last two blocks swapped.
     const REFERENCE_KEY128_HEX: &str = "000102030405060708090a0b0c0d0e0f";
     const REFERENCE_CT128_PARTIAL_HEX: &str =
-        "e2228e7dafd51dc06aa04110722be127c607e0c7fd0b2adad14592627ab531e8d098";
+        "e2228e7dafd51dc06aa04110722be127e0c7fd0b2adad14592627ab531e8d098c607";
     const REFERENCE_CT128_FULL_HEX: &str =
         "fbcfc60bc261dd864166b6233b08a087d25363fc721337648a68f34abef3b405";
 
-    /// SM4-CBC-CTS (CS3) reference vectors, computed via
-    /// `cryptography.hazmat.primitives.ciphers.algorithms.SM4` under
-    /// the same key (0..16) and zero IV with the same CS3 reconstruction
-    /// the AES vectors use. SM4 shares the 16-byte block size of AES, so
-    /// the CS3 layout is byte-for-byte identical — only the inner block
-    /// cipher differs.
+    /// SM4-CBC-CTS (CS3) reference vectors under the same key (0..16) and
+    /// zero IV. The partial one comes from `cts(cbc(sm4))` of Linux 6.8, and
+    /// the full one from `cryptography` with the last two blocks swapped.
     const REFERENCE_SM4_CT_PARTIAL_HEX: &str =
-        "635a64ac6bd4ef3cacd587b5083db8bb422eb28bd0aea2b8b84fc104657c772eaabd";
+        "635a64ac6bd4ef3cacd587b5083db8bbb28bd0aea2b8b84fc104657c772eaabd422e";
     const REFERENCE_SM4_CT_FULL_HEX: &str =
         "9acbfa13cc4ea7d3e284fe56d5786cd31da791b129af402a79f7f24bb077fbe5";
 
@@ -268,9 +263,7 @@ mod tests {
     #[test]
     fn decrypt_sm4_round_trips_reference_partial_block() {
         // SM4 plugs into the same generic CS3 path as AES, with a
-        // 16-byte key. The reference vector was computed with the
-        // pyca-cryptography SM4 backend under the same construction
-        // used for the AES vectors above.
+        // 16-byte key.
         let (key, iv) = key128_and_iv();
         let ct = hex(REFERENCE_SM4_CT_PARTIAL_HEX);
         let pt = decrypt_cs3::<Sm4>(&key, &iv, &ct).unwrap();
@@ -285,21 +278,38 @@ mod tests {
         assert_eq!(pt, REFERENCE_PT_FULL);
     }
 
+    /// Linux gives these for the first bytes of `LONG`, with the key and the IV of
+    /// the other vectors.
+    #[test]
+    fn each_length_matches_linux() {
+        const LONG: &[u8] = b"the quick brown fox jumps over....and ei";
+        let (key, iv) = key256_and_iv();
+        for ciphertext in [
+            "0a0e7bd98cd0ed18cf725a18dc2e0d93",
+            "157d885aa43475eda7522d9e8cbea5580a0e7bd98cd0ed18cf725a18dc2e0d93",
+            "0a0e7bd98cd0ed18cf725a18dc2e0d93f42d2065ca4145e40b0c2c639b281504157d885aa43475ed",
+        ] {
+            let ct = hex(ciphertext);
+            let pt = decrypt_cs3::<Aes256>(&key, &iv, &ct).unwrap();
+            assert_eq!(pt, LONG[..ct.len()]);
+        }
+        let (key, iv) = key128_and_iv();
+        for ciphertext in [
+            "e2228e7dafd51dc06aa04110722be127",
+            "c60780cacc935efbc99848f73a439d65e2228e7dafd51dc06aa04110722be127",
+            "e2228e7dafd51dc06aa04110722be12792486b1777ac291c6d1656da0ef5118ec60780cacc935efb",
+        ] {
+            let ct = hex(ciphertext);
+            let pt = decrypt_cs3::<Aes128>(&key, &iv, &ct).unwrap();
+            assert_eq!(pt, LONG[..ct.len()]);
+        }
+    }
+
     #[test]
     fn decrypt_too_short_rejected() {
         let key = [0u8; 32];
         let iv = [0u8; 16];
         assert!(decrypt_cs3::<Aes256>(&key, &iv, &[0u8; 15]).is_err());
-    }
-
-    #[test]
-    fn decrypt_wrong_key_size_rejected() {
-        // Generic API is type-checked at the cipher level, but a slice
-        // of the wrong length for the chosen variant must surface as a
-        // structured error rather than a panic.
-        let iv = [0u8; 16];
-        assert!(decrypt_cs3::<Aes256>(&[0u8; 16], &iv, &[0u8; 16]).is_err());
-        assert!(decrypt_cs3::<Aes128>(&[0u8; 32], &iv, &[0u8; 16]).is_err());
     }
 
     #[test]
@@ -309,7 +319,8 @@ mod tests {
         let mut out = alloc::vec::Vec::with_capacity(ct.len());
         let allocation = out.as_ptr();
 
-        decrypt_cs3_into::<Aes256>(&key, &iv, &ct, &mut out).unwrap();
+        let cipher = crate::cipher::schedule::<Aes256>(&key).unwrap();
+        decrypt_cs3_into(&*cipher, &iv, &ct, &mut out).unwrap();
 
         assert_eq!(out, REFERENCE_PT_FULL);
         assert_eq!(out.as_ptr(), allocation);

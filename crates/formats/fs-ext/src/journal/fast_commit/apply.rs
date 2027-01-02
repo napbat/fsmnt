@@ -1,6 +1,8 @@
 //! Fast-commit pass-B applier and pass-C finalizer. See spec sections 5.2-5.3.
 
-use alloc::collections::BTreeSet;
+use fsmnt_parser_core::memory::try_to_vec;
+
+use crate::sorted_map::SortedSet;
 use alloc::vec::Vec;
 
 use super::extents::{ExtentSurgeon, ExtentSurgeryOutcome, RawExtent};
@@ -46,14 +48,14 @@ pub(crate) struct TxBuffer {
     pub(crate) current_tid: u32,
     pub(crate) tag_counts: FastCommitTagCounts,
     pub(crate) warnings: Vec<FastCommitWarning>,
-    pub(crate) modified_inodes: BTreeSet<u32>,
+    pub(crate) modified_inodes: SortedSet<u32>,
     pub(crate) allocation_units_marked_free: u64,
     pub(crate) allocation_units_marked_allocated: u64,
 }
 
 pub(crate) struct ApplyState {
     pub(crate) plan: FastCommitPlan,
-    pub(crate) modified_inodes: BTreeSet<u32>,
+    pub(crate) modified_inodes: SortedSet<u32>,
     pub(crate) composed_overlay: BlockOverlay,
 }
 
@@ -69,7 +71,7 @@ pub(crate) fn apply_pass<T: Read + Seek>(
     scan: &ScanResult,
 ) -> Result<ApplyState> {
     let mut plan = FastCommitPlan::default();
-    let mut modified_inodes = BTreeSet::new();
+    let mut modified_inodes = SortedSet::new();
 
     if scan.valid_tag_count == 0 {
         propagate_scan_stop(&mut plan, scan);
@@ -151,7 +153,7 @@ struct ApplyRecordContext<'ext, 'work, T> {
     composed_overlay: &'work mut BlockOverlay,
     tx_state: &'work mut Option<(Mutator<'ext>, TxBuffer)>,
     plan: &'work mut FastCommitPlan,
-    modified_inodes: &'work mut BTreeSet<u32>,
+    modified_inodes: &'work mut SortedSet<u32>,
     block_size: u32,
     fc_first: u32,
 }
@@ -160,20 +162,20 @@ fn begin_transaction<'ext>(
     ext: &'ext Ext,
     composed_overlay: &BlockOverlay,
     tx_state: &mut Option<(Mutator<'ext>, TxBuffer)>,
-    payload: &[u8],
+    current_tid: u32,
+    heads: u32,
 ) -> Result<()> {
-    let head = decode_head(payload)?;
-    let superblock_host = composed_overlay.sb_host_block_content.to_vec();
+    let superblock_host = try_to_vec(&composed_overlay.sb_host_block_content)?;
     *tx_state = Some((
-        Mutator::new(ext, &superblock_host),
+        Mutator::new(ext, &superblock_host)?,
         TxBuffer {
-            current_tid: head.tid,
+            current_tid,
             tag_counts: FastCommitTagCounts {
-                head: 1,
+                head: heads,
                 ..FastCommitTagCounts::default()
             },
             warnings: Vec::new(),
-            modified_inodes: BTreeSet::new(),
+            modified_inodes: SortedSet::new(),
             allocation_units_marked_free: 0,
             allocation_units_marked_allocated: 0,
         },
@@ -228,7 +230,7 @@ fn apply_inode_pass_record<T: Read + Seek>(
                 },
             )
             .map_err(mutator_error_to_ext)?;
-        transaction.modified_inodes.insert(inode.fc_ino);
+        transaction.modified_inodes.insert(inode.fc_ino)?;
         transaction.tag_counts.inode += 1;
     }
     Ok(false)
@@ -243,14 +245,16 @@ fn commit_transaction<T: Read + Seek>(context: &mut ApplyRecordContext<'_, '_, T
         mutator.finalize(&mut overlay_reader)
     }
     .map_err(mutator_error_to_ext)?;
-    merge_delta_into_overlay(context.composed_overlay, delta);
+    merge_delta_into_overlay(context.composed_overlay, delta)?;
     context.plan.transactions_replayed += 1;
     merge_tag_counts(&mut context.plan.tag_counts, &transaction.tag_counts);
     context.plan.tag_counts.tail += 1;
     context.plan.last_committed_tid = Some(transaction.current_tid);
     context.plan.allocation_units_marked_free += transaction.allocation_units_marked_free;
     context.plan.allocation_units_marked_allocated += transaction.allocation_units_marked_allocated;
-    context.modified_inodes.extend(transaction.modified_inodes);
+    context
+        .modified_inodes
+        .extend(transaction.modified_inodes)?;
     for warning in transaction.warnings {
         push_warning_capped(context.plan, warning);
     }
@@ -267,16 +271,22 @@ fn apply_record<T: Read + Seek>(
         context.block_size,
         context.fc_first,
     );
+    let next = match (record.tag, &context.tx_state) {
+        (FC_TAG_HEAD, _) => Some((decode_head(record.payload)?.tid, 1)),
+        // A later fast commit of the same transaction has no HEAD.
+        (_, None) => context.plan.last_committed_tid.map(|tid| (tid, 0)),
+        _ => None,
+    };
+    if let Some((tid, heads)) = next {
+        begin_transaction(
+            context.ext,
+            context.composed_overlay,
+            context.tx_state,
+            tid,
+            heads,
+        )?;
+    }
     match record.tag {
-        FC_TAG_HEAD => {
-            begin_transaction(
-                context.ext,
-                context.composed_overlay,
-                context.tx_state,
-                record.payload,
-            )?;
-            Ok(false)
-        }
         FC_TAG_PAD => {
             if let Some((_, transaction)) = context.tx_state.as_mut() {
                 transaction.tag_counts.pad += 1;
@@ -395,7 +405,7 @@ fn apply_add_range_record<'ext, T: Read + Seek>(
     match outcome {
         ExtentSurgeryOutcome::Applied => {
             if let Some((_, tx_buf)) = tx_state.as_mut() {
-                tx_buf.modified_inodes.insert(inum);
+                tx_buf.modified_inodes.insert(inum)?;
                 // Final ADD_RANGE allocation marking is pass-C's job; pass-B
                 // carries frees from replaced mappings and metadata blocks
                 // allocated by extent-tree grow.
@@ -498,23 +508,23 @@ fn finish_del_range(
     outcome: &ExtentSurgeryOutcome,
     allocation_units_freed: u32,
     allocation_units_allocated: u32,
-) -> bool {
+) -> Result<bool> {
     match outcome {
         ExtentSurgeryOutcome::Applied => {
             if let Some((_, transaction)) = tx_state.as_mut() {
                 transaction.tag_counts.del_range += 1;
             }
-            false
+            Ok(false)
         }
         ExtentSurgeryOutcome::AppliedNeedsShrink { .. } => {
             if let Some((_, transaction)) = tx_state.as_mut() {
-                transaction.modified_inodes.insert(record.inum);
+                transaction.modified_inodes.insert(record.inum)?;
                 transaction.allocation_units_marked_free += u64::from(allocation_units_freed);
                 transaction.allocation_units_marked_allocated +=
                     u64::from(allocation_units_allocated);
                 transaction.tag_counts.del_range += 1;
             }
-            false
+            Ok(false)
         }
         ExtentSurgeryOutcome::RequiresMetadataAllocation => {
             stop_current_tx(
@@ -523,7 +533,7 @@ fn finish_del_range(
                 record.position,
                 FastCommitStopReason::ExtentReplayRequiresMetadataAllocation { inum: record.inum },
             );
-            true
+            Ok(true)
         }
         ExtentSurgeryOutcome::Failed(reason) => {
             stop_current_tx(
@@ -535,7 +545,7 @@ fn finish_del_range(
                     reason: *reason,
                 },
             );
-            true
+            Ok(true)
         }
         ExtentSurgeryOutcome::LogicalRangeInvalid { lblk, len } => {
             if let Some((_, transaction)) = tx_state.as_mut() {
@@ -555,7 +565,7 @@ fn finish_del_range(
                 );
                 transaction.tag_counts.del_range += 1;
             }
-            false
+            Ok(false)
         }
     }
 }
@@ -605,14 +615,14 @@ fn apply_del_range_record<'ext, T: Read + Seek>(
             surgeon.allocation_units_allocated(),
         )
     };
-    Ok(finish_del_range(
+    finish_del_range(
         tx_state,
         plan,
         record,
         &outcome,
         allocation_units_freed,
         allocation_units_allocated,
-    ))
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -745,8 +755,8 @@ fn finish_dentry<T: Read + Seek>(
     match outcome {
         DirReplayOutcome::Applied => {
             if let Some((_, transaction)) = tx_state.as_mut() {
-                transaction.modified_inodes.insert(info.parent_inum);
-                transaction.modified_inodes.insert(info.child_inum);
+                transaction.modified_inodes.insert(info.parent_inum)?;
+                transaction.modified_inodes.insert(info.child_inum)?;
                 increment_dentry_tag_count(&mut transaction.tag_counts, info.tag);
             }
         }
@@ -758,7 +768,7 @@ fn finish_dentry<T: Read + Seek>(
                     info.parent_inum,
                     DirectoryReplayReason::HtreeNotMaintained,
                 );
-                transaction.modified_inodes.insert(info.child_inum);
+                transaction.modified_inodes.insert(info.child_inum)?;
                 increment_dentry_tag_count(&mut transaction.tag_counts, info.tag);
             }
         }

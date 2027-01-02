@@ -473,9 +473,9 @@ fn dir_entry_real_index_delegates_key() {
 }
 
 #[test]
-fn index_node_entry_ranges_iterates_two_entries() {
+fn index_node_cursor_visits_two_entries() {
     // Two non-last $R entries followed by a LAST_ENTRY sentinel. The
-    // ranges iterator must advance by index_entry_length each time
+    // cursor must advance by index_entry_length each time
     // (anchors `+` at 492) and stop at the sentinel.
     let e0 = build_synthetic_r_entry([0x01, 0, 0, 0, 0, 0, 0, 0], [0x10, 0, 0, 0xA0], [0; 8], 0);
     let e1 = build_synthetic_r_entry([0x02, 0, 0, 0, 0, 0, 0, 0], [0x20, 0, 0, 0xA0], [0; 8], 0);
@@ -491,12 +491,11 @@ fn index_node_entry_ranges_iterates_two_entries() {
     data.extend_from_slice(&last);
     let total = data.len();
 
-    let ranges = IndexNodeEntryRanges::<NtfsReparsePointIndex>::new(
-        data.clone(),
-        0..total,
-        NtfsPosition::new(0x4000),
-    );
-    let collected: Vec<_> = ranges.collect::<Result<_>>().unwrap();
+    let mut cursor =
+        IndexNodeCursor::<NtfsReparsePointIndex>::new(0..total, NtfsPosition::new(0x4000));
+    let collected: Vec<_> = core::iter::from_fn(|| cursor.next(&data))
+        .collect::<Result<_>>()
+        .unwrap();
     // e0, e1, and the sentinel are all yielded (3 ranges).
     assert_eq!(collected.len(), 3);
     assert_eq!(

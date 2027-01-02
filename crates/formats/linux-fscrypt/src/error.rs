@@ -1,9 +1,10 @@
 //! Failures this crate reports to the filesystem that hosts it.
 //!
-//! The four variants mirror the four ways an fscrypt read can fail:
+//! Four variants mirror the four ways an fscrypt read can fail:
 //! the on-disk policy is malformed, no master key matches it, a
 //! hardware-wrapped key would not unwrap, or the policy names a cipher
-//! or flag combination outside the supported matrix. Host filesystems
+//! or flag combination outside the supported matrix. The fifth one is a
+//! failed allocation, which says nothing about the object. Host filesystems
 //! map them onto their own error type at the glue boundary — `fs-ext`
 //! turns them into `ExtError::{InvalidFscryptPolicy, MissingFscryptKey,
 //! FscryptKeyUnwrapFailed, UnsupportedFscryptMode}`.
@@ -15,6 +16,7 @@
 
 use alloc::string::String;
 
+use fsmnt_parser_core::memory::OutOfMemory;
 use thiserror::Error;
 
 /// Result type of this crate.
@@ -79,4 +81,7 @@ pub enum FscryptError {
         /// Raw fscrypt policy flags.
         flags: u8,
     },
+    /// The system has no memory for a key schedule, a name or an error.
+    #[error("out of memory")]
+    OutOfMemory(#[from] OutOfMemory),
 }

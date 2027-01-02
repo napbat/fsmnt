@@ -2,10 +2,13 @@
 
 use alloc::vec::Vec;
 
+use fsmnt_parser_core::memory::OutOfMemory;
+
 use super::{
     LFN_LAST_ENTRY, LFN_MAX_ENTRIES, LFN_MAX_LEN, LFN_PART_LEN, LFN_SEQ_MASK, LfnEntryData,
     SFN_SIZE, sfn_checksum,
 };
+use crate::error::Result;
 
 /// Collects the slots of a long name, which are before the short entry.
 #[derive(Clone, Debug, Default)]
@@ -25,11 +28,11 @@ impl LongNameCollector {
     }
 
     /// Adds a slot, and returns whether it is a part of a name.
-    pub(crate) fn push(&mut self, slot: &LfnEntryData) -> bool {
+    pub(crate) fn push(&mut self, slot: &LfnEntryData) -> Result<bool> {
         let number = usize::from(slot.sequence & LFN_SEQ_MASK);
         if number == 0 || number > LFN_MAX_ENTRIES {
             self.reset();
-            return false;
+            return Ok(false);
         }
         // The last part of the name comes first.
         if slot.sequence & LFN_LAST_ENTRY != 0 {
@@ -42,12 +45,13 @@ impl LongNameCollector {
             let length = slot.extract_chars(&mut part);
             let start = (number - 1) * LFN_PART_LEN;
             let end = (start + length).min(LFN_MAX_LEN);
-            if self.units.len() < end {
+            if let Some(missing) = end.checked_sub(self.units.len()) {
+                self.units.try_reserve(missing).map_err(OutOfMemory::from)?;
                 self.units.resize(end, 0);
             }
             self.units[start..end].copy_from_slice(&part[..end - start]);
         }
-        self.active
+        Ok(self.active)
     }
 
     /// Returns the name of the entry with the short name `short`, or an empty

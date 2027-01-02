@@ -183,7 +183,7 @@ fn standalone_tail_after_committed_tx_stops_without_losing_committed_state() {
 }
 
 #[test]
-fn standalone_record_after_committed_tx_stops_without_losing_committed_state() {
+fn a_fast_commit_that_did_not_end_does_not_lose_the_one_before() {
     let tx1 = FcTxBuilder::new(100).head(0).build();
     let record = fc_tlv(FC_TAG_PAD, &[0u8; 4]);
     let mut blocks = fc_region(alloc::vec![tx1], 4, BS);
@@ -193,16 +193,21 @@ fn standalone_record_after_committed_tx_stops_without_losing_committed_state() {
 
     assert_eq!(r.last_good_tid, Some(100));
     assert_eq!(r.valid_tag_count, 2);
-    let stop = r.stop.as_ref().expect("record outside transaction stop");
-    assert_eq!(stop.position.block_offset, 0);
+    let stop = r.stop.as_ref().expect("a stop");
     assert!(matches!(
         stop.reason,
-        FastCommitStopReason::MalformedRecord {
-            tag: FC_TAG_PAD,
-            fc_len: 4,
-            reason: "record outside transaction",
-        },
+        FastCommitStopReason::RegionExhaustedMidTransaction
     ));
+}
+
+#[test]
+fn only_the_first_fast_commit_has_a_head() {
+    let first = FcTxBuilder::new(100).head(0).build();
+    let second = FcTxBuilder::new(100).pad(4).build();
+    let blocks = fc_region(alloc::vec![first, second], 4, BS);
+    let r = run_scan(&blocks, 100);
+    assert_eq!(r.valid_tag_count, 4);
+    assert!(r.stop.is_none(), "{:?}", r.stop);
 }
 
 #[test]

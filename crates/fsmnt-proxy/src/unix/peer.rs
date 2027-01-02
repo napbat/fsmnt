@@ -4,21 +4,22 @@ use std::io;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 
+use crate::ProxyError;
+
 /// Fail unless root or the effective user of this process runs the peer.
 ///
 /// # Errors
 ///
-/// Returns [`io::ErrorKind::PermissionDenied`] if another user runs the peer,
-/// or the system error if the credentials cannot be read.
-pub(super) fn verify(stream: &UnixStream) -> io::Result<()> {
-    let peer = peer_uid(stream)?;
-    if is_trusted(peer, effective_uid()) {
-        return Ok(());
+/// Returns [`ProxyError::UntrustedServer`] if another user runs the peer, or the
+/// system error if the credentials cannot be read.
+pub(super) fn verify(stream: &UnixStream) -> Result<(), ProxyError> {
+    let user =
+        peer_uid(stream).map_err(ProxyError::system("could not read the user of the server"))?;
+    if is_trusted(user, effective_uid()) {
+        Ok(())
+    } else {
+        Err(ProxyError::UntrustedServer { user })
     }
-    Err(io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        format!("user {peer} runs the proxy server, not root or the current user"),
-    ))
 }
 
 /// Return whether a client of user `own` can trust a server of user `peer`.
@@ -47,9 +48,9 @@ fn peer_uid(stream: &UnixStream) -> io::Result<libc::uid_t> {
         uid: libc::uid_t::MAX,
         gid: libc::gid_t::MAX,
     };
-    let expected = size_of::<libc::ucred>();
-    let mut len = libc::socklen_t::try_from(expected)
-        .map_err(|_| io::Error::other("credentials size does not fit socklen_t"))?;
+    let expected = libc::socklen_t::try_from(size_of::<libc::ucred>())
+        .expect("the size of `ucred` fits `socklen_t`");
+    let mut len = expected;
     // SAFETY: `stream` keeps the socket open. `credentials` is a writable
     // `ucred`, which is the type that `SO_PEERCRED` writes, and `len` is its
     // size.
@@ -65,8 +66,8 @@ fn peer_uid(stream: &UnixStream) -> io::Result<libc::uid_t> {
     if result != 0 {
         return Err(io::Error::last_os_error());
     }
-    if usize::try_from(len) != Ok(expected) {
-        return Err(io::Error::other("the kernel returned short credentials"));
+    if len != expected {
+        return Err(io::ErrorKind::UnexpectedEof.into());
     }
     Ok(credentials.uid)
 }

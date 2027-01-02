@@ -27,6 +27,7 @@ dependencies = [
  "cfg-if",
  "cipher",
  "cpufeatures 0.2.17",
+ "zeroize",
 ]
 
 [[package]]
@@ -595,11 +596,12 @@ version = "0.5.0"
 dependencies = [
  "blake2",
  "divan",
- "flate2",
  "fsmnt-parser-core",
  "fsmnt-testkit",
  "lzokay",
+ "miniz_oxide",
  "sha2",
+ "structured-zstd",
  "thiserror",
  "xxhash-rust",
  "zerocopy",
@@ -615,6 +617,7 @@ dependencies = [
  "fsmnt-parser-core",
  "fsmnt-testkit",
  "mutants",
+ "spin",
  "thiserror",
  "time",
  "zerocopy",
@@ -632,13 +635,28 @@ dependencies = [
  "fsmnt-testkit",
  "linux-fscrypt",
  "mutants",
+ "once_cell",
  "sha2",
+ "spin",
  "thiserror",
  "time",
- "unicode-casefold",
- "unicode-normalization",
  "zerocopy",
  "zeroize",
+]
+
+[[package]]
+name = "fs-f2fs"
+version = "0.5.0"
+dependencies = [
+ "crc32fast",
+ "fsmnt-parser-core",
+ "fsmnt-testkit",
+ "linux-fscrypt",
+ "lzokay",
+ "sha2",
+ "structured-zstd",
+ "thiserror",
+ "zstd",
 ]
 
 [[package]]
@@ -651,6 +669,7 @@ dependencies = [
  "fsmnt-parser-core",
  "fsmnt-testkit",
  "mutants",
+ "spin",
  "thiserror",
  "time",
  "zerocopy",
@@ -666,11 +685,13 @@ dependencies = [
  "bitflags",
  "chrono",
  "derive_more",
+ "flate2",
  "fsmnt-parser-core",
  "fsmnt-testkit",
  "mutants",
  "nt-compression",
  "nt-string",
+ "spin",
  "strum_macros",
  "thiserror",
  "time",
@@ -683,6 +704,8 @@ version = "0.5.0"
 dependencies = [
  "fsmnt-parser-core",
  "fsmnt-testkit",
+ "sha2",
+ "spin",
  "thiserror",
 ]
 
@@ -707,6 +730,7 @@ dependencies = [
  "fsmnt-driver-api",
  "fsmnt-drivers",
  "fsmnt-host",
+ "fsmnt-hostfile",
  "fsmnt-image",
  "fsmnt-mount",
  "fsmnt-proxy",
@@ -740,8 +764,8 @@ version = "0.5.0"
 dependencies = [
  "crc32fast",
  "fsmnt-parser-core",
- "nostdio",
- "tempfile",
+ "fsmnt-testkit",
+ "spin",
  "thiserror",
  "tracing",
 ]
@@ -750,7 +774,10 @@ dependencies = [
 name = "fsmnt-driver-api"
 version = "0.5.0"
 dependencies = [
+ "chrono",
  "fsmnt-device",
+ "fsmnt-parser-core",
+ "fsmnt-testkit",
  "fsmnt-vfs",
  "tempfile",
  "thiserror",
@@ -763,10 +790,12 @@ name = "fsmnt-drivers"
 version = "0.5.0"
 dependencies = [
  "chrono",
+ "flate2",
  "fs-apfs",
  "fs-btrfs",
  "fs-exfat",
  "fs-ext",
+ "fs-f2fs",
  "fs-fat",
  "fs-ntfs",
  "fs-qnx6",
@@ -775,10 +804,15 @@ dependencies = [
  "fsmnt-parser-core",
  "fsmnt-testkit",
  "fsmnt-vfs",
+ "linux-fscrypt",
  "linux-lvm",
  "linux-md",
  "nt-bitlocker",
  "nt-ldm",
+ "nt-storage-spaces",
+ "once_cell",
+ "sha2",
+ "thiserror",
  "tracing",
 ]
 
@@ -796,11 +830,22 @@ name = "fsmnt-host"
 version = "0.5.0"
 dependencies = [
  "fsmnt-device",
+ "fsmnt-hostfile",
  "fsmnt-proxy",
  "libc",
  "linux-raw-sys",
+ "thiserror",
  "tracing",
  "windows",
+]
+
+[[package]]
+name = "fsmnt-hostfile"
+version = "0.5.0"
+dependencies = [
+ "fsmnt-parser-core",
+ "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -809,13 +854,30 @@ version = "0.5.0"
 dependencies = [
  "ewf",
  "fsmnt-device",
+ "fsmnt-hostfile",
  "fsmnt-parser-core",
- "nostdio",
+ "fsmnt-testkit",
  "sha2",
+ "spin",
  "tempfile",
  "thiserror",
  "tracing",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "fsmnt-kernel-check"
+version = "0.5.0"
+dependencies = [
+ "flate2",
+ "fsmnt-device",
+ "fsmnt-driver-api",
+ "fsmnt-drivers",
+ "fsmnt-parser-core",
+ "fsmnt-testkit",
+ "fsmnt-vfs",
+ "sha2",
+ "spin",
 ]
 
 [[package]]
@@ -825,6 +887,9 @@ dependencies = [
  "chrono",
  "ctrlc",
  "dokan",
+ "fsmnt-drivers",
+ "fsmnt-parser-core",
+ "fsmnt-testkit",
  "fsmnt-vfs",
  "fuser",
  "libc",
@@ -841,8 +906,13 @@ version = "0.5.0"
 dependencies = [
  "cpufeatures 0.3.1",
  "crc32c",
+ "fsmnt-testkit",
  "mutants",
  "nostdio",
+ "parking_lot 0.13.0",
+ "spin",
+ "unicode-casefold",
+ "unicode-normalization",
  "zerocopy",
 ]
 
@@ -850,8 +920,11 @@ dependencies = [
 name = "fsmnt-proxy"
 version = "0.5.0"
 dependencies = [
+ "fsmnt-hostfile",
+ "fsmnt-parser-core",
  "libc",
  "tempfile",
+ "thiserror",
  "tracing",
  "tracing-subscriber",
  "windows",
@@ -861,9 +934,15 @@ dependencies = [
 name = "fsmnt-testkit"
 version = "0.5.0"
 dependencies = [
+ "aes",
+ "ccm",
+ "crc32fast",
  "fsmnt-device",
  "fsmnt-parser-core",
+ "fsmnt-vfs",
  "libloading",
+ "xts-mode",
+ "zstd",
 ]
 
 [[package]]
@@ -873,9 +952,15 @@ dependencies = [
  "bitflags",
  "chrono",
  "fs4",
+ "fsmnt-hostfile",
+ "fsmnt-parser-core",
+ "fsmnt-testkit",
  "nostdio",
+ "once_cell",
+ "rustix",
  "tempfile",
  "thiserror",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -891,7 +976,7 @@ dependencies = [
  "nix 0.30.1",
  "num_enum",
  "page_size",
- "parking_lot",
+ "parking_lot 0.12.5",
  "pkg-config",
  "ref-cast",
  "smallvec",
@@ -1021,9 +1106,9 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 
 [[package]]
 name = "libc"
-version = "0.2.189"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libfuzzer-sys"
@@ -1051,8 +1136,11 @@ version = "0.5.0"
 dependencies = [
  "aes",
  "chacha20",
+ "fsmnt-parser-core",
+ "fsmnt-testkit",
  "hkdf",
  "hmac",
+ "once_cell",
  "poly1305",
  "polyval",
  "sha2",
@@ -1071,6 +1159,7 @@ dependencies = [
  "crc32fast",
  "flate2",
  "fsmnt-parser-core",
+ "fsmnt-testkit",
  "thiserror",
 ]
 
@@ -1079,6 +1168,7 @@ name = "linux-md"
 version = "0.5.0"
 dependencies = [
  "fsmnt-parser-core",
+ "fsmnt-testkit",
  "thiserror",
 ]
 
@@ -1093,6 +1183,15 @@ name = "lock_api"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
+dependencies = [
+ "scopeguard",
+]
+
+[[package]]
+name = "lock_api"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65d91b22da179613dcf4d6ec8349563f52a363f6849e03b00dd0a185ec4a59af"
 dependencies = [
  "scopeguard",
 ]
@@ -1188,8 +1287,8 @@ dependencies = [
 
 [[package]]
 name = "nostdio"
-version = "0.2.1"
-source = "git+https://github.com/coconutbird/nostdio?rev=c847bb91b9910a800f50d3832c1c30f2ca1d787c#c847bb91b9910a800f50d3832c1c30f2ca1d787c"
+version = "0.3.0"
+source = "git+https://github.com/coconutbird/nostdio?rev=c702596885d8837ac07637902b68360f7461b1ff#c702596885d8837ac07637902b68360f7461b1ff"
 
 [[package]]
 name = "nt-bitlocker"
@@ -1199,6 +1298,7 @@ dependencies = [
  "ccm",
  "crc32fast",
  "fsmnt-parser-core",
+ "fsmnt-testkit",
  "secrecy",
  "sha2",
  "thiserror",
@@ -1217,6 +1317,7 @@ dependencies = [
  "fsmnt-testkit",
  "proptest",
  "thiserror",
+ "zerocopy",
 ]
 
 [[package]]
@@ -1225,6 +1326,20 @@ version = "0.5.0"
 dependencies = [
  "fsmnt-parser-core",
  "fsmnt-testkit",
+ "thiserror",
+]
+
+[[package]]
+name = "nt-storage-spaces"
+version = "0.5.0"
+dependencies = [
+ "crc32fast",
+ "fsmnt-device",
+ "fsmnt-image",
+ "fsmnt-parser-core",
+ "fsmnt-testkit",
+ "serde_json",
+ "sha2",
  "thiserror",
 ]
 
@@ -1333,8 +1448,18 @@ version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a"
 dependencies = [
- "lock_api",
- "parking_lot_core",
+ "lock_api 0.4.14",
+ "parking_lot_core 0.9.12",
+]
+
+[[package]]
+name = "parking_lot"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a9cf937ca4e1d0b7578784559063422fc39ae7c5a00f02471f2614d5486fd226"
+dependencies = [
+ "lock_api 0.5.0",
+ "parking_lot_core 0.10.0",
 ]
 
 [[package]]
@@ -1345,7 +1470,19 @@ checksum = "2621685985a2ebf1c516881c026032ac7deafcda1a2c9b7850dc81e3dfcb64c1"
 dependencies = [
  "cfg-if",
  "libc",
- "redox_syscall",
+ "redox_syscall 0.5.18",
+ "smallvec",
+ "windows-link 0.2.1",
+]
+
+[[package]]
+name = "parking_lot_core"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9cfff060068cc18aa7815010fcaf80c68c7fb9e85fc7f5c0f9bf142c21d19826"
+dependencies = [
+ "libc",
+ "redox_syscall 0.9.5",
  "smallvec",
  "windows-link 0.2.1",
 ]
@@ -1384,6 +1521,7 @@ dependencies = [
  "cpufeatures 0.2.17",
  "opaque-debug",
  "universal-hash",
+ "zeroize",
 ]
 
 [[package]]
@@ -1528,6 +1666,15 @@ name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
+dependencies = [
+ "bitflags",
+]
+
+[[package]]
+name = "redox_syscall"
+version = "0.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "580c875845b41ecb1564ad1ae4703044cef774145e3d7a94dc2b3fa7c97868fd"
 dependencies = [
  "bitflags",
 ]
@@ -1739,10 +1886,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90"
 
 [[package]]
+name = "spin"
+version = "0.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0134f9043ed38b087ac4f7d4af44c79e2c9e5094421fe3164f435ce585953b10"
+
+[[package]]
 name = "strsim"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
+
+[[package]]
+name = "structured-zstd"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f781d7a4b17e058535872a45177501004415aa83dc28bcef77200ca3add993da"
+dependencies = [
+ "twox-hash",
+]
 
 [[package]]
 name = "strum_macros"
@@ -1791,7 +1953,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -1983,6 +2145,12 @@ dependencies = [
  "tracing-log",
  "tracing-serde",
 ]
+
+[[package]]
+name = "twox-hash"
+version = "2.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 
 [[package]]
 name = "typenum"

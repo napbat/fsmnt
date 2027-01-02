@@ -1,5 +1,9 @@
 //! QNX6 parser errors.
 
+use alloc::collections::TryReserveError;
+
+use fsmnt_parser_core::memory::OutOfMemory;
+use fsmnt_parser_core::sync::LockError;
 use thiserror::Error;
 
 use crate::SuperblockCopy;
@@ -146,6 +150,69 @@ pub enum Qnx6Error {
     #[error("QNX6 object length {0} cannot be allocated in this process")]
     ObjectTooLarge(u64),
 
+    /// The writer does not support this volume, or a change of it is not safe.
+    #[error("the QNX6 volume cannot be changed: {reason}")]
+    NotWritable {
+        /// What is wrong.
+        reason: &'static str,
+    },
+
+    /// One superblock is damaged, so the newest snapshot can be lost.
+    #[error("the QNX6 {0:?} superblock is damaged; repair it before a change")]
+    DamagedSuperblock(SuperblockCopy),
+
+    /// A block of an object is free in the allocation bitmap.
+    #[error("QNX6 block {0} is in use, but the bitmap has it as free")]
+    DamagedBitmap(u32),
+
+    /// The name exists already.
+    #[error("QNX6 entry already exists")]
+    AlreadyExists,
+
+    /// The directory has entries.
+    #[error("QNX6 directory is not empty")]
+    DirectoryNotEmpty,
+
+    /// A name is empty, too long, or has bytes that QNX does not permit.
+    #[error("invalid QNX6 name")]
+    InvalidName,
+
+    /// The target of a symbolic link is empty or too long.
+    #[error("invalid target of a QNX6 symbolic link")]
+    InvalidLinkTarget,
+
+    /// A directory cannot move into itself.
+    #[error("a QNX6 directory cannot move into itself")]
+    MoveIntoItself,
+
+    /// QNX needs this inode, so nobody can remove or move it.
+    #[error("QNX6 inode {0} belongs to the system")]
+    SystemInode(u32),
+
+    /// The object has as many names as its link counter can hold.
+    #[error("QNX6 inode {0} has too many links")]
+    TooManyLinks(u32),
+
+    /// The volume has no free block.
+    #[error("the QNX6 volume is full")]
+    DiskFull,
+
+    /// The volume has no free inode.
+    #[error("the QNX6 volume has no free inode")]
+    NoFreeInode,
+
+    /// A file cannot have this size.
+    #[error("the QNX6 file is too large")]
+    FileTooLarge,
+
+    /// The handle belongs to another volume.
+    #[error("unknown QNX6 handle")]
+    UnknownHandle,
+
+    /// The system gives no lock.
+    #[error("no lock for the QNX6 volume: {0}")]
+    Lock(LockError),
+
     /// Reserving memory for parser output failed.
     #[error("could not allocate memory for QNX6 parser output")]
     AllocationFailed,
@@ -153,6 +220,27 @@ pub enum Qnx6Error {
     /// The underlying source could not be read or sought.
     #[error("QNX6 I/O error: {0:?}")]
     Io(io::Error),
+}
+
+impl From<OutOfMemory> for Qnx6Error {
+    fn from(_: OutOfMemory) -> Self {
+        Self::AllocationFailed
+    }
+}
+
+impl From<TryReserveError> for Qnx6Error {
+    fn from(_: TryReserveError) -> Self {
+        Self::AllocationFailed
+    }
+}
+
+impl From<LockError> for Qnx6Error {
+    fn from(error: LockError) -> Self {
+        match error {
+            LockError::OutOfMemory => Self::AllocationFailed,
+            LockError::NoSource => Self::Lock(error),
+        }
+    }
 }
 
 impl From<io::Error> for Qnx6Error {

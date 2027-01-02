@@ -1,7 +1,7 @@
 use crate::error::{ExFatError, Result};
 use crate::exfat::ExFat;
 use crate::io::{Read, Seek, SeekFrom};
-use fsmnt_parser_core::io::BlockCache;
+use fsmnt_parser_core::io::{BlockCache, ClusterChains};
 
 /// exFAT FAT entry special values (full 32-bit, unlike FAT32's 28-bit).
 const FAT_ENTRY_FREE: u32 = 0x0000_0000;
@@ -57,6 +57,7 @@ impl ExFat {
 
         let entry_offset = self.fat_offset() + u64::from(cluster) * 4;
         let mut bytes = [0_u8; 4];
+        cache.reserve()?;
         cache.read_exact_at(fs, entry_offset, &mut bytes)?;
         self.classify_next_cluster(cluster, u32::from_le_bytes(bytes))
     }
@@ -82,6 +83,46 @@ impl ExFat {
     pub fn cluster_iter(&self, start_cluster: u32) -> ExFatClusterIterator<'_> {
         ExFatClusterIterator::new(self, start_cluster)
     }
+}
+
+impl ClusterChains for ExFat {
+    type Error = ExFatError;
+
+    fn cluster_size(&self) -> u32 {
+        Self::cluster_size(self)
+    }
+
+    fn table_block(&self) -> usize {
+        sector_size(self)
+    }
+
+    fn cluster_offset(&self, cluster: u32) -> Result<u64> {
+        Self::cluster_offset(self, cluster)
+    }
+
+    fn next_cluster<T: Read + Seek>(
+        &self,
+        fs: &mut T,
+        cluster: u32,
+        cache: &mut BlockCache,
+    ) -> Result<Option<u32>> {
+        self.next_cluster_cached(fs, cluster, cache)
+    }
+
+    fn check_index(&self, index: u32) -> Result<()> {
+        if index < self.cluster_count() {
+            Ok(())
+        } else {
+            Err(ExFatError::ChainLoop {
+                max_clusters: self.cluster_count(),
+            })
+        }
+    }
+}
+
+/// The size of a sector, for a buffer.
+pub(crate) fn sector_size(exfat: &ExFat) -> usize {
+    usize::try_from(exfat.bytes_per_sector()).expect("a supported exFAT sector size fits usize")
 }
 
 /// The clusters of a stream.
@@ -150,10 +191,7 @@ impl<'e> ExFatClusterIterator<'e> {
             clusters_traversed: 0,
             limit: span.count,
             contiguous: span.contiguous,
-            fat_cache: BlockCache::new(
-                usize::try_from(exfat.bytes_per_sector())
-                    .expect("a supported exFAT sector size fits usize"),
-            ),
+            fat_cache: BlockCache::new(sector_size(exfat)),
         }
     }
 

@@ -10,6 +10,7 @@
 
 use alloc::vec::Vec;
 
+use fsmnt_parser_core::memory::{OutOfMemory, try_resize};
 use zerocopy::FromBytes;
 
 use crate::dir_entry::{
@@ -225,7 +226,7 @@ impl<'e> ExFatDirEntries<'e> {
             }
         })?;
 
-        self.buffer.resize(size, 0);
+        try_resize(&mut self.buffer, size)?;
         fs.seek(SeekFrom::Start(offset))?;
         fs.read_exact(&mut self.buffer[..size])?;
 
@@ -320,7 +321,9 @@ impl<'e> ExFatDirEntries<'e> {
                         byte_offset: primary_offset,
                     }
                 })?;
-                name_chars = Vec::with_capacity(usize::from(stream.name_length));
+                name_chars
+                    .try_reserve_exact(usize::from(stream.name_length))
+                    .map_err(OutOfMemory::from)?;
                 stream_entry = Some(stream);
             } else if EntryTypeInfo::from_byte(sec_bytes[0]).is_benign_secondary() {
                 // The specification permits vendor entries after the name.
@@ -367,7 +370,7 @@ impl<'e> ExFatDirEntries<'e> {
                 reason: "failed to parse VolumeLabelEntry",
                 byte_offset: self.last_entry_byte_offset(),
             })?;
-        Ok(ExFatDirItem::VolumeLabel(decode_volume_label(&vl)))
+        Ok(ExFatDirItem::VolumeLabel(decode_volume_label(&vl)?))
     }
 }
 

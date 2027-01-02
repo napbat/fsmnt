@@ -1,149 +1,60 @@
 //! End-to-end traversal checks against a real `mkfs.btrfs` image.
 
-#[cfg(feature = "std")]
-use std::cell::Cell;
-#[cfg(feature = "std")]
-use std::fs::File;
-#[cfg(feature = "std")]
-use std::io::{Read, Seek, SeekFrom};
-#[cfg(feature = "std")]
 use std::path::PathBuf;
-#[cfg(feature = "std")]
-use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
-use fs_btrfs::{Btrfs, BtrfsDirEntry, BtrfsError, BtrfsFileType};
-#[cfg(feature = "std")]
-use fsmnt_testkit::fixture_path;
-use fsmnt_testkit::{Cursor, read_optional_fixture};
+use fs_btrfs::io::ReadAt;
+use fs_btrfs::{Btrfs, BtrfsDirEntry, BtrfsError, BtrfsFileType, BtrfsMembers};
+use fsmnt_testkit::{Cursor, fixture_path, read_optional_fixture};
+
+use crate::image_file::{Corrupting, ImageFile};
 
 const FIXTURE: &str = "testdata/btrfs-basic.img";
 const SUBVOLUME_FIXTURE: &str = "testdata/btrfs-subvolumes.img";
-#[cfg(feature = "std")]
 const LOG_REPLAY_FIXTURE: &str = "testdata/btrfs-log-replay.img";
-#[cfg(feature = "std")]
 const EXTENT_TREE_V2_FIXTURE: &str = "testdata/btrfs-extent-tree-v2.img";
-#[cfg(feature = "std")]
 const EXTENT_TREE_V2_PATTERN: &[u8] = b"fsmnt extent tree v2 checksum pattern 0123456789abcdef\n";
 
-#[cfg(feature = "std")]
-struct CorruptTreeReader {
-    file: File,
-    tree_uuid: [u8; 16],
-    corrupt: bool,
-    position: u64,
-    corruptions: Rc<Cell<u32>>,
-}
-
-#[cfg(feature = "std")]
-struct CorruptPayloadReader {
-    file: File,
-    needle: Vec<u8>,
-    corrupt: bool,
-    corruptions: Rc<Cell<u32>>,
-}
-
-#[cfg(feature = "std")]
-impl CorruptTreeReader {
-    fn new(path: &PathBuf, tree_uuid: [u8; 16], corrupt: bool, corruptions: Rc<Cell<u32>>) -> Self {
-        Self {
-            file: File::open(path).expect("fixture member"),
-            tree_uuid,
-            corrupt,
-            position: 0,
-            corruptions,
-        }
+/// Damages each tree block of the filesystem, but not the superblock.
+fn damage_tree_block(tree_uuid: [u8; 16], offset: u64, data: &mut [u8]) -> bool {
+    let is_tree_block = data.len() > 101
+        && !(0x1_0000..0x1_1000).contains(&offset)
+        && data.get(32..48) == Some(tree_uuid.as_slice());
+    if is_tree_block {
+        data[101] ^= 1;
     }
+    is_tree_block
 }
 
-#[cfg(feature = "std")]
-impl Read for CorruptTreeReader {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        let start = self.position;
-        let read = self.file.read(buffer)?;
-        self.position = self
-            .position
-            .saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
-        if self.corrupt
-            && read > 101
-            && !(0x1_0000..0x1_1000).contains(&start)
-            && buffer.get(32..48) == Some(self.tree_uuid.as_slice())
-        {
-            buffer[101] ^= 1;
-            self.corruptions
-                .set(self.corruptions.get().saturating_add(1));
-        }
-        Ok(read)
+/// Damages the first occurrence of `needle`.
+fn damage_payload(needle: &[u8], data: &mut [u8]) -> bool {
+    let found = data
+        .windows(needle.len())
+        .position(|window| window == needle);
+    if let Some(position) = found {
+        data[position] ^= 1;
     }
-}
-
-#[cfg(feature = "std")]
-impl Seek for CorruptTreeReader {
-    fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
-        self.position = self.file.seek(position)?;
-        Ok(self.position)
-    }
-}
-
-#[cfg(feature = "std")]
-impl CorruptPayloadReader {
-    fn new(path: &PathBuf, needle: &[u8], corrupt: bool, corruptions: Rc<Cell<u32>>) -> Self {
-        Self {
-            file: File::open(path).expect("fixture member"),
-            needle: needle.to_vec(),
-            corrupt,
-            corruptions,
-        }
-    }
-}
-
-#[cfg(feature = "std")]
-impl Read for CorruptPayloadReader {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        let read = self.file.read(buffer)?;
-        if self.corrupt
-            && let Some(offset) = buffer[..read]
-                .windows(self.needle.len())
-                .position(|window| window == self.needle)
-        {
-            buffer[offset] ^= 1;
-            self.corruptions
-                .set(self.corruptions.get().saturating_add(1));
-        }
-        Ok(read)
-    }
-}
-
-#[cfg(feature = "std")]
-impl Seek for CorruptPayloadReader {
-    fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
-        self.file.seek(position)
-    }
+    found.is_some()
 }
 
 fn volume() -> Option<Btrfs<Cursor<Vec<u8>>>> {
     let bytes = read_optional_fixture(env!("CARGO_MANIFEST_DIR"), FIXTURE)?;
-    let mut volume = Btrfs::new(Cursor::new(bytes)).expect("open fixture superblock");
-    volume.initialize().expect("bootstrap fixture trees");
+    let volume = Btrfs::new(Cursor::new(bytes)).expect("open fixture superblock");
     Some(volume)
 }
 
 fn subvolume_fixture() -> Option<Btrfs<Cursor<Vec<u8>>>> {
     let bytes = read_optional_fixture(env!("CARGO_MANIFEST_DIR"), SUBVOLUME_FIXTURE)?;
-    let mut volume = Btrfs::new(Cursor::new(bytes)).expect("open subvolume fixture");
-    volume
-        .initialize()
-        .expect("bootstrap subvolume fixture trees");
+    let volume = Btrfs::new(Cursor::new(bytes)).expect("open subvolume fixture");
     Some(volume)
 }
 
-#[cfg(feature = "std")]
 fn multi_fixture_paths() -> Option<[PathBuf; 2]> {
     let first = fixture_path(env!("CARGO_MANIFEST_DIR"), "testdata/btrfs-multi-1.img");
     let second = fixture_path(env!("CARGO_MANIFEST_DIR"), "testdata/btrfs-multi-2.img");
     (first.exists() && second.exists()).then_some([first, second])
 }
 
-#[cfg(feature = "std")]
 fn parity_fixture_paths(profile: &str, member_count: usize) -> Option<Vec<PathBuf>> {
     let paths: Vec<PathBuf> = (1..=member_count)
         .map(|member| {
@@ -156,7 +67,6 @@ fn parity_fixture_paths(profile: &str, member_count: usize) -> Option<Vec<PathBu
     paths.iter().all(|path| path.exists()).then_some(paths)
 }
 
-#[cfg(feature = "std")]
 fn seed_fixture_paths() -> Option<[PathBuf; 3]> {
     let base = fixture_path(env!("CARGO_MANIFEST_DIR"), "testdata/btrfs-seed-base.img");
     let middle = fixture_path(env!("CARGO_MANIFEST_DIR"), "testdata/btrfs-seed-middle.img");
@@ -164,47 +74,43 @@ fn seed_fixture_paths() -> Option<[PathBuf; 3]> {
     (base.exists() && middle.exists() && top.exists()).then_some([base, middle, top])
 }
 
-#[cfg(feature = "std")]
-fn parity_volume(profile: &str, member_count: usize, missing: &[usize]) -> Option<Btrfs<File>> {
+fn parity_volume(
+    profile: &str,
+    member_count: usize,
+    missing: &[usize],
+) -> Option<Btrfs<ImageFile>> {
     let paths = parity_fixture_paths(profile, member_count)?;
     let readers = paths
         .into_iter()
         .enumerate()
         .filter(|(index, _)| !missing.contains(index))
-        .map(|(_, path)| File::open(path).expect("parity member"))
+        .map(|(_, path)| ImageFile::open(path).expect("parity member"))
         .collect();
-    let mut volume = Btrfs::from_devices(readers).expect("open available parity members");
-    volume
-        .initialize()
-        .expect("bootstrap degraded parity volume");
+    let volume = Btrfs::from_devices(readers).expect("open available parity members");
     Some(volume)
 }
 
-#[cfg(feature = "std")]
-fn multi_volume(reverse: bool) -> Option<Btrfs<File>> {
+fn multi_volume(reverse: bool) -> Option<Btrfs<ImageFile>> {
     let [first, second] = multi_fixture_paths()?;
     let readers = if reverse {
         vec![
-            File::open(second).expect("second member"),
-            File::open(first).expect("first member"),
+            ImageFile::open(second).expect("second member"),
+            ImageFile::open(first).expect("first member"),
         ]
     } else {
         vec![
-            File::open(first).expect("first member"),
-            File::open(second).expect("second member"),
+            ImageFile::open(first).expect("first member"),
+            ImageFile::open(second).expect("second member"),
         ]
     };
-    let mut volume = Btrfs::from_devices(readers).expect("open both members");
-    volume.initialize().expect("bootstrap mirrored metadata");
+    let volume = Btrfs::from_devices(readers).expect("open both members");
     Some(volume)
 }
 
-#[cfg(feature = "std")]
 fn numbered_lines(prefix: &str, count: u32) -> Vec<u8> {
     numbered_lines_with_width(prefix, 5, count)
 }
 
-#[cfg(feature = "std")]
 fn numbered_lines_with_width(prefix: &str, width: usize, count: u32) -> Vec<u8> {
     let mut output = Vec::new();
     for number in 1..=count {
@@ -213,14 +119,12 @@ fn numbered_lines_with_width(prefix: &str, width: usize, count: u32) -> Vec<u8> 
     output
 }
 
-#[cfg(feature = "std")]
 fn repeated_pattern_range(offset: usize, length: usize) -> Vec<u8> {
     (offset..offset.saturating_add(length))
         .map(|index| EXTENT_TREE_V2_PATTERN[index % EXTENT_TREE_V2_PATTERN.len()])
         .collect()
 }
 
-#[cfg(feature = "std")]
 fn patterned_bytes(length: usize, multiplier: usize, addend: usize, modulus: usize) -> Vec<u8> {
     (0..length)
         .map(|index| {
@@ -234,10 +138,8 @@ fn patterned_bytes(length: usize, multiplier: usize, addend: usize, modulus: usi
         .collect()
 }
 
-#[cfg(feature = "std")]
 fn assert_parity_contents(profile: &str, member_count: usize, missing: &[usize], expected: &[u8]) {
-    let mut volume =
-        parity_volume(profile, member_count, missing).expect("generated parity fixture");
+    let volume = parity_volume(profile, member_count, missing).expect("generated parity fixture");
     let file = volume
         .resolve_path([b"parity.txt".as_slice()])
         .expect("parity file");
@@ -261,28 +163,25 @@ fn assert_parity_contents(profile: &str, member_count: usize, missing: &[usize],
     );
 }
 
-#[cfg(feature = "std")]
-fn read_named<R>(volume: &mut Btrfs<R>, name: &[u8]) -> Vec<u8>
+fn read_named<R>(volume: &Btrfs<R>, name: &[u8]) -> Vec<u8>
 where
-    R: fs_btrfs::io::Read + fs_btrfs::io::Seek,
+    R: ReadAt,
 {
     let entry = volume.resolve_path([name]).expect("seed-chain file");
     volume.read_file(entry).expect("read seed-chain file")
 }
 
-#[cfg(feature = "std")]
 fn fixture_fsid(path: &PathBuf) -> [u8; 16] {
-    let mut file = File::open(path).expect("fixture member");
-    file.seek(SeekFrom::Start(0x1_0020))
-        .expect("seek to superblock FSID");
+    let file = ImageFile::open(path).expect("fixture member");
     let mut fsid = [0_u8; 16];
-    file.read_exact(&mut fsid).expect("read superblock FSID");
+    file.read_exact_at(0x1_0020, &mut fsid)
+        .expect("read superblock FSID");
     fsid
 }
 
 #[test]
 fn real_fixture_traverses_directories_and_reads_files() {
-    let Some(mut volume) = volume() else {
+    let Some(volume) = volume() else {
         return;
     };
     let root = volume.root().expect("root");
@@ -320,19 +219,15 @@ fn real_fixture_traverses_directories_and_reads_files() {
     );
 }
 
-#[cfg(feature = "std")]
 #[test]
 fn real_extent_tree_v2_fixture_reads_global_checksum_roots() {
     let path = fixture_path(env!("CARGO_MANIFEST_DIR"), EXTENT_TREE_V2_FIXTURE);
     if !path.exists() {
         return;
     }
-    let mut volume =
-        Btrfs::new(File::open(path).expect("extent-tree-v2 fixture")).expect("open fixture");
+    let volume =
+        Btrfs::new(ImageFile::open(path).expect("extent-tree-v2 fixture")).expect("open fixture");
     assert_eq!(volume.superblock().global_root_count(), 4);
-    volume
-        .initialize()
-        .expect("load global roots and block-group assignments");
 
     let marker = volume
         .resolve_path([b"marker.txt".as_slice()])
@@ -369,7 +264,7 @@ fn real_extent_tree_v2_fixture_reads_global_checksum_roots() {
 
 #[test]
 fn real_fixture_preserves_sparse_holes_and_symlink_targets() {
-    let Some(mut volume) = volume() else {
+    let Some(volume) = volume() else {
         return;
     };
     let sparse = volume
@@ -411,7 +306,7 @@ fn real_fixture_preserves_sparse_holes_and_symlink_targets() {
 
 #[test]
 fn real_fixture_selects_default_nested_and_snapshot_roots() {
-    let Some(mut volume) = subvolume_fixture() else {
+    let Some(volume) = subvolume_fixture() else {
         return;
     };
 
@@ -498,8 +393,7 @@ fn real_fixture_rejects_corrupt_checksummed_file_data() {
     for offset in offsets {
         let mut corrupt = bytes.clone();
         corrupt[offset] ^= 1;
-        let mut volume = Btrfs::new(Cursor::new(corrupt)).expect("open corrupt fixture");
-        volume.initialize().expect("metadata remains valid");
+        let volume = Btrfs::new(Cursor::new(corrupt)).expect("open corrupt fixture");
         let file = volume
             .resolve_path([b"checksummed.txt".as_slice()])
             .expect("checksummed entry");
@@ -516,10 +410,9 @@ fn real_fixture_rejects_corrupt_checksummed_file_data() {
     panic!("none of the fixture payload copies was the mapped data extent");
 }
 
-#[cfg(feature = "std")]
 #[test]
 fn real_multi_device_fixture_reads_across_raid0_stripes() {
-    let Some(mut volume) = multi_volume(true) else {
+    let Some(volume) = multi_volume(true) else {
         return;
     };
     let file = volume
@@ -536,14 +429,13 @@ fn real_multi_device_fixture_reads_across_raid0_stripes() {
     assert_eq!(&range, &actual[60_000..260_000]);
 }
 
-#[cfg(feature = "std")]
 #[test]
 fn multi_device_discovery_reads_all_member_identities_from_one_member() {
     let Some([first, _second]) = multi_fixture_paths() else {
         return;
     };
-    let mut volume =
-        Btrfs::new(File::open(first).expect("first member")).expect("open first member");
+    let mut volume = BtrfsMembers::new(ImageFile::open(first).expect("first member"))
+        .expect("open first member");
     let identities = volume
         .discover_device_identities()
         .expect("discover chunk-tree devices");
@@ -562,13 +454,15 @@ fn multi_device_discovery_reads_all_member_identities_from_one_member() {
     );
 }
 
-#[cfg(feature = "std")]
 #[test]
 fn real_multi_device_fixture_reads_every_compression_format() {
-    let Some(mut volume) = multi_volume(false) else {
+    let Some(volume) = multi_volume(false) else {
         return;
     };
     for compression in ["zlib", "lzo", "zstd"] {
+        if compression == "zstd" && !cfg!(feature = "zstd") {
+            continue;
+        }
         let name = format!("{compression}.txt");
         let file = volume
             .resolve_path([name.as_bytes()])
@@ -584,22 +478,19 @@ fn real_multi_device_fixture_reads_every_compression_format() {
     }
 }
 
-#[cfg(feature = "std")]
 #[test]
 fn multi_device_fixture_rejects_missing_and_duplicate_members() {
     let Some([first, _second]) = multi_fixture_paths() else {
         return;
     };
-    let mut missing =
-        Btrfs::new(File::open(&first).expect("first member")).expect("open degraded member");
     assert!(matches!(
-        missing.initialize(),
+        Btrfs::new(ImageFile::open(&first).expect("first member")),
         Err(BtrfsError::InsufficientDevicesForChunk { .. })
     ));
 
     let duplicate = Btrfs::from_devices(vec![
-        File::open(&first).expect("first member"),
-        File::open(first).expect("duplicate first member"),
+        ImageFile::open(&first).expect("first member"),
+        ImageFile::open(first).expect("duplicate first member"),
     ]);
     assert!(matches!(
         duplicate,
@@ -607,32 +498,33 @@ fn multi_device_fixture_rejects_missing_and_duplicate_members() {
     ));
 }
 
-#[cfg(feature = "std")]
 #[test]
 fn mirrored_metadata_retries_after_checksum_failure() {
     let Some([first, second]) = multi_fixture_paths() else {
         return;
     };
     let fsid = fixture_fsid(&first);
-    let corruptions = Rc::new(Cell::new(0));
-    let readers = vec![
-        CorruptTreeReader::new(&first, fsid, true, Rc::clone(&corruptions)),
-        CorruptTreeReader::new(&second, fsid, false, Rc::clone(&corruptions)),
-    ];
-    let mut volume = Btrfs::from_devices(readers).expect("open both members");
-    volume.initialize().expect("retry valid mirrored metadata");
+    let corruptions = AtomicU32::new(0);
+    let readers = [(first, true), (second, false)]
+        .into_iter()
+        .map(|(path, corrupt)| {
+            Corrupting::open(path, &corruptions, move |offset, data: &mut [u8]| {
+                corrupt && damage_tree_block(fsid, offset, data)
+            })
+        })
+        .collect();
+    let volume = Btrfs::from_devices(readers).expect("open both members");
     let root = volume.root().expect("root after mirror retry");
     assert_ne!(
         volume.read_dir(root).expect("root entries"),
         [] as [fs_btrfs::BtrfsDirEntry; 0]
     );
     assert!(
-        corruptions.get() > 0,
+        corruptions.load(Ordering::Relaxed) > 0,
         "the faulty mirror must have been exercised"
     );
 }
 
-#[cfg(feature = "std")]
 #[test]
 fn real_raid5_fixture_reads_healthy_and_each_degraded_member() {
     if parity_fixture_paths("raid5", 3).is_none() {
@@ -645,7 +537,6 @@ fn real_raid5_fixture_reads_healthy_and_each_degraded_member() {
     }
 }
 
-#[cfg(feature = "std")]
 #[test]
 fn real_raid6_fixture_reads_healthy_and_up_to_two_degraded_members() {
     if parity_fixture_paths("raid6", 4).is_none() {
@@ -661,18 +552,16 @@ fn real_raid6_fixture_reads_healthy_and_up_to_two_degraded_members() {
     }
 }
 
-#[cfg(feature = "std")]
 #[test]
 fn parity_fixtures_reject_too_many_missing_members() {
     for (profile, member_count, retained) in [("raid5", 3_usize, 1_usize), ("raid6", 4, 1)] {
         let Some(paths) = parity_fixture_paths(profile, member_count) else {
             return;
         };
-        let mut volume = Btrfs::new(File::open(&paths[retained]).expect("retained parity member"))
-            .expect("open degraded parity member");
+        let member = ImageFile::open(&paths[retained]).expect("retained parity member");
         assert!(
             matches!(
-                volume.initialize(),
+                Btrfs::new(member),
                 Err(BtrfsError::InsufficientDevicesForChunk { .. })
             ),
             "{profile} must reject excessive member loss"
@@ -680,27 +569,22 @@ fn parity_fixtures_reject_too_many_missing_members() {
     }
 }
 
-#[cfg(feature = "std")]
 #[test]
 fn raid6_checksum_retry_recovers_two_silently_corrupt_data_members() {
     let Some(paths) = parity_fixture_paths("raid6", 4) else {
         return;
     };
-    let corruptions: Vec<Rc<Cell<u32>>> = paths.iter().map(|_| Rc::new(Cell::new(0))).collect();
+    let corruptions: Vec<AtomicU32> = paths.iter().map(|_| AtomicU32::new(0)).collect();
     let readers = paths
         .iter()
         .enumerate()
         .map(|(index, path)| {
-            CorruptPayloadReader::new(
-                path,
-                b"raid6-data-line-",
-                index < 2,
-                Rc::clone(&corruptions[index]),
-            )
+            Corrupting::open(path, &corruptions[index], move |_, data: &mut [u8]| {
+                index < 2 && damage_payload(b"raid6-data-line-", data)
+            })
         })
         .collect();
-    let mut volume = Btrfs::from_devices(readers).expect("open corrupt RAID6 members");
-    volume.initialize().expect("bootstrap RAID6 metadata");
+    let volume = Btrfs::from_devices(readers).expect("open corrupt RAID6 members");
     let file = volume
         .resolve_path([b"parity.txt".as_slice()])
         .expect("RAID6 parity file");
@@ -709,82 +593,73 @@ fn raid6_checksum_retry_recovers_two_silently_corrupt_data_members() {
         numbered_lines_with_width("raid6-data-line", 6, 131_072)
     );
     assert!(
-        corruptions[..2].iter().all(|counter| counter.get() > 0),
+        corruptions[..2]
+            .iter()
+            .all(|counter| counter.load(Ordering::Relaxed) > 0),
         "both corrupt data members must be exercised"
     );
 }
 
-#[cfg(feature = "std")]
 #[test]
 fn real_seed_chain_reads_each_layer_and_standalone_seed() {
     let Some([base, middle, top]) = seed_fixture_paths() else {
         return;
     };
 
-    let mut base_volume =
-        Btrfs::new(File::open(&base).expect("base seed")).expect("open base seed");
-    base_volume.initialize().expect("initialize base seed");
+    let base_volume =
+        Btrfs::new(ImageFile::open(&base).expect("base seed")).expect("open base seed");
     assert!(base_volume.superblock().is_seeding());
-    assert_eq!(read_named(&mut base_volume, b"layer.txt"), b"base layer\n");
+    assert_eq!(read_named(&base_volume, b"layer.txt"), b"base layer\n");
     assert_eq!(
-        read_named(&mut base_volume, b"base-only.txt"),
+        read_named(&base_volume, b"base-only.txt"),
         numbered_lines("seed-base-line", 32_768)
     );
 
-    let mut middle_volume = Btrfs::from_devices(vec![
-        File::open(&base).expect("base seed"),
-        File::open(&middle).expect("middle seed"),
+    let middle_volume = Btrfs::from_devices(vec![
+        ImageFile::open(&base).expect("base seed"),
+        ImageFile::open(&middle).expect("middle seed"),
     ])
     .expect("open middle seed chain");
-    middle_volume
-        .initialize()
-        .expect("initialize middle seed chain");
     assert!(middle_volume.superblock().is_seeding());
+    assert_eq!(read_named(&middle_volume, b"layer.txt"), b"middle layer\n");
     assert_eq!(
-        read_named(&mut middle_volume, b"layer.txt"),
-        b"middle layer\n"
-    );
-    assert_eq!(
-        read_named(&mut middle_volume, b"base-only.txt"),
+        read_named(&middle_volume, b"base-only.txt"),
         numbered_lines("seed-base-line", 32_768)
     );
     assert_eq!(
-        read_named(&mut middle_volume, b"middle-only.txt"),
+        read_named(&middle_volume, b"middle-only.txt"),
         numbered_lines("seed-middle-line", 32_768)
     );
 
-    let mut top_volume = Btrfs::from_devices(vec![
-        File::open(&middle).expect("middle seed"),
-        File::open(&top).expect("top sprout"),
-        File::open(&base).expect("base seed"),
+    let top_volume = Btrfs::from_devices(vec![
+        ImageFile::open(&middle).expect("middle seed"),
+        ImageFile::open(&top).expect("top sprout"),
+        ImageFile::open(&base).expect("base seed"),
     ])
     .expect("open complete seed chain");
-    top_volume
-        .initialize()
-        .expect("initialize complete seed chain");
     assert!(!top_volume.superblock().is_seeding());
-    assert_eq!(read_named(&mut top_volume, b"layer.txt"), b"top layer\n");
+    assert_eq!(read_named(&top_volume, b"layer.txt"), b"top layer\n");
     assert_eq!(
-        read_named(&mut top_volume, b"base-only.txt"),
+        read_named(&top_volume, b"base-only.txt"),
         numbered_lines("seed-base-line", 32_768)
     );
     assert_eq!(
-        read_named(&mut top_volume, b"middle-only.txt"),
+        read_named(&top_volume, b"middle-only.txt"),
         numbered_lines("seed-middle-line", 32_768)
     );
     assert_eq!(
-        read_named(&mut top_volume, b"top-only.txt"),
+        read_named(&top_volume, b"top-only.txt"),
         numbered_lines("seed-top-line", 32_768)
     );
 }
 
-#[cfg(feature = "std")]
 #[test]
 fn seed_chain_discovery_finds_members_across_distinct_fsids() {
     let Some([_base, _middle, top]) = seed_fixture_paths() else {
         return;
     };
-    let mut volume = Btrfs::new(File::open(top).expect("top sprout")).expect("open top sprout");
+    let mut volume =
+        BtrfsMembers::new(ImageFile::open(top).expect("top sprout")).expect("open top sprout");
     let identities = volume
         .discover_device_identities()
         .expect("discover seed-chain devices");
@@ -798,7 +673,6 @@ fn seed_chain_discovery_finds_members_across_distinct_fsids() {
     );
 }
 
-#[cfg(feature = "std")]
 #[test]
 fn seed_chain_rejects_a_missing_dependency() {
     let Some([base, middle, top]) = seed_fixture_paths() else {
@@ -806,38 +680,35 @@ fn seed_chain_rejects_a_missing_dependency() {
     };
     for readers in [
         vec![
-            File::open(&middle).expect("middle seed"),
-            File::open(&top).expect("top sprout"),
+            ImageFile::open(&middle).expect("middle seed"),
+            ImageFile::open(&top).expect("top sprout"),
         ],
         vec![
-            File::open(&base).expect("base seed"),
-            File::open(&top).expect("top sprout"),
+            ImageFile::open(&base).expect("base seed"),
+            ImageFile::open(&top).expect("top sprout"),
         ],
     ] {
-        let mut volume = Btrfs::from_devices(readers).expect("open incomplete seed chain");
         assert!(matches!(
-            volume.initialize(),
+            Btrfs::from_devices(readers),
             Err(BtrfsError::InsufficientDevicesForChunk { .. })
         ));
     }
 }
 
-#[cfg(feature = "std")]
 #[test]
 fn real_tree_log_replays_fsync_create_modify_delete_rename_and_resize() {
     let path = fixture_path(env!("CARGO_MANIFEST_DIR"), LOG_REPLAY_FIXTURE);
     if !path.exists() {
         return;
     }
-    let mut volume =
-        Btrfs::new(File::open(path).expect("tree-log fixture")).expect("open tree-log fixture");
+    let volume = Btrfs::new(ImageFile::open(path).expect("tree-log fixture"))
+        .expect("open tree-log fixture");
     assert!(volume.superblock().generation() > 0);
     assert!(volume.superblock().log_root().is_some_and(|logical| {
         logical.is_multiple_of(u64::from(volume.superblock().sector_size()))
     }));
     assert_eq!(volume.superblock().log_root_level(), 0);
     assert_eq!(volume.superblock().log_root_transid(), 0);
-    volume.initialize().expect("project pending tree log");
 
     let root = volume.root().expect("tree-log root");
     let names: Vec<Vec<u8>> = volume
@@ -863,20 +734,17 @@ fn real_tree_log_replays_fsync_create_modify_delete_rename_and_resize() {
     );
 
     assert_eq!(
-        read_named(&mut volume, b"created.txt"),
+        read_named(&volume, b"created.txt"),
         b"created through tree log\n"
     );
+    assert_eq!(read_named(&volume, b"modified.txt"), b"logged version\n");
     assert_eq!(
-        read_named(&mut volume, b"modified.txt"),
-        b"logged version\n"
-    );
-    assert_eq!(
-        read_named(&mut volume, b"rename-new.txt"),
+        read_named(&volume, b"rename-new.txt"),
         b"rename after commit\n"
     );
-    assert_eq!(read_named(&mut volume, b"truncated.txt"), b"tiny");
+    assert_eq!(read_named(&volume, b"truncated.txt"), b"tiny");
     assert_eq!(
-        read_named(&mut volume, b"extended.txt"),
+        read_named(&volume, b"extended.txt"),
         b"committed prefix\nlogged suffix\n"
     );
     assert!(matches!(
@@ -889,37 +757,62 @@ fn real_tree_log_replays_fsync_create_modify_delete_rename_and_resize() {
     ));
 }
 
-#[cfg(feature = "std")]
 #[test]
 fn real_tree_log_replays_checksummed_extents_overwrites_holes_and_size_changes() {
     let path = fixture_path(env!("CARGO_MANIFEST_DIR"), LOG_REPLAY_FIXTURE);
     if !path.exists() {
         return;
     }
-    let mut volume =
-        Btrfs::new(File::open(path).expect("tree-log fixture")).expect("open tree-log fixture");
-    volume.initialize().expect("project pending tree log");
+    let volume = Btrfs::new(ImageFile::open(path).expect("tree-log fixture"))
+        .expect("open tree-log fixture");
 
     assert_eq!(
-        read_named(&mut volume, b"large-created.bin"),
+        read_named(&volume, b"large-created.bin"),
         patterned_bytes(786_432, 23, 7, 229)
     );
 
     let mut modified = patterned_bytes(1_048_576, 17, 3, 251);
     modified[327_680..524_288].copy_from_slice(&patterned_bytes(196_608, 29, 11, 227));
-    assert_eq!(read_named(&mut volume, b"large-modified.bin"), modified);
+    assert_eq!(read_named(&volume, b"large-modified.bin"), modified);
 
     let mut hole = patterned_bytes(524_288, 11, 5, 241);
     hole[131_072..262_144].fill(0);
-    assert_eq!(read_named(&mut volume, b"large-hole.bin"), hole);
+    assert_eq!(read_named(&volume, b"large-hole.bin"), hole);
 
     let truncated = patterned_bytes(786_432, 13, 9, 239);
     assert_eq!(
-        read_named(&mut volume, b"large-truncated.bin"),
+        read_named(&volume, b"large-truncated.bin"),
         truncated[..100_003]
     );
 
     let mut extended = patterned_bytes(131_072, 19, 1, 233);
     extended.extend(patterned_bytes(196_608, 31, 13, 223));
-    assert_eq!(read_named(&mut volume, b"large-extended.bin"), extended);
+    assert_eq!(read_named(&volume, b"large-extended.bin"), extended);
+}
+
+#[test]
+fn threads_read_one_open_file_at_the_same_time() {
+    let Some(volume) = multi_volume(false) else {
+        return;
+    };
+    let entry = volume
+        .resolve_path([b"lzo.txt".as_slice()])
+        .expect("compressed file");
+    let file = volume.open_file(entry).expect("open compressed file");
+    let expected = numbered_lines("compressed-lzo-line", 8192);
+    std::thread::scope(|scope| {
+        // More threads than the file and the volume keep caches.
+        for thread in 0..8 {
+            let (volume, file, expected) = (&volume, &file, &expected);
+            scope.spawn(move || {
+                let mut buffer = vec![0; 3000 + thread];
+                for start in (thread * 1000..expected.len()).step_by(20_011) {
+                    let count = file
+                        .read_at(volume, start as u64, &mut buffer)
+                        .expect("read at the same time");
+                    assert!(buffer[..count] == expected[start..start + count]);
+                }
+            });
+        }
+    });
 }

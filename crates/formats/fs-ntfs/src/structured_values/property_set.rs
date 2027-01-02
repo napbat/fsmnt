@@ -1,8 +1,9 @@
-use arrayvec::ArrayVec;
+use alloc::vec::Vec;
 
 use crate::attribute::NtfsAttributeType;
 use crate::attribute::value::{NtfsAttributeValue, NtfsResidentAttributeValue};
 use crate::error::{NtfsError, Result};
+use crate::helpers::read_bytes;
 use crate::io::{Read, Seek};
 use crate::structured_values::{
     NtfsStructuredValue, NtfsStructuredValueFromResidentAttributeValue,
@@ -15,7 +16,6 @@ use crate::types::NtfsPosition;
 /// inside an MFT record (typically 1KB, at most 4KB). 4KB is therefore a safe
 /// upper bound that accommodates the largest possible MFT record size.
 const MAX_PROPERTY_SET_SIZE: usize = 4096;
-const MAX_PROPERTY_SET_SIZE_U64: u64 = 4096;
 
 /// Structure of a `$PROPERTY_SET` attribute (type 0xF0).
 ///
@@ -31,7 +31,7 @@ const MAX_PROPERTY_SET_SIZE_U64: u64 = 4096;
 /// Reference: MS-FSCC Section 5.6 (marked "Obsolete")
 #[derive(Clone, Debug)]
 pub struct NtfsPropertySet {
-    data: ArrayVec<u8, MAX_PROPERTY_SET_SIZE>,
+    data: Vec<u8>,
 }
 
 impl NtfsPropertySet {
@@ -39,21 +39,18 @@ impl NtfsPropertySet {
     where
         T: Read,
     {
-        if value_length > MAX_PROPERTY_SET_SIZE_U64 {
+        let Some(length) = usize::try_from(value_length)
+            .ok()
+            .filter(|length| *length <= MAX_PROPERTY_SET_SIZE)
+        else {
             return Err(NtfsError::InvalidStructuredValueSize {
                 position,
                 ty: NtfsAttributeType::PropertySet,
-                expected: MAX_PROPERTY_SET_SIZE_U64,
+                expected: u64::try_from(MAX_PROPERTY_SET_SIZE).expect("the limit fits u64"),
                 actual: value_length,
             });
-        }
-
-        let value_length =
-            usize::try_from(value_length).expect("validated property set size fits in usize");
-
-        let mut data = ArrayVec::from([0u8; MAX_PROPERTY_SET_SIZE]);
-        r.read_exact(&mut data[..value_length])?;
-        data.truncate(value_length);
+        };
+        let data = read_bytes(r, length)?;
 
         Ok(Self { data })
     }
@@ -89,7 +86,7 @@ impl<'f> NtfsStructuredValueFromResidentAttributeValue<'_, 'f> for NtfsPropertyS
 impl<'a> arbitrary::Arbitrary<'a> for NtfsPropertySet {
     fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
         let len = usize::from(u.arbitrary::<u16>()?) % (MAX_PROPERTY_SET_SIZE + 1);
-        let mut data = ArrayVec::new();
+        let mut data = Vec::new();
         for _ in 0..len {
             data.push(u.arbitrary()?);
         }

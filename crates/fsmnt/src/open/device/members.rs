@@ -6,23 +6,22 @@
 //! logical-volume selection behave the same whether the extent came from a
 //! partition table, a scan, or a byte offset.
 
-use std::io::{Read, Seek};
 use std::sync::Arc;
 
 use tracing::debug;
 
 use fsmnt_device::{
-    AbsentHead, DetectedBootSector, DeviceMember, DeviceReader, DeviceSet, HostDriveId,
-    HostVolumeResolver, LogicalVolumeId, PartitionAddress, PartitionReader, PhysicalExtent,
-    ReadSubstitutions, SectorReader, SourceMemberId, SourceOrigin, TolerantReader,
-    select_logical_volume,
+    AbsentHead, DetectedBootSector, DeviceMember, DeviceSet, HostDriveId, HostVolumeResolver,
+    LogicalVolumeId, PartitionAddress, PartitionReader, PhysicalExtent, ReadAt, ReadSubstitutions,
+    SectorReader, SourceMemberId, SourceOrigin, TolerantReader, select_logical_volume,
 };
 use fsmnt_driver_api::{
     DriverRegistry, FilesystemMemberId, FilesystemOpenOptions, ResolvedMemberDiscovery,
 };
 
 use super::{
-    LocatedPartition, OpenedPartition, locate_partition, locate_partitions, whole_sectors,
+    LocatedPartition, OpenDeviceError, OpenedPartition, locate_partition, locate_partitions,
+    whole_sectors,
 };
 use crate::layout::LayoutOrigin;
 use crate::open::truncation;
@@ -44,11 +43,11 @@ impl ReadPolicy {
     }
 
     /// Wrap a member's reader according to the policy.
-    fn wrap<R: Read + Seek + Send + 'static>(
+    fn wrap<R: ReadAt + 'static>(
         &self,
         reader: R,
         length: u64,
-    ) -> std::io::Result<Box<dyn DeviceReader>> {
+    ) -> std::io::Result<Box<dyn ReadAt>> {
         Ok(match &self.substitutions {
             Some(stats) => Box::new(TolerantReader::with_stats(
                 reader,
@@ -67,7 +66,7 @@ pub(super) fn open_logical_partition<E: HostVolumeResolver>(
     drivers: &DriverRegistry,
     filesystem: &FilesystemOpenOptions,
     policy: &ReadPolicy,
-) -> Result<OpenedPartition, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<OpenedPartition, OpenDeviceError> {
     let candidates = E::logical_volumes(&located.extent)?;
     debug!(
         drive = %located.extent.drive(),
@@ -118,7 +117,7 @@ pub(super) fn open_raw_partitions<E: HostVolumeResolver>(
     drivers: &DriverRegistry,
     filesystem: &FilesystemOpenOptions,
     policy: &ReadPolicy,
-) -> Result<OpenedPartition, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<OpenedPartition, OpenDeviceError> {
     let mut extents = Vec::with_capacity(additional.len().saturating_add(1));
     extents.push(primary.extent.clone());
     let mut primary_member = open_raw_member::<E>(primary, policy)?;
@@ -131,12 +130,11 @@ pub(super) fn open_raw_partitions<E: HostVolumeResolver>(
     for address in additional {
         let located = locate_partition::<E>(address.drive(), address.partition(), sector_size)?;
         let mut member = open_raw_member::<E>(&located, policy)?;
-        if let (Some(primary), Some(candidate)) = (
-            primary_discovery.as_ref(),
-            discover_member(drivers, &mut member)?,
-        ) && member_matches(primary, &candidate, &discovered_ids)
+        if let Some(primary) = primary_discovery.as_ref()
+            && let Some(identity) =
+                new_member(drivers, primary, &discovered_ids, &devices, &mut member)?
         {
-            discovered_ids.push(candidate.discovery().member().clone());
+            discovered_ids.push(identity);
         }
         extents.push(located.extent.clone());
         devices.push(member)?;
@@ -181,26 +179,31 @@ pub(super) fn open_raw_partitions<E: HostVolumeResolver>(
 fn discover_member(
     drivers: &DriverRegistry,
     member: &mut DeviceMember,
-) -> Result<Option<ResolvedMemberDiscovery>, Box<dyn std::error::Error + Send + Sync>> {
-    let detected = fsmnt_device::detect_boot_sector_at(member.reader_mut(), 0);
-    let restored = std::io::Seek::seek(member.reader_mut(), std::io::SeekFrom::Start(0));
-    let detected = match (detected, restored) {
-        (Ok(detected), Ok(_)) => detected,
-        (Err(error), _) | (Ok(_), Err(error)) => return Err(error.into()),
-    };
+) -> Result<Option<ResolvedMemberDiscovery>, OpenDeviceError> {
+    let detected = fsmnt_device::detect_boot_sector_at(member.reader(), 0)?;
     Ok(drivers.discover_members(member, detected)?)
 }
 
-fn member_matches(
+/// The identity of `candidate`, if the filesystem of `primary` needs it and the set does
+/// not have it yet.
+fn new_member(
+    drivers: &DriverRegistry,
     primary: &ResolvedMemberDiscovery,
-    candidate: &ResolvedMemberDiscovery,
     discovered_ids: &[FilesystemMemberId],
-) -> bool {
-    let candidate_id = candidate.discovery().member();
-    primary.driver_name() == candidate.driver_name()
-        && primary.discovery().detected() == candidate.discovery().detected()
-        && primary.discovery().requires(candidate_id)
-        && !discovered_ids.contains(candidate_id)
+    devices: &DeviceSet,
+    candidate: &mut DeviceMember,
+) -> Result<Option<FilesystemMemberId>, OpenDeviceError> {
+    let identity = match discover_member(drivers, candidate)? {
+        Some(found) => {
+            let is_same_format = primary.driver_name() == found.driver_name()
+                && primary.discovery().detected() == found.discovery().detected();
+            is_same_format.then(|| found.discovery().member().clone())
+        }
+        None => drivers.recognize_member(primary, devices.primary(), candidate)?,
+    };
+    Ok(identity.filter(|identity| {
+        primary.discovery().requires(identity) && !discovered_ids.contains(identity)
+    }))
 }
 
 fn discovery_complete(
@@ -250,22 +253,21 @@ fn discover_raw_partitions<E: HostVolumeResolver>(
             let Ok(mut member) = open_raw_member::<E>(&located, policy) else {
                 continue;
             };
-            let Ok(Some(candidate)) = discover_member(drivers, &mut member) else {
+            let Ok(Some(identity)) =
+                new_member(drivers, primary, discovered_ids, devices, &mut member)
+            else {
                 continue;
             };
-            if !member_matches(primary, &candidate, discovered_ids) {
-                continue;
-            }
             if devices.push(member).is_err() {
                 continue;
             }
             debug!(
                 drive = %located.extent.drive(),
                 offset = located.extent.offset(),
-                member = ?candidate.discovery().member(),
+                member = ?identity,
                 "adopted another partition as a member of the same filesystem"
             );
-            discovered_ids.push(candidate.discovery().member().clone());
+            discovered_ids.push(identity);
             extents.push(located.extent);
             if discovery_complete(primary, discovered_ids) {
                 return;
@@ -277,7 +279,7 @@ fn discover_raw_partitions<E: HostVolumeResolver>(
 fn open_raw_member<E: HostVolumeResolver>(
     located: &LocatedPartition,
     policy: &ReadPolicy,
-) -> Result<DeviceMember, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<DeviceMember, OpenDeviceError> {
     let reader = E::open_drive(located.extent.drive())?;
     let zone_reporter = E::physical_zone_reporter(&located.extent)?;
     let length = whole_sectors(located.extent.length(), located.sector_size);
@@ -300,33 +302,26 @@ fn open_raw_member<E: HostVolumeResolver>(
 }
 
 fn open_devices(
-    mut devices: DeviceSet,
+    devices: DeviceSet,
     source: SourceOrigin,
     size: u64,
     layout_origin: Option<LayoutOrigin>,
     drivers: &DriverRegistry,
     filesystem: &FilesystemOpenOptions,
     policy: &ReadPolicy,
-) -> Result<OpenedPartition, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<OpenedPartition, OpenDeviceError> {
     // Bounded to the member so a dead sector 0 can still be classified from
     // the format's backup copies (see `detect_boot_sector_within`).
-    let length = devices.primary_mut().length();
+    let length = devices.primary().length();
     // A volume whose head the device never carried has nothing at byte 0 to
     // classify; that is not a failure of the medium, and the caller's
     // backup-superblock request is what names the driver instead.
-    let detected = match fsmnt_device::detect_boot_sector_within(
-        devices.primary_mut().reader_mut(),
-        0,
-        length,
-    ) {
-        Ok(detected) => detected,
-        Err(error) if AbsentHead::in_error(&error).is_some() => DetectedBootSector::Unknown,
-        Err(error) => return Err(error.into()),
-    };
-    std::io::Seek::seek(
-        devices.primary_mut().reader_mut(),
-        std::io::SeekFrom::Start(0),
-    )?;
+    let detected =
+        match fsmnt_device::detect_boot_sector_within(devices.primary().reader(), 0, length) {
+            Ok(detected) => detected,
+            Err(error) if AbsentHead::in_error(&error).is_some() => DetectedBootSector::Unknown,
+            Err(error) => return Err(error.into()),
+        };
     let detected = ext_backup::detection_with_backup_request(detected, filesystem);
     let opened = drivers.open_devices_with_options_resolved(devices, detected, filesystem)?;
 

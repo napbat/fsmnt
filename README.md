@@ -5,9 +5,8 @@
 
 Cross-platform **read-only** virtual mounting for raw, Expert Witness Format
 (EWF), VHD, and VHDX filesystem images and block devices. `fsmnt` parses
-on-disk filesystems in Rust — the parsers themselves are pure Rust; the one
-native library in the binary is libzstd, for Btrfs zstd-compressed extents —
-and presents them as a browsable volume, so files can be inspected and
+on-disk filesystems in Rust — the parsers and their decompressors are pure
+Rust — and presents them as a browsable volume, so files can be inspected and
 copied with ordinary OS tools — no kernel driver for the guest filesystem
 required, and nothing is ever written back to an image or a device.
 
@@ -26,6 +25,7 @@ required, and nothing is ever written back to an image or a device.
 | ext2/3/4     | fscrypt decryption with `--fscrypt-key` (Android FBE) and fs-verity; journal and orphan replay applied as overlays, never to the source |
 | APFS         | containers with multiple volumes, selectable by name, role, or index |
 | Btrfs        | subvolumes, single/DUP/RAID0/1/1C3/1C4/10/5/6 profiles, zlib/LZO/Zstd compression, seed devices |
+| F2FS         | the filesystem of most Android phones: fscrypt decryption with `--fscrypt-key`, LZO/LZ4/Zstd compression, several devices; files that `fsync` wrote before an unclean stop are recovered in memory |
 | QNX6         | Power-Safe filesystems in either byte order; newest valid superblock snapshot selected automatically |
 | BitLocker    | unlocks to the NTFS volume inside (recovery password or `.BEK`)  |
 
@@ -48,8 +48,10 @@ FAT16, FAT32 or exFAT. Two points that matter for evidence handling:
   including the free space that deleted-record carving depends on — are
   untouched. This is the "recovered" view; pass `--no-journal-replay` to
   see the on-disk state exactly as it sits (the equivalent of SQLite's
-  `immutable=1`), for instance to compare against a carving tool. NTFS,
-  FAT, exFAT, APFS, Btrfs and QNX6 have no replay step. BitLocker decrypts
+  `immutable=1`), for instance to compare against a carving tool. F2FS works the
+  same way: the files that `fsync` wrote after the last checkpoint are applied in
+  memory, and the option shows the checkpoint instead. NTFS, FAT, exFAT, APFS,
+  Btrfs and QNX6 have no replay step. BitLocker decrypts
   in memory only.
 - **A mount only succeeds when the volume is usable.** Detection refuses
   ext *backup* superblocks (they carry their block-group number, primaries
@@ -63,8 +65,9 @@ FAT16, FAT32 or exFAT. Two points that matter for evidence handling:
   unusable; see [Damaged ext metadata](#damaged-ext-metadata-backup-superblocks-and-salvage).
   FAT32, exFAT and NTFS volumes whose sector 0 is dead are opened through
   their backup boot sectors automatically; QNX6 likewise opens through its
-  trailing checksummed snapshot when the primary superblock is damaged. All
-  of these read through the same read-only path: the backup bytes are used
+  trailing checksummed snapshot, and F2FS through its second superblock, when
+  the primary superblock is damaged. All of these read through the same
+  read-only path: the backup bytes are used
   in memory, never written back — and every such fallback is announced as a
   `warn:` line (see [Damaged and partial images](#damaged-and-partial-images)).
 
@@ -219,8 +222,8 @@ scan. The footer says how to mount one of the entries.
 
 ### Volumes over several disks
 
-LVM, Linux software RAID and Windows dynamic disks put a volume together from
-several disks. fsmnt reads their metadata itself, so it also works for the disks
+LVM, Linux software RAID, Windows dynamic disks and Storage Spaces put a volume
+together from several disks. fsmnt reads their metadata itself, so it also works for the disks
 of another computer and on another system:
 
 ```sh
@@ -232,6 +235,19 @@ fsmnt mount disk1.img Z: --with disk2.img --with disk3.img --managed vg/root
 Without a disk, `volumes` looks at all drives that it can read. A RAID works with
 as many missing disks as its level allows, and the command says so. A volume can
 also be on another one, such as LVM on a RAID.
+
+A volume can have a partition table, as a disk does. A virtual disk of Storage Spaces
+usually has one. `volumes` lists its partitions after it. The name of a partition is the
+name of the volume and the number of the partition:
+
+```sh
+fsmnt list disk1.vhdx --with disk2.vhdx --managed Pool/Data/0
+```
+
+Storage Spaces can have newer data in a write-back cache. fsmnt reads it from there, and
+says so. It also says when the copies of a mirror can be different after a crash. It
+does not read dual parity, and not a parity of Windows 10 or Windows Server 2022 and
+older ones.
 
 ### Copy files out, without a mount
 
@@ -265,13 +281,15 @@ same in a program.
 
 ```sh
 fsmnt image 2 usb-stick.img --verify      # a whole drive
-fsmnt image 0 efi.vhd --partition 0       # one partition, as a VHD
+fsmnt image 0 disk.vhdx                   # a virtual disk that grows with its content
+fsmnt image 0 efi.vhd --partition 0 --fixed   # one partition, as a VHD with its whole size
 fsmnt image evidence.E01 evidence.img     # convert an image
 ```
 
 The command prints the SHA-256 of the copy. If the disk has bad sectors, it reads
 everything around them, puts zeros in their place, and lists them. It never
-replaces a file, and the empty parts of a disk need no space in a raw image.
+replaces a file, and the empty parts of a disk need no space in the image. With
+`--fixed`, a VHD takes its whole size at once.
 `fsmnt::copy_media` does the same in a program.
 
 ### Mount
@@ -669,7 +687,7 @@ organized; an unsupported one is rejected with an error rather than ignored.
 | `name:NAME`    | by name, e.g. `name:Macintosh HD - Data` | APFS         |
 | `role:ROLE`    | by volume role, e.g. `role:data`         | APFS         |
 
-The single-volume formats (NTFS, FAT, exFAT, ext, QNX6, BitLocker) take
+The single-volume formats (NTFS, FAT, exFAT, ext, F2FS, QNX6, BitLocker) take
 `default` only; any other selector is rejected at open time with
 `filesystem driver "ext" does not support root selector …`, so `--fs-root`
 is effectively a Btrfs/APFS option (its `--help` says so).
@@ -817,11 +835,11 @@ image alone — no amount of offline work on the dump will produce it. Where
 a device-side unwrap service exists, the underlying parser supports
 handing it wrapped blobs; fsmnt's command line does not expose that path.
 
-fscrypt is not an ext4 feature but a VFS one — f2fs, UBIFS and Ceph store
+fscrypt is not an ext4 feature but a VFS one — F2FS, UBIFS and Ceph store
 the same policies — so `--fscrypt-key` is written against fscrypt rather
-than against ext. Today ext2/3/4 is the fscrypt-capable driver fsmnt
-ships, and a key handed to any other driver is ignored rather than
-refused, so one key set can be passed to a whole-device mount.
+than against ext. The drivers for ext2/3/4 and F2FS use it. A key handed to
+any other driver is ignored rather than refused, so one key set can be passed
+to a whole-device mount.
 
 ### BitLocker
 
@@ -1026,17 +1044,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 - `Disk::reader` and `Partition::reader` give the decoded bytes, without a
   filesystem. `Disk::writer` and `Partition::writer` can also change them, in a
-  raw image or a fixed VHD. `ImageWriter::create` makes such an image. The
+  raw image, a VHD or a VHDX. `ImageWriter::create` makes such an image, and
+  `ImageWriter::create_child` makes one that keeps the changes of another. The
   library does not write to a drive.
 - `Volume::from_members` opens a filesystem on several partitions, in any mix of
   drives and images. `Volume::from_reader` opens one in any bytes, such as a
   RAID that `device::AssembledVolume` puts together.
-- `ManagedVolume::find` finds the volumes of LVM, Linux software RAID and
-  Windows dynamic disks on any mix of drives and images.
+- `ManagedVolume::find` finds the volumes of LVM, Linux software RAID, Windows
+  dynamic disks and Storage Spaces on any mix of drives and images, and the
+  partitions of these volumes.
 - `FsTree` holds all files of a volume. `crates/fsmnt/examples/largest-files.rs` is a disk
   usage program in a few lines.
-- `default-features = false` leaves out the command line and the mount backends.
-  The program then needs neither FUSE nor Dokan.
+- `default-features = false` leaves out the mount backends, so that the program
+  needs neither FUSE nor Dokan. It also leaves out the formats. Turn on the ones
+  that the program needs: `ntfs`, `fat`, `exfat`, `ext`, `apfs`, `btrfs`,
+  `f2fs`, `qnx6`, `bitlocker`, `lvm`, `md`, `ldm` and `storage-spaces`.
 
 `fsmnt_vfs::TargetFilesystem` is the trait a mountable filesystem implements,
 and `fsmnt_driver_api::DriverRegistry` is the plug-in point — register your own
@@ -1092,7 +1114,8 @@ program can take the library or only the layers that it needs:
 | `fsmnt-cli` | the program `fsmnt` |
 | `fsmnt-vfs` | the filesystem traits, the file tree, the host-directory backend |
 | `fsmnt-device` | the bytes of a disk: partitions, damaged media, volumes over several disks |
-| `fsmnt-image` | raw, EWF, VHD and VHDX readers, and the image writer |
+| `fsmnt-hostfile` | files and devices of the host that many threads read at the same time |
+| `fsmnt-image` | readers for raw, EWF, VHD and VHDX images, and writers for all except EWF |
 | `fsmnt-driver-api` | the plug-in point for filesystem drivers |
 | `fsmnt-drivers` | the drivers for the formats below |
 | `fsmnt-host` | the drives and volumes of this computer |
@@ -1104,12 +1127,11 @@ program can take the library or only the layers that it needs:
 | `crates/formats/*` | the format parsers themselves ([details](crates/formats/README.md)) |
 
 The parsers (`fs-ntfs`, `fs-fat`, `fs-exfat`, `fs-ext`, `fs-apfs`, `fs-btrfs`,
-`fs-qnx6`, `linux-md`, `linux-lvm`, `nt-ldm`, `nt-bitlocker`, `nt-compression`,
-`linux-fscrypt`) are `no_std` by
-default with `std` behind a feature. `linux-fscrypt` is not a
+`fs-f2fs`, `fs-qnx6`, `linux-md`, `linux-lvm`, `nt-ldm`, `nt-storage-spaces`,
+`nt-bitlocker`, `nt-compression`, `linux-fscrypt`) are `no_std` by default with `std` behind a feature. `linux-fscrypt` is not a
 parser but the kernel's file-based-encryption layer, which sits above the
-filesystem drivers and is shared by all of them — `fs-ext` supplies only the
-ext4 glue. Platform crates self-gate and compile to empty libraries elsewhere,
+filesystem drivers and is shared by all of them — `fs-ext` and `fs-f2fs`
+supply only the glue of their formats. Platform crates self-gate and compile to empty libraries elsewhere,
 so a workspace-wide build succeeds on every OS.
 
 ## Development

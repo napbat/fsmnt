@@ -8,10 +8,12 @@ license.workspace = true
 
 [dependencies]
 fsmnt-parser-core = { workspace = true, default-features = false }
+spin = { workspace = true, features = ["once"] }
 thiserror = { workspace = true }
 
 [dev-dependencies]
 fsmnt-testkit = { workspace = true }
+sha2 = { workspace = true }
 
 [features]
 default = []

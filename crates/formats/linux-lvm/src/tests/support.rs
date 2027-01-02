@@ -11,7 +11,6 @@ use fsmnt_parser_core::block_map::{
 };
 
 use crate::checksum::checksum;
-use crate::io::Cursor;
 use crate::{Member, Result, volumes};
 
 pub(super) const KIB: u64 = 1024;
@@ -101,13 +100,13 @@ pub(super) fn seal_area(image: &mut [u8]) {
     image[AREA..AREA + 4].copy_from_slice(&sum.to_le_bytes());
 }
 
-pub(super) fn read(image: Vec<u8>) -> Result<Option<Member>> {
+pub(super) fn read(image: &[u8]) -> Result<Option<Member>> {
     let length = image.len() as u64;
-    Member::read(&mut Cursor::new(image), length, 512)
+    Member::read(image, length, 512)
 }
 
 pub(super) fn member(number: usize, text: &str) -> Member {
-    let member = read(Disk::new(number, text).image()).expect("a good member");
+    let member = read(&Disk::new(number, text).image()).expect("a good member");
     member.expect("a member")
 }
 

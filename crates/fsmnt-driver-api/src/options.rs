@@ -1,9 +1,13 @@
 //! What to open inside a filesystem, and how.
 
-use std::fmt;
-use std::str::FromStr;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::fmt;
+use core::str::FromStr;
 
-use crate::FscryptKeySpec;
+use fsmnt_parser_core::sync::Locks;
+
+use crate::{Clock, FscryptKeySpec};
 
 /// Filesystem-owned tree or volume to expose as the mounted root.
 ///
@@ -102,7 +106,10 @@ pub struct FilesystemOpenOptions {
     journal_replay: bool,
     ext_backup_superblock: Option<u32>,
     salvage: bool,
+    repair: bool,
     fscrypt_keys: Vec<FscryptKeySpec>,
+    clock: Clock,
+    locks: Locks,
 }
 
 impl FilesystemOpenOptions {
@@ -116,7 +123,10 @@ impl FilesystemOpenOptions {
             journal_replay: true,
             ext_backup_superblock: None,
             salvage: false,
+            repair: false,
             fscrypt_keys: Vec::new(),
+            clock: Clock::DEFAULT,
+            locks: Locks::DEFAULT,
         }
     }
 
@@ -199,6 +209,25 @@ impl FilesystemOpenOptions {
         self.salvage
     }
 
+    /// Set whether an open for changes can repair the volume first: replay a journal, or
+    /// replace a damaged superblock with its copy.
+    ///
+    /// The repair writes to the source. Without this option, an open for changes fails if
+    /// the volume needs a repair. An open for reads ignores the option, because it writes
+    /// nothing. A driver without a repair refuses the option in
+    /// [`open_writable`](crate::FilesystemDriver::open_writable).
+    #[must_use]
+    pub const fn with_repair(mut self, repair: bool) -> Self {
+        self.repair = repair;
+        self
+    }
+
+    /// Whether an open for changes can repair the volume first.
+    #[must_use]
+    pub const fn repair(&self) -> bool {
+        self.repair
+    }
+
     /// Supply the fscrypt master keys a driver should register before it
     /// serves reads.
     ///
@@ -221,6 +250,35 @@ impl FilesystemOpenOptions {
     #[must_use]
     pub fn fscrypt_keys(&self) -> &[FscryptKeySpec] {
         &self.fscrypt_keys
+    }
+
+    /// Set the locks of a volume that changes.
+    ///
+    /// The default is a lock of the standard library. Without the feature `std`
+    /// there is no default, and an open for changes fails without this option.
+    #[must_use]
+    pub const fn with_locks(mut self, locks: Locks) -> Self {
+        self.locks = locks;
+        self
+    }
+
+    /// The locks of a volume that changes.
+    #[must_use]
+    pub const fn locks(&self) -> Locks {
+        self.locks
+    }
+
+    /// Set the clock for the timestamps that a driver writes.
+    #[must_use]
+    pub const fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// The clock for the timestamps that a driver writes.
+    #[must_use]
+    pub const fn clock(&self) -> Clock {
+        self.clock
     }
 }
 

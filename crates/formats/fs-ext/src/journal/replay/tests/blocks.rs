@@ -48,7 +48,8 @@ fn process_descriptor_accumulates_writes() {
     let mut st = WalkState::new(&dummy_source(
         u32::try_from(bs).expect("the test fixture value fits in u32"),
         JournalChecksumMode::None,
-    ));
+    ))
+    .expect("the walk state");
     mem.read_block(1, &mut st.scratch).expect("read descriptor");
     process_descriptor(&mut mem, &mut st).expect("process");
     assert_eq!(st.pending.writes.len(), 1);
@@ -71,9 +72,10 @@ fn revocation_parses_32bit_entries() {
     let mut st = WalkState::new(&dummy_source(
         u32::try_from(bs).expect("the test fixture value fits in u32"),
         JournalChecksumMode::None,
-    ));
+    ))
+    .expect("the walk state");
     st.scratch.copy_from_slice(&blk);
-    let r = process_revocation(&mut st);
+    let r = process_revocation(&mut st).expect("the block");
     assert!(r.is_none());
     assert_eq!(st.pending.revocations, alloc::vec![100u64, 200, 300]);
 }
@@ -84,7 +86,8 @@ fn commit_closes_transaction_v3() {
     let mut st = WalkState::new(&dummy_source(
         u32::try_from(bs).expect("the test fixture value fits in u32"),
         JournalChecksumMode::V3Crc32c,
-    ));
+    ))
+    .expect("the walk state");
     st.pending.writes.push(PendingWrite {
         fs_block: 7,
         content: alloc::vec![0u8; bs].into_boxed_slice(),
@@ -94,12 +97,12 @@ fn commit_closes_transaction_v3() {
 
     let blk = compute_commit_block_bytes(bs, st.seed, st.expected_seq);
     st.scratch.copy_from_slice(&blk);
-    let stop = process_commit(&mut st);
+    let stop = process_commit(&mut st).expect("the block");
     assert!(stop.is_none());
     assert_eq!(st.plan_committed.len(), 1);
     assert_eq!(st.plan_committed[0].sequence, 1);
     assert_eq!(st.committed_meta.len(), 1);
-    assert_eq!(st.latest.len(), 1);
+    assert_eq!(st.latest.keys().count(), 1);
     assert_eq!(st.expected_seq, 2);
 }
 
@@ -120,7 +123,8 @@ fn descriptor_with_truncated_body_stops_instead_of_erroring() {
     let mut st = WalkState::new(&dummy_source(
         u32::try_from(bs).expect("the test fixture value fits in u32"),
         JournalChecksumMode::None,
-    ));
+    ))
+    .expect("the walk state");
     mem.read_block(1, &mut st.scratch).expect("read descriptor");
     let reason = process_descriptor(&mut mem, &mut st).expect("stop, not error");
     assert_eq!(reason, Some(StopReason::DescriptorBodyInvalid));
@@ -152,7 +156,8 @@ fn descriptor_rejects_bad_tail_checksum_v3() {
     let mut st = WalkState::new(&dummy_source(
         u32::try_from(bs).expect("the test fixture value fits in u32"),
         JournalChecksumMode::V3Crc32c,
-    ));
+    ))
+    .expect("the walk state");
     mem.read_block(1, &mut st.scratch).expect("read descriptor");
     let reason = process_descriptor(&mut mem, &mut st).expect("process");
     assert!(matches!(
@@ -200,7 +205,7 @@ fn descriptor_wraps_data_block_reads_at_ring_boundary() {
         block_size: u32::try_from(bs).expect("the test fixture value fits in u32"),
     };
 
-    let mut st = WalkState::new(&source);
+    let mut st = WalkState::new(&source).expect("the walk state");
     assert_eq!(st.cur, maxlen);
     mem.read_block(maxlen, &mut st.scratch)
         .expect("read descriptor");
@@ -214,7 +219,7 @@ fn descriptor_wraps_data_block_reads_at_ring_boundary() {
 }
 
 #[test]
-fn descriptor_rejects_bad_data_checksum_v3() {
+fn commit_rejects_bad_data_checksum_v3() {
     let bs = 4096usize;
     let mut desc = alloc::vec![0u8; bs];
     desc[..12].copy_from_slice(&hdr(BT_DESCRIPTOR, 1));
@@ -231,6 +236,7 @@ fn descriptor_rejects_bad_data_checksum_v3() {
         u32::try_from(bs).expect("the test fixture value fits in u32"),
         JournalChecksumMode::V3Crc32c,
     ))
+    .expect("the walk state")
     .seed;
     let tail_off = bs - 4;
     let tail_csum =
@@ -247,11 +253,23 @@ fn descriptor_rejects_bad_data_checksum_v3() {
     let mut st = WalkState::new(&dummy_source(
         u32::try_from(bs).expect("the test fixture value fits in u32"),
         JournalChecksumMode::V3Crc32c,
-    ));
+    ))
+    .expect("the walk state");
     mem.read_block(1, &mut st.scratch).expect("read descriptor");
     let reason = process_descriptor(&mut mem, &mut st).expect("process");
+    // Without a commit block, this is a transaction that did not end.
+    assert!(reason.is_none());
+
+    st.scratch.fill(0);
+    st.scratch[..12].copy_from_slice(&hdr(BT_COMMIT, 1));
+    let sum = crate::journal::checksum::block_tail_checksum_split(
+        seed,
+        &st.scratch[..0x10],
+        &st.scratch[0x14..],
+    );
+    st.scratch[0x10..0x14].copy_from_slice(&sum.to_be_bytes());
     assert!(matches!(
-        reason,
+        process_commit(&mut st).expect("the block"),
         Some(StopReason::DataBlockChecksumInvalid { fs_block: 42 })
     ));
 }

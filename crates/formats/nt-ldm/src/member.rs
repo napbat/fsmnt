@@ -1,10 +1,12 @@
 //! One disk of a disk group.
 
-use fsmnt_parser_core::io::{Read, Seek};
+use fsmnt_parser_core::io::ReadAt;
+use fsmnt_parser_core::memory::try_box_with;
 
 use crate::contents::DatabaseRegion;
 use crate::database::{Database, DatabaseState};
 use crate::error::{LdmError, Result, Structure, malformed};
+use crate::field::BLOCK;
 use crate::private_header::{PrivateHeader, is_sector_size};
 use crate::record::{Volume, layout};
 
@@ -89,21 +91,22 @@ impl Member {
     ///
     /// # Errors
     ///
-    /// Returns an error if a read fails, or if the metadata is damaged or has an
-    /// unknown version.
-    pub fn read<R: Read + Seek>(
-        reader: &mut R,
+    /// Returns an error if a read fails, if the metadata is damaged or has an
+    /// unknown version, or if there is no memory.
+    pub fn read(
+        source: &(impl ReadAt + ?Sized),
         length: u64,
         sector_size: u32,
     ) -> Result<Option<Self>> {
         if !is_sector_size(sector_size) {
             return Err(LdmError::SectorSize(sector_size));
         }
-        let Some(header) = PrivateHeader::read(reader, length, sector_size)? else {
+        let mut block = try_box_with(|| [0; BLOCK])?;
+        let Some(header) = PrivateHeader::read(source, length, sector_size, &mut block)? else {
             return Ok(None);
         };
-        let region = DatabaseRegion::read(reader, &header)?;
-        let database = Database::read(reader, region)?;
+        let region = DatabaseRegion::read(source, &header, &mut block)?;
+        let database = Database::read(source, region, &mut block)?;
         if database.group != header.group {
             return Err(malformed(
                 Structure::Database,

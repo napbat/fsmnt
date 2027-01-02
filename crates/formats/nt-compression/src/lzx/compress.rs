@@ -117,10 +117,7 @@ impl Compressor {
         if input.len() > WINDOW_SIZE {
             return Err(Error::InvalidData {
                 offset: 0,
-                reason: alloc::format!(
-                    "LZX WIM chunk size {} exceeds maximum {WINDOW_SIZE}",
-                    input.len()
-                ),
+                reason: "LZX WIM chunk is longer than 32768 bytes",
             });
         }
 
@@ -169,7 +166,7 @@ impl Compressor {
         if self.main_lens.iter().all(|l| *l == 0) {
             return Err(Error::InvalidData {
                 offset: 0,
-                reason: "LZX block produced no main tree symbols".into(),
+                reason: "LZX block produced no main tree symbols",
             });
         }
 

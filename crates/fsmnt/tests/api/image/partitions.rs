@@ -10,11 +10,9 @@
 //! offsets are eight times wrong when it is read as 512-byte ones, and an
 //! image cut short of the partitions its table describes.
 
-use std::io::Read;
-
 use crate::support::image_file;
 use fsmnt::ImageFormat;
-use fsmnt::device::{DetectedBootSector, DeviceReader, GptPartitionEntry};
+use fsmnt::device::{DetectedBootSector, GptPartitionEntry, ReadAt};
 use fsmnt::driver::FilesystemDriver;
 use fsmnt::{
     FsEntry, FsError, FsMetadata, FsResult, ImageLayoutOptions, ImageOpenOptions, LayoutKind,
@@ -56,27 +54,27 @@ impl TargetFilesystem for EmptyFilesystem {
         Some(Self::claimed_size())
     }
 
-    fn read(&mut self, path: &str) -> FsResult<Vec<u8>> {
+    fn read(&self, path: &str) -> FsResult<Vec<u8>> {
         Err(FsError::NotFound(path.to_string()))
     }
 
-    fn try_exists(&mut self, _path: &str) -> FsResult<bool> {
+    fn try_exists(&self, _path: &str) -> FsResult<bool> {
         Ok(false)
     }
 
-    fn try_is_dir(&mut self, _path: &str) -> FsResult<bool> {
+    fn try_is_dir(&self, _path: &str) -> FsResult<bool> {
         Ok(false)
     }
 
-    fn try_is_file(&mut self, _path: &str) -> FsResult<bool> {
+    fn try_is_file(&self, _path: &str) -> FsResult<bool> {
         Ok(false)
     }
 
-    fn metadata(&mut self, path: &str) -> FsResult<FsMetadata> {
+    fn metadata(&self, path: &str) -> FsResult<FsMetadata> {
         Err(FsError::NotFound(path.to_string()))
     }
 
-    fn read_dir(&mut self, _path: &str) -> FsResult<Vec<FsEntry>> {
+    fn read_dir(&self, _path: &str) -> FsResult<Vec<FsEntry>> {
         Ok(Vec::new())
     }
 }
@@ -95,16 +93,16 @@ impl FilesystemDriver for InspectingNtfsDriver {
 
     fn open(
         &self,
-        mut reader: Box<dyn DeviceReader>,
+        reader: Box<dyn ReadAt>,
         _detected: DetectedBootSector,
     ) -> FsResult<Box<dyn TargetFilesystem>> {
         let mut sector = [0_u8; SECTOR_SIZE];
         reader
-            .read_exact(&mut sector)
-            .map_err(|error| FsError::Filesystem(error.to_string()))?;
+            .read_exact_at(0, &mut sector)
+            .map_err(FsError::from)?;
         if sector[3..11] != *b"NTFS    " || sector[MARKER_OFFSET] != MARKER {
-            return Err(FsError::Filesystem(
-                "driver was not positioned at the selected partition".to_string(),
+            return Err(FsError::damaged(
+                "driver was not positioned at the selected partition",
             ));
         }
         Ok(Box::new(EmptyFilesystem))
@@ -254,7 +252,7 @@ fn logical_qnx6_partitions_are_listed_and_opened_by_ordinal() {
         assert_eq!(partition.detected, Some(DetectedBootSector::Qnx6));
 
         let registry = fsmnt::drivers::default_registry();
-        let mut opened = open_image_with_options(
+        let opened = open_image_with_options(
             &path,
             &registry,
             ImageOpenOptions::new().with_partition(ordinal),

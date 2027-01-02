@@ -1,45 +1,80 @@
 //! Resolution of logical partitions from extended-MBR chains.
 
-use std::collections::HashSet;
+use alloc::vec::Vec;
 
-use nostdio::{Read, Seek, SeekFrom};
+use fsmnt_parser_core::io::{self, ErrorKind, ReadAt};
+use fsmnt_parser_core::io_error_kind;
+use fsmnt_parser_core::memory::{OutOfMemory, try_push, try_zeroed};
+use thiserror::Error;
 use tracing::debug;
 
 use super::ResolvedMbrPartition;
-use crate::{BOOT_SECTOR_SIZE, Mbr, MbrPartitionEntry};
+use crate::{Mbr, MbrPartitionEntry};
+
+/// The longest chain that the reader follows. The limit bounds the memory for
+/// a damaged chain in which each link is different.
+const MAX_RECORDS: usize = 4096;
+
+/// Why the chain of an extended partition stops early.
+#[derive(Debug, Error)]
+enum ChainError {
+    #[error("cannot read an EBR: {0}")]
+    Io(#[from] io::Error),
+    #[error("the EBR at LBA {0} is outside of its extended partition")]
+    Outside(u64),
+    #[error("the chain comes back to the EBR at LBA {0}")]
+    Loop(u64),
+    #[error("the chain has more than {MAX_RECORDS} EBRs")]
+    TooLong,
+    #[error("the EBR at LBA {0} has no signature")]
+    Signature(u64),
+    #[error("the logical partition at LBA {0} is not inside its extended partition")]
+    Extent(u64),
+    #[error("out of memory")]
+    OutOfMemory(#[from] OutOfMemory),
+}
 
 /// Resolve primary data entries and every readable EBR chain.
-pub(super) fn resolve_volumes<R: Read + Seek>(
-    reader: &mut R,
+///
+/// # Errors
+///
+/// Returns an error only if the system has no memory. The list would then miss
+/// partitions that are on the disk.
+pub(super) fn resolve_volumes(
+    source: &(impl ReadAt + ?Sized),
     mbr: &Mbr,
     sector_size: u32,
-) -> Vec<ResolvedMbrPartition> {
-    let mut volumes = mbr
-        .partitions
-        .iter()
-        .filter(|entry| is_data_entry(entry))
-        .map(|entry| ResolvedMbrPartition {
+) -> Result<Vec<ResolvedMbrPartition>, OutOfMemory> {
+    let mut volumes = Vec::new();
+    for entry in mbr.partitions.iter().filter(|entry| is_data_entry(entry)) {
+        let volume = ResolvedMbrPartition {
             entry: *entry,
             start_lba: u64::from(entry.start_lba.get()),
             logical: false,
-        })
-        .collect::<Vec<_>>();
+        };
+        try_push(&mut volumes, volume)?;
+    }
 
     for extended in mbr
         .partitions
         .iter()
         .filter(|entry| entry.is_extended() && entry.sector_count.get() != 0)
     {
-        if let Err(error) = read_ebr_chain(reader, extended, sector_size, &mut volumes) {
-            debug!(
+        match read_ebr_chain(source, extended, sector_size, &mut volumes) {
+            Ok(()) => {}
+            Err(ChainError::OutOfMemory(error)) => return Err(error),
+            Err(ChainError::Io(error)) if io_error_kind(&error) == ErrorKind::OutOfMemory => {
+                return Err(OutOfMemory);
+            }
+            Err(error) => debug!(
                 start_lba = extended.start_lba.get(),
                 sectors = extended.sector_count.get(),
                 error = %error,
                 "could not finish an MBR extended-partition chain"
-            );
+            ),
         }
     }
-    volumes
+    Ok(volumes)
 }
 
 fn is_data_entry(entry: &MbrPartitionEntry) -> bool {
@@ -54,64 +89,50 @@ fn is_data_entry(entry: &MbrPartitionEntry) -> bool {
 /// Each validated logical extent is appended immediately. If a later link
 /// is corrupt, already resolved partitions remain available to forensic
 /// callers while the structural failure is reported to the trace.
-fn read_ebr_chain<R: Read + Seek>(
-    reader: &mut R,
+fn read_ebr_chain(
+    source: &(impl ReadAt + ?Sized),
     extended: &MbrPartitionEntry,
     sector_size: u32,
     volumes: &mut Vec<ResolvedMbrPartition>,
-) -> std::io::Result<()> {
+) -> Result<(), ChainError> {
+    // Each LBA is a sum of two 32-bit numbers, and the sector size is a 32-bit
+    // power of two. So no sum and no byte offset below goes past 64 bits.
     let base_lba = u64::from(extended.start_lba.get());
-    let end_lba = base_lba
-        .checked_add(u64::from(extended.sector_count.get()))
-        .ok_or_else(|| invalid_mbr("extended partition end LBA overflowed"))?;
-    let sector_bytes = usize::try_from(sector_size)
-        .map_err(|_| invalid_mbr("logical sector size exceeds usize"))?;
-    if sector_bytes < BOOT_SECTOR_SIZE {
-        return Err(invalid_mbr("logical sector is smaller than an MBR"));
-    }
+    let end_lba = base_lba + u64::from(extended.sector_count.get());
 
-    let mut visited = HashSet::new();
+    let mut sector = try_zeroed(sector_size as usize)?;
+    // The LBAs of the records so far, in their order.
+    let mut visited = Vec::new();
     let mut ebr_lba = base_lba;
     loop {
-        if ebr_lba < base_lba || ebr_lba >= end_lba {
-            return Err(invalid_mbr("EBR lies outside its extended partition"));
+        if ebr_lba >= end_lba {
+            return Err(ChainError::Outside(ebr_lba));
         }
-        if !visited.insert(ebr_lba) {
-            return Err(invalid_mbr("EBR chain contains a loop"));
+        let Err(place) = visited.binary_search(&ebr_lba) else {
+            return Err(ChainError::Loop(ebr_lba));
+        };
+        if visited.len() == MAX_RECORDS {
+            return Err(ChainError::TooLong);
         }
-        // A hard cap also bounds memory on a malicious chain whose every
-        // link is unique.
-        if visited.len() > 4096 {
-            return Err(invalid_mbr("EBR chain exceeds 4096 records"));
-        }
+        visited.try_reserve(1).map_err(OutOfMemory::from)?;
+        visited.insert(place, ebr_lba);
 
-        let byte_offset = ebr_lba
-            .checked_mul(u64::from(sector_size))
-            .ok_or_else(|| invalid_mbr("EBR byte offset overflowed"))?;
-        reader.seek(SeekFrom::Start(byte_offset))?;
-        let mut sector = vec![0_u8; sector_bytes];
-        reader.read_exact(&mut sector)?;
+        source.read_exact_at(ebr_lba * u64::from(sector_size), &mut sector)?;
         let ebr = Mbr::from_bytes(&sector)
             .filter(|table| table.is_valid())
-            .ok_or_else(|| invalid_mbr("EBR signature is missing"))?;
+            .ok_or(ChainError::Signature(ebr_lba))?;
 
         if let Some(entry) = ebr.partitions.iter().find(|entry| is_data_entry(entry)) {
-            let start_lba = ebr_lba
-                .checked_add(u64::from(entry.start_lba.get()))
-                .ok_or_else(|| invalid_mbr("logical partition start LBA overflowed"))?;
-            let partition_end = start_lba
-                .checked_add(u64::from(entry.sector_count.get()))
-                .ok_or_else(|| invalid_mbr("logical partition end LBA overflowed"))?;
-            if start_lba < base_lba || partition_end > end_lba {
-                return Err(invalid_mbr(
-                    "logical partition lies outside its extended partition",
-                ));
+            let start_lba = ebr_lba + u64::from(entry.start_lba.get());
+            if start_lba + u64::from(entry.sector_count.get()) > end_lba {
+                return Err(ChainError::Extent(start_lba));
             }
-            volumes.push(ResolvedMbrPartition {
+            let volume = ResolvedMbrPartition {
                 entry: *entry,
                 start_lba,
                 logical: true,
-            });
+            };
+            try_push(volumes, volume)?;
         }
 
         let Some(link) = ebr
@@ -121,19 +142,13 @@ fn read_ebr_chain<R: Read + Seek>(
         else {
             return Ok(());
         };
-        ebr_lba = base_lba
-            .checked_add(u64::from(link.start_lba.get()))
-            .ok_or_else(|| invalid_mbr("next EBR LBA overflowed"))?;
+        ebr_lba = base_lba + u64::from(link.start_lba.get());
     }
-}
-
-fn invalid_mbr(message: &'static str) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::InvalidData, message)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
+    use alloc::vec;
 
     use super::*;
     use crate::{DiskLayout, DiskReader};
@@ -197,7 +212,7 @@ mod tests {
 
     #[test]
     fn extended_containers_are_replaced_by_their_logical_partitions() {
-        let mut disk = DiskReader::new(Cursor::new(extended_mbr_image())).expect("open MBR image");
+        let disk = DiskReader::new(extended_mbr_image()).expect("open MBR image");
         assert!(matches!(disk.layout(), DiskLayout::Mbr { .. }));
         assert_eq!(disk.partition_count(), 4);
 
@@ -230,11 +245,11 @@ mod tests {
                 .all(|partition| !partition.entry().is_extended())
         );
 
-        let mut reader = disk
+        let reader = disk
             .resolved_mbr_partition_reader(4)
             .expect("second logical partition reader");
-        assert_eq!(reader.stream_position().expect("partition position"), 0);
-        assert_eq!(reader.size(), 8 * 512);
+        assert_eq!(reader.base_offset(), 49 * 512);
+        assert_eq!(reader.length(), 8 * 512);
     }
 
     #[test]
@@ -248,7 +263,7 @@ mod tests {
             0,
             64,
         );
-        let disk = DiskReader::new(Cursor::new(image)).expect("open MBR image");
+        let disk = DiskReader::new(image).expect("open MBR image");
 
         assert_eq!(disk.partition_count(), 4);
         let partitions = disk.resolved_mbr_partitions().collect::<Vec<_>>();

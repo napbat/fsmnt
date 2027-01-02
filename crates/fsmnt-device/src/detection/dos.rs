@@ -1,6 +1,6 @@
 //! Recovery detection for formats with redundant DOS-style boot regions.
 
-use nostdio::{Read, Seek};
+use fsmnt_parser_core::io::{self, ReadAt};
 use tracing::debug;
 
 use crate::{DetectedBootSector, FS_DETECT_PROBE_SIZE};
@@ -10,14 +10,14 @@ const SECTOR_SIZES: [u64; 2] = [512, 4096];
 
 /// Classify FAT32, exFAT, or NTFS from a redundant boot region.
 pub(super) fn detect_backup(
-    reader: &mut (impl Read + Seek + ?Sized),
+    source: &(impl ReadAt + ?Sized),
     offset: u64,
     length: Option<u64>,
-) -> std::io::Result<Option<DetectedBootSector>> {
+) -> io::Result<Option<DetectedBootSector>> {
     for sector_size in SECTOR_SIZES {
         // FAT32: `BPB_BkBootSec` is 6 in every formatter's output.
-        let fat_offset = absolute_offset(offset, 6 * sector_size)?;
-        let fat = super::read_at(reader, fat_offset, FS_DETECT_PROBE_SIZE)?;
+        let fat_offset = super::add(offset, 6 * sector_size)?;
+        let fat = super::prefix_at(source, fat_offset, FS_DETECT_PROBE_SIZE)?;
         if DetectedBootSector::from_bytes(&fat) == DetectedBootSector::Fat32
             && bpb_bytes_per_sector(&fat) == sector_size
         {
@@ -29,8 +29,8 @@ pub(super) fn detect_backup(
         }
 
         // exFAT: backup boot region at sector 12; `BytesPerSectorShift` at 0x6C.
-        let exfat_offset = absolute_offset(offset, 12 * sector_size)?;
-        let exfat = super::read_at(reader, exfat_offset, FS_DETECT_PROBE_SIZE)?;
+        let exfat_offset = super::add(offset, 12 * sector_size)?;
+        let exfat = super::prefix_at(source, exfat_offset, FS_DETECT_PROBE_SIZE)?;
         if DetectedBootSector::from_bytes(&exfat) == DetectedBootSector::ExFat
             && exfat.len() > 0x6C
             && 1_u64.checked_shl(u32::from(exfat[0x6C])) == Some(sector_size)
@@ -44,8 +44,8 @@ pub(super) fn detect_backup(
 
         // NTFS: boot-sector copy in the final sector of a bounded volume.
         if let Some(last) = length.and_then(|length| length.checked_sub(sector_size)) {
-            let ntfs_offset = absolute_offset(offset, last)?;
-            let ntfs = super::read_at(reader, ntfs_offset, FS_DETECT_PROBE_SIZE)?;
+            let ntfs_offset = super::add(offset, last)?;
+            let ntfs = super::prefix_at(source, ntfs_offset, FS_DETECT_PROBE_SIZE)?;
             if DetectedBootSector::from_bytes(&ntfs) == DetectedBootSector::Ntfs
                 && bpb_bytes_per_sector(&ntfs) == sector_size
             {
@@ -59,11 +59,6 @@ pub(super) fn detect_backup(
         }
     }
     Ok(None)
-}
-
-fn absolute_offset(base: u64, relative: u64) -> std::io::Result<u64> {
-    base.checked_add(relative)
-        .ok_or(std::io::ErrorKind::InvalidInput.into())
 }
 
 /// `BPB_BytsPerSec` (`u16` at 0x0B), or zero for a short buffer.

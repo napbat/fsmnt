@@ -9,6 +9,8 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use fsmnt_parser_core::memory::{try_push, try_to_vec};
+
 use super::{decode_utf16le, read_guid, read_slice, read_u32};
 use crate::error::{NtfsError, Result};
 use crate::guid::NtfsGuid;
@@ -84,7 +86,7 @@ impl EfsCertificateData {
         let provider_off = read_usize(cert, 0x0C, position)?;
         let display_off = read_usize(cert, 0x10, position)?;
 
-        let thumbprint = read_slice(cert, thumb_off, thumb_len, position)?.to_vec();
+        let thumbprint = try_to_vec(read_slice(cert, thumb_off, thumb_len, position)?)?;
 
         Ok(Self {
             thumbprint,
@@ -132,7 +134,7 @@ fn read_optional_name(
         position,
         reason: "name offset outside the certificate data",
     })?;
-    Ok(Some(decode_utf16le(tail)))
+    Ok(Some(decode_utf16le(tail)?))
 }
 
 /// Public Key Information for a key list entry (§2.2.2.1.3).
@@ -215,7 +217,7 @@ impl EfsKeyListEntry {
         let fek_offset = read_usize(entry, 0x0C, position)?;
         let flags = read_u32(entry, 0x10, position)?;
 
-        let encrypted_fek = read_slice(entry, fek_offset, fek_len, position)?.to_vec();
+        let encrypted_fek = try_to_vec(read_slice(entry, fek_offset, fek_len, position)?)?;
         let public_key_info = EfsPublicKeyInfo::parse(entry, pki_offset, position)?;
 
         Ok((
@@ -279,7 +281,7 @@ impl EfsKeyList {
                     position,
                     reason: "key list entry offset arithmetic overflowed",
                 })?;
-            entries.push(entry);
+            try_push(&mut entries, entry)?;
         }
         Ok(Self { entries })
     }

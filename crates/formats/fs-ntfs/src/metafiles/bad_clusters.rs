@@ -7,6 +7,7 @@ use crate::file::KnownNtfsFileRecordNumber;
 use crate::io::{Read, Seek};
 use crate::ntfs::Ntfs;
 use crate::types::Lcn;
+use fsmnt_parser_core::memory::try_push;
 
 /// Provides analysis of the `$BadClus` metafile (MFT entry 8).
 ///
@@ -70,7 +71,7 @@ impl NtfsBadClusters {
                         let lcn = Lcn::from(pos.get() / cluster_size);
                         let cluster_count = size / cluster_size;
                         if cluster_count > 0 {
-                            bad_ranges.push((lcn, cluster_count));
+                            try_push(&mut bad_ranges, (lcn, cluster_count))?;
                         }
                     }
                 }

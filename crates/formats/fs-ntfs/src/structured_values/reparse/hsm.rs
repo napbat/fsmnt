@@ -34,6 +34,7 @@ use crate::error::{NtfsError, Result};
 use crate::guid::{GUID_SIZE, NtfsGuid};
 use crate::structured_values::NtfsFileAttributeFlags;
 use crate::types::NtfsPosition;
+use fsmnt_parser_core::memory::try_to_vec;
 
 use zerocopy::FromBytes;
 
@@ -133,7 +134,7 @@ impl NtfsHsmReparsePoint {
             HsmTag::V2 => Ok(Self {
                 tag,
                 v1_header: None,
-                provider_data: data.to_vec(),
+                provider_data: try_to_vec(data)?,
             }),
         }
     }
@@ -170,7 +171,7 @@ impl NtfsHsmReparsePoint {
                 data_stream_id,
                 data_stream_offset: u64::from_le_bytes(offset_bytes),
             }),
-            provider_data: data[HSM_V1_HEADER_SIZE..].to_vec(),
+            provider_data: try_to_vec(&data[HSM_V1_HEADER_SIZE..])?,
         })
     }
 

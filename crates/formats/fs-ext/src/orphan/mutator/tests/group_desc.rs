@@ -19,7 +19,7 @@ fn group_desc_slot_classical_unchanged() {
     let mut cursor = fsmnt_testkit::Cursor::new(bytes);
     let ext = crate::Ext::new(&mut cursor).expect("open ext4.img");
     let sb_host = alloc::vec![0u8; ext.block_size() as usize];
-    let mutator = Mutator::new(&ext, &sb_host);
+    let mutator = Mutator::new(&ext, &sb_host).expect("the mutator");
 
     // Classical layout: gdt_block = first_data_block + 1 + group / desc_per_block.
     let (gdt_block, _, _) = mutator.group_desc_slot(0).expect("group 0 slot");
@@ -43,7 +43,7 @@ fn descriptor_recompute_uses_block_class_metadata_not_arithmetic() {
     }
 
     let sb_host = alloc::vec![0u8; ext.block_size() as usize];
-    let mut mutator = Mutator::new(&ext, &sb_host);
+    let mut mutator = Mutator::new(&ext, &sb_host).expect("the mutator");
 
     // Mark a block in `group` free to dirty that group's GDT descriptor.
     let group_first =
@@ -87,7 +87,7 @@ fn group_desc_slot_meta_bg_pure_uses_descriptor_block_for_group() {
     assert!(ext.is_meta_bg());
 
     let sb_host = alloc::vec![0u8; ext.block_size() as usize];
-    let mutator = Mutator::new(&ext, &sb_host);
+    let mutator = Mutator::new(&ext, &sb_host).expect("the mutator");
 
     // Pick a group in the META_BG range (any group in metagroup >= 1).
     let dpb = ext.gdt_layout.desc_per_block();
@@ -132,7 +132,7 @@ fn group_desc_slot_meta_bg_mixed() {
     assert_eq!(ext.gdt_layout.first_meta_bg(), 1);
 
     let sb_host = alloc::vec![0u8; ext.block_size() as usize];
-    let mutator = Mutator::new(&ext, &sb_host);
+    let mutator = Mutator::new(&ext, &sb_host).expect("the mutator");
 
     // Group 0 is in the classical prefix (desc_block_nr 0 < first_meta_bg=1).
     let (gdt_block_classical, _, _) = mutator.group_desc_slot(0).expect("slot 0");

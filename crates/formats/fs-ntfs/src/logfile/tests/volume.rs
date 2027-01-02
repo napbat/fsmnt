@@ -76,7 +76,7 @@ fn test_parse_records_produces_results() {
     };
     let pos = NtfsPosition::new(0);
     let restart = parse_restart_page(&data, pos).unwrap();
-    let (records, skipped) = parse_record_pages(&data, &restart, pos);
+    let (records, skipped) = parse_record_pages(&data, &restart, pos).unwrap();
     assert!(
         !records.is_empty(),
         "expected at least one log record, got 0 \
@@ -92,7 +92,7 @@ fn test_records_ordered_by_lsn() {
     };
     let pos = NtfsPosition::new(0);
     let restart = parse_restart_page(&data, pos).unwrap();
-    let (records, _) = parse_record_pages(&data, &restart, pos);
+    let (records, _) = parse_record_pages(&data, &restart, pos).unwrap();
     for window in records.windows(2) {
         assert!(
             window[0].lsn() <= window[1].lsn(),
@@ -149,7 +149,7 @@ fn test_logfile_transactions() {
     };
     let ntfs = Ntfs::new(&mut testfs1).unwrap();
     let logfile = NtfsLogFile::load(&ntfs, &mut testfs1).expect("$LogFile should load");
-    let txns = logfile.transactions();
+    let txns = logfile.transactions().unwrap();
     assert!(!txns.is_empty());
 }
 
@@ -200,7 +200,7 @@ fn test_logfile_full_integration() {
     assert!(recognized > 0, "expected at least one recognized operation");
 
     // 4. Transaction grouping works.
-    let txns = logfile.transactions();
+    let txns = logfile.transactions().unwrap();
     assert!(!txns.is_empty());
 
     // 5. record_by_lsn finds existing records.
@@ -435,7 +435,7 @@ fn test_logfile_filename_updates_integration() {
             Some(Ok(fields)) => {
                 updates_ok += 1;
                 assert!(
-                    !fields.name_string().is_empty(),
+                    !fields.name_string().unwrap().is_empty(),
                     "empty filename at LSN {}",
                     record.lsn(),
                 );
@@ -466,35 +466,35 @@ fn test_logfile_transaction_states_integration() {
     let dump = logfile.transaction_table_dump();
 
     let incomplete: Vec<_> = logfile.incomplete_transactions().collect();
-    let recycled = states.values().filter(|e| e.recycled()).count();
+    let recycled = states.iter().filter(|e| e.recycled()).count();
 
     eprintln!("Transaction dump entries: {}", dump.len());
     eprintln!("Transaction states: {}", states.len());
     eprintln!(
         "  Active: {}",
         states
-            .values()
+            .iter()
             .filter(|e| e.state() == TransactionState::Active)
             .count()
     );
     eprintln!(
         "  Prepared: {}",
         states
-            .values()
+            .iter()
             .filter(|e| e.state() == TransactionState::Prepared)
             .count()
     );
     eprintln!(
         "  Committed: {}",
         states
-            .values()
+            .iter()
             .filter(|e| e.state() == TransactionState::Committed)
             .count()
     );
     eprintln!(
         "  Forgotten: {}",
         states
-            .values()
+            .iter()
             .filter(|e| e.state() == TransactionState::Forgotten)
             .count()
     );

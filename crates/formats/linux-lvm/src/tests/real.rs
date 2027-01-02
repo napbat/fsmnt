@@ -76,7 +76,7 @@ fn fixture(group: &str) -> Fixture {
 fn members(fixture: &Fixture) -> Vec<Member> {
     let disks = fixture.disks.iter();
     disks
-        .map(|disk| read(disk.clone()).expect("no error").expect("a member"))
+        .map(|disk| read(disk).expect("no error").expect("a member"))
         .collect()
 }
 

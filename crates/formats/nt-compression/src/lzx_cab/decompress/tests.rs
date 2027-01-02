@@ -658,7 +658,7 @@ fn lenient_on_valid_matches_strict() {
     let strict_n = decompress(&data, &mut strict_out, WindowSize::KB32).expect("strict");
 
     let mut lenient_out = [0u8; 3];
-    let lenient_r = decompress_lenient(&data, &mut lenient_out, WindowSize::KB32);
+    let lenient_r = decompress_lenient(&data, &mut lenient_out, WindowSize::KB32).expect("memory");
 
     assert_eq!(strict_n, lenient_r.bytes_written);
     assert!(!lenient_r.had_errors);
@@ -669,7 +669,7 @@ fn lenient_on_valid_matches_strict() {
 fn lenient_corrupt_returns_partial() {
     let data = [0xFF, 0xFF, 0x00, 0x00]; // garbage
     let mut output = [0xCC; 32];
-    let r = decompress_lenient(&data, &mut output, WindowSize::KB32);
+    let r = decompress_lenient(&data, &mut output, WindowSize::KB32).expect("memory");
     assert!(r.had_errors);
     assert!(output.iter().all(|&b| b == 0));
 }

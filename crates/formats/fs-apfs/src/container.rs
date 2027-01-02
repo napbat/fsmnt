@@ -9,6 +9,7 @@
 use alloc::vec::Vec;
 
 use bitflags::bitflags;
+use fsmnt_parser_core::memory::try_collect;
 use zerocopy::{FromBytes, I64, Immutable, KnownLayout, LittleEndian as LE, U32, U64, Unaligned};
 
 use crate::error::{ApfsError, Result};
@@ -265,14 +266,14 @@ impl NxSuperblock {
                 reason: "nx_max_file_systems exceeds NX_MAX_FILE_SYSTEMS",
             });
         }
-        let fs_oids = raw
-            .nx_fs_oid
-            .iter()
-            .take(max_file_systems)
-            .map(|oid| oid.get())
-            .filter(|&oid| oid != 0)
-            .map(Oid)
-            .collect();
+        let fs_oids = try_collect(
+            raw.nx_fs_oid
+                .iter()
+                .take(max_file_systems)
+                .map(|oid| oid.get())
+                .filter(|&oid| oid != 0)
+                .map(Oid),
+        )?;
 
         Ok(Self {
             xid: Xid(header.xid),

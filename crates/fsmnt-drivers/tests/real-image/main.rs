@@ -6,6 +6,7 @@
 mod btrfs;
 mod exfat;
 mod ext;
+mod f2fs;
 mod fat;
 mod model;
 mod registry;

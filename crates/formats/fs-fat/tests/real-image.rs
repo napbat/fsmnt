@@ -7,11 +7,10 @@
 //! created by real tools, not just hand-crafted byte arrays.
 
 use fsmnt_testkit::Cursor;
-use std::collections::BTreeSet;
 
 use fs_fat::{Fat, FatDirectory, FatDirectoryEntry, FatType};
 use fsmnt_parser_core::FsReadSeek;
-use fsmnt_parser_core::traverse::walk_dir;
+use fsmnt_parser_core::traverse::{FsIdSet, walk_dir};
 
 fn load_test_image() -> Option<Cursor<Vec<u8>>> {
     let path = "testdata/testfs1";
@@ -91,7 +90,7 @@ fn list_root_directory() {
         if entry.is_volume_id() || entry.is_dot_or_dotdot() {
             continue;
         }
-        names.push(entry.name());
+        names.push(entry.name().expect("memory"));
     }
 
     assert!(
@@ -360,7 +359,7 @@ fn walk_dir_real_image() {
 
     let root_file = fat.root_directory();
     let mut root = FatDirectory::new(root_file).unwrap();
-    let mut seen = BTreeSet::new();
+    let mut seen = FsIdSet::new();
     let mut names: Vec<String> = Vec::new();
 
     walk_dir(
@@ -368,7 +367,7 @@ fn walk_dir_real_image() {
         &mut root,
         &mut seen,
         &mut |entry: FatDirectoryEntry<'_>| {
-            names.push(entry.inner().name());
+            names.push(entry.inner().name().expect("memory"));
         },
     )
     .unwrap();

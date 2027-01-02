@@ -140,8 +140,8 @@ jobs:
           cargo clippy --locked --all-targets --all-features
           -p fsmnt-vfs -p fsmnt-parser-core -p fsmnt-device -p fsmnt-image -p fsmnt-driver-api
           -p fsmnt-drivers -p fsmnt-host -p fsmnt-proxy
-          -p fs-ntfs -p fs-fat -p fs-exfat -p fs-ext -p fs-apfs -p fs-btrfs -p fs-qnx6
-          -p linux-fscrypt -p linux-md -p linux-lvm -p nt-ldm -p nt-compression -p nt-bitlocker
+          -p fs-ntfs -p fs-fat -p fs-exfat -p fs-ext -p fs-apfs -p fs-btrfs -p fs-f2fs -p fs-qnx6
+          -p linux-fscrypt -p linux-md -p linux-lvm -p nt-ldm -p nt-storage-spaces -p nt-compression -p nt-bitlocker
           -- -D warnings
 
   docs:
@@ -181,8 +181,11 @@ jobs:
         run: |
           python3 scripts/check_layer_policy.py --self-test
           python3 scripts/check_layer_policy.py
-      - name: Format crates stay no_std
-        run: python3 scripts/check_formats_no_std.py
+      - name: The layers below the host stay no_std
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends qemu-system-x86
+          python3 scripts/check_no_std.py
       - name: Actions use a major tag
         run: |
           if grep --recursive --perl-regexp '^\s*-?\s*uses:\s*(?!\./)[^\s#]+@(?!v\d+(\s|$))' .github; then

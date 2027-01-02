@@ -86,7 +86,6 @@ fn directory_listings_overlay_mount_points_and_rebase_paths() {
         .find(|entry| entry.name == "home")
         .expect("home mount entry");
     assert!(home_entry.metadata.is_dir);
-    assert_eq!(home_entry.path, PathBuf::from("/home"));
 
     let boot_entries = namespace.read_dir("/boot").expect("boot listing");
     let efi_entry = boot_entries
@@ -94,19 +93,17 @@ fn directory_listings_overlay_mount_points_and_rebase_paths() {
         .find(|entry| entry.name == "efi")
         .expect("EFI mount entry");
     assert!(efi_entry.metadata.is_dir);
-    assert_eq!(efi_entry.path, PathBuf::from("boot/efi"));
 
     let home_entries = namespace.read_dir("/home").expect("home listing");
     assert_eq!(home_entries.len(), 1);
-    assert_eq!(home_entries[0].path, PathBuf::from("home/alice.txt"));
 
-    let mut opened_root = namespace
+    let opened_root = namespace
         .open("/")
         .expect("open namespace root")
         .into_directory()
         .expect("root directory");
     let opened_entries = namespace
-        .opened_directory_entries(&mut opened_root)
+        .opened_directory_entries(&opened_root)
         .expect("opened root listing");
     assert!(
         opened_entries.iter().any(|entry| entry.name == "boot"),
@@ -154,11 +151,9 @@ fn changes_go_to_the_filesystem_that_holds_the_path() {
     namespace.attach("boot", boot).expect("attach boot");
     let writer = namespace.writer().expect("two filesystems are writable");
 
-    let mut file = writer.create_file("/home/a.txt").expect("create");
-    writer
-        .write_open_file(&mut file, 0, b"data")
-        .expect("write");
-    writer.sync_open_file(&mut file).expect("sync");
+    let file = writer.create_file("/home/a.txt").expect("create");
+    writer.write_open_file(&file, 0, b"data").expect("write");
+    writer.sync_open_file(&file).expect("sync");
     assert_eq!(
         fs::read(home_dir.path().join("a.txt")).expect("read"),
         b"data"
@@ -169,20 +164,75 @@ fn changes_go_to_the_filesystem_that_holds_the_path() {
         writer.create_file("boot/new"),
         Err(FsError::ReadOnly(_))
     ));
-    let kind = |result: FsResult<()>| match result {
-        Err(FsError::Io(error)) => error.kind(),
-        other => panic!("expected an I/O error, got {other:?}"),
-    };
-    assert_eq!(
-        kind(writer.rename("home/a.txt", "a.txt", false)),
-        std::io::ErrorKind::CrossesDevices
-    );
-    assert_eq!(
-        kind(writer.remove_directory("home")),
-        std::io::ErrorKind::ResourceBusy
-    );
+    assert!(matches!(
+        writer.rename("home/a.txt", "a.txt", false),
+        Err(FsError::CrossesDevices)
+    ));
+    assert!(matches!(
+        writer.remove_directory("home"),
+        Err(FsError::Busy)
+    ));
     writer.remove_file("home/a.txt").expect("remove");
     assert!(!home_dir.path().join("a.txt").exists());
+}
+
+/// Returns an error for each flush.
+struct Unstored(DirFilesystem);
+
+impl TargetFilesystem for Unstored {
+    fn writer(&self) -> Option<&dyn WritableFilesystem> {
+        Some(self)
+    }
+
+    fn read(&self, path: &str) -> FsResult<Vec<u8>> {
+        self.0.read(path)
+    }
+
+    fn try_exists(&self, path: &str) -> FsResult<bool> {
+        self.0.try_exists(path)
+    }
+
+    fn try_is_dir(&self, path: &str) -> FsResult<bool> {
+        self.0.try_is_dir(path)
+    }
+
+    fn try_is_file(&self, path: &str) -> FsResult<bool> {
+        self.0.try_is_file(path)
+    }
+
+    fn metadata(&self, path: &str) -> FsResult<FsMetadata> {
+        self.0.metadata(path)
+    }
+
+    fn read_dir(&self, path: &str) -> FsResult<Vec<FsEntry>> {
+        self.0.read_dir(path)
+    }
+}
+
+impl WritableFilesystem for Unstored {
+    fn sync(&self) -> FsResult<()> {
+        Err(FsError::NoSpace)
+    }
+}
+
+#[test]
+fn a_flush_goes_to_each_writable_filesystem() {
+    let root_dir = tempfile::tempdir().expect("root");
+    for directory in ["home", "boot"] {
+        fs::create_dir(root_dir.path().join(directory)).expect("mount point");
+    }
+    let mut namespace = MountNamespace::new(Box::new(DirFilesystem::new_writable(root_dir.path())));
+    let (_boot_dir, boot) = create_directory_fs(&[]);
+    namespace.attach("boot", boot).expect("attach boot");
+    let sync = |namespace: &MountNamespace| namespace.writer().expect("a writable root").sync();
+    sync(&namespace).expect("nothing to store");
+
+    let (home_dir, _) = create_directory_fs(&[]);
+    let home = Unstored(DirFilesystem::new(home_dir.path()));
+    namespace
+        .attach("home", Box::new(home))
+        .expect("attach home");
+    assert!(matches!(sync(&namespace), Err(FsError::NoSpace)));
 }
 
 #[test]

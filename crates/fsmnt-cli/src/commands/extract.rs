@@ -29,13 +29,13 @@ pub(crate) fn handle_extract(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let source = resolve(&args.source, args.source_kind())?;
     let OpenedMedia {
-        mut filesystem,
+        filesystem,
         substitutions,
     } = open_media(&args.media, &source)?;
     let paths: Vec<&str> = args.paths.iter().map(String::as_str).collect();
     let report = {
         let mut line = ByteProgress::new("copying");
-        fsmnt::extract(filesystem.as_mut(), &paths, &args.to, &mut |done, total| {
+        fsmnt::extract(filesystem.as_ref(), &paths, &args.to, &mut |done, total| {
             line.report(done, total)
         })?
     };

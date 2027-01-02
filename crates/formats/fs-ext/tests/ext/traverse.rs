@@ -1,11 +1,10 @@
 //! Integration tests for recursive ext directory traversal.
 
 use crate::support;
-use std::collections::BTreeSet;
 
 use fs_ext::ExtRawDirectoryIter;
 use fsmnt_parser_core::iter::FsTryIterator;
-use fsmnt_parser_core::traverse::{EntryKind, FsDirectory, FsId, walk_dir};
+use fsmnt_parser_core::traverse::{EntryKind, FsDirectory, FsId, FsIdSet, walk_dir};
 
 #[test]
 fn list_root_directory_ext4() {
@@ -63,7 +62,7 @@ fn list_root_directory_ext3() {
 fn walk_dir_ext4() {
     let (ext, mut fs) = support::open_ext("ext4.img");
     let mut root = ext.root_directory();
-    let mut seen = BTreeSet::<FsId>::new();
+    let mut seen = FsIdSet::new();
     let mut file_count = 0u32;
     let mut dir_count = 0u32;
     walk_dir(
@@ -85,7 +84,7 @@ fn walk_dir_ext4() {
 fn walk_dir_ext2() {
     let (ext, mut fs) = support::open_ext("ext2.img");
     let mut root = ext.root_directory();
-    let mut seen = BTreeSet::<FsId>::new();
+    let mut seen = FsIdSet::new();
     let mut count = 0u32;
     walk_dir(&mut fs, &mut root, &mut seen, &mut |_entry| {
         count += 1;
@@ -98,7 +97,7 @@ fn walk_dir_ext2() {
 fn walk_dir_ext3() {
     let (ext, mut fs) = support::open_ext("ext3.img");
     let mut root = ext.root_directory();
-    let mut seen = BTreeSet::<FsId>::new();
+    let mut seen = FsIdSet::new();
     let mut count = 0u32;
     walk_dir(&mut fs, &mut root, &mut seen, &mut |_entry| {
         count += 1;
@@ -155,7 +154,7 @@ fn entry_kind_file_vs_directory_ext2() {
 fn walk_dir_finds_nested_files() {
     let (ext, mut fs) = support::open_ext("ext4.img");
     let mut root = ext.root_directory();
-    let mut seen = BTreeSet::<FsId>::new();
+    let mut seen = FsIdSet::new();
     let mut names = Vec::new();
     walk_dir(&mut fs, &mut root, &mut seen, &mut |entry| {
         names.push(String::from_utf8_lossy(entry.name_bytes()).into_owned());
@@ -230,7 +229,7 @@ fn root_directory_id_is_inode_2() {
 fn walk_dir_ext2_finds_nested() {
     let (ext, mut fs) = support::open_ext("ext2.img");
     let mut root = ext.root_directory();
-    let mut seen = BTreeSet::<FsId>::new();
+    let mut seen = FsIdSet::new();
     let mut names = Vec::new();
     walk_dir(&mut fs, &mut root, &mut seen, &mut |entry| {
         names.push(String::from_utf8_lossy(entry.name_bytes()).into_owned());

@@ -72,7 +72,7 @@ fn name_matches_compares_long_name_first_then_short() {
     ]; // "readme.tx"
     let mut data = DirFileEntryData::read_from_bytes(&[0u8; DIR_ENTRY_SIZE]).unwrap();
     data.name = *b"README~1TXT"; // synthesized short name differs from LFN
-    let with_lfn = FatDirEntry::with_lfn(data, &lfn, lfn.len());
+    let with_lfn = FatDirEntry::with_lfn(data, &lfn).expect("memory");
 
     // Long-name match wins even though it's case-different.
     assert!(with_lfn.name_matches("README.TX"));

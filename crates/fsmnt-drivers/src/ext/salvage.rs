@@ -15,11 +15,13 @@
 //! way are exposed too — entering one recovers the names of everything
 //! below it.
 
-use std::path::Path;
+use alloc::string::String;
+use alloc::vec::Vec;
 
-use fs_ext::io::{Read, Seek, SeekFrom};
-use fs_ext::{Ext, ExtInode};
-use fsmnt_vfs::{FsEntry, FsEntryFlags, FsMetadata};
+use fs_ext::{Ext, ExtError, ExtInode};
+use fsmnt_parser_core::io::{Read, ReadAt, ReadCursor, Seek, SeekFrom};
+use fsmnt_parser_core::memory::{OutOfMemory, try_format, try_push, try_to_string};
+use fsmnt_vfs::{FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult};
 use tracing::warn;
 
 use super::{Reader, metadata_of};
@@ -43,7 +45,7 @@ const INODE_PREFIX: &str = "inode-";
 const DEFAULT_FIRST_INODE: u32 = 11;
 
 /// One in-use inode found by the sweep.
-pub(super) struct SalvagedInode {
+pub struct SalvagedInode {
     /// Inode number, which is also the entry name via [`inode_name`].
     pub(super) inum: u32,
     /// Metadata read from the inode itself.
@@ -51,8 +53,8 @@ pub(super) struct SalvagedInode {
 }
 
 /// The entry name a salvaged inode is exposed under.
-pub(super) fn inode_name(inum: u32) -> String {
-    format!("{INODE_PREFIX}{inum}")
+pub(super) fn inode_name(inum: u32) -> Result<String, OutOfMemory> {
+    try_format(format_args!("{INODE_PREFIX}{inum}"))
 }
 
 /// The inode number a salvage entry name refers to, or `None` when `name`
@@ -69,16 +71,14 @@ pub(super) fn directory_metadata() -> FsMetadata {
     }
 }
 
-/// The [`FsEntry`] that advertises the salvage directory inside a listing
-/// of `parent`.
-pub(super) fn directory_entry(parent: &str) -> FsEntry {
-    FsEntry {
-        path: Path::new(parent).join(SALVAGE_DIR),
-        name: SALVAGE_DIR.to_string(),
+/// The [`FsEntry`] that advertises the salvage directory in the root.
+pub(super) fn directory_entry() -> FsResult<FsEntry> {
+    Ok(FsEntry {
+        name: try_to_string(SALVAGE_DIR)?,
         flags: FsEntryFlags::empty(),
         file_id: None,
         metadata: directory_metadata(),
-    }
+    })
 }
 
 /// Whether an inode holds content worth recovering.
@@ -116,7 +116,14 @@ fn readable_inodes<R: Read + Seek>(ext: &Ext, reader: &mut Reader<'_, R>) -> u64
 /// the next group rather than retrying each of its thousands of slots. No
 /// diagnostics are emitted: on a damaged volume that is the expected case,
 /// not an anomaly, and the caller sees the shortfall as missing entries.
-pub(super) fn sweep<R: Read + Seek>(ext: &Ext, reader: &mut Reader<'_, R>) -> Vec<SalvagedInode> {
+///
+/// # Errors
+///
+/// Returns an error if there is no memory for the list.
+pub(super) fn sweep<S: ReadAt>(
+    ext: &Ext,
+    reader: &mut Reader<'_, ReadCursor<'_, S>>,
+) -> FsResult<Vec<SalvagedInode>> {
     let inodes_per_group = ext.inodes_per_group().max(1);
     // A damaged count can exceed the inodes that the block groups hold.
     let total = ext
@@ -127,7 +134,12 @@ pub(super) fn sweep<R: Read + Seek>(ext: &Ext, reader: &mut Reader<'_, R>) -> Ve
     let mut found = Vec::new();
 
     while inum <= total {
-        let Ok(inode) = ext.inode(reader, inum) else {
+        let inode = match ext.inode(reader, inum) {
+            Ok(inode) => Some(inode),
+            Err(ExtError::OutOfMemory) => return Err(FsError::OutOfMemory),
+            Err(_) => None,
+        };
+        let Some(inode) = inode else {
             // The group's inode table is unreadable — the usual end state
             // of a truncated image. Skip straight past its remaining
             // thousands of slots instead of failing on each in turn.
@@ -146,44 +158,41 @@ pub(super) fn sweep<R: Read + Seek>(ext: &Ext, reader: &mut Reader<'_, R>) -> Ve
         };
         unread = rest;
         if is_in_use(&inode) {
-            found.push(SalvagedInode {
-                inum,
-                metadata: metadata_of(&inode),
-            });
+            let metadata = metadata_of(&inode);
+            try_push(&mut found, SalvagedInode { inum, metadata })?;
         }
         let Some(next) = inum.checked_add(1) else {
             break;
         };
         inum = next;
     }
-    found
+    Ok(found)
 }
 
-/// Turn sweep results into a directory listing rooted at `path`.
-pub(super) fn listing(found: &[SalvagedInode], path: &str) -> Vec<FsEntry> {
-    let parent = Path::new(path);
-    found
-        .iter()
-        .map(|salvaged| {
-            let name = inode_name(salvaged.inum);
-            FsEntry {
-                path: parent.join(&name),
-                name,
-                flags: FsEntryFlags::empty(),
-                file_id: Some(u64::from(salvaged.inum)),
-                metadata: salvaged.metadata.clone(),
-            }
-        })
-        .collect()
+/// Turn sweep results into a directory listing.
+pub(super) fn listing(found: &[SalvagedInode]) -> FsResult<Vec<FsEntry>> {
+    let mut entries = Vec::new();
+    entries
+        .try_reserve_exact(found.len())
+        .map_err(OutOfMemory::from)?;
+    for salvaged in found {
+        entries.push(FsEntry {
+            name: inode_name(salvaged.inum)?,
+            flags: FsEntryFlags::empty(),
+            file_id: Some(u64::from(salvaged.inum)),
+            metadata: salvaged.metadata.clone(),
+        });
+    }
+    Ok(entries)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "all"))]
 mod tests {
     use super::*;
 
     #[test]
     fn names_round_trip() {
-        assert_eq!(inode_name(12), "inode-12");
+        assert_eq!(inode_name(12).as_deref(), Ok("inode-12"));
         assert_eq!(name_inode("inode-12"), Some(12));
         assert_eq!(name_inode("inode-0"), Some(0));
     }
@@ -213,9 +222,9 @@ mod tests {
         let stated = groups * fsmnt_testkit::ext::INODES_PER_GROUP;
         assert!(capacity < stated as usize);
 
-        let mut source = std::io::Cursor::new(image);
+        let mut source = ReadCursor::new(&image);
         let ext = Ext::new(&mut source).expect("open the volume");
-        let found = sweep(&ext, &mut Reader::Direct(&mut source));
+        let found = sweep(&ext, &mut Reader::Direct(&mut source)).expect("memory");
         assert!(!found.is_empty());
         assert!(found.len() <= capacity, "found {}", found.len());
     }

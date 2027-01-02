@@ -2,7 +2,8 @@
 
 use alloc::string::String;
 
-use fsmnt_parser_core::io::{Read, Seek, SeekFrom};
+use fsmnt_parser_core::io::ReadAt;
+use fsmnt_parser_core::memory::{OutOfMemory, try_lossy_string};
 
 use crate::error::{LdmError, Result, Structure, malformed};
 
@@ -42,12 +43,8 @@ pub(crate) fn until_nul(bytes: &[u8]) -> &[u8] {
 }
 
 /// Returns a text that NUL bytes fill up.
-pub(crate) fn padded_text(bytes: &[u8]) -> String {
-    text(until_nul(bytes))
-}
-
-fn text(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
+pub(crate) fn padded_text(bytes: &[u8]) -> Result<String, OutOfMemory> {
+    try_lossy_string(until_nul(bytes))
 }
 
 /// Checks the sum of all bytes except the checksum itself.
@@ -60,15 +57,16 @@ pub(crate) fn check_sum(block: &Block, structure: Structure) -> Result<()> {
     }
 }
 
-pub(crate) fn read_at<R: Read + Seek>(reader: &mut R, offset: u64, bytes: &mut [u8]) -> Result<()> {
-    reader.seek(SeekFrom::Start(offset))?;
-    reader.read_exact(bytes)?;
-    Ok(())
-}
-
-pub(crate) fn read_block<R: Read + Seek>(reader: &mut R, offset: u64) -> Result<Block> {
-    let mut block = [0; BLOCK];
-    read_at(reader, offset, &mut block)?;
+/// Reads a header structure into `block`.
+///
+/// All structures of a disk use one block, because a few of them are too much for
+/// the stack of a kernel.
+pub(crate) fn read_block<'b>(
+    source: &(impl ReadAt + ?Sized),
+    offset: u64,
+    block: &'b mut Block,
+) -> Result<&'b Block> {
+    source.read_exact_at(offset, block)?;
     Ok(block)
 }
 
@@ -129,7 +127,7 @@ impl<'a> Fields<'a> {
     }
 
     pub(crate) fn sized_text(&mut self) -> Result<String> {
-        self.sized().map(text)
+        Ok(try_lossy_string(self.sized()?)?)
     }
 
     pub(crate) fn sized_u64(&mut self) -> Result<u64> {

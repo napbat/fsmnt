@@ -113,7 +113,7 @@ pub(super) fn find_dir_append_slot(
 ) -> MutatorResult<Option<DirAppendSlot>> {
     let usable_end = directory_entry_region_end(block);
     let mut offset = 0usize;
-    let mut last_real: Option<(usize, usize, usize, u16)> = None;
+    let mut found = None;
 
     while offset < usable_end {
         let RawDirEntry {
@@ -123,41 +123,101 @@ pub(super) fn find_dir_append_slot(
             next_offset,
         } = parse_dir_entry(block, offset, usable_end, has_filetype, parent_inum)?;
 
-        if inode != 0 {
-            let min_len =
-                aligned_dir_entry_len(name_len).ok_or(invalid_dir_entry(parent_inum, offset))?;
-            if min_len > usize::from(rec_len) {
-                return Err(invalid_dir_entry(parent_inum, offset));
-            }
-            last_real = Some((offset, next_offset, min_len, rec_len));
+        // An unused entry gives all its bytes, and another one its slack.
+        let used = if inode == 0 {
+            0
+        } else {
+            aligned_dir_entry_len(name_len).ok_or(invalid_dir_entry(parent_inum, offset))?
+        };
+        let slack = usize::from(rec_len)
+            .checked_sub(used)
+            .ok_or(invalid_dir_entry(parent_inum, offset))?;
+        // The rest of the block must be valid too.
+        if found.is_none() && slack >= required_len {
+            let to_u16 =
+                |length| u16::try_from(length).map_err(|_| invalid_dir_entry(parent_inum, offset));
+            found = Some(DirAppendSlot {
+                donor: if used == 0 {
+                    None
+                } else {
+                    Some((offset, to_u16(used)?))
+                },
+                new_entry_offset: offset + used,
+                new_entry_rec_len: to_u16(slack)?,
+            });
         }
 
         offset = next_offset;
     }
-
-    let Some((last_offset, last_next, min_len, rec_len)) = last_real else {
-        return Ok(None);
-    };
-    if last_next != usable_end {
-        return Ok(None);
-    }
-
-    let slack = usize::from(rec_len)
-        .checked_sub(min_len)
-        .ok_or(invalid_dir_entry(parent_inum, last_offset))?;
-    if slack < required_len {
-        return Ok(None);
-    }
-
-    Ok(Some(DirAppendSlot {
-        last_entry_offset: last_offset,
-        shrunk_last_rec_len: u16::try_from(min_len)
-            .map_err(|_| invalid_dir_entry(parent_inum, last_offset))?,
-        new_entry_offset: last_offset + min_len,
-        new_entry_rec_len: u16::try_from(slack)
-            .map_err(|_| invalid_dir_entry(parent_inum, last_offset))?,
-    }))
+    Ok(found)
 }
+
+/// Finds the entry with the name `name`. Returns its offset and its inode.
+pub(crate) fn find_dir_entry(
+    block: &[u8],
+    has_filetype: bool,
+    parent_inum: u32,
+    name: &[u8],
+) -> MutatorResult<Option<(usize, u32)>> {
+    let usable_end = directory_entry_region_end(block);
+    let mut offset = 0;
+    while offset < usable_end {
+        let entry = parse_dir_entry(block, offset, usable_end, has_filetype, parent_inum)?;
+        if entry.inode != 0 && &block[offset + 8..offset + 8 + entry.name_len] == name {
+            return Ok(Some((offset, entry.inode)));
+        }
+        offset = entry.next_offset;
+    }
+    Ok(None)
+}
+
+/// The fields of a directory entry.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DirEntryBytes<'a> {
+    pub(crate) inode: u32,
+    pub(crate) name: &'a [u8],
+    pub(crate) file_type: u8,
+}
+
+/// Writes one directory entry at `offset`, and zeros up to its end.
+///
+/// With the `filetype` feature, byte 6 is the length of the name and byte 7 the
+/// file type. Without it, the length has both bytes.
+pub(crate) fn write_dir_entry_at(
+    block: &mut [u8],
+    offset: usize,
+    entry: DirEntryBytes<'_>,
+    rec_len: u16,
+    has_filetype: bool,
+) {
+    let bytes = &mut block[offset..offset + usize::from(rec_len)];
+    bytes.fill(0);
+    bytes[..4].copy_from_slice(&entry.inode.to_le_bytes());
+    bytes[4..6].copy_from_slice(&rec_len.to_le_bytes());
+    let name_len = u8::try_from(entry.name.len())
+        .expect("ext directory entry names contain at most 255 bytes");
+    bytes[6] = name_len;
+    if has_filetype {
+        bytes[7] = entry.file_type;
+    }
+    bytes[8..8 + entry.name.len()].copy_from_slice(entry.name);
+}
+
+/// Writes the entry with the checksum at the end of a directory block. A
+/// volume without checksums has no such entry.
+pub(crate) fn stamp_dir_tail(seed: Option<u32>, inode: u32, generation: u32, block: &mut [u8]) {
+    if seed.is_none() {
+        return;
+    }
+    let tail = block.len() - DIR_TAIL_SIZE;
+    block[tail..].fill(0);
+    block[tail + 4] = 12;
+    block[tail + 7] = 0xDE;
+    refresh_dir_tail_checksum(seed, inode, generation, block);
+}
+
+/// Size of the entry with the checksum (`ext4_dir_entry_tail`).
+pub(crate) const DIR_TAIL_SIZE: usize = 12;
 
 pub(super) fn apply_dir_append_slot(
     block: &mut [u8],
@@ -170,33 +230,25 @@ pub(super) fn apply_dir_append_slot(
 ) -> MutatorResult<()> {
     let new_entry_end = slot.new_entry_offset + usize::from(slot.new_entry_rec_len);
     let name_end = slot.new_entry_offset + 8 + name.len();
-    if slot.last_entry_offset + 8 > block.len()
-        || new_entry_end > block.len()
-        || name_end > new_entry_end
-    {
-        return Err(invalid_dir_entry(parent_inum, slot.last_entry_offset));
+    if new_entry_end > block.len() || name_end > new_entry_end || name.len() > 255 {
+        return Err(invalid_dir_entry(parent_inum, slot.new_entry_offset));
     }
 
-    block[slot.last_entry_offset + 4..slot.last_entry_offset + 6]
-        .copy_from_slice(&slot.shrunk_last_rec_len.to_le_bytes());
-
-    block[slot.new_entry_offset..new_entry_end].fill(0);
-    block[slot.new_entry_offset..slot.new_entry_offset + 4]
-        .copy_from_slice(&child_inum.to_le_bytes());
-    block[slot.new_entry_offset + 4..slot.new_entry_offset + 6]
-        .copy_from_slice(&slot.new_entry_rec_len.to_le_bytes());
-    if has_filetype {
-        block[slot.new_entry_offset + 6] = u8::try_from(name.len())
-            .map_err(|_| invalid_dir_entry(parent_inum, slot.new_entry_offset))?;
-        block[slot.new_entry_offset + 7] = file_type;
-    } else {
-        block[slot.new_entry_offset + 6..slot.new_entry_offset + 8].copy_from_slice(
-            &u16::try_from(name.len())
-                .map_err(|_| invalid_dir_entry(parent_inum, slot.new_entry_offset))?
-                .to_le_bytes(),
-        );
+    if let Some((donor, length)) = slot.donor {
+        block[donor + 4..donor + 6].copy_from_slice(&length.to_le_bytes());
     }
-    block[slot.new_entry_offset + 8..name_end].copy_from_slice(name);
+    let entry = DirEntryBytes {
+        inode: child_inum,
+        name,
+        file_type,
+    };
+    write_dir_entry_at(
+        block,
+        slot.new_entry_offset,
+        entry,
+        slot.new_entry_rec_len,
+        has_filetype,
+    );
     Ok(())
 }
 
@@ -322,14 +374,14 @@ pub(super) fn refresh_dir_tail_checksum(
     block[tail_offset + 8..tail_offset + 12].copy_from_slice(&crc.to_le_bytes());
 }
 
-pub(super) fn aligned_dir_entry_len(name_len: usize) -> Option<usize> {
+pub(crate) fn aligned_dir_entry_len(name_len: usize) -> Option<usize> {
     8usize
         .checked_add(name_len)
         .and_then(|len| len.checked_add(3))
         .map(|len| len & !3)
 }
 
-pub(super) fn directory_entry_region_end(block: &[u8]) -> usize {
+pub(crate) fn directory_entry_region_end(block: &[u8]) -> usize {
     directory_tail_offset(block).unwrap_or(block.len())
 }
 

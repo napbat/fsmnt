@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use fsmnt_parser_core::io::{Read, Seek};
+use fsmnt_parser_core::io::ReadAt;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, LittleEndian as LE, U64, Unaligned};
 
 use super::Btrfs;
@@ -23,30 +23,26 @@ struct RawRaidStride {
 
 const _: [(); RAID_STRIDE_SIZE] = [(); core::mem::size_of::<RawRaidStride>()];
 
-impl<R: Read + Seek> Btrfs<R> {
+impl<R: ReadAt> Btrfs<R> {
     pub(super) fn load_raid_stripe_root(&mut self) -> Result<()> {
         if !self.superblock().has_raid_stripe_tree() {
             return Ok(());
         }
         let root = self.lookup_tree_root(RAID_STRIPE_TREE_OBJECT_ID)?;
-        self.read_tree_block(
-            root.logical,
-            root.level,
-            root.tree_id,
-            root.expected_generation,
-            None,
-        )?;
-        self.raid_stripe_root = Some(root);
+        self.read_tree_block(&root.into(), root.tree_id)?;
+        self.state.raid_stripe_root = Some(root);
         Ok(())
     }
 
+    #[inline(never)]
     pub(super) fn map_raid_stripe(
-        &mut self,
+        &self,
         chunk: &ChunkMapping,
         logical: u64,
         requested: usize,
     ) -> Result<MappedSegment> {
         let root = self
+            .state
             .raid_stripe_root
             .ok_or(BtrfsError::RaidStripeMissing { logical })?;
         let target = DiskKey {
@@ -113,7 +109,8 @@ fn map_item(
     let requested = u64::try_from(requested).map_err(|_| BtrfsError::IntegerOverflow)?;
     let length =
         usize::try_from(remaining.min(requested)).map_err(|_| BtrfsError::IntegerOverflow)?;
-    let mut locations = Vec::with_capacity(expected_strides);
+    let mut locations = Vec::new();
+    locations.try_reserve_exact(expected_strides)?;
     for stride in item.data.as_chunks::<RAID_STRIDE_SIZE>().0 {
         let raw = RawRaidStride::ref_from_bytes(stride)
             .map_err(|_| BtrfsError::InvalidRaidStripeItem { logical })?;

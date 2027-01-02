@@ -1,8 +1,10 @@
 //! Two-phase `EA_INODE` cascade for orphan Level-3. See
 //! `docs/superpowers/specs/2026-04-24-fs-ext-orphan-level3-design.md` §2.3.
 
-use alloc::collections::BTreeMap;
+use crate::sorted_map::SortedMap;
 use alloc::vec::Vec;
+
+use fsmnt_parser_core::memory::{OutOfMemory, try_push};
 
 use crate::error::ExtError;
 use crate::ext::Ext;
@@ -25,7 +27,7 @@ pub(crate) enum EaInodeAction {
 
 #[derive(Debug)]
 pub(crate) struct EaInodePlan {
-    pub actions: BTreeMap<u32, EaInodeAction>,
+    pub actions: SortedMap<u32, EaInodeAction>,
 }
 
 /// Error type for [`plan_ea_inode_cascade`].
@@ -36,6 +38,12 @@ pub(crate) struct EaInodePlan {
 pub(crate) enum EaInodePlanError {
     Ext(ExtError),
     Stop(OrphanStopReason),
+}
+
+impl From<OutOfMemory> for EaInodePlanError {
+    fn from(error: OutOfMemory) -> Self {
+        Self::Ext(error.into())
+    }
 }
 
 impl From<ExtError> for EaInodePlanError {
@@ -57,10 +65,10 @@ pub(crate) type EaInodePlanResult<T> = core::result::Result<T, EaInodePlanError>
 pub(crate) fn plan_ea_inode_cascade<T: Read + Seek>(
     ext: &Ext,
     overlay: &mut T,
-    ea_refs: &BTreeMap<u32, Vec<EaRef>>,
+    ea_refs: &SortedMap<u32, Vec<EaRef>>,
 ) -> EaInodePlanResult<EaInodePlan> {
     let mut plan = EaInodePlan {
-        actions: BTreeMap::new(),
+        actions: SortedMap::new(),
     };
 
     for (&ea_inode_num, refs) in ea_refs {
@@ -175,7 +183,7 @@ pub(crate) fn plan_ea_inode_cascade<T: Read + Seek>(
         } else {
             EaInodeAction::SetRefcount { new_refcount }
         };
-        plan.actions.insert(ea_inode_num, action);
+        plan.actions.insert(ea_inode_num, action)?;
     }
 
     Ok(plan)
@@ -257,7 +265,7 @@ fn enumerate_ea_inode_data_blocks<T: Read + Seek>(
     if depth == 0 {
         // Fast path: read leaf entries directly from the in-inode buffer.
         let entries = u16::from_le_bytes([i_block[2], i_block[3]]);
-        let mut runs = Vec::with_capacity(entries as usize);
+        let mut runs = Vec::new();
         for i in 0..u32::from(entries) {
             let off = 12 + (i as usize) * 12;
             if off + 12 > i_block.len() {
@@ -281,13 +289,16 @@ fn enumerate_ea_inode_data_blocks<T: Read + Seek>(
             // on this line; see crates/formats/fs-ext/docs/mutation-testing.md.
             let physical_start = combine_48bit_physical(ee_start_hi, ee_start_lo);
             let logical_cluster_start = u64::from(ee_block) / blocks_per_cluster;
-            runs.push(AllocationRun {
-                physical_start,
-                block_len,
-                kind: AllocationKind::Data {
-                    logical_cluster_start,
+            try_push(
+                &mut runs,
+                AllocationRun {
+                    physical_start,
+                    block_len,
+                    kind: AllocationKind::Data {
+                        logical_cluster_start,
+                    },
                 },
-            });
+            )?;
         }
         Ok(runs)
     } else {
@@ -304,25 +315,32 @@ fn enumerate_ea_inode_data_blocks<T: Read + Seek>(
             &i_block,
             &mut tagged,
         )?;
-        let mut runs = Vec::with_capacity(tagged.len());
+        let mut runs = Vec::new();
         for entry in tagged {
             match entry {
                 crate::extent::ExtentAllocation::Data {
                     physical_start,
                     block_len,
                     logical_block_start,
-                } => runs.push(AllocationRun {
-                    physical_start,
-                    block_len,
-                    kind: AllocationKind::Data {
-                        logical_cluster_start: u64::from(logical_block_start) / blocks_per_cluster,
+                } => try_push(
+                    &mut runs,
+                    AllocationRun {
+                        physical_start,
+                        block_len,
+                        kind: AllocationKind::Data {
+                            logical_cluster_start: u64::from(logical_block_start)
+                                / blocks_per_cluster,
+                        },
                     },
-                }),
-                crate::extent::ExtentAllocation::IndexBlock(block) => runs.push(AllocationRun {
-                    physical_start: block,
-                    block_len: 1,
-                    kind: AllocationKind::Metadata,
-                }),
+                )?,
+                crate::extent::ExtentAllocation::IndexBlock(block) => try_push(
+                    &mut runs,
+                    AllocationRun {
+                        physical_start: block,
+                        block_len: 1,
+                        kind: AllocationKind::Metadata,
+                    },
+                )?,
             }
         }
         Ok(runs)

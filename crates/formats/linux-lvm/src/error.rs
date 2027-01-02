@@ -1,6 +1,9 @@
 //! The errors of the crate.
 
-use crate::io;
+use fsmnt_parser_core::io_error_kind;
+use fsmnt_parser_core::memory::OutOfMemory;
+
+use crate::io::{self, ErrorKind};
 
 /// The result of an operation of this crate.
 pub type Result<T, E = LvmError> = core::result::Result<T, E>;
@@ -34,7 +37,20 @@ pub enum LvmError {
     MixedGroups,
     /// The reader failed.
     #[error(transparent)]
-    Io(#[from] io::Error),
+    Io(io::Error),
+    /// The system has no memory for the metadata.
+    #[error("out of memory")]
+    OutOfMemory(#[from] OutOfMemory),
+}
+
+impl From<io::Error> for LvmError {
+    fn from(error: io::Error) -> Self {
+        if io_error_kind(&error) == ErrorKind::OutOfMemory {
+            Self::OutOfMemory(OutOfMemory)
+        } else {
+            Self::Io(error)
+        }
+    }
 }
 
 /// What is wrong with a label.

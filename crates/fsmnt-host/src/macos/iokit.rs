@@ -13,6 +13,8 @@ use std::ptr;
 
 use fsmnt_device::{HostDriveBusType, PhysicalExtent};
 
+use crate::common::DriveProperties;
+
 // ---------------------------------------------------------------------------
 // CoreFoundation / IOKit FFI types and constants
 // ---------------------------------------------------------------------------
@@ -109,14 +111,9 @@ unsafe extern "C" {
 
 /// Properties extracted from the `IORegistry` for a disk.
 pub(crate) struct DiskProperties {
-    /// Device model ("Product Name" from "Device Characteristics").
-    pub model: Option<String>,
-    /// Device serial number (from "Device Characteristics").
-    pub serial_number: Option<String>,
-    /// Bus type (from "Protocol Characteristics").
-    pub bus_type: Option<HostDriveBusType>,
-    /// The `IOMedia` "Removable" property (removable *media*, not device).
-    pub removable: Option<bool>,
+    /// The facts about the hardware, from "Device Characteristics" and "Protocol
+    /// Characteristics".
+    pub drive: DriveProperties,
     /// `true` if this is a whole-disk `IOMedia` node backed by real physical
     /// hardware (`NVMe`, SATA, USB, etc.) rather than a synthesized APFS
     /// volume, disk image, or other virtual device.
@@ -438,10 +435,12 @@ fn read_entry_properties(entry: IOObject, bsd_name: &str) -> Option<DiskProperti
             || ancestor_conforms_to(entry, c"AppleDiskImageDevice"));
 
     Some(DiskProperties {
-        model,
-        serial_number: serial,
-        bus_type,
-        removable,
+        drive: DriveProperties {
+            model,
+            serial_number: serial,
+            bus_type,
+            removable_medium: removable,
+        },
         is_physical: has_block_storage_driver && !is_disk_image,
     })
 }

@@ -8,7 +8,6 @@
 //!
 //! Apple File System Reference, `04-container.md`.
 
-use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::checkpoint::{latest_checkpoint, read_block};
@@ -18,6 +17,7 @@ use crate::io::{Read, Seek, SeekFrom};
 use crate::omap::Omap;
 use crate::types::Oid;
 use crate::volume::ApfsSuperblock;
+use fsmnt_parser_core::memory::{try_push, try_zeroed};
 
 /// A mounted APFS container.
 #[derive(Debug, Clone)]
@@ -44,7 +44,7 @@ impl Apfs {
         // minimum block size — `nx_block_size` lies well within the first
         // 4 KiB — to learn the container's real block size.
         reader.seek(SeekFrom::Start(0))?;
-        let mut probe = vec![0u8; NX_MINIMUM_BLOCK_SIZE as usize];
+        let mut probe = try_zeroed(NX_MINIMUM_BLOCK_SIZE as usize)?;
         reader.read_exact(&mut probe)?;
         let block_zero = NxSuperblock::parse(&probe)?;
 
@@ -137,9 +137,11 @@ impl Apfs {
     ///
     /// Propagates the first error from [`Apfs::volume`].
     pub fn volumes<T: Read + Seek>(&self, reader: &mut T) -> Result<Vec<ApfsSuperblock>> {
-        (0..self.volume_count())
-            .map(|index| self.volume(reader, index))
-            .collect()
+        let mut volumes = Vec::new();
+        for index in 0..self.volume_count() {
+            try_push(&mut volumes, self.volume(reader, index)?)?;
+        }
+        Ok(volumes)
     }
 }
 
@@ -278,5 +280,14 @@ mod tests {
         let apfs = Apfs::new(&mut reader).unwrap();
         assert_eq!(apfs.volume_count(), 2);
         assert_eq!(apfs.volume_oids(), &[Oid(100), Oid(200)]);
+    }
+
+    #[test]
+    fn a_container_without_memory_is_an_error() {
+        fsmnt_testkit::fail_each_allocation(
+            container,
+            |mut reader| Apfs::new(&mut reader)?.volumes(&mut reader),
+            |error| matches!(error, ApfsError::OutOfMemory),
+        );
     }
 }

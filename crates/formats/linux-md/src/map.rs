@@ -1,7 +1,6 @@
 //! The places of the data of an array.
 
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
@@ -9,6 +8,7 @@ use fsmnt_parser_core::block_map::{
     BlockMap, BlockMapError, ManagedVolume, Mapping, ParityLayout, Place, SecondParity, Segment,
     Syndrome,
 };
+use fsmnt_parser_core::memory::{OutOfMemory, try_collect, try_push, try_to_string};
 
 use crate::member::SECTOR;
 use crate::{Level, MdError, Member, Result, Unsupported};
@@ -33,7 +33,7 @@ type Slots<'a> = Vec<Option<(usize, &'a Member)>>;
 ///
 /// Returns an error if the members do not belong together, if the array has a
 /// property of [`Unsupported`], if its geometry is impossible, or if the
-/// places depend on the size of a missing member.
+/// places depend on the size of a missing member, or if there is no memory.
 pub fn volumes(members: &[Member]) -> Result<Vec<ManagedVolume>> {
     let Some(newest) = members.iter().reduce(|best, member| {
         let rank = |member: &Member| (member.is_in_use(), member.events());
@@ -58,7 +58,7 @@ pub fn volumes(members: &[Member]) -> Result<Vec<ManagedVolume>> {
         return Err(Unsupported::Reshape.into());
     }
 
-    let mut slots: Slots<'_> = vec![None; index(newest.raid_disks())];
+    let mut slots: Slots<'_> = try_collect((0..newest.raid_disks()).map(|_| None))?;
     for (position, member) in members.iter().enumerate() {
         let Some(slot) = member.slot(newest) else {
             continue;
@@ -74,36 +74,36 @@ pub fn volumes(members: &[Member]) -> Result<Vec<ManagedVolume>> {
         Level::Linear => linear(newest, &slots)?,
         Level::Raid0 => striped(newest, &slots)?,
         Level::Other(level) => return Err(Unsupported::Level(level).into()),
-        _ => vec![redundant(newest, &slots)?],
+        _ => try_collect([redundant(newest, &slots)?])?,
     };
-    Ok(vec![ManagedVolume {
-        id: identifier(newest.group()),
-        name: newest.name().into(),
+    Ok(try_collect([ManagedVolume {
+        id: identifier(newest.group())?,
+        name: try_to_string(newest.name())?,
         map: BlockMap::new(segments)?,
-    }])
+    }])?)
 }
 
 /// Returns the usable units of each slot of a linear array or a RAID 0. A unit
 /// is a number of sectors, and only whole units count.
-fn sizes(slots: &Slots<'_>, unit: u64) -> Vec<Option<u64>> {
+fn sizes(slots: &Slots<'_>, unit: u64) -> impl Iterator<Item = Option<u64>> {
     slots
         .iter()
-        .map(|slot| slot.map(|(_, member)| member.data_sectors() / unit))
-        .collect()
+        .map(move |slot| slot.map(|(_, member)| member.data_sectors() / unit))
 }
 
 fn linear(newest: &Member, slots: &Slots<'_>) -> Result<Vec<Segment>> {
     let unit = newest.chunk_sectors().max(1);
-    let mut segments = Vec::with_capacity(slots.len());
+    let mut segments = Vec::new();
     let mut start = 0_u64;
     for (slot, size) in (0..).zip(sizes(slots, unit)) {
         let size = size.ok_or(MdError::UnknownSize(slot))?;
         let length = bytes(size, unit)?;
-        segments.push(Segment {
+        let segment = Segment {
             start,
             length,
             mapping: Mapping::Linear(place(slots[index(slot)], 0)),
-        });
+        };
+        try_push(&mut segments, segment)?;
         start = start.checked_add(length).ok_or(BlockMapError::Overflow)?;
     }
     Ok(segments)
@@ -121,7 +121,7 @@ fn striped(newest: &Member, slots: &Slots<'_>) -> Result<Vec<Segment>> {
     // Both are in chunks: the first is on each member, the second in the volume.
     let (mut row, mut start) = (0_u64, 0_u64);
     loop {
-        let mut columns: Vec<usize> = (0..sizes.len()).filter(|slot| sizes[*slot] > row).collect();
+        let mut columns = try_collect((0..sizes.len()).filter(|slot| sizes[*slot] > row))?;
         let Some(end) = columns.iter().map(|slot| sizes[*slot]).min() else {
             return Ok(segments);
         };
@@ -143,17 +143,16 @@ fn striped(newest: &Member, slots: &Slots<'_>) -> Result<Vec<Segment>> {
             .checked_mul(count)
             .ok_or(BlockMapError::Overflow)?;
         let skipped = bytes(row, unit)?;
-        segments.push(Segment {
+        let places = columns.iter().map(|slot| place(slots[*slot], skipped));
+        let segment = Segment {
             start: bytes(start, unit)?,
             length: bytes(chunks, unit)?,
             mapping: Mapping::Striped {
                 chunk: unit * SECTOR,
-                columns: columns
-                    .iter()
-                    .map(|slot| place(slots[*slot], skipped))
-                    .collect(),
+                columns: try_collect(places)?,
             },
-        });
+        };
+        try_push(&mut segments, segment)?;
         row = end;
         start = start.checked_add(chunks).ok_or(BlockMapError::Overflow)?;
     }
@@ -161,19 +160,20 @@ fn striped(newest: &Member, slots: &Slots<'_>) -> Result<Vec<Segment>> {
 
 /// Returns the chunks of each slot of a RAID 0.
 fn raid0_sizes(slots: &Slots<'_>, unit: u64) -> Result<Vec<u64>> {
-    let sizes = sizes(slots, unit);
-    let mut present = sizes.iter().flatten();
-    let first = present.next().copied();
-    let common = first.filter(|first| present.all(|size| size == first));
-    (0..)
-        .zip(sizes)
-        .map(|(slot, size)| size.or(common).ok_or(MdError::UnknownSize(slot)))
-        .collect()
+    let mut present = sizes(slots, unit).flatten();
+    let first = present.next();
+    let common = first.filter(|first| present.all(|size| size == *first));
+    let mut known = Vec::new();
+    for (slot, size) in (0..).zip(sizes(slots, unit)) {
+        let size = size.or(common).ok_or(MdError::UnknownSize(slot))?;
+        try_push(&mut known, size)?;
+    }
+    Ok(known)
 }
 
 /// Makes the one segment of a level whose members all have the same size.
 fn redundant(newest: &Member, slots: &Slots<'_>) -> Result<Segment> {
-    let columns: Vec<Option<Place>> = slots.iter().map(|slot| place(*slot, 0)).collect();
+    let columns = try_collect(slots.iter().map(|slot| place(*slot, 0)))?;
     let size = newest.component_sectors();
     let level = newest.level();
     if level == Level::Raid1 {
@@ -312,14 +312,15 @@ fn count(number: usize) -> u64 {
 }
 
 /// Writes the identifier as `mdadm` does, in four groups.
-fn identifier(group: [u8; 16]) -> String {
-    let mut text = String::with_capacity(35);
+fn identifier(group: [u8; 16]) -> Result<String, OutOfMemory> {
+    let mut text = String::new();
+    text.try_reserve_exact(35)?;
     for (index, byte) in group.iter().enumerate() {
         if index > 0 && index % 4 == 0 {
             text.push(':');
         }
-        // A write to a `String` does not fail.
+        // The text has space for all digits, and a write to it does not fail.
         let _ = write!(text, "{byte:02x}");
     }
-    text
+    Ok(text)
 }

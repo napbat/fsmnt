@@ -2,7 +2,8 @@
 
 use alloc::vec::Vec;
 
-use fsmnt_parser_core::io::{Read, Seek};
+use fsmnt_parser_core::io::ReadAt;
+use fsmnt_parser_core::memory::try_push;
 use zerocopy::{
     FromBytes, Immutable, IntoBytes, KnownLayout, LittleEndian as LE, U32, U64, Unaligned,
 };
@@ -51,6 +52,18 @@ pub(super) struct CachedRoot {
 impl CachedRoot {
     pub(super) const fn new(key_offset: u64, root: TreeRoot) -> Self {
         Self { key_offset, root }
+    }
+
+    pub(super) const fn from_item(tree_id: u64, item: &RootItem) -> Self {
+        Self::new(
+            item.key_offset,
+            TreeRoot {
+                tree_id,
+                logical: item.logical,
+                level: item.level,
+                expected_generation: Some(item.generation),
+            },
+        )
     }
 }
 
@@ -192,7 +205,7 @@ impl GlobalRootState {
     }
 }
 
-impl<R: Read + Seek> Btrfs<R> {
+impl<R: ReadAt> Btrfs<R> {
     pub(super) fn load_global_root_state(&mut self) -> Result<GlobalRootState> {
         let incompat_flags = self.superblock().incompat_flags();
         let extent_tree_v2 = incompat_flags & EXTENT_TREE_V2_INCOMPAT != 0;
@@ -218,17 +231,14 @@ impl<R: Read + Seek> Btrfs<R> {
         }
 
         let block_group_root = self.lookup_tree_root(BLOCK_GROUP_TREE_OBJECT_ID)?;
-        let chunks: Vec<ChunkSpec> = self
-            .chunks
-            .iter()
-            .map(|chunk| ChunkSpec {
+        let mut block_groups = Vec::new();
+        block_groups.try_reserve_exact(self.state.chunks.len())?;
+        for chunk in &self.state.chunks {
+            let chunk = ChunkSpec {
                 logical: chunk.logical,
                 length: chunk.length,
                 flags: chunk.flags,
-            })
-            .collect();
-        let mut block_groups = Vec::with_capacity(chunks.len());
-        for chunk in chunks {
+            };
             let key = DiskKey {
                 object_id: chunk.logical,
                 item_type: BLOCK_GROUP_ITEM_KEY,
@@ -257,7 +267,7 @@ impl<R: Read + Seek> Btrfs<R> {
     }
 
     fn cache_global_root_set(&mut self, tree_id: u64, expected_count: u64) -> Result<()> {
-        let root_tree = self.root_tree.ok_or(BtrfsError::TreeRootNotFound {
+        let root_tree = self.state.root_tree.ok_or(BtrfsError::TreeRootNotFound {
             tree_id: ROOT_TREE_OBJECT_ID,
         })?;
         let items = self.collect_items_raw(
@@ -286,15 +296,10 @@ impl<R: Read + Seek> Btrfs<R> {
                 });
             }
             let root_item = RootItem::parse(item.key, &item.data, sector_size, super_generation)?;
-            self.cached_roots.push(CachedRoot::new(
-                root_item.key_offset,
-                TreeRoot {
-                    tree_id,
-                    logical: root_item.logical,
-                    level: root_item.level,
-                    expected_generation: Some(root_item.generation),
-                },
-            ));
+            try_push(
+                &mut self.state.roots,
+                CachedRoot::from_item(tree_id, &root_item),
+            )?;
         }
         Ok(())
     }

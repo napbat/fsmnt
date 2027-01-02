@@ -3,6 +3,8 @@
 
 use alloc::vec::Vec;
 
+use fsmnt_parser_core::memory::try_push;
+
 use crate::error::{ExtError, Result};
 use crate::inode::InodeFlags;
 use crate::io::{Read, Seek};
@@ -84,7 +86,7 @@ impl OrphanReplay {
         }
 
         let sb_host_bytes = crate::journal::OverlaySource::sb_host_block_content(&journal);
-        let mut mutator = Mutator::new(ext, sb_host_bytes);
+        let mut mutator = Mutator::new(ext, sb_host_bytes)?;
         apply_orphan_mutations(
             ext,
             fs,
@@ -143,7 +145,7 @@ fn parse_orphan_sources<T: Read + Seek>(
     if plan.stop.is_none() {
         scan_orphan_file(ext, &mut reader, plan)?;
     }
-    detect_duplicates(plan);
+    detect_duplicates(plan)?;
     Ok(())
 }
 
@@ -171,6 +173,45 @@ fn handle_mutator_result(plan: &mut OrphanPlan, result: MutatorResult<()>) -> Re
     }
 }
 
+/// Frees inodes that no directory names, with their blocks and their extended
+/// attributes. `time` becomes their deletion time.
+///
+/// It is the same as the replay of an orphan.
+pub(crate) fn release_inodes<T: Read + Seek>(
+    ext: &crate::ext::Ext,
+    fs: &mut T,
+    mutator: &mut Mutator<'_>,
+    inodes: &[u32],
+    time: u32,
+) -> Result<()> {
+    let mut plan = OrphanPlan::default();
+    for &number in inodes {
+        let inode = ext.inode(&mut mutator.view(fs), number)?;
+        try_push(
+            &mut plan.legacy,
+            crate::orphan::plan::LegacyOrphanEntry {
+                inode: number,
+                next_legacy: 0,
+                mode: inode.mode(),
+                links_count: 0,
+                size: inode.size(),
+                disposition: OrphanDisposition::Unlinked,
+            },
+        )?;
+    }
+    let classified = classify_apply(ext, &mut mutator.view(fs), &mut plan)?;
+    let stopped = plan.stop.is_some()
+        || free_unlinked_hosts(ext, fs, mutator, &mut plan, &classified, Some(time))?
+        || apply_reference_plans(ext, fs, mutator, &mut plan, &classified)?;
+    if stopped {
+        return Err(ExtError::InvalidInode {
+            inode: inodes.first().copied().unwrap_or(0),
+            reason: "its blocks or its extended attributes are damaged",
+        });
+    }
+    Ok(())
+}
+
 fn free_unlinked_hosts<T: Read + Seek>(
     ext: &crate::ext::Ext,
     reader: &mut T,
@@ -180,9 +221,11 @@ fn free_unlinked_hosts<T: Read + Seek>(
     commit_secs: Option<u32>,
 ) -> Result<bool> {
     for &inode_number in &classified.unique_unlinked {
-        let inode = ext.inode(reader, inode_number)?;
+        // A writer can have changed the inode in the same change.
+        let mut view = mutator.view(reader);
+        let inode = ext.inode(&mut view, inode_number)?;
         let was_directory = inode.is_directory();
-        let runs = collect_unlinked_host_runs(ext, reader, &inode, inode_number)?;
+        let runs = collect_unlinked_host_runs(ext, &mut view, &inode, inode_number)?;
         if handle_mutator_result(plan, mutator.free_allocations(reader, inode_number, &runs))? {
             return Ok(true);
         }
@@ -372,6 +415,10 @@ fn collect_unlinked_host_runs<T: Read + Seek>(
     inode: &crate::inode::ExtInode<'_>,
     inum: u32,
 ) -> Result<Vec<AllocationRun>> {
+    if !inode.maps_blocks() {
+        // A device number or the target of a short link is no block number.
+        return Ok(Vec::new());
+    }
     if !inode.flags().contains(InodeFlags::EXTENTS_FL) {
         // EA inodes and inline-data inodes use i_block as raw data storage, not
         // as a block-pointer map.  Their bytes are not filesystem block numbers;

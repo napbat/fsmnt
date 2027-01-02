@@ -1,8 +1,10 @@
 //! Tests of a client and a server together, and of the direct open.
 
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
+use fsmnt_hostfile::HostFile;
+use fsmnt_parser_core::io::{ReadAt as _, WriteAt as _};
 use tempfile::TempDir;
 
 use crate::{ProxyClient, open_with_proxy_fallback};
@@ -39,7 +41,7 @@ fn path_text(path: &Path) -> String {
 }
 
 #[test]
-fn proxy_client_opens_reads_and_seeks() {
+fn a_client_reads_the_device_and_cannot_write() {
     let directory = tempfile::tempdir().expect("create temporary directory");
     let endpoint = platform::endpoint(directory.path());
     let server = platform::start_test_server(&endpoint, Access::AnyFile);
@@ -56,14 +58,13 @@ fn proxy_client_opens_reads_and_seeks() {
         u64::try_from(data.len()).expect("test data length fits u64")
     );
 
-    let mut file = opened.file;
-    assert_eq!(file.seek(SeekFrom::Start(10)).expect("seek proxy file"), 10);
-
+    let file = HostFile::from(File::from(opened.handle));
     let mut buffer = [0_u8; 4];
-    file.read_exact(&mut buffer).expect("read proxy file");
+    file.read_exact_at(10, &mut buffer)
+        .expect("read proxy file");
     assert_eq!(&buffer, b"ABCD");
 
-    let written = file.write(b"x").and_then(|_| file.flush());
+    let written = file.write_at(0, b"x");
     assert!(written.is_err(), "the server opens files read-only");
     assert_eq!(std::fs::read(&path).expect("read the file"), data);
 
@@ -123,10 +124,12 @@ fn fallback_opens_accessible_file_directly() {
     let directory = tempfile::tempdir().expect("create temporary directory");
     let data = b"direct access";
     let path = test_file(&directory, "direct.bin", data);
-    let mut file =
+    let handle =
         open_with_proxy_fallback(&path_text(&path)).expect("open accessible file directly");
 
-    let mut buffer = Vec::new();
-    file.read_to_end(&mut buffer).expect("read direct file");
-    assert_eq!(buffer, data);
+    let mut buffer = [0; 13];
+    HostFile::from(File::from(handle))
+        .read_exact_at(0, &mut buffer)
+        .expect("read direct file");
+    assert_eq!(&buffer, data);
 }

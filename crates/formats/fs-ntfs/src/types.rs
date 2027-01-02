@@ -249,6 +249,20 @@ impl Vcn {
             .ok_or(NtfsError::VcnTooBig { vcn: *self })
     }
 
+    /// Converts the number of an index record into a byte offset.
+    ///
+    /// The unit is a cluster, unless a cluster is larger than an index record. Then
+    /// it is 512 bytes.
+    pub(crate) fn index_offset(self, ntfs: &Ntfs, index_record_size: u32) -> Result<i64> {
+        const BLOCK_SIZE: i64 = 512;
+
+        if ntfs.cluster_size() <= index_record_size {
+            return self.offset(ntfs);
+        }
+        let offset = self.value().checked_mul(BLOCK_SIZE);
+        offset.ok_or(NtfsError::VcnTooBig { vcn: self })
+    }
+
     /// Returns the stored Virtual Cluster Number.
     #[must_use]
     pub fn value(&self) -> i64 {

@@ -1,4 +1,4 @@
-//! Read-only parser for QNX6 Power-Safe filesystems.
+//! Reader and writer for QNX6 Power-Safe filesystems.
 //!
 //! QNX6 stores two copy-on-write filesystem snapshots. Each snapshot has a
 //! checksummed superblock and a serial number; the valid copy with the newer
@@ -10,8 +10,11 @@
 //! copy is paired with its live record in the preceding copy. The recovered
 //! name remains readable and is explicitly marked deleted.
 //!
-//! The crate is `no_std` by default. Enable `std` when opening ordinary
-//! `std::io::Read + std::io::Seek` sources.
+//! [`Qnx6`] reads a volume. [`Qnx6Writer`] changes one, and makes a new snapshot each
+//! time. The Linux driver and the tests of this crate checked its volumes, but no QNX
+//! system did.
+//!
+//! The crate is `no_std` by default. Enable `std` to open a `std::fs::File`.
 
 #![cfg_attr(all(not(feature = "std"), not(test)), no_std)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
@@ -26,6 +29,7 @@ mod superblock;
 #[cfg(test)]
 mod tests;
 mod tree;
+mod write;
 
 pub use error::{Qnx6Error, Result};
 pub use fs::{Qnx6, Qnx6DirectoryEntry};
@@ -35,5 +39,7 @@ pub use superblock::{
     QNX6_SUPERBLOCK_AREA_SIZE, QNX6_SUPERBLOCK_SIZE, Qnx6RootNode, Qnx6Superblock, SuperblockCopy,
     qnx6_crc32,
 };
+
+pub use write::{Qnx6AttributeChange, Qnx6Handle, Qnx6NewObject, Qnx6Writer};
 
 pub use fsmnt_parser_core::io;

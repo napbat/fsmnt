@@ -1,9 +1,8 @@
 use core::cmp::Ordering;
-use core::mem;
 
-use alloc::vec;
 use alloc::vec::Vec;
 use nt_string::u16strle::U16StrLe;
+use zerocopy::IntoBytes;
 
 use crate::attribute::NtfsAttributeType;
 use crate::error::{NtfsError, Result};
@@ -15,8 +14,6 @@ use fsmnt_parser_core::io::FsReadSeek;
 /// The Upcase Table contains an uppercase character for each Unicode character of the Basic Multilingual Plane.
 const UPCASE_CHARACTER_COUNT: usize = 65536;
 
-/// Hence, the table has a size of 128 KiB.
-const UPCASE_TABLE_SIZE: usize = UPCASE_CHARACTER_COUNT * mem::size_of::<u16>();
 const UPCASE_TABLE_SIZE_U64: u64 = 65_536 * 2;
 
 /// Manages a table for converting characters to uppercase.
@@ -56,17 +53,15 @@ impl UpcaseTable {
 
         // Read the entire raw data from the $DATA attribute.
         let mut data_value = data_attribute.value(fs)?;
-        let mut data = vec![0u8; UPCASE_TABLE_SIZE];
-        data_value.read_exact(fs, &mut data)?;
+        let mut uppercase_characters = Vec::new();
+        uppercase_characters.try_reserve_exact(UPCASE_CHARACTER_COUNT)?;
+        uppercase_characters.resize(UPCASE_CHARACTER_COUNT, 0u16);
+        data_value.read_exact(fs, uppercase_characters.as_mut_bytes())?;
 
-        // Store it in an array of `u16` uppercase characters.
         // Any endianness conversion is done here once, which makes `u16_to_uppercase` fast.
-        let uppercase_characters = data
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|two_bytes| u16::from_le_bytes(*two_bytes))
-            .collect();
+        for character in &mut uppercase_characters {
+            *character = u16::from_le(*character);
+        }
 
         Ok(Self {
             uppercase_characters,
@@ -187,7 +182,7 @@ mod tests {
     fn upcase_table_size_constant() {
         // 65536 code points * 2 bytes each = 131072 (line 19). A `+` or
         // `/` mutation would yield 65538 or 32768.
-        assert_eq!(UPCASE_TABLE_SIZE, 131_072);
+        assert_eq!(UPCASE_TABLE_SIZE_U64, 131_072);
     }
 
     #[test]

@@ -1,11 +1,14 @@
 use alloc::borrow::Cow;
 use alloc::string::String;
 
-use crate::error::{TextError, TextFault};
+use crate::error::{LvmError, TextError, TextFault};
 use crate::text::{Value, parse};
 
 fn fault(text: &str) -> TextFault {
-    parse(text.as_bytes()).expect_err("a fault").fault
+    match parse(text.as_bytes()) {
+        Err(LvmError::Text(error)) => error.fault,
+        other => panic!("no fault in the text: {other:?}"),
+    }
 }
 
 #[test]
@@ -72,5 +75,6 @@ fn an_error_has_the_line() {
         line: 5,
         fault: TextFault::Syntax,
     };
-    assert_eq!(parse(text.as_bytes()), Err(expected));
+    let error = parse(text.as_bytes()).expect_err("a fault");
+    assert!(matches!(error, LvmError::Text(error) if error == expected));
 }

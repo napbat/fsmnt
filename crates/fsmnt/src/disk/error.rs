@@ -4,9 +4,9 @@ use std::error::Error;
 use std::io;
 use std::path::PathBuf;
 
-use fsmnt_device::{AssemblyError, DeviceSetError, HostDriveError};
+use fsmnt_device::{AssemblyError, DeviceSetError, HostDriveError, SectorError};
 use fsmnt_image::ImageOpenError;
-use fsmnt_vfs::FsError;
+use fsmnt_vfs::{FsError, FsErrorKind};
 
 use crate::{DriveLayoutError, OpenDeviceError, OpenImageError};
 
@@ -29,6 +29,15 @@ pub enum DiskError {
     /// Access to the bytes of a drive or an image failed.
     #[error(transparent)]
     Io(#[from] io::Error),
+    /// The sectors of a drive do not fit its length.
+    #[error(transparent)]
+    Sectors(#[from] SectorError),
+    /// The system does not tell the length of a drive.
+    #[error("the length of {disk} is not known")]
+    UnknownLength {
+        /// The drive.
+        disk: String,
+    },
     /// The disk has no partition with this index.
     #[error("{disk} has no partition {index}")]
     NoPartition {
@@ -76,18 +85,30 @@ impl DiskError {
 fn is_access_denied(error: &(dyn Error + 'static)) -> bool {
     // The source of a transparent error is the source of the error in it, so a
     // walk along the sources alone does not see that one.
-    match error.downcast_ref() {
-        Some(DiskError::Drive(inner)) => return is_access_denied(inner),
-        Some(DiskError::Layout(inner)) => return is_access_denied(inner),
-        Some(DiskError::Io(inner)) => return is_access_denied(inner),
-        Some(DiskError::Filesystem(inner)) => return is_access_denied(inner),
-        _ => {}
-    }
-    if let Some(DriveLayoutError::Drive(inner)) = error.downcast_ref() {
+    let inner: Option<&(dyn Error + 'static)> = match error.downcast_ref() {
+        Some(DiskError::Drive(inner)) => Some(inner),
+        Some(DiskError::Layout(inner)) => Some(inner),
+        Some(DiskError::Io(inner)) => Some(inner),
+        Some(DiskError::Filesystem(inner)) => Some(inner),
+        Some(DiskError::Device(inner)) => Some(inner),
+        _ => match error.downcast_ref() {
+            Some(OpenDeviceError::Drive(inner)) => Some(inner),
+            Some(OpenDeviceError::Layout(inner)) => Some(inner),
+            Some(OpenDeviceError::Io(inner)) => Some(inner),
+            Some(OpenDeviceError::Filesystem(inner)) => Some(inner),
+            _ => match error.downcast_ref() {
+                Some(DriveLayoutError::Drive(inner)) => Some(inner),
+                _ => None,
+            },
+        },
+    };
+    if let Some(inner) = inner {
         return is_access_denied(inner);
     }
     matches!(error.downcast_ref(), Some(HostDriveError::AccessDenied))
-        || matches!(error.downcast_ref(), Some(FsError::PermissionDenied(_)))
+        || error
+            .downcast_ref::<FsError>()
+            .is_some_and(|error| error.kind() == FsErrorKind::PermissionDenied)
         || error
             .downcast_ref::<io::Error>()
             .is_some_and(|error| error.kind() == io::ErrorKind::PermissionDenied)

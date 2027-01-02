@@ -1,6 +1,11 @@
 //! Open files and directories.
 
-use std::any::Any;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::any::Any;
+
+use fsmnt_parser_core::memory::{OutOfMemory, try_box, try_to_string};
+use once_cell::race::OnceBox;
 
 use crate::{FsEntry, FsError, FsMetadata, FsResult};
 
@@ -13,11 +18,11 @@ use crate::{FsEntry, FsError, FsMetadata, FsResult};
 pub struct OpenedFile {
     path: Box<str>,
     metadata: FsMetadata,
-    context: Box<dyn Any + Send>,
+    context: Box<dyn Any + Send + Sync>,
 }
 
-impl std::fmt::Debug for OpenedFile {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for OpenedFile {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("OpenedFile")
             .field("path", &self.path)
             .field("metadata", &self.metadata)
@@ -27,13 +32,20 @@ impl std::fmt::Debug for OpenedFile {
 
 impl OpenedFile {
     /// Creates an open file with backend-specific `context`.
-    #[must_use]
-    pub fn new(path: impl Into<Box<str>>, metadata: FsMetadata, context: impl Any + Send) -> Self {
-        Self {
-            path: path.into(),
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an allocation fails.
+    pub fn new(
+        path: &str,
+        metadata: FsMetadata,
+        context: impl Any + Send + Sync,
+    ) -> Result<Self, OutOfMemory> {
+        Ok(Self {
+            path: try_to_string(path)?.into_boxed_str(),
             metadata,
-            context: Box::new(context),
-        }
+            context: try_box(context)?,
+        })
     }
 
     /// Path used to open this file.
@@ -48,13 +60,13 @@ impl OpenedFile {
         &self.metadata
     }
 
-    /// Returns the backend context when it has type `T`.
+    /// Returns the state that the filesystem put in the handle.
     ///
-    /// Filesystem implementations use this to recover the concrete parser
-    /// handle they placed in [`OpenedFile::new`]. A missing value indicates
-    /// that a handle was passed to a different filesystem implementation.
-    pub fn context_mut<T: Any + Send>(&mut self) -> Option<&mut T> {
-        self.context.downcast_mut()
+    /// # Errors
+    ///
+    /// Returns [`FsError::ForeignHandle`] if another filesystem made the handle.
+    pub fn context<T: Any + Send + Sync>(&self) -> FsResult<&T> {
+        self.context.downcast_ref().ok_or(FsError::ForeignHandle)
     }
 }
 
@@ -66,12 +78,12 @@ impl OpenedFile {
 pub struct OpenedDirectory {
     path: Box<str>,
     metadata: FsMetadata,
-    context: Box<dyn Any + Send>,
-    pub(crate) entries: Option<Box<[FsEntry]>>,
+    context: Box<dyn Any + Send + Sync>,
+    pub(crate) entries: OnceBox<Vec<FsEntry>>,
 }
 
-impl std::fmt::Debug for OpenedDirectory {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for OpenedDirectory {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("OpenedDirectory")
             .field("path", &self.path)
             .field("metadata", &self.metadata)
@@ -81,14 +93,21 @@ impl std::fmt::Debug for OpenedDirectory {
 
 impl OpenedDirectory {
     /// Creates an open directory with backend-specific `context`.
-    #[must_use]
-    pub fn new(path: impl Into<Box<str>>, metadata: FsMetadata, context: impl Any + Send) -> Self {
-        Self {
-            path: path.into(),
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an allocation fails.
+    pub fn new(
+        path: &str,
+        metadata: FsMetadata,
+        context: impl Any + Send + Sync,
+    ) -> Result<Self, OutOfMemory> {
+        Ok(Self {
+            path: try_to_string(path)?.into_boxed_str(),
             metadata,
-            context: Box::new(context),
-            entries: None,
-        }
+            context: try_box(context)?,
+            entries: OnceBox::new(),
+        })
     }
 
     /// Path used to open this directory.
@@ -103,12 +122,13 @@ impl OpenedDirectory {
         &self.metadata
     }
 
-    /// Returns the backend context when it has type `T`.
+    /// Returns the state that the filesystem put in the handle.
     ///
-    /// Filesystem implementations use this to recover the concrete parser
-    /// state they placed in [`OpenedDirectory::new`].
-    pub fn context_mut<T: Any + Send>(&mut self) -> Option<&mut T> {
-        self.context.downcast_mut()
+    /// # Errors
+    ///
+    /// Returns [`FsError::ForeignHandle`] if another filesystem made the handle.
+    pub fn context<T: Any + Send + Sync>(&self) -> FsResult<&T> {
+        self.context.downcast_ref().ok_or(FsError::ForeignHandle)
     }
 }
 
@@ -123,19 +143,29 @@ pub enum OpenedTarget {
 
 impl OpenedTarget {
     /// Creates a regular-file target with backend-specific context.
-    #[must_use]
-    pub fn file(path: impl Into<Box<str>>, metadata: FsMetadata, context: impl Any + Send) -> Self {
-        Self::File(OpenedFile::new(path, metadata, context))
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an allocation fails.
+    pub fn file(
+        path: &str,
+        metadata: FsMetadata,
+        context: impl Any + Send + Sync,
+    ) -> Result<Self, OutOfMemory> {
+        OpenedFile::new(path, metadata, context).map(Self::File)
     }
 
     /// Creates a directory target with backend-specific context.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an allocation fails.
     pub fn directory(
-        path: impl Into<Box<str>>,
+        path: &str,
         metadata: FsMetadata,
-        context: impl Any + Send,
-    ) -> Self {
-        Self::Directory(OpenedDirectory::new(path, metadata, context))
+        context: impl Any + Send + Sync,
+    ) -> Result<Self, OutOfMemory> {
+        OpenedDirectory::new(path, metadata, context).map(Self::Directory)
     }
 
     /// Path used to open this target.

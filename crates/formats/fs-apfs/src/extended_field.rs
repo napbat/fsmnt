@@ -10,6 +10,7 @@
 use alloc::vec::Vec;
 
 use bitflags::bitflags;
+use fsmnt_parser_core::memory::try_to_vec;
 
 use crate::error::{ApfsError, Result};
 
@@ -135,7 +136,8 @@ impl ExtendedFields {
             })?;
         let data_region = &region[descriptors_end..blob_end];
 
-        let mut fields = Vec::with_capacity(num_exts);
+        let mut fields = Vec::new();
+        fields.try_reserve_exact(num_exts)?;
         let mut cursor = 0usize;
         for i in 0..num_exts {
             let desc = XF_BLOB_HEADER_SIZE + i * X_FIELD_SIZE;
@@ -152,7 +154,7 @@ impl ExtendedFields {
             fields.push(XField {
                 field_type,
                 flags,
-                data: value.to_vec(),
+                data: try_to_vec(value)?,
             });
             // Values are aligned to eight-byte boundaries.
             cursor = cursor.saturating_add(align8(size));

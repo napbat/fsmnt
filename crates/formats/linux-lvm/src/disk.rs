@@ -1,24 +1,25 @@
 //! Reads ranges of a member.
 
-use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::error::{LvmError, Result};
-use crate::io::{Read, Seek, SeekFrom};
+use fsmnt_parser_core::memory::try_zeroed;
 
-/// A reader with the length and the sector size of the member.
-pub(crate) struct Disk<'a, R> {
-    pub(crate) reader: &'a mut R,
+use crate::error::{LvmError, Result};
+use crate::io::ReadAt;
+
+/// A source with the length and the sector size of the member.
+pub(crate) struct Disk<'a, S: ?Sized> {
+    pub(crate) source: &'a S,
     pub(crate) length: u64,
     pub(crate) sector_size: u64,
 }
 
-impl<R: Read + Seek> Disk<'_, R> {
-    /// Reads `length` bytes at `offset`. It asks the reader only for full sectors,
+impl<S: ReadAt + ?Sized> Disk<'_, S> {
+    /// Reads `length` bytes at `offset`. It asks the source only for full sectors,
     /// because a raw device can refuse other ranges.
     ///
     /// The caller bounds `length`.
-    pub(crate) fn read(&mut self, offset: u64, length: usize) -> Result<Vec<u8>> {
+    pub(crate) fn read(&self, offset: u64, length: usize) -> Result<Vec<u8>> {
         let end = u64::try_from(length)
             .ok()
             .and_then(|length| offset.checked_add(length))
@@ -31,9 +32,8 @@ impl<R: Read + Seek> Disk<'_, R> {
         let out_of_bounds = |_| LvmError::OutOfBounds { offset };
         let size = usize::try_from(aligned_end - start).map_err(out_of_bounds)?;
         let before = usize::try_from(offset - start).map_err(out_of_bounds)?;
-        let mut bytes = vec![0; size];
-        self.reader.seek(SeekFrom::Start(start))?;
-        self.reader.read_exact(&mut bytes)?;
+        let mut bytes = try_zeroed(size)?;
+        self.source.read_exact_at(start, &mut bytes)?;
         bytes.truncate(before + length);
         bytes.drain(..before);
         Ok(bytes)

@@ -1,8 +1,9 @@
 use super::{
-    ArrayVec, FromBytes, MAX_PATH_BUFFER_SIZE, NFS_DEVICE_DATA_SIZE, NFS_REPARSE_DATA_HEADER_SIZE,
-    NfsDeviceData, NfsReparseDataHeader, NtfsError, NtfsPosition, NtfsReparsePoint, Result,
-    nfs_types, reparse_tags,
+    FromBytes, NFS_DEVICE_DATA_SIZE, NFS_REPARSE_DATA_HEADER_SIZE, NfsDeviceData,
+    NfsReparseDataHeader, NtfsError, NtfsPosition, NtfsReparsePoint, Result, nfs_types,
+    reparse_tags, try_to_vec,
 };
+use crate::helpers::utf16le_units;
 
 /// Parsed NFS reparse point representing a POSIX special file.
 ///
@@ -17,7 +18,7 @@ pub enum NtfsNfsReparsePoint {
     /// POSIX symbolic link with a Unicode (UTF-16LE) target path.
     SymbolicLink {
         /// Target path as UTF-16LE bytes (not null-terminated).
-        target: alloc::boxed::Box<ArrayVec<u8, MAX_PATH_BUFFER_SIZE>>,
+        target: alloc::vec::Vec<u8>,
     },
     /// Character special device with major and minor numbers.
     CharacterDevice {
@@ -67,18 +68,9 @@ impl NtfsNfsReparsePoint {
         let payload = &data[NFS_REPARSE_DATA_HEADER_SIZE..];
 
         match nfs_type {
-            nfs_types::NFS_SPECFILE_LNK => {
-                let mut target = ArrayVec::new();
-                target.try_extend_from_slice(payload).map_err(|_| {
-                    NtfsError::InvalidReparsePointData {
-                        position: NtfsPosition::none(),
-                        reason: "NFS symlink target path too large",
-                    }
-                })?;
-                Ok(Self::SymbolicLink {
-                    target: alloc::boxed::Box::new(target),
-                })
-            }
+            nfs_types::NFS_SPECFILE_LNK => Ok(Self::SymbolicLink {
+                target: try_to_vec(payload)?,
+            }),
             nfs_types::NFS_SPECFILE_CHR => {
                 if payload.len() < NFS_DEVICE_DATA_SIZE {
                     return Err(NtfsError::InvalidReparsePointData {
@@ -179,53 +171,21 @@ impl NtfsNfsReparsePoint {
     }
 }
 
-/// Splits a UTF-16LE byte buffer on null terminators (U+0000).
-///
-/// Returns slices of the content between null terminators, excluding the
-/// null terminators themselves. Handles the common case where the final
-/// string may or may not have a trailing null.
-///
-/// Returns an error if the data has an odd number of bytes, since
-/// UTF-16LE requires 2-byte alignment.
-// mutants::skip: the loop guard `i + 1 < data.len()` has two equivalent
-// mutations. After the odd-length early return, `data.len()` is always even
-// and `i` always even (starts 0, `i += 2`), so `i + 1` is always odd and can
-// never equal `data.len()`. Therefore `< -> <=` (differs only at
-// `i + 1 == len`) and `+ -> *` on the guard (`i * 1 == i`, and `i < len` ⟺
-// `i + 1 < len` for even i and even len) produce identical behaviour for every
-// input — provably equivalent. The killable index mutation `data[i + 1]`
-// (1278) is covered by test_split_utf16le_high_byte_not_a_terminator and the
-// non-terminating `i += 2 -> i *= 2` mutation (1282) is caught by the harness
-// timeout; both are exercised, but the fn must be skipped wholesale because
-// `#[mutants::skip]` cannot target a single expression.
-#[cfg_attr(test, mutants::skip)]
-pub(super) fn split_utf16le_null_terminated(data: &[u8]) -> Result<alloc::vec::Vec<&[u8]>> {
-    if !data.len().is_multiple_of(2) {
+/// Returns the strings of a list of UTF-16LE strings. U+0000 ends each one, but
+/// the last one can do without.
+pub(super) fn split_utf16le_null_terminated(data: &[u8]) -> Result<impl Iterator<Item = &[u8]>> {
+    let (units, []) = data.as_chunks::<2>() else {
         return Err(NtfsError::InvalidReparsePointData {
             position: NtfsPosition::none(),
             reason: "UTF-16LE string data has odd number of bytes",
         });
-    }
-
-    let mut result = alloc::vec::Vec::new();
-    let mut start = 0;
-
-    // Walk in 2-byte steps looking for U+0000 (0x00, 0x00)
-    let mut i = 0;
-    while i + 1 < data.len() {
-        if data[i] == 0 && data[i + 1] == 0 {
-            result.push(&data[start..i]);
-            start = i + 2;
-        }
-        i += 2;
-    }
-
-    // If there's a trailing string without a null terminator, include it
-    if start < data.len() {
-        result.push(&data[start..]);
-    }
-
-    Ok(result)
+    };
+    Ok(units.split_inclusive(|unit| *unit == [0, 0]).map(|string| {
+        string
+            .strip_suffix(&[[0, 0]])
+            .unwrap_or(string)
+            .as_flattened()
+    }))
 }
 
 /// Decodes UTF-16LE bytes to a String.
@@ -233,7 +193,6 @@ pub(in crate::structured_values::reparse) fn decode_utf16le(
     bytes: &[u8],
 ) -> Result<alloc::string::String> {
     use alloc::string::String;
-    use alloc::vec::Vec;
 
     if !bytes.len().is_multiple_of(2) {
         return Err(NtfsError::InvalidReparsePointData {
@@ -242,15 +201,13 @@ pub(in crate::structured_values::reparse) fn decode_utf16le(
         });
     }
 
-    let u16_iter = bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|chunk| u16::from_le_bytes(*chunk));
-
-    let chars: Vec<u16> = u16_iter.collect();
-    String::from_utf16(&chars).map_err(|_| NtfsError::InvalidReparsePointData {
-        position: NtfsPosition::none(),
-        reason: "invalid UTF-16LE data",
+    char::decode_utf16(utf16le_units(bytes)).try_fold(String::new(), |mut text, character| {
+        let character = character.map_err(|_| NtfsError::InvalidReparsePointData {
+            position: NtfsPosition::none(),
+            reason: "invalid UTF-16LE data",
+        })?;
+        text.try_reserve(character.len_utf8())?;
+        text.push(character);
+        Ok(text)
     })
 }

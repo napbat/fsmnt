@@ -1,4 +1,8 @@
+use alloc::collections::TryReserveError;
+
 use fsmnt_parser_core::error::{self as fse, ParserError};
+use fsmnt_parser_core::memory::OutOfMemory;
+use fsmnt_parser_core::sync::LockError;
 use thiserror::Error;
 
 use crate::io;
@@ -400,6 +404,78 @@ pub enum ExtError {
     #[error("the operation was cancelled")]
     Cancelled,
 
+    /// The system has no memory for the operation.
+    #[error("out of memory")]
+    OutOfMemory,
+
+    // Changes
+    /// The volume is in a state that does not permit changes.
+    #[error("the volume cannot be changed: {reason}")]
+    NotWritable {
+        /// What is wrong with the volume.
+        reason: &'static str,
+    },
+    /// A write failed in the middle of a change, so the writer stopped. The
+    /// journal or a checker must bring the volume to a known state.
+    #[error("the writer stopped after a failed write")]
+    WriterStopped,
+    /// The flags of the inode do not permit the change.
+    #[error("inode {inode} cannot be changed: {reason}")]
+    ReadOnlyInode {
+        /// The inode.
+        inode: u32,
+        /// What does not permit the change.
+        reason: &'static str,
+    },
+    /// The metadata states that a file or free space has a block that the
+    /// filesystem uses for itself.
+    #[error("block {block} belongs to the filesystem itself")]
+    SystemBlock {
+        /// The block.
+        block: u64,
+    },
+    /// One change has more blocks than the journal can hold.
+    #[error("the journal is too small for the change")]
+    JournalTooSmall,
+    /// The volume has no free block.
+    #[error("the volume is full")]
+    DiskFull,
+    /// The volume has no free inode.
+    #[error("the volume has no free inode")]
+    NoFreeInodes,
+    /// The file or directory would be larger than the format permits.
+    #[error("the file would be too large")]
+    FileTooLarge,
+    /// The inode is a device, a pipe, a socket or a symbolic link, so it has no
+    /// data to open.
+    #[error("inode {inode} is not a regular file")]
+    NotAFile {
+        /// The inode.
+        inode: u32,
+    },
+    /// The name to create exists already.
+    #[error("file or directory exists already")]
+    AlreadyExists,
+    /// The directory to remove or replace has entries.
+    #[error("the directory is not empty")]
+    DirectoryNotEmpty,
+    /// The name or the target of a link is not valid, or the path names the
+    /// root directory.
+    #[error("invalid name")]
+    InvalidName,
+    /// A directory cannot move into itself.
+    #[error("a directory cannot move into itself")]
+    MoveIntoItself,
+    /// The file or directory has the largest number of links.
+    #[error("inode {inode} has too many links")]
+    TooManyLinks {
+        /// The inode.
+        inode: u32,
+    },
+    /// The handle belongs to another volume, or the volume was closed.
+    #[error("the file handle does not belong to this volume")]
+    UnknownHandle,
+
     // Timestamp conversion
     /// A decoded ext timestamp cannot be represented by the requested type.
     #[error("timestamp out of range for target type")]
@@ -412,9 +488,30 @@ impl From<io::Error> for ExtError {
     }
 }
 
-/// The fscrypt crate's four failure modes are the four fscrypt variants
-/// here, one for one, so the conversion at the glue boundary is a
-/// rename. Field values pass through untouched — including the inode
+impl From<LockError> for ExtError {
+    fn from(error: LockError) -> Self {
+        match error {
+            LockError::OutOfMemory => Self::OutOfMemory,
+            LockError::NoSource => Self::Io(error.into()),
+        }
+    }
+}
+
+impl From<OutOfMemory> for ExtError {
+    fn from(_: OutOfMemory) -> Self {
+        Self::OutOfMemory
+    }
+}
+
+impl From<TryReserveError> for ExtError {
+    fn from(_: TryReserveError) -> Self {
+        Self::OutOfMemory
+    }
+}
+
+/// The failure modes of the fscrypt crate are the four fscrypt variants
+/// here and [`ExtError::OutOfMemory`], one for one, so the conversion at
+/// the glue boundary is a rename. Field values pass through untouched — including the inode
 /// number, which the crate fills in wherever a caller gave it one.
 #[cfg(feature = "fscrypt")]
 impl From<linux_fscrypt::FscryptError> for ExtError {
@@ -453,6 +550,7 @@ impl From<linux_fscrypt::FscryptError> for ExtError {
                 filenames,
                 flags,
             },
+            E::OutOfMemory(error) => error.into(),
         }
     }
 }
@@ -534,13 +632,7 @@ mod tests {
     fn into_io_error_wraps_non_io_variant() {
         let ext_err = ExtError::NotFound;
         let converted: io::Error = ext_err.into();
-        // The `no_std` I/O error has no variant for other errors.
-        let expected = if cfg!(feature = "std") {
-            io::ErrorKind::Other
-        } else {
-            io::ErrorKind::InvalidData
-        };
-        assert_eq!(fse::io_error_kind(&converted), expected);
+        assert_eq!(fse::io_error_kind(&converted), io::ErrorKind::Other);
     }
 
     #[test]

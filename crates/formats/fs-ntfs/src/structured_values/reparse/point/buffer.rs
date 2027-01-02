@@ -1,10 +1,11 @@
 use super::{
-    ArrayVec, GUID_SIZE, MAX_PATH_BUFFER_SIZE, NtfsAppExecLink, NtfsAttributeType,
-    NtfsAttributeValue, NtfsError, NtfsGuid, NtfsLxSymlink, NtfsMountPoint, NtfsNfsReparsePoint,
-    NtfsPosition, NtfsReparseTag, NtfsResidentAttributeValue, NtfsStructuredValue,
+    GUID_SIZE, MAX_PATH_BUFFER_SIZE, NtfsAppExecLink, NtfsAttributeType, NtfsAttributeValue,
+    NtfsError, NtfsGuid, NtfsLxSymlink, NtfsMountPoint, NtfsNfsReparsePoint, NtfsPosition,
+    NtfsReparseTag, NtfsResidentAttributeValue, NtfsStructuredValue,
     NtfsStructuredValueFromResidentAttributeValue, NtfsSymbolicLink, REPARSE_POINT_HEADER_SIZE,
-    Read, ReparsePointHeader, Result, Seek, read_pod,
+    Read, ReparsePointHeader, Result, Seek, Vec, read_pod,
 };
+use crate::helpers::read_bytes;
 
 /// Parsed NTFS reparse point data.
 ///
@@ -23,7 +24,7 @@ pub struct NtfsReparsePoint {
     /// For third-party reparse points, the owner GUID.
     pub(super) guid: Option<NtfsGuid>,
     /// Raw reparse data (after header, excluding GUID if present).
-    pub(super) data: ArrayVec<u8, MAX_PATH_BUFFER_SIZE>,
+    pub(super) data: Vec<u8>,
 }
 
 impl NtfsReparsePoint {
@@ -86,9 +87,7 @@ impl NtfsReparsePoint {
         }
 
         // Read the remaining reparse data
-        let mut data = ArrayVec::from([0u8; MAX_PATH_BUFFER_SIZE]);
-        r.read_exact(&mut data[..remaining_data_length])?;
-        data.truncate(remaining_data_length);
+        let data = read_bytes(r, remaining_data_length)?;
 
         Ok(Self { tag, guid, data })
     }

@@ -99,7 +99,7 @@ fn walk(
     let mut short_names = BTreeSet::new();
     while let Some(entry) = entries.next(fs) {
         let entry = entry.expect("read an entry");
-        let name = entry.name();
+        let name = entry.name().expect("memory");
         assert!(short_names.insert(*entry.short_name()), "{path}/{name}");
         let first = entry.first_cluster();
         if name == "." {

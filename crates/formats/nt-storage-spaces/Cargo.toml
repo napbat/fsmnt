@@ -1,0 +1,28 @@
+[package]
+name = "nt-storage-spaces"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+crc32fast = { workspace = true }
+fsmnt-parser-core = { workspace = true, default-features = false }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+# Reads the bytes of a virtual disk through its map.
+fsmnt-device = { workspace = true, features = ["std"] }
+# Reads the disks that testdata/make-pools.ps1 makes.
+fsmnt-image = { workspace = true, features = ["std"] }
+fsmnt-testkit = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+
+[features]
+default = []
+std = ["crc32fast/std", "fsmnt-parser-core/std", "thiserror/std"]
+
+[lints]
+workspace = true

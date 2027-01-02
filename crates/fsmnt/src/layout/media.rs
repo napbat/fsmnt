@@ -1,6 +1,6 @@
 //! Enumeration shared by every medium: images and physical drives alike.
 //!
-//! Everything here works on a [`DiskReader`] over any `Read + Seek` source, or on
+//! Everything here works on a [`DiskReader`] over any [`ReadAt`] source, or on
 //! the hits of a scan, so [`image_layout`](super::image_layout) and
 //! [`drive_layout`](super::drive_layout) cannot drift apart in what they
 //! call partition 0.
@@ -11,9 +11,7 @@
 //! tell", which is why such a medium never reports missing bytes and gives
 //! its whole-medium entry a size of 0.
 
-use std::io::{Read, Seek};
-
-use fsmnt_device::{DetectedBootSector, DiskLayout, DiskReader};
+use fsmnt_device::{DetectedBootSector, DiskLayout, DiskReader, ReadAt};
 use tracing::warn;
 
 use super::{LayoutKind, LayoutOrigin, LayoutPartition};
@@ -34,8 +32,8 @@ pub(crate) struct MediaEntries {
 /// `size_bytes` is the length of the medium behind the disk, or `None` when
 /// that is unknown; it decides how much of each extent is reported missing
 /// and prevents detection probes for extents wholly beyond the medium.
-pub(crate) fn media_layout<R: Read + Seek>(
-    disk: &mut DiskReader<R>,
+pub(crate) fn media_layout<R: ReadAt>(
+    disk: &DiskReader<R>,
     size_bytes: Option<u64>,
 ) -> MediaEntries {
     let origin = match disk.layout() {
@@ -194,8 +192,8 @@ pub(crate) fn missing_bytes(offset: u64, size_bytes: u64, media_size: Option<u64
 /// partition-table-only dump, or a truncated acquisition. Reads past the end
 /// of the medium come back empty and would classify as `Unknown`, so those
 /// partitions report `None` ("not present") instead.
-fn detect_at<R: Read + Seek>(
-    disk: &mut DiskReader<R>,
+fn detect_at<R: ReadAt>(
+    disk: &DiskReader<R>,
     offset: u64,
     extent_bytes: u64,
     media_bytes: Option<u64>,
@@ -204,9 +202,9 @@ fn detect_at<R: Read + Seek>(
         return None;
     }
     if extent_bytes == 0 {
-        disk.detect_boot_sector_at(offset).ok()
+        fsmnt_device::detect_boot_sector_at(disk.reader(), offset).ok()
     } else {
-        disk.detect_boot_sector_within(offset, extent_bytes).ok()
+        fsmnt_device::detect_boot_sector_within(disk.reader(), offset, extent_bytes).ok()
     }
 }
 
@@ -242,7 +240,7 @@ fn whole_media_entry(size_bytes: Option<u64>) -> RawEntry {
 ///
 /// An entry with an invalid LBA range is skipped too, but it keeps its
 /// number, so the numbers of the partitions after it do not change.
-fn gpt_entries<R: Read + Seek>(disk: &mut DiskReader<R>) -> Vec<RawEntry> {
+fn gpt_entries<R: ReadAt>(disk: &DiskReader<R>) -> Vec<RawEntry> {
     let sector_size = disk.sector_size();
     let count = disk.partition_count();
     let mut entries = Vec::new();
@@ -283,7 +281,7 @@ fn gpt_entries<R: Read + Seek>(disk: &mut DiskReader<R>) -> Vec<RawEntry> {
 }
 
 /// Collect mountable primary and logical MBR data extents in ordinal order.
-fn mbr_entries<R: Read + Seek>(disk: &DiskReader<R>) -> Vec<RawEntry> {
+fn mbr_entries<R: ReadAt>(disk: &DiskReader<R>) -> Vec<RawEntry> {
     let sector_size = disk.sector_size();
     disk.resolved_mbr_partitions()
         .enumerate()

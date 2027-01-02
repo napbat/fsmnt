@@ -2,6 +2,9 @@
 
 use alloc::vec::Vec;
 
+use crate::Result;
+use fsmnt_parser_core::memory::try_push;
+
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, LittleEndian as LE, U64, Unaligned};
 
 use super::{MAX_TREE_LEVELS, MIN_VOLUME_BYTES};
@@ -170,12 +173,14 @@ pub(super) fn parse_root_backups(
     raw_backups: &[RawRootBackup; ROOT_BACKUP_COUNT],
     sector_size: u32,
     super_generation: u64,
-) -> Vec<BtrfsRootBackup> {
-    raw_backups
-        .iter()
-        .enumerate()
-        .filter_map(|(slot, raw)| parse_root_backup(raw, slot, sector_size, super_generation))
-        .collect()
+) -> Result<Vec<BtrfsRootBackup>> {
+    let mut backups = Vec::new();
+    for (slot, raw) in raw_backups.iter().enumerate() {
+        if let Some(backup) = parse_root_backup(raw, slot, sector_size, super_generation) {
+            try_push(&mut backups, backup)?;
+        }
+    }
+    Ok(backups)
 }
 
 fn parse_root_backup(

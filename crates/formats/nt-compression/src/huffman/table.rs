@@ -2,6 +2,8 @@
 
 use alloc::vec::Vec;
 
+use fsmnt_parser_core::memory::{OutOfMemory, try_push};
+
 use crate::bitstream::BitReader;
 use crate::{Error, Result};
 
@@ -165,6 +167,9 @@ fn build_tables(
 ) -> Result<()> {
     let table_size = 1usize << table_bits;
     table.clear();
+    table
+        .try_reserve_exact(table_size)
+        .map_err(OutOfMemory::from)?;
     table.resize(
         table_size,
         TableEntry {
@@ -247,11 +252,14 @@ fn insert_long_code(
         }
         let idx = u16::try_from(overflow.len())
             .expect("the Huffman overflow table is capped below u16::MAX entries");
-        overflow.push(OverflowNode {
-            symbol: NO_SYMBOL,
-            child0: u32::MAX,
-            child1: u32::MAX,
-        });
+        try_push(
+            overflow,
+            OverflowNode {
+                symbol: NO_SYMBOL,
+                child0: u32::MAX,
+                child1: u32::MAX,
+            },
+        )?;
         entry.symbol = idx;
         entry.code_len = 0; // marks overflow pointer
         u32::from(idx)
@@ -270,11 +278,14 @@ fn insert_long_code(
         if child == u32::MAX {
             let new_idx = u32::try_from(overflow.len())
                 .expect("the Huffman overflow table is bounded by the input symbol table");
-            overflow.push(OverflowNode {
-                symbol: NO_SYMBOL,
-                child0: u32::MAX,
-                child1: u32::MAX,
-            });
+            try_push(
+                overflow,
+                OverflowNode {
+                    symbol: NO_SYMBOL,
+                    child0: u32::MAX,
+                    child1: u32::MAX,
+                },
+            )?;
             if bit == 0 {
                 overflow[node_idx].child0 = new_idx;
             } else {

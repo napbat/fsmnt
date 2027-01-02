@@ -6,7 +6,6 @@ use super::support::{
     seal_area, seal_label, volume,
 };
 use crate::error::{AreaFault, LabelFault, LvmError, TextError, TextFault};
-use crate::io::Cursor;
 use crate::{DataArea, Member, NO_GROUP, volumes};
 
 fn text(sequence: u32, disks: usize) -> alloc::string::String {
@@ -54,12 +53,12 @@ fn a_member_gives_its_names_and_sizes() {
 #[test]
 fn other_disks_are_not_members() {
     for length in [0, 511, 512, 1000, 4096, 1 << 20] {
-        assert!(read(vec![0; length]).expect("no error").is_none());
-        assert!(read(vec![0xff; length]).expect("no error").is_none());
+        assert!(read(&vec![0; length]).expect("no error").is_none());
+        assert!(read(&vec![0xff; length]).expect("no error").is_none());
     }
     let mut other_type = Disk::new(0, &text(1, 1)).image();
     other_type[536..544].copy_from_slice(b"LVM1 001");
-    assert!(read(other_type).expect("no error").is_none());
+    assert!(read(&other_type).expect("no error").is_none());
 }
 
 #[test]
@@ -71,7 +70,7 @@ fn a_damaged_label_is_an_error() {
         if seal {
             seal_label(&mut image);
         }
-        match read(image) {
+        match read(&image) {
             Err(LvmError::Label(fault)) => fault,
             other => panic!("unexpected result: {other:?}"),
         }
@@ -104,7 +103,7 @@ fn a_damaged_area_is_an_error() {
         let mut image = good.clone();
         image[AREA + at..AREA + at + 8].copy_from_slice(&value.to_le_bytes());
         seal_area(&mut image);
-        match read(image) {
+        match read(&image) {
             Err(LvmError::Area { offset, fault }) if offset == AREA as u64 => fault,
             other => panic!("unexpected result: {other:?}"),
         }
@@ -122,7 +121,7 @@ fn a_damaged_area_is_an_error() {
 
     let mut image = good.clone();
     image[AREA + 300] = 1;
-    let error = read(image).expect_err("the checksum is wrong");
+    let error = read(&image).expect_err("the checksum is wrong");
     assert!(matches!(
         error,
         LvmError::Area {
@@ -136,7 +135,7 @@ fn a_damaged_area_is_an_error() {
     image[AREA + 32..AREA + 40].copy_from_slice(&(1_u64 << 50).to_le_bytes());
     image[AREA + 48..AREA + 56].copy_from_slice(&(1_u64 << 40).to_le_bytes());
     seal_area(&mut image);
-    let error = read(image).expect_err("the text is too long");
+    let error = read(&image).expect_err("the text is too long");
     assert!(matches!(
         error,
         LvmError::Area {
@@ -178,7 +177,7 @@ fn hostile_group_fields_are_an_error() {
     ] {
         let changed = good.replacen(from, to, 1);
         assert_ne!(changed, good, "{from}");
-        match read(Disk::new(0, &changed).image()) {
+        match read(&Disk::new(0, &changed).image()) {
             Err(LvmError::Text(error)) => assert_eq!(error, TextError { line: 0, fault }),
             other => panic!("unexpected result for {to}: {other:?}"),
         }
@@ -192,7 +191,7 @@ fn the_text_goes_round_the_buffer() {
         let mut disk = Disk::new(0, &text);
         disk.area_size = 8192;
         disk.text = Some((text.clone(), disk.area_size - before_end));
-        let member = read(disk.image()).expect("no error").expect("a member");
+        let member = read(&disk.image()).expect("no error").expect("a member");
         assert_eq!(volumes(&[member]).expect("one group").len(), 1);
     }
 }
@@ -214,7 +213,7 @@ fn one_good_area_is_enough() {
     seal_label(&mut image);
 
     let sequence = |image: &[u8]| {
-        let member = read(image.to_vec()).expect("no error").expect("a member");
+        let member = read(image).expect("no error").expect("a member");
         let group = member.volume_group().expect("a group");
         (group.sequence(), member.damaged_metadata_areas())
     };
@@ -222,7 +221,7 @@ fn one_good_area_is_enough() {
     image[SECOND] ^= 1;
     assert_eq!(sequence(&image), (1, 1));
     image[AREA] ^= 1;
-    assert!(read(image).is_err());
+    assert!(read(&image).is_err());
 }
 
 #[test]
@@ -240,7 +239,7 @@ fn a_member_without_text_is_found_by_its_identifier() {
         &group(1, 2, &volume("v", VISIBLE, &[(2, &linear(1, 3))])),
     );
     for image in [without_area, ignored] {
-        let second = read(image).expect("no error").expect("a member");
+        let second = read(&image).expect("no error").expect("a member");
         assert_eq!(second.group(), NO_GROUP);
         assert!(second.in_use() && second.volume_group().is_none());
         assert!(first.lists(&second) && !second.lists(&first));
@@ -268,7 +267,7 @@ fn changed_text_gives_no_panic() {
             let sum = crate::checksum::checksum(&[&image[start..start + text.len()]]);
             image[AREA + 56..AREA + 60].copy_from_slice(&sum.to_le_bytes());
             seal_area(&mut image);
-            let result = Member::read(&mut Cursor::new(image.as_slice()), length, 4096);
+            let result = Member::read(image.as_slice(), length, 4096);
             if let Ok(Some(member)) = result {
                 let mapped = volumes(core::slice::from_ref(&member)).expect("one group");
                 assert!(mapped.len() <= 7);

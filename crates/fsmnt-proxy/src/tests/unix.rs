@@ -5,8 +5,8 @@ use std::path::Path;
 use std::thread::{self, JoinHandle};
 
 use super::Access;
-use crate::ProxyClient;
 use crate::server::{handle_client, serve};
+use crate::{ProxyClient, ProxyError};
 
 pub(super) fn endpoint(directory: &Path) -> String {
     directory.join("proxy.sock").to_string_lossy().into_owned()
@@ -25,6 +25,6 @@ pub(super) fn start_test_server(endpoint: &str, access: Access) -> JoinHandle<()
     })
 }
 
-pub(super) fn connect(endpoint: &str) -> std::io::Result<ProxyClient> {
+pub(super) fn connect(endpoint: &str) -> Result<ProxyClient, ProxyError> {
     ProxyClient::connect(endpoint)
 }

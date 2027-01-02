@@ -1,5 +1,6 @@
 use alloc::vec::Vec;
 use fsmnt_parser_core::error::ErrorKind;
+use fsmnt_parser_core::memory::try_push;
 
 use crate::attribute::value::NtfsDataRuns;
 use crate::error::Result;
@@ -43,14 +44,35 @@ impl DataRunMap {
         for run in data_runs {
             let run = run?;
             let size = run.allocated_size();
-            segments.push(DataRunSegment {
+            let segment = DataRunSegment {
                 virtual_offset,
                 position: run.data_position(),
                 size,
-            });
+            };
+            try_push(&mut segments, segment)?;
             virtual_offset = end_offset(virtual_offset, size)?;
         }
 
+        Ok(Self { segments })
+    }
+
+    /// Makes a map from the position and the size of each run in bytes. A run
+    /// without a position is a hole.
+    #[cfg(feature = "compression")]
+    pub(crate) fn from_segments(
+        runs: impl IntoIterator<Item = (Option<u64>, u64)>,
+    ) -> Result<Self> {
+        let mut segments = Vec::new();
+        let mut virtual_offset = 0;
+        for (position, size) in runs {
+            let segment = DataRunSegment {
+                virtual_offset,
+                position: position.map_or(NtfsPosition::none(), NtfsPosition::new),
+                size,
+            };
+            try_push(&mut segments, segment)?;
+            virtual_offset = end_offset(virtual_offset, size)?;
+        }
         Ok(Self { segments })
     }
 
@@ -63,11 +85,12 @@ impl DataRunMap {
             let size = run.allocated_size();
             // Check the end first, so that `total_size` cannot overflow.
             let end = end_offset(virtual_offset, size)?;
-            self.segments.push(DataRunSegment {
+            let segment = DataRunSegment {
                 virtual_offset,
                 position: run.data_position(),
                 size,
-            });
+            };
+            try_push(&mut self.segments, segment)?;
             virtual_offset = end;
         }
         Ok(())

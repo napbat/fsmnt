@@ -1,6 +1,4 @@
-use super::{
-    ArrayVec, FILE_NAME_HEADER_SIZE, FileNameHeader, FromBytes, NAME_MAX_SIZE, NtfsFileName,
-};
+use super::{FILE_NAME_HEADER_SIZE, FileNameHeader, FromBytes, NAME_MAX_SIZE, NtfsFileName, Vec};
 
 impl<'a> arbitrary::Arbitrary<'a> for NtfsFileName {
     // mutants::skip: the `NAME_MAX_SIZE / 2` clamp upper bound equals 255,
@@ -25,7 +23,7 @@ impl<'a> arbitrary::Arbitrary<'a> for NtfsFileName {
             u8::try_from(name_chars).map_err(|_| arbitrary::Error::IncorrectFormat)?;
         let name_len = name_chars * core::mem::size_of::<u16>();
 
-        let mut name = ArrayVec::new();
+        let mut name = Vec::new();
         for _ in 0..name_len {
             name.push(u.arbitrary()?);
         }

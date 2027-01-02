@@ -18,7 +18,7 @@ fn stage_inode_size<T: crate::io::Read + crate::io::Seek>(
         .expect("stage inode size");
 }
 
-fn finalized_inode_size(blocks: &BTreeMap<u64, Box<[u8]>>, ext: &Ext, inum: u32) -> u64 {
+fn finalized_inode_size(blocks: &SortedMap<u64, Box<[u8]>>, ext: &Ext, inum: u32) -> u64 {
     let inode_bytes = finalized_inode_bytes(blocks, ext, inum);
     let lo = u32::from_le_bytes(inode_bytes[0x04..0x08].try_into().unwrap());
     let hi = u32::from_le_bytes(inode_bytes[0x6C..0x70].try_into().unwrap());

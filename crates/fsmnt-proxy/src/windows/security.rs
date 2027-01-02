@@ -3,7 +3,6 @@
 
 use std::ffi::c_void;
 use std::fs::File;
-use std::io;
 use std::os::windows::io::AsRawHandle;
 
 use windows::Win32::Foundation::{HANDLE, HLOCAL};
@@ -19,6 +18,8 @@ use windows::Win32::Storage::FileSystem::{
     FILE_CREATE_PIPE_INSTANCE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
 };
 use windows::core::{HSTRING, Owned};
+
+use crate::ProxyError;
 
 /// The SDDL name of the group that owns the pipe of an elevated server.
 pub(super) const ADMINISTRATORS: &str = "BA";
@@ -40,12 +41,12 @@ pub(super) const CLIENT_ACCESS: u32 =
 ///
 /// # Errors
 ///
-/// Returns an I/O error if Windows cannot read the owner.
+/// Returns an error if Windows cannot read the owner.
 #[expect(
     unsafe_code,
     reason = "std has no API that reads the owner of a kernel object"
 )]
-pub(super) fn is_owned_by_administrators(pipe: &File) -> io::Result<bool> {
+pub(super) fn is_owned_by_administrators(pipe: &File) -> Result<bool, ProxyError> {
     let mut owner = PSID::default();
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
 
@@ -64,7 +65,7 @@ pub(super) fn is_owned_by_administrators(pipe: &File) -> io::Result<bool> {
         )
     }
     .ok()
-    .map_err(|error| io::Error::other(format!("GetSecurityInfo: {error}")))?;
+    .map_err(ProxyError::system("GetSecurityInfo"))?;
 
     // SAFETY: The call succeeded and transferred ownership of its LocalAlloc
     // allocation through `descriptor`.
@@ -85,8 +86,8 @@ impl PipeSecurity {
     ///
     /// # Errors
     ///
-    /// Returns an I/O error if Windows rejects the descriptor.
-    pub(super) fn elevated_server() -> io::Result<Self> {
+    /// Returns an error if Windows rejects the descriptor.
+    pub(super) fn elevated_server() -> Result<Self, ProxyError> {
         Self::local_interactive(Some(ADMINISTRATORS))
     }
 
@@ -100,13 +101,12 @@ impl PipeSecurity {
     ///
     /// # Errors
     ///
-    /// Returns an I/O error if Windows rejects the SDDL descriptor or a
-    /// structure size cannot be represented by the Windows API.
+    /// Returns an error if Windows rejects the SDDL descriptor.
     #[expect(
         unsafe_code,
         reason = "only a Win32 call converts SDDL to a security descriptor"
     )]
-    pub(crate) fn local_interactive(owner: Option<&str>) -> io::Result<Self> {
+    pub(crate) fn local_interactive(owner: Option<&str>) -> Result<Self, ProxyError> {
         let owner = owner.map_or_else(String::new, |owner| format!("O:{owner}"));
         let sddl = format!(
             "{owner}D:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;GA;;;BA)(A;;{CLIENT_ACCESS:#x};;;IU)\
@@ -127,17 +127,15 @@ impl PipeSecurity {
                 None,
             )
         }
-        .map_err(|error| {
-            io::Error::other(format!(
-                "ConvertStringSecurityDescriptorToSecurityDescriptorW: {error}"
-            ))
-        })?;
+        .map_err(ProxyError::system(
+            "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+        ))?;
 
         // SAFETY: The conversion call succeeded and transferred ownership of
         // its LocalAlloc allocation through `descriptor`.
         let descriptor = unsafe { Owned::new(HLOCAL(descriptor.0)) };
         let length = u32::try_from(size_of::<SECURITY_ATTRIBUTES>())
-            .map_err(|_| io::Error::other("SECURITY_ATTRIBUTES size does not fit u32"))?;
+            .expect("the size of `SECURITY_ATTRIBUTES` fits u32");
         let attributes = SECURITY_ATTRIBUTES {
             nLength: length,
             lpSecurityDescriptor: descriptor.0.cast::<c_void>(),

@@ -35,6 +35,9 @@
 //!
 //! - `mount` (default): the mount backends, which need FUSE or Dokan. A program
 //!   that only reads can turn it off with `default-features = false`.
+//! - `ntfs`, `fat`, `exfat`, `ext`, `apfs`, `btrfs`, `f2fs`, `qnx6`, `bitlocker`,
+//!   `lvm`, `md`, `ldm` and `storage-spaces` (all default): the formats. Without the
+//!   default features, a program turns on the ones that it needs.
 //!
 //! # Mounting
 //!
@@ -81,8 +84,8 @@
 //! operating-system logical view by default; raw access is always explicit.
 //!
 //! The [`drivers`] layer supplies the parser adapters: NTFS, FAT12/16/32,
-//! `exFAT`, ext2/3/4, APFS, Btrfs, QNX6 Power-Safe, and `BitLocker` (which
-//! unlocks to NTFS).
+//! `exFAT`, ext2/3/4, APFS, Btrfs, F2FS, QNX6 Power-Safe, and `BitLocker`
+//! (which unlocks to NTFS).
 //! [`drivers::default_registry`] returns a [`driver::DriverRegistry`] with
 //! every driver that needs no configuration; `BitLocker` credentials ride
 //! on [`drivers::BitLockerDriver`], which
@@ -159,18 +162,20 @@
 
 pub use fsmnt_vfs::{
     DeletedContent, DeletedFile, DirFilesystem, ExtractError, ExtractFailure, ExtractReport,
-    FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, FsTree, FsTreeBuilder, Fstab, FstabEntry,
-    FstabParseError, FstabSource, MetadataChange, MountAccess, MountConfig, MountNamespace,
-    NoProgress, Progress, RenamedEntry, SkippedLink, TargetFilesystem, TreeEntry, TreeMetadata,
-    WritableFilesystem, extract, filter_entries, normalize_path, recover,
+    FsEntry, FsEntryFlags, FsError, FsErrorKind, FsMetadata, FsResult, FsTree, FsTreeBuilder,
+    Fstab, FstabEntry, FstabParseError, FstabSource, MetadataChange, MountAccess, MountConfig,
+    MountNamespace, NoProgress, OpenedDirectory, OpenedFile, OpenedTarget, Progress, RenamedEntry,
+    SkippedLink, TargetFilesystem, TreeEntry, TreeMetadata, WritableFilesystem, extract,
+    filter_entries, normalize_path, recover,
 };
 
 pub use fsmnt_device as device;
 pub use fsmnt_driver_api as driver;
 pub use fsmnt_drivers as drivers;
+pub use fsmnt_hostfile::HostFile;
 pub use fsmnt_image::{
     CopyError, CopyReport, ImageContainer, ImageFormat, ImageOpenError, ImageReader, ImageWriter,
-    copy_media,
+    NewImage, copy_media,
 };
 pub use fsmnt_proxy as proxy;
 
@@ -190,10 +195,10 @@ pub use layout::{
     image_layout_with_sector_size,
 };
 pub use open::{
-    FstabError, ImageOpenOptions, OpenDeviceError, OpenImageError, OpenedImage, OpenedPartition,
-    PartitionOpenOptions, missing_filesystem_bytes, open_device_at_offset, open_device_partition,
-    open_device_partition_with_fstab, open_device_partition_with_options, open_image,
-    open_image_with_fstab, open_image_with_options,
+    FstabError, FstabMountError, ImageOpenOptions, OpenDeviceError, OpenImageError, OpenedImage,
+    OpenedPartition, PartitionOpenOptions, missing_filesystem_bytes, open_device_at_offset,
+    open_device_partition, open_device_partition_with_fstab, open_device_partition_with_options,
+    open_image, open_image_with_fstab, open_image_with_options,
 };
 pub use scan::{
     DEFAULT_STRIDE, ExtBackupSuperblock, MediaScanError, ScanError, ScanHit, ScanHitKind,

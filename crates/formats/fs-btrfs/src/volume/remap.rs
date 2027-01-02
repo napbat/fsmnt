@@ -1,6 +1,6 @@
 //! Logical-to-logical translation through the experimental remap tree.
 
-use fsmnt_parser_core::io::{Read, Seek};
+use fsmnt_parser_core::io::ReadAt;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, LittleEndian as LE, U64, Unaligned};
 
 use super::Btrfs;
@@ -95,13 +95,15 @@ impl RemapRange {
     }
 }
 
-impl<R: Read + Seek> Btrfs<R> {
+impl<R: ReadAt> Btrfs<R> {
+    #[inline(never)]
     pub(super) fn translate_remap(
-        &mut self,
+        &self,
         logical: u64,
         requested: usize,
     ) -> Result<RemapTranslation> {
         let root = self
+            .state
             .remap_root
             .ok_or(BtrfsError::RemapMissing { logical })?;
         let target = DiskKey {
@@ -117,17 +119,11 @@ impl<R: Read + Seek> Btrfs<R> {
         range.translate(logical, requested)
     }
 
-    pub(super) fn validate_direct_remap_root(&mut self) -> Result<()> {
-        let Some(root) = self.remap_root else {
+    pub(super) fn validate_direct_remap_root(&self) -> Result<()> {
+        let Some(root) = self.state.remap_root else {
             return Ok(());
         };
-        self.read_tree_block(
-            root.logical,
-            root.level,
-            root.tree_id,
-            root.expected_generation,
-            None,
-        )?;
+        self.read_tree_block(&root.into(), root.tree_id)?;
         Ok(())
     }
 }

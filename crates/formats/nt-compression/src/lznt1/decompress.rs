@@ -1,5 +1,3 @@
-use alloc::format;
-
 use crate::{Error, LenientResult, Result};
 
 use super::{CHUNK_SIGNATURE, CHUNK_SIZE, bit_widths};
@@ -136,10 +134,7 @@ fn validate_chunk_signature(header: u16, header_offset: usize) -> Result<()> {
     if sig != CHUNK_SIGNATURE {
         return Err(Error::InvalidData {
             offset: header_offset,
-            reason: format!(
-                "LZNT1 chunk signature {sig:#05b}, expected \
-                 {CHUNK_SIGNATURE:#05b}"
-            ),
+            reason: "LZNT1 chunk signature is not 3",
         });
     }
     Ok(())
@@ -203,10 +198,7 @@ fn decompress_chunk_strict(chunk_data: &[u8], output: &mut [u8], out_pos: usize)
                 if displacement > pos_in_chunk {
                     return Err(Error::InvalidData {
                         offset: cp - 2,
-                        reason: format!(
-                            "LZNT1 displacement {displacement} \
-                             exceeds position {pos_in_chunk}"
-                        ),
+                        reason: "LZNT1 displacement is before the start of the chunk",
                     });
                 }
 

@@ -11,10 +11,15 @@
 //! The crate is `no_std` by default and needs `alloc`. With the `std` feature,
 //! the I/O traits are those of `std::io`.
 
-#![cfg_attr(not(feature = "std"), no_std)]
+#![cfg_attr(all(not(feature = "std"), not(test)), no_std)]
 #![forbid(unsafe_code)]
 
 extern crate alloc;
+
+/// Lets the tests make an allocation fail.
+#[cfg(test)]
+#[global_allocator]
+static ALLOCATOR: fsmnt_testkit::FailingAllocator = fsmnt_testkit::FailingAllocator;
 
 mod crypto;
 mod error;
@@ -40,7 +45,7 @@ pub use keys::{Credential, SecretBytes, UnlockMethod};
 pub use metadata::entry::{DatumHeader, DatumIter};
 pub use metadata::fve_block::FveBlock;
 pub use metadata::header::VolumeHeader;
-pub use metadata::vmk::{AesCcmDatum, ExternalKeyDatum, StretchKeyDatum, VmkDatum};
+pub use metadata::vmk::{AesCcmDatum, StretchKeyDatum, VmkDatum};
 pub use metadata::{
     BitLockerMetadata, BitLockerVolume, BlockStatus, EncryptionMethod, EncryptionState,
     KeyProtectorInfo, MetadataDiagnostics, ProtectorType,

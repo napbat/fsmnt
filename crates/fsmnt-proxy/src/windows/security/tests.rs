@@ -6,13 +6,13 @@ use std::path::Path;
 use std::process::Command;
 
 use super::PipeSecurity;
-use crate::ProxyClient;
 use crate::tests::endpoint;
 use crate::windows::server::create_pipe_instance;
+use crate::{ProxyClient, ProxyError};
 
 /// Create a pipe instance that belongs to `owner`.
 #[expect(unsafe_code, reason = "the server API returns a raw pipe handle")]
-fn pipe(endpoint: &str, first: bool, owner: &str) -> std::io::Result<OwnedHandle> {
+fn pipe(endpoint: &str, first: bool, owner: &str) -> Result<OwnedHandle, ProxyError> {
     let security = PipeSecurity::local_interactive(Some(owner)).expect("describe pipe");
     let handle = create_pipe_instance(endpoint, first, &security)?;
     // SAFETY: The call returned a new open handle, and nothing else
@@ -39,8 +39,7 @@ fn client_refuses_the_pipe_of_a_normal_user() {
     let _pipe = pipe(&endpoint, true, &user_sid()).expect("create the pipe");
 
     let error = ProxyClient::connect(&endpoint).expect_err("a normal user owns the pipe");
-    assert_eq!(error.kind(), ErrorKind::PermissionDenied);
-    assert!(error.to_string().contains("elevated"), "{error}");
+    assert!(matches!(error, ProxyError::UntrustedServer), "{error:?}");
 }
 
 /// An elevated run checks the accepted case, and a normal run checks
@@ -52,7 +51,7 @@ fn only_an_elevated_server_creates_a_trusted_pipe() {
         Ok(_pipe) => {
             ProxyClient::connect(&endpoint).expect("Administrators own the pipe");
         }
-        Err(error) => assert_eq!(error.kind(), ErrorKind::PermissionDenied),
+        Err(error) => assert!(matches!(error, ProxyError::NotElevated), "{error:?}"),
     }
 }
 
@@ -67,5 +66,9 @@ fn a_normal_user_cannot_add_an_instance() {
     let _pipe = pipe(&endpoint, true, &user).expect("create the pipe");
 
     let error = pipe(&endpoint, false, &user).expect_err("the DACL gives no create right");
-    assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+    assert!(
+        matches!(&error, ProxyError::System { source, .. }
+            if source.kind() == ErrorKind::PermissionDenied),
+        "{error:?}"
+    );
 }

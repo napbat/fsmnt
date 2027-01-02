@@ -1,16 +1,13 @@
-//! Read-only parsing, traversal, and recovery support for ext2, ext3, and ext4
+//! Parsing, traversal, recovery and changes of ext2, ext3, and ext4
 //! filesystems.
 //!
 //! The crate can inspect filesystem metadata and file contents directly from a
 //! seekable byte source. Optional features add fscrypt decryption and fs-verity
 //! verification. Journal and orphan replay produce overlays rather than
-//! mutating the source image.
+//! mutating the source image. Only [`ExtWriter`] changes the source.
 
 #![cfg_attr(all(not(feature = "std"), not(test)), no_std)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
-// Upstream gated `OnceCell::get_or_try_init` behind
-// `#![feature(once_cell_try)]`. fsmnt builds on stable, so the gate is
-// dropped and `file::once_get_or_try_init` provides the same behaviour.
 #![forbid(unsafe_code)]
 
 extern crate alloc;
@@ -46,6 +43,7 @@ mod htree;
 mod mmp;
 pub mod orphan;
 mod posix_acl;
+mod sorted_map;
 mod superblock;
 mod time;
 #[cfg(feature = "verity")]
@@ -64,6 +62,7 @@ pub mod quota;
 pub mod traverse;
 
 pub mod journal;
+mod write;
 
 #[cfg(test)]
 mod test_support;
@@ -99,6 +98,7 @@ pub use traverse::{
 };
 #[cfg(feature = "verity")]
 pub use verity::{VerityDescriptor, VerityHashAlgorithm};
+pub use write::{ExtAttributeChange, ExtCreate, ExtHandle, ExtWriter};
 pub use xattr::{Xattr, XattrBlockHashReport, XattrEntryHashStatus, verify_xattr_block_hashes};
 
 /// Validate a directory entry name against the kernel's strict-mode

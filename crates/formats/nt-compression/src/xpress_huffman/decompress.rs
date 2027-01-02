@@ -8,9 +8,9 @@
 //! table matching RTL's `XpressBuildHuffmanDecodingTable` format, with
 //! a fast-path/slow-path split guarded by input and output margins.
 
-use alloc::format;
+use zerocopy::FromZeros;
 
-use crate::error::err_input_truncated;
+use crate::error::{err_input_truncated, zeroed_box};
 use crate::huffman::{canonical_codes, count_per_length, validate_code_space, validate_lengths};
 use crate::{Error, LenientResult, Result};
 
@@ -32,7 +32,8 @@ type PackedEntry = u16;
 /// Specialized decode table for XPRESS Huffman (512 symbols, max 15 bits).
 ///
 /// 10-bit direct lookup table (2 KB) + overflow continuation table (2 KB).
-/// Total 4 KB on the stack vs 8 KB+ heap for the generic `HuffmanTable`.
+/// The tables are smaller than those of the generic `HuffmanTable`.
+#[derive(FromZeros)]
 struct PackedDecodeTable {
     /// 10-bit direct lookup: `next_bits >> 22` indexes here.
     direct: [PackedEntry; TABLE_SIZE],
@@ -43,22 +44,17 @@ struct PackedDecodeTable {
     overflow: [PackedEntry; TABLE_SIZE],
     /// Number of overflow entries used.
     overflow_len: u16,
+    /// The direct entries that have a code or an overflow root.
+    direct_filled: [bool; TABLE_SIZE],
 }
 
 impl PackedDecodeTable {
-    /// Build from 512 code lengths (4 bits each, 0 = unused).
-    fn build(lengths: &[u8; NUM_SYMBOLS]) -> Result<Self> {
+    /// Build in place from 512 code lengths (4 bits each, 0 = unused).
+    fn rebuild(&mut self, lengths: &[u8; NUM_SYMBOLS]) -> Result<()> {
         validate_lengths(lengths)?;
         let counts = count_per_length(lengths);
         validate_code_space(&counts)?;
-        let mut tbl = Self {
-            direct: [0u16; TABLE_SIZE],
-            overflow: [0u16; TABLE_SIZE],
-            overflow_len: 0,
-        };
-
-        // Track which direct entries are filled.
-        let mut direct_filled = [false; TABLE_SIZE];
+        self.zero();
 
         for (sym, code, len) in canonical_codes(lengths, &counts) {
             let sym = u16::try_from(sym).expect("the XPRESS Huffman alphabet contains 512 symbols");
@@ -72,23 +68,23 @@ impl PackedDecodeTable {
                 let entry = (sym << 4) | u16::from(len);
                 for i in 0..count {
                     let idx = (base | i) as usize;
-                    tbl.direct[idx] = entry;
-                    direct_filled[idx] = true;
+                    self.direct[idx] = entry;
+                    self.direct_filled[idx] = true;
                 }
             } else {
                 // Long code: route through overflow tree.
                 let prefix = (code >> (len_u32 - TABLE_BITS)) as usize;
-                let root = if direct_filled[prefix] {
+                let root = if self.direct_filled[prefix] {
                     // Already an overflow root.
-                    (tbl.direct[prefix] >> 4) as usize
+                    (self.direct[prefix] >> 4) as usize
                 } else {
                     // Allocate overflow root.
-                    let idx = tbl.alloc_overflow()?;
+                    let idx = self.alloc_overflow()?;
                     // Mark direct entry as overflow pointer (code_len=0).
-                    tbl.direct[prefix] = u16::try_from(idx)
+                    self.direct[prefix] = u16::try_from(idx)
                         .expect("the XPRESS overflow table has fewer than 4096 entries")
                         << 4;
-                    direct_filled[prefix] = true;
+                    self.direct_filled[prefix] = true;
                     idx
                 };
 
@@ -105,40 +101,40 @@ impl PackedDecodeTable {
                     }
                     if bit_pos == 0 {
                         // Leaf: store symbol and code_len.
-                        tbl.overflow[child_idx] = (sym << 4) | u16::from(len);
+                        self.overflow[child_idx] = (sym << 4) | u16::from(len);
                     } else {
                         // Internal node: ensure child exists.
-                        let existing = tbl.overflow[child_idx];
+                        let existing = self.overflow[child_idx];
                         if existing == 0 {
-                            let new_node = tbl.alloc_overflow()?;
+                            let new_node = self.alloc_overflow()?;
                             // Store node index (code_len=0 marks internal).
-                            tbl.overflow[child_idx] = u16::try_from(new_node)
+                            self.overflow[child_idx] = u16::try_from(new_node)
                                 .expect("the XPRESS overflow table has fewer than 4096 entries")
                                 << 4;
                         }
-                        node = (tbl.overflow[child_idx] >> 4) as usize;
+                        node = (self.overflow[child_idx] >> 4) as usize;
                     }
                 }
             }
         }
 
         // Fill undersubscribed entries with first valid symbol.
-        let fill = tbl
+        let fill = self
             .direct
             .iter()
-            .zip(direct_filled.iter())
+            .zip(self.direct_filled.iter())
             .find(|&(_, filled)| *filled)
             .map(|(&e, _)| e);
 
         if let Some(fill_entry) = fill {
-            for (entry, filled) in tbl.direct.iter_mut().zip(direct_filled.iter()) {
+            for (entry, filled) in self.direct.iter_mut().zip(self.direct_filled.iter()) {
                 if !*filled {
                     *entry = fill_entry;
                 }
             }
         }
 
-        Ok(tbl)
+        Ok(())
     }
 
     fn alloc_overflow(&mut self) -> Result<usize> {
@@ -194,34 +190,6 @@ impl PackedDecodeTable {
 }
 
 // ---------------------------------------------------------------------------
-// Cold error constructors
-// ---------------------------------------------------------------------------
-
-#[cold]
-#[inline(never)]
-fn err_distance_exceeds(offset: usize, distance: usize, pos_in_block: usize) -> Error {
-    Error::InvalidData {
-        offset,
-        reason: format!(
-            "XPRESS Huffman match distance {distance} exceeds \
-             block position {pos_in_block}"
-        ),
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn err_u16_length_too_small(offset: usize, val: usize) -> Error {
-    Error::InvalidData {
-        offset,
-        reason: format!(
-            "XPRESS Huffman u16 length {val} \
-             is less than minimum 15"
-        ),
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Guard margins
 // ---------------------------------------------------------------------------
 
@@ -250,13 +218,14 @@ const OUTPUT_GUARD: usize = 188;
 /// Returns an error when a Huffman table or token is malformed, or a match
 /// refers outside the decoded output.
 pub fn decompress(input: &[u8], output: &mut [u8]) -> Result<usize> {
+    let mut table = zeroed_box::<PackedDecodeTable>()?;
     let mut in_pos = 0;
     let mut out_pos = 0;
 
     while out_pos < output.len() {
         let block_limit = (out_pos + BLOCK_SIZE).min(output.len());
         let (consumed, written) =
-            decompress_block_strict(&input[in_pos..], output, out_pos, block_limit)?;
+            decompress_block_strict(&input[in_pos..], output, out_pos, block_limit, &mut table)?;
         in_pos += consumed;
         out_pos += written;
         if written == 0 {
@@ -272,7 +241,12 @@ pub fn decompress(input: &[u8], output: &mut [u8]) -> Result<usize> {
 /// Zero-fills the output buffer upfront, then processes block by block.
 /// On per-block errors the damaged region is zero-filled and processing
 /// continues with the next block.
-pub fn decompress_lenient(input: &[u8], output: &mut [u8]) -> LenientResult {
+///
+/// # Errors
+///
+/// Returns [`Error::OutOfMemory`] without memory for the decode table.
+pub fn decompress_lenient(input: &[u8], output: &mut [u8]) -> Result<LenientResult> {
+    let mut table = zeroed_box::<PackedDecodeTable>()?;
     output.fill(0);
 
     let mut in_pos = 0;
@@ -284,7 +258,7 @@ pub fn decompress_lenient(input: &[u8], output: &mut [u8]) -> LenientResult {
         let block_input = &input[in_pos..];
 
         if let Ok((consumed, written)) =
-            decompress_block_strict(block_input, output, out_pos, block_limit)
+            decompress_block_strict(block_input, output, out_pos, block_limit, &mut table)
         {
             in_pos += consumed;
             out_pos += written;
@@ -302,10 +276,10 @@ pub fn decompress_lenient(input: &[u8], output: &mut [u8]) -> LenientResult {
         }
     }
 
-    LenientResult {
+    Ok(LenientResult {
         bytes_written: out_pos,
         had_errors,
-    }
+    })
 }
 
 /// Advance `in_pos` past remaining bitstream data to the next plausible
@@ -335,13 +309,14 @@ fn decompress_block_strict(
     output: &mut [u8],
     out_start: usize,
     block_limit: usize,
+    table: &mut PackedDecodeTable,
 ) -> Result<(usize, usize)> {
     if input.len() < HEADER_SIZE {
         return Err(err_input_truncated(0, HEADER_SIZE, input.len()));
     }
 
     let lengths = parse_code_lengths(&input[..HEADER_SIZE]);
-    let table = PackedDecodeTable::build(&lengths)?;
+    table.rebuild(&lengths)?;
 
     let data = &input[HEADER_SIZE..];
 
@@ -420,7 +395,10 @@ fn decompress_block_strict(
                         u32_val + 3
                     } else {
                         if u16_val < 15 {
-                            return Err(err_u16_length_too_small(HEADER_SIZE + pos - 2, u16_val));
+                            return Err(Error::InvalidData {
+                                offset: HEADER_SIZE + pos - 2,
+                                reason: "XPRESS Huffman 16-bit length is below 15",
+                            });
                         }
                         u16_val + 3
                     }
@@ -451,11 +429,10 @@ fn decompress_block_strict(
 
             let pos_in_block = out_pos - out_start;
             if distance > pos_in_block {
-                return Err(err_distance_exceeds(
-                    HEADER_SIZE + pos,
-                    distance,
-                    pos_in_block,
-                ));
+                return Err(Error::InvalidData {
+                    offset: HEADER_SIZE + pos,
+                    reason: "XPRESS Huffman match distance is before the start of the block",
+                });
             }
 
             // Per-match bounds check before unchecked copy. The stream
@@ -551,7 +528,10 @@ fn decompress_block_strict(
                         u32_val + 3
                     } else {
                         if u16_val < 15 {
-                            return Err(err_u16_length_too_small(HEADER_SIZE + pos - 2, u16_val));
+                            return Err(Error::InvalidData {
+                                offset: HEADER_SIZE + pos - 2,
+                                reason: "XPRESS Huffman 16-bit length is below 15",
+                            });
                         }
                         u16_val + 3
                     }
@@ -585,11 +565,10 @@ fn decompress_block_strict(
 
             let pos_in_block = out_pos - out_start;
             if distance > pos_in_block {
-                return Err(err_distance_exceeds(
-                    HEADER_SIZE + pos,
-                    distance,
-                    pos_in_block,
-                ));
+                return Err(Error::InvalidData {
+                    offset: HEADER_SIZE + pos,
+                    reason: "XPRESS Huffman match distance is before the start of the block",
+                });
             }
 
             copy_match_fast(output, out_pos, distance, length, block_limit)?;
@@ -954,7 +933,7 @@ mod tests {
         // so it also errors.
         let total = BLOCK_SIZE + 100;
         let mut output = vec![0xCCu8; total];
-        let r = decompress_lenient(&block1, &mut output);
+        let r = decompress_lenient(&block1, &mut output).expect("memory");
         assert!(r.had_errors);
         // First block's region should be zero-filled
         assert!(output[..BLOCK_SIZE].iter().all(|&b| b == 0));
@@ -971,7 +950,7 @@ mod tests {
         let strict_n = decompress(&block, &mut strict_out).expect("strict failed");
 
         let mut lenient_out = [0u8; 256];
-        let r = decompress_lenient(&block, &mut lenient_out);
+        let r = decompress_lenient(&block, &mut lenient_out).expect("memory");
 
         assert!(!r.had_errors);
         assert_eq!(r.bytes_written, strict_n);

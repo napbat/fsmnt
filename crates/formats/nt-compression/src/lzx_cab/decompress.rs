@@ -8,7 +8,7 @@
 use crate::bitstream::BitReader;
 use crate::block::decoder::{BlockDecoder, Variant, copy_within_output};
 use crate::error::{err_input_truncated, err_invalid_data};
-use crate::{LenientResult, Result};
+use crate::{Error, LenientResult, Result};
 
 use super::WindowSize;
 
@@ -26,7 +26,7 @@ use super::WindowSize;
 /// Returns an error when the bitstream is malformed or references data
 /// outside the configured CAB window.
 pub fn decompress(input: &[u8], output: &mut [u8], window_size: WindowSize) -> Result<usize> {
-    let mut ctx = DecompressCtx::new(input, window_size);
+    let mut ctx = DecompressCtx::new(input, window_size)?;
     ctx.run(output)?;
     Ok(ctx.decoder.out_pos)
 }
@@ -36,18 +36,26 @@ pub fn decompress(input: &[u8], output: &mut [u8], window_size: WindowSize) -> R
 /// Zero-fills the output buffer upfront, then decompresses as far
 /// as possible. On errors the damaged region stays zeroed and
 /// `had_errors` is set.
+///
+/// # Errors
+///
+/// Returns [`Error::OutOfMemory`] without memory for the tables of the decoder.
 pub fn decompress_lenient(
     input: &[u8],
     output: &mut [u8],
     window_size: WindowSize,
-) -> LenientResult {
+) -> Result<LenientResult> {
     output.fill(0);
-    let mut ctx = DecompressCtx::new(input, window_size);
-    let had_errors = ctx.run(output).is_err();
-    LenientResult {
+    let mut ctx = DecompressCtx::new(input, window_size)?;
+    let had_errors = match ctx.run(output) {
+        Ok(()) => false,
+        Err(Error::OutOfMemory) => return Err(Error::OutOfMemory),
+        Err(_) => true,
+    };
+    Ok(LenientResult {
         bytes_written: ctx.decoder.out_pos,
         had_errors,
-    }
+    })
 }
 
 struct Cab<'a> {
@@ -92,13 +100,13 @@ struct DecompressCtx<'a> {
 }
 
 impl<'a> DecompressCtx<'a> {
-    fn new(input: &'a [u8], window_size: WindowSize) -> Self {
+    fn new(input: &'a [u8], window_size: WindowSize) -> Result<Self> {
         let mut reader = BitReader::new(input);
         reader.set_zero_fill(true);
-        Self {
+        Ok(Self {
             reader,
-            decoder: BlockDecoder::new(Cab { input }, window_size.position_slots()),
-        }
+            decoder: BlockDecoder::new(Cab { input }, window_size.position_slots())?,
+        })
     }
 
     /// Run decompression across all blocks in the stream.

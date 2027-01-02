@@ -1,60 +1,12 @@
 //! Random changes to a volume through its driver, compared with a model in memory.
 
 use std::collections::BTreeMap;
-use std::io::{self, Cursor, ErrorKind, Read, Seek, SeekFrom, Write};
-use std::sync::{Arc, Mutex};
 
 use fsmnt_device::DetectedBootSector;
 use fsmnt_driver_api::FilesystemOpenOptions;
 use fsmnt_drivers::default_registry;
+pub(crate) use fsmnt_testkit::SharedImage;
 use fsmnt_vfs::{FsError, FsResult, OpenedFile, TargetFilesystem, WritableFilesystem};
-
-/// An image in memory that the test can open again.
-#[derive(Clone)]
-pub(crate) struct SharedImage {
-    bytes: Arc<Mutex<Vec<u8>>>,
-    position: u64,
-}
-
-impl SharedImage {
-    pub(crate) fn new(image: Vec<u8>) -> Self {
-        Self {
-            bytes: Arc::new(Mutex::new(image)),
-            position: 0,
-        }
-    }
-
-    fn with<R>(&mut self, access: impl FnOnce(&mut Cursor<&mut [u8]>) -> R) -> R {
-        let mut bytes = self.bytes.lock().expect("no test thread failed");
-        let mut cursor = Cursor::new(bytes.as_mut_slice());
-        cursor.set_position(self.position);
-        let result = access(&mut cursor);
-        self.position = cursor.position();
-        result
-    }
-}
-
-impl Read for SharedImage {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.with(|cursor| cursor.read(buffer))
-    }
-}
-
-impl Write for SharedImage {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.with(|cursor| cursor.write(data))
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Seek for SharedImage {
-    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
-        self.with(|cursor| cursor.seek(position))
-    }
-}
 
 pub(crate) fn open_writable(
     image: &SharedImage,
@@ -69,7 +21,7 @@ pub(crate) fn open_writable(
         .expect("open the volume for writes")
 }
 
-pub(crate) fn writer(fs: &mut dyn TargetFilesystem) -> &mut dyn WritableFilesystem {
+pub(crate) fn writer(fs: &dyn TargetFilesystem) -> &dyn WritableFilesystem {
     fs.writer().expect("the volume is writable")
 }
 
@@ -166,12 +118,12 @@ impl Model {
 fn is_done(result: FsResult<()>) -> bool {
     match result {
         Ok(()) => true,
-        Err(FsError::Io(error)) if error.kind() == ErrorKind::StorageFull => false,
+        Err(FsError::NoSpace) => false,
         Err(error) => panic!("{error}"),
     }
 }
 
-fn write(model: &mut Model, fs: &mut dyn WritableFilesystem, random: &mut Random, handle: usize) {
+fn write(model: &mut Model, fs: &dyn WritableFilesystem, random: &mut Random, handle: usize) {
     let Handle { file, content } = &mut model.handles[handle];
     let content = &mut model.contents[*content];
     let offset = match random.below(3) {
@@ -190,7 +142,7 @@ fn write(model: &mut Model, fs: &mut dyn WritableFilesystem, random: &mut Random
     }
 }
 
-fn resize(model: &mut Model, fs: &mut dyn WritableFilesystem, random: &mut Random) {
+fn resize(model: &mut Model, fs: &dyn WritableFilesystem, random: &mut Random) {
     let size = random.below(40_000);
     let wanted = u64::try_from(size).expect("a small file");
     if !model.handles.is_empty() && random.below(2) == 0 {
@@ -207,7 +159,7 @@ fn resize(model: &mut Model, fs: &mut dyn WritableFilesystem, random: &mut Rando
     }
 }
 
-fn rename(model: &mut Model, fs: &mut dyn WritableFilesystem, random: &mut Random) {
+fn rename(model: &mut Model, fs: &dyn WritableFilesystem, random: &mut Random) {
     let directory = random.below(3) == 0;
     let Some(from) = model.pick(random, directory) else {
         return;
@@ -260,7 +212,7 @@ fn rename(model: &mut Model, fs: &mut dyn WritableFilesystem, random: &mut Rando
     }
 }
 
-fn remove(model: &mut Model, fs: &mut dyn WritableFilesystem, random: &mut Random) {
+fn remove(model: &mut Model, fs: &dyn WritableFilesystem, random: &mut Random) {
     let directory = random.below(3) == 0;
     let Some(path) = model.pick(random, directory) else {
         return;
@@ -278,7 +230,7 @@ fn remove(model: &mut Model, fs: &mut dyn WritableFilesystem, random: &mut Rando
     model.paths.remove(&path);
 }
 
-fn step(model: &mut Model, fs: &mut dyn WritableFilesystem, random: &mut Random) {
+fn step(model: &mut Model, fs: &dyn WritableFilesystem, random: &mut Random) {
     match random.below(20) {
         0..=3 => {
             let path = model.new_path(random);
@@ -324,7 +276,7 @@ fn step(model: &mut Model, fs: &mut dyn WritableFilesystem, random: &mut Random)
 }
 
 /// Compares each path, each size and each byte.
-fn compare(model: &mut Model, fs: &mut dyn TargetFilesystem) {
+fn compare(model: &mut Model, fs: &dyn TargetFilesystem) {
     let mut found = BTreeMap::new();
     let mut directories = vec![String::new()];
     while let Some(directory) = directories.pop() {
@@ -375,17 +327,17 @@ pub(crate) fn change(
     let mut fs = open_writable(image, kind);
     for batch in 0..batches {
         for _ in 0..40 {
-            step(&mut model, writer(fs.as_mut()), &mut random);
+            step(&mut model, writer(fs.as_ref()), &mut random);
         }
-        compare(&mut model, fs.as_mut());
+        compare(&mut model, fs.as_ref());
         if batch % 4 == 3 {
             // The removed files lose their space, also with an open handle.
             drop(fs);
             model.handles.clear();
-            let mut reader = default_registry()
+            let reader = default_registry()
                 .open(Box::new(image.clone()), kind)
                 .expect("open the volume for reads");
-            compare(&mut model, reader.as_mut());
+            compare(&mut model, reader.as_ref());
             let free = reader.free_space();
             fs = open_writable(image, kind);
             assert_eq!(fs.notices(), [] as [String; 0], "the volume is clean");
@@ -399,11 +351,11 @@ pub(crate) fn change(
 
 /// Removes all files and directories, and returns the free space.
 pub(crate) fn remove_all(image: &SharedImage, kind: DetectedBootSector, model: &Model) -> u64 {
-    let mut fs = open_writable(image, kind);
+    let fs = open_writable(image, kind);
     for (path, content) in model.paths.iter().rev() {
         match content {
-            Some(_) => writer(fs.as_mut()).remove_file(path),
-            None => writer(fs.as_mut()).remove_directory(path),
+            Some(_) => writer(fs.as_ref()).remove_file(path),
+            None => writer(fs.as_ref()).remove_directory(path),
         }
         .expect("remove an object");
     }

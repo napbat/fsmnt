@@ -1,3 +1,5 @@
+use fsmnt_parser_core::memory::{try_collect, try_push, try_to_vec};
+
 use super::{
     DeleteNodeEdit, ExtError, ExtentReplayReason, LeafEdit, LeafRecord, LogicalDeleteRange,
     MappedEditContext, PlannedFree, PlannedFreeKind, RawExtent, Result, SurgeryError,
@@ -22,7 +24,7 @@ pub(super) fn edit_leaf(
     let entries = usize::from(hdr.eh_entries.get());
     let max = usize::from(hdr.eh_max.get());
     validate_leaf_order(leaf, entries, inum)?;
-    let mut node = leaf.to_vec();
+    let mut node = try_to_vec(leaf)?;
     let new_record = LeafRecord::from_raw(new_extent);
     let new_end = logical_end(new_record, inum)?;
     if let Some(bound) = successor_logical_bound
@@ -138,25 +140,31 @@ pub(super) fn edit_mapped_record(
     let right_len = existing_end - new_end;
     let mut replacement = Vec::new();
     if left_len > 0 {
-        replacement.push(LeafRecord {
-            logical: existing.logical,
-            len: u16::try_from(left_len)
-                .map_err(|_| ExtError::InvalidExtentHeader { inode: ctx.inum })?,
-            pblk: existing.pblk,
-            unwritten: existing.unwritten,
-        });
+        try_push(
+            &mut replacement,
+            LeafRecord {
+                logical: existing.logical,
+                len: u16::try_from(left_len)
+                    .map_err(|_| ExtError::InvalidExtentHeader { inode: ctx.inum })?,
+                pblk: existing.pblk,
+                unwritten: existing.unwritten,
+            },
+        )?;
     }
-    replacement.push(new_record);
+    try_push(&mut replacement, new_record)?;
     if right_len > 0 {
-        replacement.push(LeafRecord {
-            logical: new_end,
-            len: u16::try_from(right_len)
-                .map_err(|_| ExtError::InvalidExtentHeader { inode: ctx.inum })?,
-            pblk: existing_pblk_at_range
-                .checked_add(u64::from(new_record.len))
-                .ok_or(ExtError::InvalidExtentHeader { inode: ctx.inum })?,
-            unwritten: existing.unwritten,
-        });
+        try_push(
+            &mut replacement,
+            LeafRecord {
+                logical: new_end,
+                len: u16::try_from(right_len)
+                    .map_err(|_| ExtError::InvalidExtentHeader { inode: ctx.inum })?,
+                pblk: existing_pblk_at_range
+                    .checked_add(u64::from(new_record.len))
+                    .ok_or(ExtError::InvalidExtentHeader { inode: ctx.inum })?,
+                unwritten: existing.unwritten,
+            },
+        )?;
     }
 
     let mut records = leaf_records(node, ctx.entries, ctx.inum)?;
@@ -166,7 +174,7 @@ pub(super) fn edit_mapped_record(
         return Ok(LeafEdit::LeafFull);
     }
 
-    let mut patched = node.to_vec();
+    let mut patched = try_to_vec(node)?;
     rewrite_leaf_records(&mut patched, &records, ctx.max, ctx.inum)?;
     let free_old_physical = (existing_pblk_at_range != new_record.pblk)
         .then_some((existing_pblk_at_range, u32::from(new_record.len)));
@@ -185,7 +193,7 @@ fn delete_record_overlap(
 ) -> SurgeryResult<()> {
     let record_end = logical_end(record, inum)?;
     if record_end <= range.start || record.logical >= range.end_exclusive {
-        replacement.push(record);
+        try_push(replacement, record)?;
         return Ok(());
     }
 
@@ -199,21 +207,27 @@ fn delete_record_overlap(
         .pblk
         .checked_add(u64::from(physical_offset))
         .ok_or(ExtError::InvalidExtentHeader { inode: inum })?;
-    free_ranges.push(PlannedFree {
-        pblk: free_pblk,
-        len: overlap_len,
-        kind: PlannedFreeKind::Data,
-    });
+    try_push(
+        free_ranges,
+        PlannedFree {
+            pblk: free_pblk,
+            len: overlap_len,
+            kind: PlannedFreeKind::Data,
+        },
+    )?;
 
     let left_len = overlap_start - record.logical;
     if left_len > 0 {
-        replacement.push(LeafRecord {
-            logical: record.logical,
-            len: u16::try_from(left_len)
-                .map_err(|_| ExtError::InvalidExtentHeader { inode: inum })?,
-            pblk: record.pblk,
-            unwritten: record.unwritten,
-        });
+        try_push(
+            replacement,
+            LeafRecord {
+                logical: record.logical,
+                len: u16::try_from(left_len)
+                    .map_err(|_| ExtError::InvalidExtentHeader { inode: inum })?,
+                pblk: record.pblk,
+                unwritten: record.unwritten,
+            },
+        )?;
     }
     let right_len = record_end - overlap_end;
     if right_len > 0 {
@@ -221,13 +235,16 @@ fn delete_record_overlap(
             .pblk
             .checked_add(u64::from(overlap_end - record.logical))
             .ok_or(ExtError::InvalidExtentHeader { inode: inum })?;
-        replacement.push(LeafRecord {
-            logical: overlap_end,
-            len: u16::try_from(right_len)
-                .map_err(|_| ExtError::InvalidExtentHeader { inode: inum })?,
-            pblk: right_pblk,
-            unwritten: record.unwritten,
-        });
+        try_push(
+            replacement,
+            LeafRecord {
+                logical: overlap_end,
+                len: u16::try_from(right_len)
+                    .map_err(|_| ExtError::InvalidExtentHeader { inode: inum })?,
+                pblk: right_pblk,
+                unwritten: record.unwritten,
+            },
+        )?;
     }
     Ok(())
 }
@@ -263,13 +280,14 @@ pub(super) fn delete_from_leaf(
         return Err(SurgeryError::RequiresMetadataAllocation);
     }
     let end_block_exclusive = max_leaf_logical_end(&replacement, inum)?;
-    let surviving_data_ranges = replacement
-        .iter()
-        .map(|record| (record.pblk, u32::from(record.len)))
-        .collect();
+    let surviving_data_ranges = try_collect(
+        replacement
+            .iter()
+            .map(|record| (record.pblk, u32::from(record.len))),
+    )?;
     if replacement == original {
         return Ok(DeleteNodeEdit {
-            bytes: Some(leaf.to_vec()),
+            bytes: Some(try_to_vec(leaf)?),
             changed: false,
             first_logical: replacement.first().map(|record| record.logical),
             free_ranges,
@@ -281,11 +299,14 @@ pub(super) fn delete_from_leaf(
     if replacement.is_empty()
         && let Some(block) = this_block
     {
-        free_ranges.push(PlannedFree {
-            pblk: block,
-            len: 1,
-            kind: PlannedFreeKind::Metadata,
-        });
+        try_push(
+            &mut free_ranges,
+            PlannedFree {
+                pblk: block,
+                len: 1,
+                kind: PlannedFreeKind::Metadata,
+            },
+        )?;
         return Ok(DeleteNodeEdit {
             bytes: None,
             changed: true,
@@ -297,7 +318,7 @@ pub(super) fn delete_from_leaf(
         });
     }
 
-    let mut patched = leaf.to_vec();
+    let mut patched = try_to_vec(leaf)?;
     rewrite_leaf_records(&mut patched, &replacement, max, inum)?;
     Ok(DeleteNodeEdit {
         bytes: Some(patched),

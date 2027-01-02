@@ -87,12 +87,12 @@ fn nokey_encoder_matches_reference_for_v2_dir_short_entry() {
         assert!(entry.is_encrypted_name());
         let expected = ref_encode_nokey_name([0, 0], entry.name_bytes());
         assert_eq!(
-            entry.name_nokey_encoded(),
+            entry.name_nokey_encoded().unwrap(),
             expected,
             "no-key encoded form must match kernel-equivalent reference"
         );
         // Structural sanity: every output char is in the base64url alphabet.
-        for c in entry.name_nokey_encoded() {
+        for c in entry.name_nokey_encoded().unwrap() {
             assert!(
                 BASE64URL_ALPHABET.contains(&c),
                 "no-key encoding must use only base64url alphabet, got 0x{c:02x}"
@@ -121,7 +121,7 @@ fn nokey_encoder_matches_reference_for_v2_dir_long_entry() {
             continue;
         }
         let expected = ref_encode_nokey_name([0, 0], entry.name_bytes());
-        let actual = entry.name_nokey_encoded();
+        let actual = entry.name_nokey_encoded().unwrap();
         assert_eq!(actual, expected, "long-path no-key encoding mismatch");
         // 8 (dirhash) + 149 (inline) + 32 (sha256) = 189 wire bytes →
         // ceil(189 * 4 / 3) = 252 base64url chars. Verifies that the
@@ -151,7 +151,7 @@ fn nokey_encoded_passes_through_plaintext_entries() {
             continue;
         }
         assert_eq!(
-            entry.name_nokey_encoded(),
+            entry.name_nokey_encoded().unwrap(),
             entry.name_bytes(),
             "plaintext entries must pass through name_nokey_encoded() unchanged"
         );
@@ -170,7 +170,7 @@ fn nokey_encoded_names_round_trip_through_lookup() {
     let mut iter = dir.raw_entries(&mut cursor).expect("raw entries");
     let mut presented_entries = Vec::new();
     while let Some(entry) = iter.try_next(&mut cursor).expect("raw entry") {
-        presented_entries.push((entry.name_nokey_encoded(), entry.inode_number()));
+        presented_entries.push((entry.name_nokey_encoded().unwrap(), entry.inode_number()));
     }
     drop(iter);
 
@@ -210,7 +210,7 @@ fn nokey_encoder_for_v2_cf_dir_embeds_on_disk_dirhash() {
             continue;
         }
         assert!(entry.is_encrypted_name());
-        let actual = entry.name_nokey_encoded();
+        let actual = entry.name_nokey_encoded().unwrap();
 
         // The encrypted+casefolded entry carries a real per-entry
         // dirhash trailer (a SipHash pair — vanishingly unlikely to be
@@ -256,7 +256,7 @@ fn nokey_encoder_v2_dir_keeps_zero_dirhash_when_not_casefolded() {
             continue;
         }
         assert_eq!(
-            entry.name_nokey_encoded(),
+            entry.name_nokey_encoded().unwrap(),
             ref_encode_nokey_name([0, 0], entry.name_bytes()),
             "non-casefolded encrypted entry must encode with a zero dirhash",
         );

@@ -16,10 +16,6 @@ fn make_reparse_point(tag: u32, data: &[u8]) -> NtfsReparsePoint {
     NtfsReparsePoint {
         tag,
         guid: None,
-        data: {
-            let mut av = ArrayVec::new();
-            av.try_extend_from_slice(data).expect("test data too large");
-            av
-        },
+        data: data.to_vec(),
     }
 }

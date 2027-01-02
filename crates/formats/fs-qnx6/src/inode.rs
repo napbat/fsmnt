@@ -7,6 +7,11 @@ use crate::tree::TreeDescriptor;
 /// Size of one on-disk QNX6 inode record.
 pub(crate) const QNX6_INODE_SIZE: usize = 0x80;
 
+/// The status bit of a record that belongs to an object.
+pub(crate) const STATUS_ALLOCATED: u8 = 1;
+/// The status bit of an object that the filesystem made, and not the formatter.
+pub(crate) const STATUS_CREATED: u8 = 2;
+
 /// POSIX object kind encoded in an inode's mode field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Qnx6FileType {
@@ -61,7 +66,7 @@ pub struct Qnx6Inode {
     accessed_time: u32,
     changed_time: u32,
     mode: u16,
-    extended_mode: u16,
+    link_count: u16,
     status: u8,
 }
 
@@ -83,7 +88,7 @@ impl Qnx6Inode {
             accessed_time: order.read_u32(bytes, 24),
             changed_time: order.read_u32(bytes, 28),
             mode: order.read_u16(bytes, 32),
-            extended_mode: order.read_u16(bytes, 34),
+            link_count: order.read_u16(bytes, 34),
             status: bytes[101],
         })
     }
@@ -146,10 +151,11 @@ impl Qnx6Inode {
         self.mode
     }
 
-    /// QNX-specific extended mode bits.
+    /// Number of names of the object. A directory has two, and one more for each
+    /// subdirectory.
     #[must_use]
-    pub const fn extended_mode(&self) -> u16 {
-        self.extended_mode
+    pub const fn link_count(&self) -> u16 {
+        self.link_count
     }
 
     /// Object kind decoded from the POSIX mode.
@@ -187,5 +193,10 @@ impl Qnx6Inode {
 
     pub(crate) const fn tree(&self) -> &TreeDescriptor {
         &self.tree
+    }
+
+    /// Whether the record belongs to an object.
+    pub(crate) const fn is_allocated(&self) -> bool {
+        self.status & STATUS_ALLOCATED != 0
     }
 }

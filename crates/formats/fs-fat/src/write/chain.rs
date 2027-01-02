@@ -1,13 +1,11 @@
 //! The clusters of one file.
 
-use super::table::Table;
-use super::{read_at, write_at, write_zeros};
+use super::table::{NewClusters, Table};
 use crate::error::{FatError, Result};
-use crate::fat::Fat;
 use crate::io::{Read, Seek, Write};
 
 /// A list of clusters that can grow and shrink.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Chain {
     first: Option<u32>,
     /// The length and the last cluster, after the first walk over the chain.
@@ -37,6 +35,15 @@ impl Chain {
         fs: &mut T,
     ) -> Result<u32> {
         Ok(self.extent(table, fs)?.map_or(0, |(count, _)| count))
+    }
+
+    /// Returns the number of clusters without a walk over the chain. It is `None`
+    /// if nobody counted them yet.
+    pub(super) fn known_len(&self) -> Option<u32> {
+        match self.first {
+            Some(_) => self.extent.map(|(count, _)| count),
+            None => Some(0),
+        }
     }
 
     fn extent<T: Read + Write + Seek>(
@@ -74,28 +81,35 @@ impl Chain {
         Ok(cluster)
     }
 
-    /// Adds `count` clusters with any content. A failure adds none.
-    pub(super) fn grow<T: Read + Write + Seek>(
+    /// Adds clusters from [`Table::allocate`] to the end. A failure makes them free
+    /// again.
+    pub(super) fn append<T: Read + Write + Seek>(
         &mut self,
         table: &mut Table,
         fs: &mut T,
-        count: u32,
+        new: NewClusters,
     ) -> Result<()> {
-        let extent = self.extent(table, fs)?;
-        let (first, last) = table.allocate(fs, count)?;
-        let old_count = if let Some((old_count, old_last)) = extent {
-            if let Err(error) = table.link(fs, old_last, Some(first)) {
-                // Nothing uses the clusters yet. Report the first error.
-                let _ = table.free_chain(fs, first);
-                return Err(error);
+        let linked = match self.extent(table, fs) {
+            Ok(Some((old_count, old_last))) => table
+                .link(fs, old_last, Some(new.first))
+                .map(|()| old_count),
+            Ok(None) => {
+                self.first = Some(new.first);
+                Ok(0)
             }
-            old_count
-        } else {
-            self.first = Some(first);
-            0
+            Err(error) => Err(error),
         };
-        self.extent = Some((old_count + count, last));
-        Ok(())
+        match linked {
+            Ok(old_count) => {
+                self.extent = Some((old_count + new.count, new.last));
+                Ok(())
+            }
+            Err(error) => {
+                // Nothing uses the clusters yet. Report the first error.
+                let _ = table.free_chain(fs, new.first);
+                Err(error)
+            }
+        }
     }
 
     /// Frees all clusters after the first `keep` ones.
@@ -122,87 +136,5 @@ impl Chain {
         };
         self.cursor = None;
         rest.map_or(Ok(()), |rest| table.free_chain(fs, rest))
-    }
-
-    /// Calls `access` for each piece of `length` bytes at `offset` that is
-    /// contiguous in the volume, with the offset in the volume and the length.
-    ///
-    /// The chain must have these bytes.
-    fn for_each_piece<T: Read + Write + Seek>(
-        &mut self,
-        volume: (&Fat, &mut Table),
-        fs: &mut T,
-        mut offset: u64,
-        mut length: u64,
-        mut access: impl FnMut(&mut T, u64, u64) -> Result<()>,
-    ) -> Result<()> {
-        let (fat, table) = volume;
-        let cluster_size = u64::from(fat.cluster_size());
-        while length > 0 {
-            let mut index =
-                u32::try_from(offset / cluster_size).map_err(|_| FatError::FileTooLarge)?;
-            let within = offset % cluster_size;
-            let start = self.cluster_at(table, fs, index)?;
-            let mut cluster = start;
-            let mut piece = cluster_size - within;
-            while piece < length && table.next(fs, cluster)? == Some(cluster + 1) {
-                cluster += 1;
-                index += 1;
-                piece += cluster_size;
-            }
-            self.cursor = Some((index, cluster));
-            let piece = piece.min(length);
-            access(fs, fat.cluster_offset(start)? + within, piece)?;
-            offset += piece;
-            length -= piece;
-        }
-        Ok(())
-    }
-
-    /// Fills `data` from `offset`.
-    pub(super) fn read<T: Read + Write + Seek>(
-        &mut self,
-        volume: (&Fat, &mut Table),
-        fs: &mut T,
-        offset: u64,
-        data: &mut [u8],
-    ) -> Result<()> {
-        let length = u64::try_from(data.len()).map_err(|_| FatError::FileTooLarge)?;
-        let mut rest = data;
-        self.for_each_piece(volume, fs, offset, length, |fs, position, piece| {
-            let piece = usize::try_from(piece).map_err(|_| FatError::FileTooLarge)?;
-            let (now, later) = core::mem::take(&mut rest).split_at_mut(piece);
-            rest = later;
-            read_at(fs, position, now)
-        })
-    }
-
-    /// Stores `data` at `offset`.
-    pub(super) fn write<T: Read + Write + Seek>(
-        &mut self,
-        volume: (&Fat, &mut Table),
-        fs: &mut T,
-        offset: u64,
-        data: &[u8],
-    ) -> Result<()> {
-        let length = u64::try_from(data.len()).map_err(|_| FatError::FileTooLarge)?;
-        let mut rest = data;
-        self.for_each_piece(volume, fs, offset, length, |fs, position, piece| {
-            let piece = usize::try_from(piece).map_err(|_| FatError::FileTooLarge)?;
-            let (now, later) = rest.split_at(piece);
-            rest = later;
-            write_at(fs, position, now)
-        })
-    }
-
-    /// Stores zeros from `start` to `end`.
-    pub(super) fn clear<T: Read + Write + Seek>(
-        &mut self,
-        volume: (&Fat, &mut Table),
-        fs: &mut T,
-        start: u64,
-        end: u64,
-    ) -> Result<()> {
-        self.for_each_piece(volume, fs, start, end.saturating_sub(start), write_zeros)
     }
 }

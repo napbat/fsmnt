@@ -57,7 +57,9 @@ fn test_split_utf16le_three_strings() {
         0x42, 0x00, 0x00, 0x00, // "B" + null
         0x43, 0x00, 0x00, 0x00, // "C" + null
     ];
-    let parts = split_utf16le_null_terminated(&data).unwrap();
+    let parts = split_utf16le_null_terminated(&data)
+        .unwrap()
+        .collect::<Vec<_>>();
     assert_eq!(parts.len(), 3);
     assert_eq!(parts[0], &[0x41, 0x00]);
     assert_eq!(parts[1], &[0x42, 0x00]);
@@ -71,7 +73,9 @@ fn test_split_utf16le_no_trailing_null() {
         0x41, 0x00, 0x00, 0x00, // "A" + null
         0x42, 0x00, // "B" without null
     ];
-    let parts = split_utf16le_null_terminated(&data).unwrap();
+    let parts = split_utf16le_null_terminated(&data)
+        .unwrap()
+        .collect::<Vec<_>>();
     assert_eq!(parts.len(), 2);
     assert_eq!(parts[0], &[0x41, 0x00]);
     assert_eq!(parts[1], &[0x42, 0x00]);
@@ -79,7 +83,9 @@ fn test_split_utf16le_no_trailing_null() {
 
 #[test]
 fn test_split_utf16le_empty() {
-    let parts = split_utf16le_null_terminated(&[]).unwrap();
+    let parts = split_utf16le_null_terminated(&[])
+        .unwrap()
+        .collect::<Vec<_>>();
     assert_eq!(parts, [] as [&[u8]; 0]);
 }
 
@@ -87,7 +93,9 @@ fn test_split_utf16le_empty() {
 fn test_split_utf16le_single_null() {
     // Just a null terminator — one empty string
     let data = [0x00, 0x00];
-    let parts = split_utf16le_null_terminated(&data).unwrap();
+    let parts = split_utf16le_null_terminated(&data)
+        .unwrap()
+        .collect::<Vec<_>>();
     assert_eq!(parts.len(), 1);
     assert_eq!(parts[0], []);
 }
@@ -96,7 +104,7 @@ fn test_split_utf16le_single_null() {
 fn test_split_utf16le_odd_length_error() {
     // Odd number of bytes — invalid UTF-16LE
     let data = [0x41, 0x00, 0x00];
-    let err = split_utf16le_null_terminated(&data).unwrap_err();
+    let err = split_utf16le_null_terminated(&data).err().unwrap();
     assert!(matches!(
         err,
         NtfsError::InvalidReparsePointData { reason, .. }
@@ -113,7 +121,9 @@ fn test_split_utf16le_long_buffer_terminates() {
     for _ in 0..64 {
         data.extend_from_slice(&[0x41, 0x00, 0x00, 0x00]); // "A" + null
     }
-    let parts = split_utf16le_null_terminated(&data).unwrap();
+    let parts = split_utf16le_null_terminated(&data)
+        .unwrap()
+        .collect::<Vec<_>>();
     assert_eq!(parts.len(), 64);
     for part in &parts {
         assert_eq!(*part, &[0x41, 0x00]);
@@ -128,7 +138,9 @@ fn test_split_utf16le_two_strings_offsets() {
         0x41, 0x00, 0x42, 0x00, 0x00, 0x00, // "AB" + null
         0x43, 0x00, 0x00, 0x00, // "C" + null
     ];
-    let parts = split_utf16le_null_terminated(&data).unwrap();
+    let parts = split_utf16le_null_terminated(&data)
+        .unwrap()
+        .collect::<Vec<_>>();
     assert_eq!(parts.len(), 2);
     assert_eq!(parts[0], &[0x41, 0x00, 0x42, 0x00]);
     assert_eq!(parts[1], &[0x43, 0x00]);
@@ -143,7 +155,9 @@ fn test_split_utf16le_high_byte_not_a_terminator() {
     // `0 == 0 && 0 == 0`, and wrongly split here. Asserting a single
     // non-empty string kills the `i + 1 -> i * 1` index mutation (1278).
     let data = [0x00, 0x01, 0x42, 0x00]; // U+0100 then 'B'
-    let parts = split_utf16le_null_terminated(&data).unwrap();
+    let parts = split_utf16le_null_terminated(&data)
+        .unwrap()
+        .collect::<Vec<_>>();
     assert_eq!(parts.len(), 1);
     assert_eq!(parts[0], &[0x00, 0x01, 0x42, 0x00]);
 }

@@ -399,3 +399,87 @@ fn list_refuses_what_it_cannot_list() {
         assert_eq!(output.stdout, b"", "{arguments:?}");
     }
 }
+
+#[test]
+fn an_image_becomes_a_virtual_disk_without_its_zeros() {
+    let (directory, path) = image_file();
+    let source = path.to_str().expect("UTF-8 path");
+    let length = std::fs::metadata(&path).expect("image").len();
+    let expected = document(&fsmnt(&["--json", "partitions", source]));
+    assert_ne!(expected["partitions"][0], Value::Null);
+    for (name, options, format) in [
+        ("disk.vhdx", &[][..], "VHDX"),
+        ("disk.vhd", &[], "VHD"),
+        ("fixed.vhd", &["--fixed"], "VHD"),
+    ] {
+        let target = directory.path().join(name);
+        let output = target.to_str().expect("UTF-8 path");
+        let arguments = [&["--json", "image", source, output, "--verify"], options].concat();
+        let document = document(&fsmnt(&arguments));
+        assert_eq!(document["format"], format, "{name}");
+        assert_eq!(document["verified"], true, "{name}");
+        assert_eq!(document["size_bytes"], length, "{name}");
+
+        let found = self::document(&fsmnt(&["--json", "partitions", output]));
+        assert_eq!(found["partitions"], expected["partitions"], "{name}");
+    }
+    let refused = directory.path().join("fixed.vhdx");
+    let refused = refused.to_str().expect("UTF-8 path");
+    let output = fsmnt(&["image", source, refused, "--fixed"]);
+    assert!(!output.status.success(), "a VHDX has no fixed size");
+}
+
+/// The partition of a virtual disk of Storage Spaces has a name that `--managed` takes,
+/// and the warnings of the pool are on stderr.
+#[test]
+fn a_partition_of_a_storage_pool_has_a_name() {
+    use fsmnt_testkit::storage_spaces::pool::{Builder, KIB, MIB, mirror, partitioned};
+
+    let (image, _) = fsmnt_testkit::fat::three_cluster_fat16_image();
+    let mut pool = Builder::new(2);
+    let length = 4 * MIB;
+    let id = pool.add(mirror(2, 1, 64 * KIB), length);
+    pool.add_dirty_regions(id, 2, &[0]);
+    pool.write(id, 0, &partitioned(&image, length, 512));
+    let directory = tempfile::tempdir().expect("temporary image directory");
+    let paths: Vec<_> = pool
+        .finish()
+        .iter()
+        .enumerate()
+        .map(|(number, disk)| {
+            let path = directory.path().join(format!("disk{number}.img"));
+            disk.save(&path).expect("write the disk");
+            path.display().to_string()
+        })
+        .collect();
+
+    let output = fsmnt(&["--json", "volumes", &paths[0], &paths[1]]);
+    let volumes = document(&output);
+    let volumes = volumes["volumes"].as_array().expect("an array");
+    let disk = format!("Pöol/Disk {id}");
+    assert_eq!(volumes.len(), 2);
+    assert_eq!(volumes[0]["name"], disk.as_str());
+    assert_eq!(volumes[0]["manager"], "Spaces");
+    assert_eq!(volumes[0]["holds_volumes"], true);
+    assert_eq!(volumes[1]["name"], format!("{disk}/0"));
+    assert_eq!(volumes[1]["filesystem"], "FAT16");
+    let warnings = events(&output);
+    assert!(
+        warnings
+            .iter()
+            .any(|event| event["level"] == "WARN" && event["regions"] == 1),
+        "{warnings:?}"
+    );
+
+    let name = format!("{disk}/0");
+    let list = fsmnt(&["list", &paths[0], "--with", &paths[1], "--managed", &name]);
+    assert!(
+        list.status.success(),
+        "{}",
+        String::from_utf8_lossy(&list.stderr)
+    );
+    let alone = fsmnt(&["list", &paths[1], "--managed", &name]);
+    let message = String::from_utf8_lossy(&alone.stderr);
+    assert!(alone.status.success(), "{message}");
+    assert!(message.contains("is missing or has old data"), "{message}");
+}

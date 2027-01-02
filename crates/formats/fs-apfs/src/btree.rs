@@ -8,13 +8,11 @@
 //!
 //! [`btree_node_phys_t`]: BtreeNode
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 use core::cmp::Ordering;
-use core::ops::Deref;
 
 use bitflags::bitflags;
+use fsmnt_parser_core::memory::{Shared, Spare, try_push, try_to_vec};
 use zerocopy::{FromBytes, Immutable, KnownLayout, LittleEndian as LE, U16, U32, U64, Unaligned};
 
 use crate::error::{ApfsError, Result};
@@ -153,7 +151,7 @@ pub struct Entry<'a> {
 /// A parsed APFS B-tree node, owning its block.
 #[derive(Debug, Clone)]
 pub struct BtreeNode {
-    block: Arc<BtreeBlock>,
+    block: Shared<Vec<u8>>,
     flags: BtnodeFlags,
     level: u16,
     nkeys: u32,
@@ -161,63 +159,65 @@ pub struct BtreeNode {
     toc_len: usize,
 }
 
-/// Shared ownership wrapper that keeps an existing block allocation intact.
-#[derive(Debug)]
-struct BtreeBlock(Vec<u8>);
-
-impl Deref for BtreeBlock {
-    type Target = [u8];
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
 /// Number of recently used nodes retained per APFS B-tree handle.
 const NODE_CACHE_CAPACITY: usize = 8;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct CachedBtreeNode {
     key: u128,
     node: BtreeNode,
 }
 
 /// Small least-recently-used cache for immutable snapshot B-tree nodes.
-#[derive(Debug, Clone)]
+///
+/// Requests that run at the same time can each use a list of their own. None of
+/// them waits, and no list is in use while a node comes from the medium.
+#[derive(Debug)]
 pub(crate) struct BtreeNodeCache {
-    nodes: RefCell<Vec<CachedBtreeNode>>,
+    lists: Spare<Vec<CachedBtreeNode>>,
+}
+
+/// The clone starts without nodes.
+impl Clone for BtreeNodeCache {
+    fn clone(&self) -> Self {
+        Self::new()
+    }
 }
 
 impl BtreeNodeCache {
     /// Create an empty node cache.
     pub(crate) const fn new() -> Self {
         Self {
-            nodes: RefCell::new(Vec::new()),
+            lists: Spare::new(),
         }
     }
 
     /// Return a cheaply shared node and mark it as most recently used.
     pub(crate) fn get(&self, key: u128) -> Option<BtreeNode> {
-        let mut nodes = self.nodes.borrow_mut();
-        let index = nodes.iter().position(|cached| cached.key == key)?;
-        let cached = nodes.remove(index);
-        let node = cached.node.clone();
-        nodes.push(cached);
-        Some(node)
+        let mut nodes = self.lists.take()?;
+        let index = nodes.iter().position(|cached| cached.key == key);
+        let node = index.map(|index| {
+            nodes[index..].rotate_left(1);
+            nodes[nodes.len() - 1].node.clone()
+        });
+        self.lists.put(nodes);
+        node
     }
 
     /// Retain a node, evicting the least recently used node when full.
+    ///
+    /// Without memory for the list, the cache does not keep the node.
     pub(crate) fn insert(&self, key: u128, node: &BtreeNode) {
-        let mut nodes = self.nodes.borrow_mut();
+        let mut nodes = self.lists.take().unwrap_or_default();
         if let Some(index) = nodes.iter().position(|cached| cached.key == key) {
             nodes.remove(index);
         } else if nodes.len() == NODE_CACHE_CAPACITY {
             nodes.remove(0);
         }
-        nodes.push(CachedBtreeNode {
-            key,
-            node: node.clone(),
-        });
+        let node = node.clone();
+        if try_push(&mut nodes, CachedBtreeNode { key, node }).is_ok() {
+            self.lists.put(nodes);
+        }
     }
 }
 
@@ -261,7 +261,7 @@ impl BtreeNode {
         }
 
         Ok(Self {
-            block: Arc::new(BtreeBlock(block)),
+            block: Shared::try_new(block)?,
             flags,
             level,
             nkeys,
@@ -698,7 +698,8 @@ where
 {
     let (leaf, key_len, val_len) = descend_to_leaf(root, reader, resolve, search, &compare)?;
     let found = leaf.find_equal(search, key_len, val_len, &compare)?;
-    Ok(found.and_then(|entry| entry.value).map(<[u8]>::to_vec))
+    let value = found.and_then(|entry| entry.value);
+    Ok(value.map(try_to_vec).transpose()?)
 }
 
 /// Walks a B-tree from `root` to the leaf and returns the key and value bytes
@@ -727,11 +728,10 @@ where
 {
     let (leaf, key_len, val_len) = descend_to_leaf(root, reader, resolve, search, &compare)?;
     let found = leaf.find_le(search, key_len, val_len, &compare)?;
-    Ok(found.and_then(|entry| {
-        entry
-            .value
-            .map(|value| (entry.key.to_vec(), value.to_vec()))
-    }))
+    let Some((key, value)) = found.and_then(|entry| Some((entry.key, entry.value?))) else {
+        return Ok(None);
+    };
+    Ok(Some((try_to_vec(key)?, try_to_vec(value)?)))
 }
 
 #[cfg(test)]

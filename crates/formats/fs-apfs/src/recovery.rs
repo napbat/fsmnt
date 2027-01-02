@@ -9,25 +9,23 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-#[cfg(not(feature = "std"))]
-use alloc::collections::{BTreeMap, BTreeSet};
-#[cfg(feature = "std")]
-use std::collections::{BTreeMap, BTreeSet};
-
 use crate::btree::BtreeNode;
 use crate::catalog::{Catalog, CatalogRecord, JKey, JObjType};
 use crate::checkpoint::read_block;
 use crate::checksum;
 use crate::directory::DirEntry;
-use crate::error::Result;
+use crate::error::{ApfsError, Result};
 use crate::extended_field::ExtendedFields;
 use crate::extent::{DataStream, File, FileExtent, parse_file_extent};
 use crate::inode::{Inode, ROOT_DIR_INO_NUM};
 use crate::io::{Read, Seek};
 use crate::object::ObjPhys;
+use crate::sorted::SortedRecords;
 use crate::space_manager::SpaceManager;
 use crate::types::ObjectType;
 use crate::xattr::{Xattr, parse_xattr};
+use fsmnt_parser_core::memory::{try_collect, try_push, try_to_string, try_to_vec};
+use fsmnt_parser_core::traverse::{FsId, FsIdSet};
 
 /// Upper bound on parent-directory hops while reconstructing a path,
 /// guarding against a corrupt `parent_id` cycle.
@@ -63,28 +61,28 @@ pub struct DeletedFile {
 /// A name or parent that cannot be resolved ends the walk early, yielding
 /// a partial (root-relative) path rather than failing.
 fn reconstruct_path(
-    inodes: &BTreeMap<u64, Inode>,
-    names: &BTreeMap<(u64, u64), String>,
+    inodes: &SortedRecords<u64, Inode>,
+    names: &SortedRecords<(u64, u64), String>,
     obj_id: u64,
-) -> Vec<String> {
-    let mut components: Vec<String> = Vec::new();
+) -> Result<Vec<String>> {
+    let mut components = Vec::new();
     let mut current = obj_id;
     for _ in 0..MAX_PATH_DEPTH {
         if current == ROOT_DIR_INO_NUM {
             break;
         }
-        let Some(inode) = inodes.get(&current) else {
+        let Some(inode) = inodes.all(current).next_back() else {
             break;
         };
         let parent = inode.parent_id;
-        let Some(name) = names.get(&(parent, current)) else {
+        let Some(name) = names.all((parent, current)).next() else {
             break;
         };
-        components.push(name.clone());
+        try_push(&mut components, try_to_string(name)?)?;
         current = parent;
     }
     components.reverse();
-    components
+    Ok(components)
 }
 
 /// Lists files that exist in `snapshot` but have been deleted from `live`.
@@ -106,45 +104,63 @@ pub fn diff_snapshot<T: Read + Seek>(
     snapshot: &Catalog,
     snapshot_xid: u64,
 ) -> Result<Vec<DeletedFile>> {
-    let live_ids: BTreeSet<u64> = live
-        .records_of_kind(reader, JObjType::Inode)?
-        .iter()
-        .map(|record| record.key_header.obj_id)
-        .collect();
+    let mut live_ids = FsIdSet::new();
+    live.visit_records_of_kind(reader, JObjType::Inode, |header, _, _| {
+        live_ids.insert(FsId(header.obj_id))?;
+        Ok(())
+    })?;
 
     // Index every snapshot inode by object id, and every directory entry
     // by (parent dir id, child id) -> name, in one walk apiece.
-    let mut inodes: BTreeMap<u64, Inode> = BTreeMap::new();
+    let mut inodes = SortedRecords::new();
     for record in snapshot.records_of_kind(reader, JObjType::Inode)? {
-        if let Ok(inode) = Inode::parse(&record.value) {
-            inodes.insert(record.key_header.obj_id, inode);
+        if let Some(inode) = intact(Inode::parse(&record.value))? {
+            inodes.push(record.key_header.obj_id, inode)?;
         }
     }
-    let mut names: BTreeMap<(u64, u64), String> = BTreeMap::new();
+    inodes.sort();
+    let mut names = SortedRecords::new();
     for record in snapshot.records_of_kind(reader, JObjType::DirRec)? {
-        // A directory-entry key is hashed on a case-/normalization-
-        // insensitive volume and plain otherwise; try both decodings.
-        let entry =
-            DirEntry::from_record(&record, true).or_else(|_| DirEntry::from_record(&record, false));
-        if let Ok(entry) = entry {
-            names
-                .entry((record.key_header.obj_id, entry.file_id))
-                .or_insert(entry.name);
+        if let Some(entry) = parse_entry(&record)? {
+            names.push((record.key_header.obj_id, entry.file_id), entry.name)?;
         }
     }
+    names.sort();
 
     let mut deleted = Vec::new();
-    for (&obj_id, inode) in &inodes {
-        if !live_ids.contains(&obj_id) {
-            deleted.push(DeletedFile {
+    for (obj_id, versions) in inodes.groups() {
+        if let Some(inode) = versions.last()
+            && !live_ids.contains(FsId(obj_id))
+        {
+            let file = DeletedFile {
                 obj_id,
-                inode: inode.clone(),
+                inode: inode.try_clone()?,
                 provenance: Provenance::Snapshot(snapshot_xid),
-                path: reconstruct_path(&inodes, &names, obj_id),
-            });
+                path: reconstruct_path(&inodes, &names, obj_id)?,
+            };
+            try_push(&mut deleted, file)?;
         }
     }
     Ok(deleted)
+}
+
+/// The value of a record, or `None` for a damaged one. A lack of memory is not
+/// damage.
+fn intact<T>(parsed: Result<T>) -> Result<Option<T>> {
+    match parsed {
+        Ok(value) => Ok(Some(value)),
+        Err(ApfsError::OutOfMemory) => Err(ApfsError::OutOfMemory),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Parses a directory record. Its key is hashed on a case-/normalization-
+/// insensitive volume and plain otherwise, so this tries both forms.
+fn parse_entry(record: &CatalogRecord) -> Result<Option<DirEntry>> {
+    match intact(DirEntry::from_record(record, true))? {
+        Some(entry) => Ok(Some(entry)),
+        None => intact(DirEntry::from_record(record, false)),
+    }
 }
 
 /// Reads a recovered file's content from the catalog it was found in.
@@ -185,7 +201,7 @@ pub struct OrphanedNode {
 ///
 /// # Errors
 ///
-/// Propagates [`ApfsError::Malformed`](crate::error::ApfsError::Malformed)
+/// Propagates [`ApfsError::Malformed`]
 /// from B-tree entry decoding of an otherwise plausible node.
 pub fn salvage_block(block: &[u8], block_addr: u64) -> Result<Option<OrphanedNode>> {
     // A stale catalog node still carries a valid Fletcher-64 checksum; a
@@ -200,7 +216,7 @@ pub fn salvage_block(block: &[u8], block_addr: u64) -> Result<Option<OrphanedNod
     {
         return Ok(None);
     }
-    let Ok(node) = BtreeNode::parse(block.to_vec()) else {
+    let Some(node) = intact(BtreeNode::parse(try_to_vec(block)?))? else {
         return Ok(None);
     };
     if !node.is_leaf() {
@@ -215,11 +231,12 @@ pub fn salvage_block(block: &[u8], block_addr: u64) -> Result<Option<OrphanedNod
         let Ok(key_header) = JKey::parse(entry.key) else {
             continue;
         };
-        records.push(CatalogRecord {
+        let record = CatalogRecord {
             key_header,
-            key: entry.key.to_vec(),
-            value: entry.value.unwrap_or(&[]).to_vec(),
-        });
+            key: try_to_vec(entry.key)?,
+            value: try_to_vec(entry.value.unwrap_or(&[]))?,
+        };
+        try_push(&mut records, record)?;
     }
     Ok(Some(OrphanedNode {
         block: block_addr,
@@ -259,7 +276,7 @@ pub fn scan_unallocated<T: Read + Seek>(
         }
         let block = read_block(reader, block_size, addr)?;
         if let Some(node) = salvage_block(&block, addr)? {
-            found.push(node);
+            try_push(&mut found, node)?;
         }
     }
     Ok(found)
@@ -313,98 +330,119 @@ impl RecoveredObject {
 /// joined to their inode's candidate through `private_id`, so a clone's
 /// content is not split into a separate, headerless candidate.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics only if a candidate inserted into the function's local map cannot
-/// be retrieved immediately afterward, which would violate the map API's
-/// insertion guarantee.
-#[must_use]
-pub fn group_orphans(nodes: &[OrphanedNode]) -> Vec<RecoveredObject> {
-    let mut candidates: BTreeMap<u64, RecoveredObject> = BTreeMap::new();
-    // Extents keyed by data-stream id: `stream_id -> (first block, extents)`.
-    let mut extents_by_stream: BTreeMap<u64, (u64, Vec<FileExtent>)> = BTreeMap::new();
-    let candidate = |map: &mut BTreeMap<u64, RecoveredObject>, obj_id, block| {
-        map.entry(obj_id).or_insert_with(|| RecoveredObject {
-            obj_id,
-            provenance: Provenance::Unallocated(block),
-            inode: None,
-            name: None,
-            xattrs: Vec::new(),
-            extents: Vec::new(),
-        });
-    };
+/// Returns [`ApfsError::OutOfMemory`] without memory for the candidates.
+pub fn group_orphans(nodes: &[OrphanedNode]) -> Result<Vec<RecoveredObject>> {
+    // The object of each record, with the block of the record.
+    let mut objects = SortedRecords::new();
+    let mut inodes = SortedRecords::new();
+    let mut names = SortedRecords::new();
+    let mut xattrs = SortedRecords::new();
+    // Extents keyed by data-stream id.
+    let mut streams = SortedRecords::new();
     for node in nodes {
         for record in &node.records {
             let obj_id = record.key_header.obj_id;
             match record.key_header.kind {
                 JObjType::Inode => {
-                    candidate(&mut candidates, obj_id, node.block);
-                    if let Ok(inode) = Inode::parse(&record.value) {
-                        candidates.get_mut(&obj_id).expect("just inserted").inode = Some(inode);
+                    objects.push(obj_id, node.block)?;
+                    if let Some(inode) = intact(Inode::parse(&record.value))? {
+                        inodes.push(obj_id, inode)?;
                     }
                 }
                 JObjType::FileExtent => {
                     if let Ok(extent) = parse_file_extent(&record.key, &record.value) {
-                        extents_by_stream
-                            .entry(obj_id)
-                            .or_insert_with(|| (node.block, Vec::new()))
-                            .1
-                            .push(extent);
+                        streams.push(obj_id, (node.block, extent))?;
                     }
                 }
                 JObjType::Xattr => {
-                    candidate(&mut candidates, obj_id, node.block);
-                    if let Ok(xattr) = parse_xattr(&record.key, &record.value) {
-                        candidates
-                            .get_mut(&obj_id)
-                            .expect("just inserted")
-                            .xattrs
-                            .push(xattr);
+                    objects.push(obj_id, node.block)?;
+                    if let Some(xattr) = intact(parse_xattr(&record.key, &record.value))? {
+                        xattrs.push(obj_id, xattr)?;
                     }
                 }
                 JObjType::DirRec => {
                     // A directory record names a *child* object; attach the
                     // name to that child's candidate, not the directory's.
-                    let entry = DirEntry::from_record(record, true)
-                        .or_else(|_| DirEntry::from_record(record, false));
-                    if let Ok(entry) = entry {
-                        candidate(&mut candidates, entry.file_id, node.block);
-                        candidates
-                            .get_mut(&entry.file_id)
-                            .expect("just inserted")
-                            .name
-                            .get_or_insert(entry.name);
+                    if let Some(entry) = parse_entry(record)? {
+                        objects.push(entry.file_id, node.block)?;
+                        names.push(entry.file_id, entry.name)?;
                     }
                 }
                 _ => {}
             }
         }
     }
-    // Join each inode's extents through its `private_id`. A hard-linked or
-    // cloned data stream can back more than one inode, so the extents are
-    // cloned into every claiming candidate rather than moved.
-    let mut claimed: BTreeSet<u64> = BTreeSet::new();
-    for candidate in candidates.values_mut() {
-        if let Some(inode) = &candidate.inode
-            && let Some((_, extents)) = extents_by_stream.get(&inode.private_id)
+    inodes.sort();
+    streams.sort();
+    // Join each inode's extents through its `private_id`. Extents with no inode
+    // behind them stay recoverable as their own incomplete candidate, keyed by
+    // the data-stream id.
+    let mut claimed = FsIdSet::new();
+    for (_, versions) in inodes.groups() {
+        if let Some(inode) = versions.last() {
+            claimed.insert(FsId(inode.private_id))?;
+        }
+    }
+    for (stream_id, mut extents) in streams.groups() {
+        if let Some((block, _)) = extents.next()
+            && !claimed.contains(FsId(stream_id))
         {
-            candidate.extents = extents.clone();
-            claimed.insert(inode.private_id);
+            objects.push(stream_id, *block)?;
         }
     }
-    // Extents with no inode behind them stay recoverable as their own
-    // incomplete candidate, keyed by the data-stream id.
-    for (stream_id, (block, extents)) in extents_by_stream {
-        if claimed.contains(&stream_id) {
+    objects.sort();
+
+    let mut candidates = Vec::new();
+    for (obj_id, mut blocks) in objects.groups() {
+        let Some(&block) = blocks.next() else {
             continue;
-        }
-        candidate(&mut candidates, stream_id, block);
-        candidates
-            .get_mut(&stream_id)
-            .expect("just inserted")
-            .extents = extents;
+        };
+        let candidate = RecoveredObject {
+            obj_id,
+            provenance: Provenance::Unallocated(block),
+            inode: None,
+            name: None,
+            xattrs: Vec::new(),
+            extents: Vec::new(),
+        };
+        try_push(&mut candidates, candidate)?;
     }
-    candidates.into_values().collect()
+    let find = |candidates: &[RecoveredObject], obj_id| {
+        candidates.binary_search_by_key(&obj_id, |candidate| candidate.obj_id)
+    };
+    for (obj_id, inode) in inodes.into_records() {
+        if let Ok(index) = find(&candidates, obj_id) {
+            candidates[index].inode = Some(inode);
+        }
+    }
+    names.sort();
+    for (obj_id, name) in names.into_records() {
+        if let Ok(index) = find(&candidates, obj_id) {
+            candidates[index].name.get_or_insert(name);
+        }
+    }
+    xattrs.sort();
+    for (obj_id, xattr) in xattrs.into_records() {
+        if let Ok(index) = find(&candidates, obj_id) {
+            try_push(&mut candidates[index].xattrs, xattr)?;
+        }
+    }
+    // A hard-linked or cloned data stream can back more than one inode, so each
+    // claiming candidate gets a copy of the extents.
+    for candidate in &mut candidates {
+        let own = (!claimed.contains(FsId(candidate.obj_id))).then_some(candidate.obj_id);
+        let linked = candidate.inode.as_ref().map(|inode| inode.private_id);
+        for stream_id in [own, linked].into_iter().flatten() {
+            let extents = try_collect(streams.all(stream_id).map(|(_, extent)| *extent))?;
+            if !extents.is_empty() {
+                candidate.extents = extents;
+                break;
+            }
+        }
+    }
+    Ok(candidates)
 }
 
 #[cfg(test)]
@@ -452,7 +490,7 @@ mod tests {
         // Reading two catalogs from one reader: lay them out at the same
         // offsets is impossible, so test them with their own readers.
         let mut live_reader = Cursor::new(live_image);
-        let live_ids: BTreeSet<u64> = live
+        let live_ids: std::collections::BTreeSet<u64> = live
             .records_of_kind(&mut live_reader, JObjType::Inode)
             .unwrap()
             .iter()
@@ -676,7 +714,7 @@ mod tests {
                 record(ext_key, ext_val),
             ],
         };
-        let recovered = group_orphans(&[node]);
+        let recovered = group_orphans(&[node]).unwrap();
         assert_eq!(recovered.len(), 1);
         let obj = &recovered[0];
         assert_eq!(obj.obj_id, 9);
@@ -696,7 +734,7 @@ mod tests {
             block: 600,
             records: vec![record(inode_key, inode_val), record(ext_key, ext_val)],
         };
-        let recovered = group_orphans(&[node]);
+        let recovered = group_orphans(&[node]).unwrap();
         // The inode and its extents reassemble into one candidate, not two.
         assert_eq!(recovered.len(), 1);
         let obj = &recovered[0];
@@ -714,7 +752,7 @@ mod tests {
             block: 800,
             records: vec![record(ext_key, ext_val)],
         };
-        let recovered = group_orphans(&[node]);
+        let recovered = group_orphans(&[node]).unwrap();
         assert_eq!(recovered.len(), 1);
         assert_eq!(recovered[0].obj_id, 20);
         assert!(!recovered[0].has_inode(), "missing inode must be visible");
@@ -724,7 +762,7 @@ mod tests {
 
     #[test]
     fn group_orphans_of_nothing_is_empty() {
-        assert!(group_orphans(&[]).is_empty());
+        assert!(group_orphans(&[]).unwrap().is_empty());
     }
 
     #[test]
@@ -782,7 +820,7 @@ mod tests {
             block: 700,
             records: vec![record(inode_key, inode_val), record(xattr_key, xattr_val)],
         };
-        let recovered = group_orphans(&[node]);
+        let recovered = group_orphans(&[node]).unwrap();
         assert_eq!(recovered.len(), 1);
         let obj = &recovered[0];
         assert_eq!(obj.obj_id, 9);
@@ -877,5 +915,44 @@ mod tests {
         assert_eq!(found.len(), 1, "the orphan at block 3 must be salvaged");
         assert_eq!(found[0].block, 3);
         assert_eq!(found[0].records[0].key_header.obj_id, 42);
+    }
+
+    #[test]
+    fn recovery_without_memory_is_an_error() {
+        let (xattr_key, xattr_value) = xattr_record(9, "user.a", b"value");
+        let (inode_key, inode_value) = inode_record_full(9, 2, 77, &[]);
+        let (name_key, name_value) = drec(2, "gone.txt", 9, 8);
+        let (extent_key, extent_value) = file_extent_record(77, 0, 4096, 60);
+        let node = OrphanedNode {
+            block: 500,
+            records: vec![
+                record(xattr_key, xattr_value),
+                record(inode_key, inode_value),
+                record(name_key, name_value),
+                record(extent_key, extent_value),
+            ],
+        };
+        let complete = group_orphans(core::slice::from_ref(&node)).unwrap();
+        let (live, snap, image) = two_catalogs(
+            &[inode_record(2)],
+            &[
+                inode_record(2),
+                drec(2, "gone.txt", 9, 8),
+                inode_record_full(9, 2, 9, &[]),
+            ],
+        );
+        fsmnt_testkit::fail_each_allocation(
+            || Cursor::new(image.clone()),
+            |mut reader| {
+                // A lack of memory must not look like a damaged record.
+                let found = group_orphans(core::slice::from_ref(&node))?;
+                assert_eq!(found[0].has_inode(), complete[0].has_inode());
+                assert_eq!(found[0].xattrs, complete[0].xattrs);
+                let deleted = diff_snapshot(&mut reader, &live, &snap, 1000)?;
+                assert_eq!(deleted[0].path, ["gone.txt"]);
+                Ok(())
+            },
+            |error| matches!(error, ApfsError::OutOfMemory),
+        );
     }
 }

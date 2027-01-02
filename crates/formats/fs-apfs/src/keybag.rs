@@ -7,10 +7,12 @@
 //!
 //! Apple File System Reference, `14-encryption.md`.
 
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::error::{ApfsError, Result};
 use crate::object::OBJ_PHYS_SIZE;
+use fsmnt_parser_core::memory::{try_lossy_string, try_to_vec};
 
 /// Size of the fixed `kb_locker_t` header (before `kl_entries`).
 pub const KB_LOCKER_HEADER_SIZE: usize = 16;
@@ -158,7 +160,8 @@ impl Keybag {
         }
         let nkeys = usize::from(u16::from_le_bytes([locker[2], locker[3]]));
 
-        let mut entries = Vec::with_capacity(nkeys);
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(nkeys)?;
         let mut cursor = KB_LOCKER_HEADER_SIZE;
         for _ in 0..nkeys {
             let header = locker
@@ -181,17 +184,17 @@ impl Keybag {
             }
 
             let data_start = cursor + KEYBAG_ENTRY_HEADER_SIZE;
-            let key_data = locker
-                .get(data_start..data_start + keylen)
-                .ok_or(ApfsError::Malformed {
-                    structure: "keybag_entry_t",
-                    reason: "entry key data extends past the keybag",
-                })?
-                .to_vec();
+            let key_data =
+                locker
+                    .get(data_start..data_start + keylen)
+                    .ok_or(ApfsError::Malformed {
+                        structure: "keybag_entry_t",
+                        reason: "entry key data extends past the keybag",
+                    })?;
             entries.push(KeybagEntry {
                 uuid,
                 tag,
-                key_data,
+                key_data: try_to_vec(key_data)?,
             });
 
             // Entries are stored aligned to sixteen-byte boundaries.
@@ -208,15 +211,20 @@ impl Keybag {
     }
 
     /// The volume passphrase hint, decoded as UTF-8, if the keybag has one.
-    #[must_use]
-    pub fn passphrase_hint(&self) -> Option<alloc::string::String> {
-        let entry = self.entry_with_tag(KeybagTag::VolumePassphraseHint)?;
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApfsError::OutOfMemory`] without memory for the text.
+    pub fn passphrase_hint(&self) -> Result<Option<String>> {
+        let Some(entry) = self.entry_with_tag(KeybagTag::VolumePassphraseHint) else {
+            return Ok(None);
+        };
         let end = entry
             .key_data
             .iter()
             .position(|&b| b == 0)
             .unwrap_or(entry.key_data.len());
-        Some(alloc::string::String::from_utf8_lossy(&entry.key_data[..end]).into_owned())
+        Ok(Some(try_lossy_string(&entry.key_data[..end])?))
     }
 }
 
@@ -296,7 +304,7 @@ mod tests {
         assert_eq!(kb.entries.len(), 2);
         assert_eq!(kb.entries[0].tag, KeybagTag::VolumeKey);
         assert_eq!(kb.entries[0].key_data, vec![0xAA; 32]);
-        assert_eq!(kb.passphrase_hint().as_deref(), Some("my hint"));
+        assert_eq!(kb.passphrase_hint().unwrap().as_deref(), Some("my hint"));
     }
 
     #[test]

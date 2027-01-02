@@ -1,6 +1,6 @@
 use zerocopy::FromBytes;
 
-use crate::metadata::entry::{DatumIter, VALUE_TYPE_EXTERNAL_KEY};
+use crate::metadata::entry::{DatumIter, VALUE_TYPE_EXTERNAL_KEY, VALUE_TYPE_KEY};
 use crate::metadata::layout::FveDatasetHeader;
 use crate::redacted::Redacted;
 use crate::{BitLockerError, Result};
@@ -122,8 +122,7 @@ fn extract_key_bytes(nested: &[u8]) -> Result<&[u8]> {
     // Try to parse as a datum — if it has a valid header, extract key
     // from the key datum payload (skip 4-byte algorithm field)
     for datum in DatumIter::new(nested) {
-        // value_type 1 = DATUMS_VALUE_KEY
-        if datum.value_type() == 0x0001 {
+        if datum.value_type() == VALUE_TYPE_KEY {
             let payload = datum.payload();
             if payload.len() >= 4 {
                 return Ok(&payload[4..]);

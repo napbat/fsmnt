@@ -3,14 +3,17 @@
 mod build;
 mod walk;
 
-use std::fmt;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt;
 
 use chrono::{DateTime, Utc};
 
 use crate::FsEntryFlags;
 
 pub use build::FsTreeBuilder;
-pub(crate) use walk::read_directories;
+pub use walk::read_directories;
 
 /// The largest number of directories above an entry.
 pub(crate) const MAX_DEPTH: usize = 4096;
@@ -309,5 +312,5 @@ fn to_usize(value: u32) -> usize {
     usize::try_from(value).expect("the supported platforms have a 32-bit address space at least")
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests;

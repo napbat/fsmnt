@@ -57,7 +57,7 @@ fn v2_identifier_for(label: &str) -> fs_ext::FscryptKeyIdentifier {
     let bytes = fixture_bytes();
     let mut cursor = Cursor::new(bytes);
     let mut ext = Ext::new(&mut cursor).unwrap();
-    ext.add_fscrypt_v2_key(key_from_string(label))
+    ext.add_fscrypt_v2_key(key_from_string(label)).unwrap()
 }
 
 fn xor_blob(key: &FscryptMasterKey, pad: u8) -> Vec<u8> {
@@ -77,7 +77,8 @@ fn wrapped_key_unwrap_callback_decrypts_v2_dir() {
     let raw = key_from_string(V2_KEY_LABEL);
     let identifier = v2_identifier_for(V2_KEY_LABEL);
     let wrapped = xor_blob(&raw, 0x55);
-    ext.add_fscrypt_v2_wrapped_key(identifier, wrapped, Box::new(XorUnwrapper { pad: 0x55 }));
+    ext.add_fscrypt_v2_wrapped_key(identifier, wrapped, Box::new(XorUnwrapper { pad: 0x55 }))
+        .unwrap();
 
     let mut root = ext.root_directory();
     let v2_dir = root.lookup(&mut cursor, b"v2_dir").expect("lookup v2_dir");
@@ -102,7 +103,8 @@ fn wrapped_key_unwrap_failure_surfaces_as_unwrap_failed_error() {
     // policy must surface FscryptKeyUnwrapFailed (NOT MissingFscryptKey,
     // NOT garbage), with the registered identifier in the error.
     let identifier = v2_identifier_for(V2_KEY_LABEL);
-    ext.add_fscrypt_v2_wrapped_key(identifier, vec![0u8; 64], Box::new(FailingUnwrapper));
+    ext.add_fscrypt_v2_wrapped_key(identifier, vec![0u8; 64], Box::new(FailingUnwrapper))
+        .unwrap();
 
     let mut root = ext.root_directory();
     let v2_dir = root.lookup(&mut cursor, b"v2_dir").expect("lookup v2_dir");
@@ -143,7 +145,8 @@ fn wrapped_key_identifier_mismatch_surfaces_as_unwrap_failed_error() {
     let wrapped = xor_blob(&raw_v2, 0x55);
     // Crucially: register under wrong_id so the lookup-against-wrong_id
     // path triggers the verification check on first unwrap.
-    ext.add_fscrypt_v2_wrapped_key(wrong_id, wrapped, Box::new(XorUnwrapper { pad: 0x55 }));
+    ext.add_fscrypt_v2_wrapped_key(wrong_id, wrapped, Box::new(XorUnwrapper { pad: 0x55 }))
+        .unwrap();
 
     let mut root = ext.root_directory();
     let v2_cf_dir = root
@@ -181,7 +184,8 @@ fn wrapped_key_unwrap_callback_invoked_only_once_across_lookups() {
         inner: XorUnwrapper { pad: 0x55 },
         calls: Arc::clone(&counter),
     };
-    ext.add_fscrypt_v2_wrapped_key(identifier, wrapped, Box::new(unwrapper));
+    ext.add_fscrypt_v2_wrapped_key(identifier, wrapped, Box::new(unwrapper))
+        .unwrap();
 
     // Two distinct lookups under the same v2 identifier:
     //   v2_dir/hello.txt  (regular file)
@@ -218,12 +222,14 @@ fn raw_key_path_still_works_alongside_wrapped_keys() {
     let mut ext = Ext::new(&mut cursor).unwrap();
 
     // v2_dir via the raw path.
-    ext.add_fscrypt_v2_key(key_from_string(V2_KEY_LABEL));
+    ext.add_fscrypt_v2_key(key_from_string(V2_KEY_LABEL))
+        .unwrap();
     // v2_cf_dir via the wrapped path.
     let raw_cf = key_from_string(V2_CF_KEY_LABEL);
     let id_cf = v2_identifier_for(V2_CF_KEY_LABEL);
     let wrapped_cf = xor_blob(&raw_cf, 0x33);
-    ext.add_fscrypt_v2_wrapped_key(id_cf, wrapped_cf, Box::new(XorUnwrapper { pad: 0x33 }));
+    ext.add_fscrypt_v2_wrapped_key(id_cf, wrapped_cf, Box::new(XorUnwrapper { pad: 0x33 }))
+        .unwrap();
 
     let mut root = ext.root_directory();
     let v2_dir = root.lookup(&mut cursor, b"v2_dir").unwrap();

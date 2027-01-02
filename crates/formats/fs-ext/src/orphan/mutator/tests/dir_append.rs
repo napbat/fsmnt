@@ -13,7 +13,7 @@ fn dir_append_entry_appends_to_linear_directory() {
     let original_dir_data = read_block(&ext, &mut cursor, dir_block);
     let original_tail = dir_tail_bytes(&original_dir_data).map(<[u8]>::to_vec);
     let sb_host_block = read_sb_block(&ext, &mut cursor);
-    let mut mutator = Mutator::new(&ext, &sb_host_block);
+    let mut mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
 
     let outcome = mutator
         .dir_append_entry(&mut cursor, parent_inum, 99, b"newfile", 1)
@@ -59,7 +59,7 @@ fn dir_append_entry_composes_multiple_appends_before_finalize() {
     let dir_block = dir_physical_block(&ext, &mut cursor, parent_inum, 0)
         .expect("resolve root directory block");
     let sb_host_block = read_sb_block(&ext, &mut cursor);
-    let mut mutator = Mutator::new(&ext, &sb_host_block);
+    let mut mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
 
     assert_eq!(
         mutator
@@ -106,7 +106,7 @@ fn dir_append_entry_rejects_invalid_dir_tail_checksum() {
     let tail = dir_tail_bytes(&original_dir_data).expect("root dir has dir-tail");
     let tail_offset = original_dir_data.len() - tail.len();
     let sb_host_block = read_sb_block(&ext, &mut cursor);
-    let mut mutator = Mutator::new(&ext, &sb_host_block);
+    let mut mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
 
     mutator
         .patch_directory_block(&mut cursor, dir_block, parent_inum, |block| {
@@ -132,7 +132,7 @@ fn dir_append_entry_returns_skipped_htree_for_indexed_directory() {
     set_inode_flags_in_image(&mut bytes, &ext, 2, crate::inode::InodeFlags::INDEX_FL);
     let mut cursor = fsmnt_testkit::Cursor::new(bytes);
     let sb_host_block = read_sb_block(&ext, &mut cursor);
-    let mut mutator = Mutator::new(&ext, &sb_host_block);
+    let mut mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
 
     let outcome = mutator
         .dir_append_entry(&mut cursor, 2, 99, b"newfile", 1)
@@ -154,7 +154,7 @@ fn dir_append_entry_observes_parent_flags_from_inode_scratch() {
     let dir_block =
         dir_physical_block(&ext, &mut cursor, 2, 0).expect("resolve root directory block");
     let sb_host_block = read_sb_block(&ext, &mut cursor);
-    let mut mutator = Mutator::new(&ext, &sb_host_block);
+    let mut mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
 
     mutator
         .patch_inode_scratch(&mut cursor, 2, |inode_bytes| {

@@ -3,7 +3,7 @@
 use fsmnt_parser_core::boot_sector::qnx6::{
     SUPERBLOCK_AREA_SIZE, SUPERBLOCK_SIZE, superblock_volume_size,
 };
-use nostdio::{Read, Seek};
+use fsmnt_parser_core::io::{self, ReadAt};
 
 use crate::{DetectedBootSector, Mbr};
 
@@ -13,40 +13,41 @@ use crate::{DetectedBootSector, Mbr};
 /// MBR signature. Only an implausible table may be superseded; a credible
 /// partition table remains authoritative.
 pub(super) fn detect_backup_over_primary(
-    reader: &mut (impl Read + Seek + ?Sized),
+    source: &(impl ReadAt + ?Sized),
     offset: u64,
     length: u64,
     primary: DetectedBootSector,
     prefix: &[u8],
-) -> std::io::Result<Option<DetectedBootSector>> {
+) -> io::Result<Option<DetectedBootSector>> {
     let may_override = primary == DetectedBootSector::Unknown
         || primary == DetectedBootSector::MbrPartitioned
             && Mbr::from_bytes(prefix).is_some_and(|mbr| !mbr.is_plausible_table());
     if !may_override {
         return Ok(None);
     }
-    detect_backup(reader, offset, length)
+    detect_backup(source, offset, length)
 }
 
 /// Classify the trailing superblock snapshot of a bounded QNX6 volume.
 pub(super) fn detect_backup(
-    reader: &mut (impl Read + Seek + ?Sized),
+    source: &(impl ReadAt + ?Sized),
     offset: u64,
     length: u64,
-) -> std::io::Result<Option<DetectedBootSector>> {
+) -> io::Result<Option<DetectedBootSector>> {
     let Some(relative) = length.checked_sub(SUPERBLOCK_AREA_SIZE) else {
         return Ok(None);
     };
     let Some(absolute) = offset.checked_add(relative) else {
         return Ok(None);
     };
-    let superblock = super::read_at(reader, absolute, SUPERBLOCK_SIZE)?;
+    let superblock = super::prefix_at(source, absolute, SUPERBLOCK_SIZE)?;
     Ok((superblock_volume_size(&superblock) == Some(length)).then_some(DetectedBootSector::Qnx6))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
+    use alloc::vec;
+    use alloc::vec::Vec;
 
     use fsmnt_parser_core::boot_sector::qnx6::SUPERBLOCK_MAGIC;
 
@@ -86,10 +87,10 @@ mod tests {
     fn bounded_probe_uses_the_copy_when_the_primary_is_damaged() {
         let image = image_with_backup();
         let length = u64::try_from(image.len()).expect("length fits u64");
-        let mut reader = Cursor::new(image);
+        let source = image;
 
         assert_eq!(
-            detect_boot_sector_within(&mut reader, 0, length).expect("detect backup"),
+            detect_boot_sector_within(&source, 0, length).expect("detect backup"),
             DetectedBootSector::Qnx6
         );
     }
@@ -99,10 +100,10 @@ mod tests {
         let mut image = image_with_backup();
         write_mbr_entry(&mut image, 0x7F);
         let length = u64::try_from(image.len()).expect("length fits u64");
-        let mut reader = Cursor::new(image);
+        let source = image;
 
         assert_eq!(
-            detect_boot_sector_within(&mut reader, 0, length).expect("detect backup"),
+            detect_boot_sector_within(&source, 0, length).expect("detect backup"),
             DetectedBootSector::Qnx6
         );
     }
@@ -112,10 +113,10 @@ mod tests {
         let mut image = image_with_backup();
         write_mbr_entry(&mut image, 0);
         let length = u64::try_from(image.len()).expect("length fits u64");
-        let mut reader = Cursor::new(image);
+        let source = image;
 
         assert_eq!(
-            detect_boot_sector_within(&mut reader, 0, length).expect("detect MBR"),
+            detect_boot_sector_within(&source, 0, length).expect("detect MBR"),
             DetectedBootSector::MbrPartitioned
         );
     }

@@ -4,13 +4,13 @@ pub mod header;
 pub mod layout;
 pub mod vmk;
 
-use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
 use fsmnt_parser_core::io_error_kind;
+use fsmnt_parser_core::memory::{try_push, try_to_vec, try_zeroed};
 
-use crate::io::{self, ErrorKind, Read, Seek, SeekFrom};
+use crate::io::{self, ErrorKind, ReadAt};
 use crate::redacted::Redacted;
 use crate::{BitLockerError, MetadataFailure, Result};
 use entry::{DatumIter, ENTRY_TYPE_VMK, VALUE_TYPE_VMK};
@@ -67,39 +67,32 @@ impl MetadataDiagnostics {
 /// Estimated maximum size for a single FVE metadata block read (1 MiB).
 const MAX_FVE_BLOCK_READ: usize = 1024 * 1024;
 
-/// Read a single FVE metadata block from the given offset.
-fn read_fve_block<R: Read + Seek>(
-    reader: &mut R,
+/// Read a single FVE metadata block from the given offset through `buffer`.
+fn read_fve_block<R: ReadAt>(
+    reader: &R,
     offset: u64,
     block_index: u8,
-) -> core::result::Result<FveBlock, MetadataFailure> {
-    reader
-        .seek(SeekFrom::Start(offset))
-        .map_err(|_| MetadataFailure::ParseFailed {
-            offset,
-            detail: "seek to FVE block offset failed",
+    buffer: &mut [u8],
+) -> Result<FveBlock> {
+    let length =
+        read_fill(reader, offset, buffer).map_err(|_| BitLockerError::InvalidMetadata {
+            block_index,
+            reason: MetadataFailure::ParseFailed {
+                offset,
+                detail: "I/O error reading FVE block",
+            },
         })?;
-
-    let mut buf = vec![0u8; MAX_FVE_BLOCK_READ];
-    let bytes_read = read_fill(reader, &mut buf).map_err(|_| MetadataFailure::ParseFailed {
-        offset,
-        detail: "I/O error reading FVE block",
-    })?;
-
-    FveBlock::from_bytes(&buf[..bytes_read], block_index).map_err(|e| match e {
-        BitLockerError::InvalidMetadata { reason, .. } => reason,
-        _ => MetadataFailure::ParseFailed {
-            offset,
-            detail: "unexpected error parsing FVE block",
-        },
-    })
+    FveBlock::from_bytes(&buffer[..length], block_index)
 }
 
 /// Read as many bytes as possible into the buffer, returning the count.
-fn read_fill<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
+fn read_fill<R: ReadAt>(reader: &R, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
     let mut total = 0;
-    while total < buf.len() {
-        match reader.read(&mut buf[total..]) {
+    while total < buffer.len() {
+        let position = offset
+            .checked_add(total as u64)
+            .ok_or(ErrorKind::InvalidInput)?;
+        match reader.read_at(position, &mut buffer[total..]) {
             Ok(0) => break,
             Ok(n) => total += n,
             Err(e) if io_error_kind(&e) == ErrorKind::Interrupted => {}
@@ -113,9 +106,10 @@ fn read_fill<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
 ///
 /// # Errors
 ///
-/// Returns `AllMetadataBlocksCorrupt` if none of the three blocks are valid.
-pub fn validate_all_blocks<R: Read + Seek>(
-    reader: &mut R,
+/// Returns `AllMetadataBlocksCorrupt` if none of the three blocks are valid, and
+/// `OutOfMemory` without memory to read them.
+pub fn validate_all_blocks<R: ReadAt>(
+    reader: &R,
     volume_header: &VolumeHeader,
 ) -> Result<(FveBlock, MetadataDiagnostics)> {
     let offsets = volume_header.fve_metadata_offsets();
@@ -123,6 +117,7 @@ pub fn validate_all_blocks<R: Read + Seek>(
     let mut statuses: [Option<BlockStatus>; 3] = [None, None, None];
     let mut failures: [Option<MetadataFailure>; 3] = [None, None, None];
 
+    let mut buffer = try_zeroed(MAX_FVE_BLOCK_READ)?;
     for (i, &offset) in offsets.iter().enumerate() {
         let idx = u8::try_from(i).map_err(|_| BitLockerError::InvalidMetadata {
             block_index: u8::MAX,
@@ -131,12 +126,20 @@ pub fn validate_all_blocks<R: Read + Seek>(
                 detail: "metadata block index exceeds u8",
             },
         })?;
-        match read_fve_block(reader, offset, idx) {
+        match read_fve_block(reader, offset, idx, &mut buffer) {
             Ok(block) => {
                 statuses[i] = Some(BlockStatus::Valid);
                 blocks[i] = Some(block);
             }
-            Err(failure) => {
+            Err(BitLockerError::OutOfMemory) => return Err(BitLockerError::OutOfMemory),
+            Err(error) => {
+                let failure = match error {
+                    BitLockerError::InvalidMetadata { reason, .. } => reason,
+                    _ => MetadataFailure::ParseFailed {
+                        offset,
+                        detail: "unexpected error parsing FVE block",
+                    },
+                };
                 statuses[i] = Some(BlockStatus::Invalid(failure.clone()));
                 failures[i] = Some(failure);
             }
@@ -155,57 +158,24 @@ pub fn validate_all_blocks<R: Read + Seek>(
             .unwrap_or(BlockStatus::Invalid(MetadataFailure::InvalidSignature)),
     ];
 
-    // Collect valid block indices
-    let valid_indices: Vec<usize> = blocks
-        .iter()
-        .enumerate()
-        .filter(|(_, b)| b.is_some())
-        .map(|(i, _)| i)
-        .collect();
-
-    if valid_indices.is_empty() {
-        return Err(BitLockerError::AllMetadataBlocksCorrupt {
-            failures: [
-                failures[0]
-                    .take()
-                    .unwrap_or(MetadataFailure::InvalidSignature),
-                failures[1]
-                    .take()
-                    .unwrap_or(MetadataFailure::InvalidSignature),
-                failures[2]
-                    .take()
-                    .unwrap_or(MetadataFailure::InvalidSignature),
-            ],
-        });
-    }
-
-    // Select by metadata version (highest wins), then by first-valid as tiebreaker
-    // Following dislocker's approach (first-valid) with version as selector
-    let selected_idx = valid_indices
-        .iter()
-        .copied()
+    // Select by metadata version (highest wins), then by last-valid as tiebreaker
+    let Some(selected_idx) = (0..blocks.len())
+        .filter(|&i| blocks[i].is_some())
         .max_by_key(|&i| blocks[i].as_ref().map_or(0, FveBlock::metadata_version))
-        .unwrap_or(valid_indices[0]);
-
-    // Check for disagreements among valid blocks
-    let has_disagreements = if valid_indices.len() > 1 {
-        let reference = blocks[selected_idx].as_ref();
-        valid_indices.iter().any(|&i| {
-            let block = blocks[i].as_ref();
-            match (reference, block) {
-                (Some(r), Some(b)) => {
-                    r.encryption_method_raw() != b.encryption_method_raw()
-                        || r.volume_guid() != b.volume_guid()
-                }
-                _ => false,
-            }
-        })
-    } else {
-        false
+    else {
+        return Err(BitLockerError::AllMetadataBlocksCorrupt {
+            failures: failures.map(|failure| failure.unwrap_or(MetadataFailure::InvalidSignature)),
+        });
     };
 
-    // Safety: selected_idx comes from valid_indices, which only contains
-    // indices where blocks[i].is_some(), so take() always returns Some.
+    // Check for disagreements among valid blocks
+    let has_disagreements = blocks[selected_idx].as_ref().is_some_and(|reference| {
+        blocks.iter().flatten().any(|block| {
+            reference.encryption_method_raw() != block.encryption_method_raw()
+                || reference.volume_guid() != block.volume_guid()
+        })
+    });
+
     let Some(selected_block) = blocks[selected_idx].take() else {
         return Err(BitLockerError::AllMetadataBlocksCorrupt {
             failures: [
@@ -523,10 +493,13 @@ pub fn build_metadata(
             && datum.value_type() == VALUE_TYPE_VMK
             && let Ok(vmk) = VmkDatum::from_bytes(datum.raw_data())
         {
-            key_protectors.push(KeyProtectorInfo {
-                protector_type: ProtectorType::from_raw(vmk.protection_type()),
-                guid: *vmk.guid(),
-            });
+            try_push(
+                &mut key_protectors,
+                KeyProtectorInfo {
+                    protector_type: ProtectorType::from_raw(vmk.protection_type()),
+                    guid: *vmk.guid(),
+                },
+            )?;
         }
     }
 
@@ -543,7 +516,7 @@ pub fn build_metadata(
         fve_version: block.block_version(),
         key_protectors,
         diagnostics,
-        datum_data: Redacted(block.datum_data().to_vec()),
+        datum_data: Redacted(try_to_vec(block.datum_data())?),
     })
 }
 
@@ -561,7 +534,7 @@ impl<R> fmt::Debug for BitLockerVolume<R> {
     }
 }
 
-impl<R: Read + Seek> BitLockerVolume<R> {
+impl<R: ReadAt> BitLockerVolume<R> {
     /// Parse FVE metadata from a `BitLocker` volume.
     ///
     /// Reads the volume header, validates all three FVE metadata blocks,
@@ -571,15 +544,14 @@ impl<R: Read + Seek> BitLockerVolume<R> {
     ///
     /// Returns errors for non-`BitLocker` volumes, corrupt metadata, or
     /// unsupported encryption methods.
-    pub fn open(mut reader: R) -> Result<Self> {
+    pub fn open(reader: R) -> Result<Self> {
         // Read volume header (first 512 bytes)
         let mut header_buf = [0u8; 512];
-        reader.seek(SeekFrom::Start(0))?;
-        reader.read_exact(&mut header_buf)?;
+        reader.read_exact_at(0, &mut header_buf)?;
         let volume_header = VolumeHeader::from_bytes(&header_buf)?;
 
         // Validate all three FVE blocks
-        let (block, diagnostics) = validate_all_blocks(&mut reader, &volume_header)?;
+        let (block, diagnostics) = validate_all_blocks(&reader, &volume_header)?;
 
         // Build metadata from selected block
         let metadata = build_metadata(&volume_header, &block, diagnostics)?;
@@ -690,7 +662,7 @@ mod tests {
         let image = build_volume([0x1000, 0x2000, 0x3000], &block, &block, &block);
 
         let header = VolumeHeader::from_bytes(&image[..512]).unwrap();
-        let (block, _) = validate_all_blocks(&mut Cursor::new(&image), &header).unwrap();
+        let (block, _) = validate_all_blocks(&image, &header).unwrap();
         assert_eq!(block.datum_data(), [0xA5; 80]);
         let volume = BitLockerVolume::open(Cursor::new(image)).unwrap();
         for output in [format!("{block:?}"), format!("{volume:?}")] {
@@ -706,7 +678,7 @@ mod tests {
         let offsets = [0x1000, 0x2000, 0x3000];
         let vol = build_volume(offsets, &b0, &b1, &b2);
         let vh = VolumeHeader::from_bytes(&vol[..512]).unwrap();
-        let (block, diag) = validate_all_blocks(&mut Cursor::new(vol), &vh).unwrap();
+        let (block, diag) = validate_all_blocks(&vol, &vh).unwrap();
         assert_eq!(diag.selected_block(), 1);
         assert_eq!(block.encryption_method_raw(), 0x8004);
         assert!(matches!(diag.block_statuses()[0], BlockStatus::Invalid(_)));
@@ -722,7 +694,7 @@ mod tests {
         let offsets = [0x1000, 0x2000, 0x3000];
         let vol = build_volume(offsets, &b0, &b1, &b2);
         let vh = VolumeHeader::from_bytes(&vol[..512]).unwrap();
-        let (_, diag) = validate_all_blocks(&mut Cursor::new(vol), &vh).unwrap();
+        let (_, diag) = validate_all_blocks(&vol, &vh).unwrap();
         assert_eq!(diag.selected_block(), 1);
     }
 
@@ -734,7 +706,7 @@ mod tests {
         let offsets = [0x1000, 0x2000, 0x3000];
         let vol = build_volume(offsets, &b0, &b1, &b2);
         let vh = VolumeHeader::from_bytes(&vol[..512]).unwrap();
-        let err = validate_all_blocks(&mut Cursor::new(vol), &vh).unwrap_err();
+        let err = validate_all_blocks(&vol, &vh).unwrap_err();
         assert!(matches!(
             err,
             BitLockerError::AllMetadataBlocksCorrupt { .. }
@@ -749,7 +721,7 @@ mod tests {
         let offsets = [0x1000, 0x2000, 0x3000];
         let vol = build_volume(offsets, &b0, &b1, &b2);
         let vh = VolumeHeader::from_bytes(&vol[..512]).unwrap();
-        let (_, diag) = validate_all_blocks(&mut Cursor::new(vol), &vh).unwrap();
+        let (_, diag) = validate_all_blocks(&vol, &vh).unwrap();
         assert!(diag.has_disagreements());
     }
 
@@ -761,7 +733,7 @@ mod tests {
         let offsets = [0x1000, 0x2000, 0x3000];
         let vol = build_volume(offsets, &b0, &b1, &b2);
         let vh = VolumeHeader::from_bytes(&vol[..512]).unwrap();
-        let (_, diag) = validate_all_blocks(&mut Cursor::new(vol), &vh).unwrap();
+        let (_, diag) = validate_all_blocks(&vol, &vh).unwrap();
         assert_eq!(diag.block_statuses().len(), 3);
         assert!(matches!(diag.block_statuses()[0], BlockStatus::Valid));
         assert!(matches!(diag.block_statuses()[1], BlockStatus::Invalid(_)));
@@ -900,5 +872,16 @@ mod tests {
             err,
             BitLockerError::UnsupportedEncryptionMethod { .. }
         ));
+    }
+
+    #[test]
+    fn a_volume_without_memory_is_an_error() {
+        let block = make_fve_block_bytes(1, 0x8004);
+        let image = build_volume([0x1000, 0x2000, 0x3000], &block, &block, &block);
+        fsmnt_testkit::fail_each_allocation(
+            || Cursor::new(image.clone()),
+            BitLockerVolume::open,
+            |error| matches!(error, BitLockerError::OutOfMemory),
+        );
     }
 }

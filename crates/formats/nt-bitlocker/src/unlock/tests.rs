@@ -106,115 +106,60 @@ fn make_test_volume(plaintext_sectors: &[&[u8; 512]]) -> UnlockedVolume<Cursor<V
         metadata,
         decryptor: Decryptor::Xts(AesXtsDecryptor::new(key.to_vec()).unwrap()),
         sector_size: 512,
-        position: 0,
-        buf: Zeroizing::new(Vec::new()),
-        buf_start_sector: None,
-        buf_valid_sectors: 0,
-        chunk_sectors: MIN_CHUNK_SECTORS,
+        blocks: Spare::new(),
+    }
+}
+
+fn read<const LENGTH: usize>(
+    volume: &UnlockedVolume<Cursor<Vec<u8>>>,
+    offset: u64,
+) -> [u8; LENGTH] {
+    let mut bytes = [0; LENGTH];
+    volume.read_exact_at(offset, &mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn a_read_can_start_and_end_inside_a_sector() {
+    let sectors: Vec<[u8; 512]> = (0..20).map(|number| [number; 512]).collect();
+    let volume = make_test_volume(&sectors.iter().collect::<Vec<_>>());
+    let plain = sectors.as_flattened();
+    for start in [0, 1, 511, 512, 513, 4095, 4096, 4097, 9000] {
+        for length in [1, 16, 511, 512, 513, 1024, 1240] {
+            let mut bytes = vec![0; length];
+            let count = volume.read_at(start as u64, &mut bytes).unwrap();
+            assert_eq!(count, length, "{start}+{length}");
+            assert_eq!(bytes, plain[start..start + length], "{start}+{length}");
+        }
     }
 }
 
 #[test]
-fn read_full_sector() {
-    let sector0 = &[0xABu8; 512];
-    let mut vol = make_test_volume(&[sector0]);
-    let mut buf = [0u8; 512];
-    let n = vol.read(&mut buf).unwrap();
-    assert_eq!(n, 512);
-    assert_eq!(buf, *sector0);
+fn a_read_stops_at_the_end_of_the_volume() {
+    let volume = make_test_volume(&[&[0xEE; 512]]);
+    assert_eq!(volume.size().unwrap(), 512);
+    let mut bytes = [0; 32];
+    assert_eq!(volume.read_at(496, &mut bytes).unwrap(), 16);
+    assert_eq!(bytes[..16], [0xEE; 16]);
+    assert_eq!(volume.read_at(512, &mut bytes).unwrap(), 0);
+    assert_eq!(volume.read_at(u64::MAX, &mut bytes).unwrap(), 0);
 }
 
 #[test]
-fn read_partial_sector() {
-    let sector0 = &[0xCDu8; 512];
-    let mut vol = make_test_volume(&[sector0]);
-    let mut buf = [0u8; 16];
-    let n = vol.read(&mut buf).unwrap();
-    assert_eq!(n, 16);
-    assert_eq!(buf, [0xCD; 16]);
-}
-
-#[test]
-fn decryption_buffer_grows_only_to_the_initial_read_ahead() {
-    let sector = &[0x5au8; 512];
-    let mut volume = make_test_volume(&[sector; MIN_CHUNK_SECTORS + 1]);
-    assert!(volume.buf.is_empty());
-
-    let mut output = [0_u8; 1];
-    volume.read_exact(&mut output).unwrap();
-    assert_eq!(output, [0x5a]);
-    assert_eq!(volume.buf.len(), MIN_CHUNK_SECTORS * 512);
-    assert!(volume.buf.len() < MAX_CHUNK_SECTORS * 512);
-}
-
-#[test]
-fn read_across_sector_boundary() {
-    let sector0 = &[0xAAu8; 512];
-    let sector1 = &[0xBBu8; 512];
-    let mut vol = make_test_volume(&[sector0, sector1]);
-
-    // Seek to 256 bytes before sector boundary
-    vol.seek(SeekFrom::Start(256)).unwrap();
-    let mut buf = [0u8; 512];
-    let n = vol.read(&mut buf).unwrap();
-    assert_eq!(n, 512);
-    assert_eq!(&buf[..256], &[0xAA; 256]);
-    assert_eq!(&buf[256..], &[0xBB; 256]);
-}
-
-#[test]
-fn seek_and_read() {
-    let sector0 = &[0x11u8; 512];
-    let sector1 = &[0x22u8; 512];
-    let mut vol = make_test_volume(&[sector0, sector1]);
-
-    vol.seek(SeekFrom::Start(512)).unwrap();
-    let mut buf = [0u8; 512];
-    let n = vol.read(&mut buf).unwrap();
-    assert_eq!(n, 512);
-    assert_eq!(buf, [0x22; 512]);
-}
-
-#[test]
-fn read_at_eof_returns_zero() {
-    let sector0 = &[0xEEu8; 512];
-    let mut vol = make_test_volume(&[sector0]);
-    vol.seek(SeekFrom::Start(512)).unwrap();
-    let mut buf = [0u8; 16];
-    let n = vol.read(&mut buf).unwrap();
-    assert_eq!(n, 0);
-}
-
-#[test]
-fn seek_from_end() {
-    let sector0 = &[0xFFu8; 512];
-    let mut vol = make_test_volume(&[sector0]);
-    let pos = vol.seek(SeekFrom::End(-16)).unwrap();
-    assert_eq!(pos, 496);
-    let mut buf = [0u8; 16];
-    let n = vol.read(&mut buf).unwrap();
-    assert_eq!(n, 16);
-    assert_eq!(buf, [0xFF; 16]);
-}
-
-#[test]
-fn seek_beyond_u64_max_errors() {
-    let sector0 = &[0u8; 512];
-    let mut vol = make_test_volume(&[sector0]);
-    // Seek to end, then try to go past u64::MAX
-    vol.seek(SeekFrom::Start(u64::MAX)).unwrap();
-    let err = vol.seek(SeekFrom::Current(1));
-    assert!(err.is_err());
-}
-
-#[test]
-fn seek_negative_errors() {
-    let sector0 = &[0u8; 512];
-    let mut vol = make_test_volume(&[sector0]);
-    let err = vol.seek(SeekFrom::Start(0));
-    assert!(err.is_ok());
-    let err = vol.seek(SeekFrom::Current(-1));
-    assert!(err.is_err());
+fn threads_read_the_volume_at_the_same_time() {
+    let sectors: Vec<[u8; 512]> = (0..64).map(|number| [number; 512]).collect();
+    let volume = make_test_volume(&sectors.iter().collect::<Vec<_>>());
+    std::thread::scope(|scope| {
+        for first in 0..8_u8 {
+            let volume = &volume;
+            scope.spawn(move || {
+                for number in (first..64).step_by(8) {
+                    let bytes: [u8; 100] = read(volume, u64::from(number) * 512 + 7);
+                    assert_eq!(bytes, [number; 100]);
+                }
+            });
+        }
+    });
 }
 
 /// Build a volume where only the first `encrypted_sectors` sectors are
@@ -261,96 +206,113 @@ fn make_partial_volume(
         metadata,
         decryptor: Decryptor::Xts(AesXtsDecryptor::new(key.to_vec()).unwrap()),
         sector_size: 512,
-        position: 0,
-        buf: Zeroizing::new(Vec::new()),
-        buf_start_sector: None,
-        buf_valid_sectors: 0,
-        chunk_sectors: MIN_CHUNK_SECTORS,
+        blocks: Spare::new(),
     }
 }
 
 #[test]
-fn read_outside_encrypted_region_passes_through() {
-    // 4 sectors total, only first 2 encrypted
-    let s0 = &[0xAAu8; 512];
-    let s1 = &[0xBBu8; 512];
-    let s2 = &[0xCCu8; 512]; // plaintext on disk
-    let s3 = &[0xDDu8; 512]; // plaintext on disk
-    let mut vol = make_partial_volume(&[s0, s1, s2, s3], 2);
-
-    // Read sector 2 — should be raw plaintext passthrough
-    vol.seek(SeekFrom::Start(1024)).unwrap();
-    let mut buf = [0u8; 512];
-    let n = vol.read(&mut buf).unwrap();
-    assert_eq!(n, 512);
-    assert_eq!(buf, [0xCC; 512]);
-
-    // Read sector 3
-    let n = vol.read(&mut buf).unwrap();
-    assert_eq!(n, 512);
-    assert_eq!(buf, [0xDD; 512]);
-}
-
-#[test]
-fn read_spanning_encrypted_boundary() {
-    // 4 sectors, first 2 encrypted
-    let s0 = &[0x11u8; 512];
-    let s1 = &[0x22u8; 512];
-    let s2 = &[0x33u8; 512]; // plaintext
-    let s3 = &[0x44u8; 512]; // plaintext
-    let mut vol = make_partial_volume(&[s0, s1, s2, s3], 2);
-
-    // Seek to 256 bytes before the encrypted/unencrypted boundary
-    vol.seek(SeekFrom::Start(512 + 256)).unwrap();
-    let mut buf = [0u8; 512];
-    let n = vol.read(&mut buf).unwrap();
-    assert_eq!(n, 512);
-    // First 256 bytes from sector 1 (encrypted, decrypted to 0x22)
-    assert_eq!(&buf[..256], &[0x22; 256]);
-    // Last 256 bytes from sector 2 (plaintext passthrough, 0x33)
-    assert_eq!(&buf[256..], &[0x33; 256]);
+fn sectors_after_the_encrypted_size_are_plaintext() {
+    let volume = make_partial_volume(&[&[0x11; 512], &[0x22; 512], &[0x33; 512], &[0x44; 512]], 2);
+    assert_eq!(read(&volume, 1024), [0x33; 512]);
+    assert_eq!(read(&volume, 1536), [0x44; 512]);
+    // Across the border, through whole sectors and through parts of them.
+    let whole: [u8; 2048] = read(&volume, 0);
+    assert_eq!(whole[1023..1025], [0x22, 0x33]);
+    let part: [u8; 512] = read(&volume, 512 + 256);
+    assert_eq!(part[..256], [0x22; 256]);
+    assert_eq!(part[256..], [0x33; 256]);
 }
 
 #[test]
 fn an_encrypted_size_that_ends_inside_a_sector_reads_whole_sectors() {
-    let mut vol = make_test_volume(&[&[0xAA; 512], &[0xBB; 512]]);
-    vol.metadata = BitLockerMetadata::new_for_test(EncryptionMethod::Aes128Xts, 1024 + 100, 512, 2);
-    let mut data = Vec::new();
-    vol.read_to_end(&mut data).unwrap();
-    assert_eq!(data.len(), 1024);
-    assert_eq!(data[1023], 0xBB);
+    let mut volume = make_test_volume(&[&[0xAA; 512], &[0xBB; 512]]);
+    volume.metadata =
+        BitLockerMetadata::new_for_test(EncryptionMethod::Aes128Xts, 1024 + 100, 512, 2);
+    assert_eq!(volume.size().unwrap(), 1024);
+    let bytes: [u8; 1024] = read(&volume, 0);
+    assert_eq!(bytes[1023], 0xBB);
 }
 
 #[test]
-fn encrypted_and_unencrypted_sectors_both_correct() {
-    // Verify encrypted sectors decrypt properly alongside plaintext ones
-    let s0 = &[0xAAu8; 512];
-    let s1 = &[0xBBu8; 512]; // plaintext on disk
-    let mut vol = make_partial_volume(&[s0, s1], 1);
-
-    // Read sector 0 (encrypted) — should decrypt
-    let mut buf = [0u8; 512];
-    vol.read_exact(&mut buf).unwrap();
-    assert_eq!(buf, [0xAA; 512]);
-
-    // Read sector 1 (plaintext) — should passthrough
-    vol.read_exact(&mut buf).unwrap();
-    assert_eq!(buf, [0xBB; 512]);
+fn a_read_without_memory_is_an_error() {
+    let allocations = fsmnt_testkit::fail_each_allocation(
+        || make_test_volume(&[&[1; 512], &[2; 512], &[3; 512]]),
+        |volume| {
+            let mut bytes = [0; 1000];
+            volume.read_exact_at(100, &mut bytes)?;
+            volume.read_exact_at(10, &mut bytes)
+        },
+        fsmnt_testkit::is_out_of_memory,
+    );
+    // The block for the partial sectors. The second read uses it again.
+    assert_eq!(allocations, 1);
 }
 
 #[test]
-fn cache_hit_reuses_sector() {
-    let sector0 = &[0xAAu8; 512];
-    let mut vol = make_test_volume(&[sector0]);
+fn a_read_needs_a_small_stack() {
+    let volume = make_test_volume(&[&[1; 512]; 16]);
+    let mut bytes = [0; 5000];
+    let (result, depth) = fsmnt_testkit::stack_depth(|| volume.read_exact_at(100, &mut bytes));
+    result.unwrap();
+    let limit = if cfg!(debug_assertions) { 32 } else { 4 } * 1024;
+    assert!(depth < limit, "{depth}");
+}
 
-    // First read populates cache
-    let mut buf1 = [0u8; 16];
-    vol.read_exact(&mut buf1).unwrap();
+#[test]
+fn a_clear_key_opens_a_suspended_volume() {
+    let plain: Vec<u8> = (0..64 * 512_u32).flat_map(u32::to_le_bytes).collect();
+    let disk = fsmnt_testkit::bitlocker::encrypt(&plain);
+    let locked = BitLockerVolume::open(disk).unwrap();
+    let method = UnlockMethod::Credential(Credential::ClearKey);
+    let volume = locked.unlock(&method).unwrap();
+    assert_eq!(volume.size().unwrap(), plain.len() as u64);
+    let mut read = vec![0; plain.len()];
+    volume.read_exact_at(0, &mut read).unwrap();
+    assert!(read == plain);
+}
 
-    // Seek back and read again — should hit cache
-    vol.seek(SeekFrom::Start(0)).unwrap();
-    let mut buf2 = [0u8; 16];
-    vol.read_exact(&mut buf2).unwrap();
+#[test]
+fn an_unlock_without_memory_is_an_error() {
+    let disk = fsmnt_testkit::bitlocker::encrypt(&vec![1; 64 * 512]);
+    fsmnt_testkit::fail_each_allocation(
+        || disk.clone(),
+        |disk| {
+            let locked = BitLockerVolume::open(disk)?;
+            let method = UnlockMethod::Credential(Credential::ClearKey);
+            locked.unlock(&method).map_err(|error| error.source)
+        },
+        |error| match error {
+            BitLockerError::OutOfMemory => true,
+            BitLockerError::Io(error) => fsmnt_testkit::is_out_of_memory(error),
+            _ => false,
+        },
+    );
+}
 
-    assert_eq!(buf1, buf2);
+#[test]
+fn an_open_and_an_unlock_need_a_small_stack() {
+    let disk = fsmnt_testkit::bitlocker::encrypt(&vec![1; 64 * 512]);
+    let limit = if cfg!(debug_assertions) { 96 } else { 6 } * 1024;
+    let (locked, depth) = fsmnt_testkit::stack_depth(|| BitLockerVolume::open(disk));
+    assert!(depth < limit, "open: {depth}");
+    let locked = locked.unwrap();
+    let method = UnlockMethod::Credential(Credential::ClearKey);
+    let (unlocked, depth) = fsmnt_testkit::stack_depth(|| locked.unlock(&method).is_ok());
+    assert!(depth < limit, "unlock: {depth}");
+    assert!(unlocked);
+}
+
+#[test]
+fn a_password_needs_a_small_stack() {
+    let disk = fsmnt_testkit::bitlocker::encrypt(&vec![1; 64 * 512]);
+    let locked = BitLockerVolume::open(disk).unwrap();
+    let limit = if cfg!(debug_assertions) { 96 } else { 6 } * 1024;
+    // The volume has no such protector, so this measures the hash of the password.
+    let (hash, depth) = fsmnt_testkit::stack_depth(|| {
+        let hash = crate::keys::password::hash_user_password("password");
+        let key = stretch_key(&hash, &[1; 16], 2);
+        unwrap_vmk_with_hash(locked.metadata(), &key, ProtectorType::Password).is_err()
+    });
+    assert!(hash);
+    assert!(depth < limit, "{depth}");
 }

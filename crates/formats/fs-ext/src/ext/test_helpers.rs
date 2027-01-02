@@ -42,6 +42,8 @@ impl Ext {
             is_64bit: false,
             uuid: [0u8; 16],
             hash_seed: [0u32; 4],
+            default_hash_version: 1,
+            unsigned_hash: false,
             group_descs: alloc::vec![],
             checksum_seed: None,
             superblock_checksum: ChecksumState::Unknown,

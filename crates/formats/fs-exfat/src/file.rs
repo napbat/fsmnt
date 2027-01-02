@@ -10,6 +10,7 @@ use crate::entry_set::ExFatEntrySet;
 use crate::error::{ExFatError, Result};
 use crate::exfat::ExFat;
 use crate::io::{Read, Seek, SeekFrom, seek_target};
+use fsmnt_parser_core::memory::{OutOfMemory, try_push};
 use fsmnt_parser_core::{ErrorKind, FsReadSeek};
 
 #[derive(Debug, Clone, Copy)]
@@ -53,9 +54,9 @@ impl FileGeometry {
 }
 
 impl ClusterChain {
-    fn from_dense(clusters: Vec<u32>) -> Self {
+    fn from_dense(clusters: Vec<u32>) -> Result<Self> {
         let Some((&first, rest)) = clusters.split_first() else {
-            return Self::Dense(clusters);
+            return Ok(Self::Dense(clusters));
         };
 
         let dense_bytes = clusters.len().saturating_mul(core::mem::size_of::<u32>());
@@ -64,7 +65,7 @@ impl ClusterChain {
             .checked_div(core::mem::size_of::<ClusterRun>())
             .unwrap_or(0);
         if max_compact_runs == 0 {
-            return Self::Dense(clusters);
+            return Ok(Self::Dense(clusters));
         }
 
         let mut runs = Vec::new();
@@ -73,47 +74,52 @@ impl ClusterChain {
         for (index, &cluster) in rest.iter().enumerate() {
             if previous.checked_add(1) != Some(cluster) {
                 if runs.len() == max_compact_runs {
-                    return Self::Dense(clusters);
+                    return Ok(Self::Dense(clusters));
                 }
-                runs.push(ClusterRun {
+                let run = ClusterRun {
                     logical_end: u32::try_from(index + 1)
                         .expect("an exFAT cluster chain contains at most u32::MAX clusters"),
                     physical_start,
-                });
+                };
+                try_push(&mut runs, run)?;
                 physical_start = cluster;
             }
             previous = cluster;
         }
         if runs.len() == max_compact_runs {
-            return Self::Dense(clusters);
+            return Ok(Self::Dense(clusters));
         }
-        runs.push(ClusterRun {
+        let last = ClusterRun {
             logical_end: u32::try_from(clusters.len())
                 .expect("an exFAT cluster chain contains at most u32::MAX clusters"),
             physical_start,
-        });
-        Self::Runs(runs)
+        };
+        try_push(&mut runs, last)?;
+        Ok(Self::Runs(runs))
     }
 
-    fn cluster_at(&self, logical_index: u32, cached_run: &mut usize) -> Option<u32> {
+    /// Returns the cluster at `index`, and how many clusters follow each other
+    /// from there. This is at most `limit`.
+    fn run_at(&self, index: u32, limit: u32) -> Option<(u32, u32)> {
         match self {
-            Self::Dense(clusters) => clusters.get(usize::try_from(logical_index).ok()?).copied(),
+            Self::Dense(clusters) => {
+                let rest = clusters.get(usize::try_from(index).ok()?..)?;
+                let first = *rest.first()?;
+                let run = (0..limit).zip(rest);
+                let follows = |&(distance, &cluster): &(u32, &u32)| {
+                    first.checked_add(distance) == Some(cluster)
+                };
+                let count = run.take_while(follows).count();
+                Some((first, u32::try_from(count).ok()?))
+            }
             Self::Runs(runs) => {
-                let mut run_index = (*cached_run).min(runs.len().saturating_sub(1));
-                let cached_start = run_index
-                    .checked_sub(1)
-                    .map_or(0, |previous| runs[previous].logical_end);
-                let cached = runs.get(run_index)?;
-                if logical_index < cached_start || logical_index >= cached.logical_end {
-                    run_index = runs.partition_point(|run| run.logical_end <= logical_index);
-                }
+                let run_index = runs.partition_point(|run| run.logical_end <= index);
                 let run = runs.get(run_index)?;
-                let logical_start = run_index
+                let start = run_index
                     .checked_sub(1)
                     .map_or(0, |previous| runs[previous].logical_end);
-                *cached_run = run_index;
-                run.physical_start
-                    .checked_add(logical_index - logical_start)
+                let first = run.physical_start.checked_add(index - start)?;
+                Some((first, (run.logical_end - index).min(limit)))
             }
         }
     }
@@ -122,8 +128,8 @@ impl ClusterChain {
 /// Read-only handle to an exFAT file's data stream.
 ///
 /// Created via [`ExFat::open_file`] or from an [`ExFatEntrySet`](crate::ExFatEntrySet).
-/// Implements [`FsReadSeek`] for streaming reads with a
-/// temporarily borrowed filesystem reader.
+/// [`read_at`](Self::read_at) reads at any offset, from many threads at the same
+/// time. [`FsReadSeek`] adds a position for one reader.
 ///
 /// # Cluster layout modes
 ///
@@ -143,8 +149,6 @@ pub struct ExFatFile {
     /// Pre-resolved cluster chain (FAT-chained mode only).
     /// Empty when `contiguous` is true.
     cluster_chain: ClusterChain,
-    /// Last compact run used by a sequential or nearby read.
-    cached_run: usize,
 }
 
 impl ExFatFile {
@@ -207,10 +211,7 @@ impl ExFatFile {
             let mut chain = Vec::new();
             chain
                 .try_reserve_exact(capacity)
-                .map_err(|_| ExFatError::InvalidEntrySet {
-                    reason: "cluster chain is too large to cache",
-                    byte_offset: 0,
-                })?;
+                .map_err(OutOfMemory::from)?;
             if first_cluster < 2 || first_cluster > exfat.cluster_count().saturating_add(1) {
                 return Err(ExFatError::InvalidCluster {
                     cluster: first_cluster,
@@ -233,7 +234,7 @@ impl ExFatFile {
                 }
             }
 
-            ClusterChain::from_dense(chain)
+            ClusterChain::from_dense(chain)?
         };
 
         Ok(Self {
@@ -244,32 +245,71 @@ impl ExFatFile {
             position: 0,
             contiguous,
             cluster_chain,
-            cached_run: 0,
         })
     }
 
-    /// Returns the cluster number containing the given byte offset.
-    fn cluster_at_offset(&mut self, offset: u64) -> Result<u32> {
+    /// Returns where the byte at `offset` is in the volume, and how many bytes
+    /// follow it there. This is at most `length`, which is not 0.
+    fn place_of(&self, offset: u64, length: u64) -> Result<(u64, u64)> {
+        let too_large = ExFatError::InvalidEntrySet {
+            reason: "file offset exceeds addressable memory",
+            byte_offset: offset,
+        };
         let cluster_size = u64::from(self.geometry.size);
-        let cluster_index =
-            u32::try_from(offset / cluster_size).map_err(|_| ExFatError::InvalidEntrySet {
-                reason: "file offset exceeds addressable memory",
-                byte_offset: offset,
-            })?;
-
-        if self.contiguous {
-            let cluster = self
-                .first_cluster
-                .checked_add(cluster_index)
-                .ok_or(ExFatError::InvalidCluster { cluster: u32::MAX })?;
-            Ok(cluster)
+        let within = offset % cluster_size;
+        let index = u32::try_from(offset / cluster_size);
+        let limit = u32::try_from((within + length).div_ceil(cluster_size));
+        let (Ok(index), Ok(limit)) = (index, limit) else {
+            return Err(too_large);
+        };
+        let run = if self.contiguous {
+            let first = self.first_cluster.checked_add(index);
+            first.map(|first| (first, limit))
         } else {
-            self.cluster_chain
-                .cluster_at(cluster_index, &mut self.cached_run)
-                .ok_or(ExFatError::InvalidCluster {
-                    cluster: self.first_cluster,
-                })
+            self.cluster_chain.run_at(index, limit)
+        };
+        let (first, count) = run.ok_or(ExFatError::InvalidCluster {
+            cluster: self.first_cluster,
+        })?;
+        // The volume must also have the last cluster.
+        self.geometry
+            .cluster_offset(first.saturating_add(count - 1))?;
+        let start = self.geometry.cluster_offset(first)? + within;
+        let available = u64::from(count) * cluster_size - within;
+        Ok((start, available.min(length)))
+    }
+
+    /// Reads at `offset`, and returns the number of bytes. It is smaller than
+    /// the buffer only at the end of the file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the data cannot be read or its place is invalid.
+    pub fn read_at<T: Read + Seek>(
+        &self,
+        fs: &mut T,
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> Result<usize> {
+        let fits = |end: u64| {
+            let left = end.saturating_sub(offset);
+            usize::try_from(left).map_or(buffer.len(), |left| left.min(buffer.len()))
+        };
+        let (stored, count) = (
+            fits(self.valid_length.min(self.data_length)),
+            fits(self.data_length),
+        );
+        let mut filled = 0;
+        while filled < stored {
+            let position = offset + filled as u64;
+            let (start, length) = self.place_of(position, (stored - filled) as u64)?;
+            let length = usize::try_from(length).map_err(|_| ErrorKind::InvalidInput)?;
+            fs.seek(SeekFrom::Start(start))?;
+            fs.read_exact(&mut buffer[filled..filled + length])?;
+            filled += length;
         }
+        buffer[stored..count].fill(0);
+        Ok(count)
     }
 
     /// Logical position within this file's data stream.
@@ -295,49 +335,9 @@ impl<R: Read + Seek> FsReadSeek<R> for ExFatFile {
     type Error = ExFatError;
 
     fn read(&mut self, fs: &mut R, buf: &mut [u8]) -> core::result::Result<usize, ExFatError> {
-        if self.position >= self.data_length || buf.is_empty() {
-            return Ok(0);
-        }
-
-        let remaining = usize::try_from(self.data_length - self.position).unwrap_or(usize::MAX);
-        let to_read = remaining.min(buf.len());
-
-        let cluster_size = u64::from(self.geometry.size);
-        let mut bytes_read = 0usize;
-
-        while bytes_read < to_read {
-            let valid = self.valid_length.saturating_sub(self.position);
-            if valid == 0 {
-                let rest = to_read - bytes_read;
-                buf[bytes_read..to_read].fill(0);
-                self.position += u64::try_from(rest).map_err(|_| ErrorKind::InvalidInput)?;
-                return Ok(to_read);
-            }
-            let cluster = self.cluster_at_offset(self.position)?;
-            let offset_in_cluster = self.position % cluster_size;
-            let cluster_remaining =
-                usize::try_from(cluster_size - offset_in_cluster).map_err(|_| {
-                    ExFatError::InvalidEntrySet {
-                        reason: "cluster size exceeds addressable memory",
-                        byte_offset: self.position,
-                    }
-                })?;
-            let chunk = (to_read - bytes_read)
-                .min(cluster_remaining)
-                .min(usize::try_from(valid).unwrap_or(usize::MAX));
-
-            let disk_offset = self.geometry.cluster_offset(cluster)? + offset_in_cluster;
-            fs.seek(SeekFrom::Start(disk_offset))?;
-            fs.read_exact(&mut buf[bytes_read..bytes_read + chunk])?;
-
-            bytes_read += chunk;
-            self.position += u64::try_from(chunk).map_err(|_| ExFatError::InvalidEntrySet {
-                reason: "read length exceeds the supported range",
-                byte_offset: self.position,
-            })?;
-        }
-
-        Ok(bytes_read)
+        let count = self.read_at(fs, self.position, buf)?;
+        self.position += count as u64;
+        Ok(count)
     }
 
     fn seek(&mut self, _fs: &mut R, pos: SeekFrom) -> core::result::Result<u64, ExFatError> {

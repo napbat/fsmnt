@@ -2,11 +2,13 @@
 
 use alloc::vec::Vec;
 
+use fsmnt_parser_core::memory::{try_collect, try_push};
+
 use crate::area;
 use crate::disk::Disk;
 use crate::error::{LvmError, Result};
 use crate::group::{self, Kind, PhysicalVolume, Target, VolumeGroup};
-use crate::io::{Read, Seek};
+use crate::io::ReadAt;
 use crate::label::{self, DataArea, SCAN_SIZE, SECTOR};
 use crate::superblock::{self, Superblock};
 use crate::uuid::Uuid;
@@ -14,7 +16,7 @@ use crate::uuid::Uuid;
 /// The value of [`Member::group`] for a member that does not know its group.
 pub const NO_GROUP: [u8; 16] = [0; 16];
 
-/// The limit of superblocks that [`Member::read`] reads. Each one is a seek.
+/// The limit of superblocks that [`Member::read`] reads. Each one is a request.
 const MAX_SUPERBLOCKS: usize = 4096;
 
 /// A disk or a partition that is a physical volume of LVM2.
@@ -39,16 +41,16 @@ impl Member {
     ///
     /// # Errors
     ///
-    /// Returns an error if the reader fails, if the label is damaged, or if no
-    /// metadata area is good. One good area is enough: see
+    /// Returns an error if the source fails, if there is no memory, if the label is
+    /// damaged, or if no metadata area is good. One good area is enough: see
     /// [`damaged_metadata_areas`](Self::damaged_metadata_areas).
-    pub fn read<R: Read + Seek>(
-        reader: &mut R,
+    pub fn read(
+        source: &(impl ReadAt + ?Sized),
         length: u64,
         sector_size: u32,
     ) -> Result<Option<Self>> {
-        let mut disk = Disk {
-            reader,
+        let disk = Disk {
+            source,
             length,
             sector_size: u64::from(sector_size.max(1)),
         };
@@ -67,7 +69,7 @@ impl Member {
         let mut damaged_areas = 0;
         let mut previous = None;
         for &offset in &header.metadata_areas {
-            match read_area(&mut disk, offset, &mut previous) {
+            match read_area(&disk, offset, &mut previous) {
                 Ok(Some(found)) => {
                     if text
                         .as_ref()
@@ -77,6 +79,7 @@ impl Member {
                     }
                 }
                 Ok(None) => {}
+                Err(error @ LvmError::OutOfMemory(_)) => return Err(error),
                 Err(error) => {
                     damaged_areas += 1;
                     first_error = first_error.or(Some(error));
@@ -88,9 +91,10 @@ impl Member {
         {
             return Err(error);
         }
-        let superblocks = text.as_ref().map_or_else(Vec::new, |text| {
-            read_superblocks(&mut disk, text, header.uuid)
-        });
+        let superblocks = match &text {
+            Some(text) => read_superblocks(&disk, text, header.uuid)?,
+            None => Vec::new(),
+        };
         Ok(Some(Self {
             uuid: header.uuid,
             label_sector: header.sector,
@@ -198,8 +202,8 @@ impl Member {
 
 /// Reads a metadata area. `None` if it has no text, or the same text as the area
 /// before, which is in `previous`.
-fn read_area<R: Read + Seek>(
-    disk: &mut Disk<'_, R>,
+fn read_area<S: ReadAt + ?Sized>(
+    disk: &Disk<'_, S>,
     offset: u64,
     previous: &mut Option<Vec<u8>>,
 ) -> Result<Option<VolumeGroup>> {
@@ -209,7 +213,7 @@ fn read_area<R: Read + Seek>(
     if previous.as_ref() == Some(&text) {
         return Ok(None);
     }
-    let group = group::parse(&text).map_err(LvmError::Text)?;
+    let group = group::parse(&text)?;
     *previous = Some(text);
     Ok(Some(group))
 }
@@ -218,14 +222,14 @@ fn read_area<R: Read + Seek>(
 ///
 /// A superblock that cannot be read is left out: the volumes that do not need it
 /// stay readable.
-fn read_superblocks<R: Read + Seek>(
-    disk: &mut Disk<'_, R>,
+fn read_superblocks<S: ReadAt + ?Sized>(
+    disk: &Disk<'_, S>,
     group: &VolumeGroup,
     uuid: Uuid,
-) -> Vec<(u64, Superblock)> {
+) -> Result<Vec<(u64, Superblock)>> {
     let mut volumes = group.physical_volumes.iter();
     let Some(own) = volumes.position(|volume| volume.uuid == uuid) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let data_start = group.physical_volumes[own].data_start;
     let segments = group
@@ -236,7 +240,7 @@ fn read_superblocks<R: Read + Seek>(
         Kind::Raid { images, .. } => images.as_slice(),
         _ => &[],
     });
-    let mut offsets: Vec<u64> = images
+    let offsets = images
         .filter_map(|image| {
             let first = group.logical_volumes[image.superblock?].segments.first()?;
             match &first.kind {
@@ -245,16 +249,21 @@ fn read_superblocks<R: Read + Seek>(
             }
         })
         .filter(|area| matches!(area.target, Target::Physical(index) if index == own))
-        .map(|area| data_start + area.offset)
-        .collect();
+        .map(|area| data_start + area.offset);
+    let mut offsets = try_collect(offsets)?;
     offsets.sort_unstable();
     offsets.dedup();
     offsets.truncate(MAX_SUPERBLOCKS);
-    offsets
-        .into_iter()
-        .filter_map(|offset| {
-            let block = disk.read(offset, superblock::SIZE).ok()?;
-            Some((offset, Superblock::parse(&block)?))
-        })
-        .collect()
+    let mut superblocks = Vec::new();
+    for offset in offsets {
+        let block = match disk.read(offset, superblock::SIZE) {
+            Ok(block) => block,
+            Err(error @ LvmError::OutOfMemory(_)) => return Err(error),
+            Err(_) => continue,
+        };
+        if let Some(superblock) = Superblock::parse(&block) {
+            try_push(&mut superblocks, (offset, superblock))?;
+        }
+    }
+    Ok(superblocks)
 }

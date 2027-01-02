@@ -1,4 +1,5 @@
 use super::*;
+use crate::io_error_kind;
 use core::mem::size_of;
 
 // ------------------------------------------------------------------
@@ -495,10 +496,9 @@ fn linux_filesystem_guid_uses_gpt_mixed_endian_storage() {
 }
 
 // ------------------------------------------------------------------
-// read_gpt_header / read_gpt_partitions (std-only)
+// read_gpt_header / read_gpt_partitions
 // ------------------------------------------------------------------
 
-#[cfg(feature = "std")]
 fn build_gpt_disk_image(partition_entries: &[[u8; GPT_ENTRY_SIZE]]) -> Vec<u8> {
     // 4 sectors of 512 bytes is enough for a protective MBR + GPT header +
     // 128 GPT partition entries (128 entries * 128 bytes = 16384 bytes = 32 sectors).
@@ -520,35 +520,28 @@ fn build_gpt_disk_image(partition_entries: &[[u8; GPT_ENTRY_SIZE]]) -> Vec<u8> {
     buf
 }
 
-#[cfg(feature = "std")]
 #[test]
-fn read_gpt_header_seeks_to_lba_1_and_returns_parsed_header() {
-    use std::io::Cursor;
-    let disk = build_gpt_disk_image(&[]);
-    let mut cursor = Cursor::new(disk);
-    let header = read_gpt_header(&mut cursor, 512).unwrap();
+fn read_gpt_header_reads_lba_1_and_returns_parsed_header() {
+    let source = build_gpt_disk_image(&[]);
+    let header = read_gpt_header(&source, 512).unwrap();
     assert!(header.is_valid());
     assert_eq!(header.partition_entry_lba.get(), 2);
     assert_eq!(header.num_partition_entries.get(), 128);
     assert_eq!(header.partition_entry_size.get(), 128);
 }
 
-#[cfg(feature = "std")]
 #[test]
 fn read_gpt_header_rejects_signature_mismatch() {
-    use std::io::Cursor;
-    let mut disk = build_gpt_disk_image(&[]);
+    let mut source = build_gpt_disk_image(&[]);
     // Corrupt the GPT signature at LBA 1.
-    disk[512] ^= 0xFF;
-    let mut cursor = Cursor::new(disk);
-    let err = read_gpt_header(&mut cursor, 512).unwrap_err();
-    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    source[512] ^= 0xFF;
+    let err = read_gpt_header(&source, 512).unwrap_err();
+    assert!(matches!(err, GptError::Signature));
+    assert_eq!(io_error_kind(&err.into()), ErrorKind::InvalidData);
 }
 
-#[cfg(feature = "std")]
 #[test]
 fn read_gpt_partitions_returns_only_non_empty_entries() {
-    use std::io::Cursor;
     let efi = build_gpt_partition_entry(GptPartitionEntry::EFI_SYSTEM_GUID, 34, 2047, &[]);
     let basic_data = build_gpt_partition_entry(
         GptPartitionEntry::MICROSOFT_BASIC_DATA_GUID,
@@ -563,10 +556,9 @@ fn read_gpt_partitions_returns_only_non_empty_entries() {
     all[0] = efi;
     all[2] = basic_data;
 
-    let disk = build_gpt_disk_image(&all);
-    let mut cursor = Cursor::new(disk);
-    let header = read_gpt_header(&mut cursor, 512).unwrap();
-    let parts = read_gpt_partitions(&mut cursor, &header, 512).unwrap();
+    let source = build_gpt_disk_image(&all);
+    let header = read_gpt_header(&source, 512).unwrap();
+    let parts = read_gpt_partitions(&source, &header, 512).unwrap();
     assert_eq!(parts.len(), 2);
     assert_eq!(parts[0].type_guid, GptPartitionEntry::EFI_SYSTEM_GUID);
     assert_eq!(
@@ -577,41 +569,36 @@ fn read_gpt_partitions_returns_only_non_empty_entries() {
     assert_eq!(parts[1].start_lba.get(), 2048);
 }
 
-#[cfg(feature = "std")]
 #[test]
 fn read_gpt_partitions_rejects_an_invalid_entry_array() {
-    use std::io::Cursor;
-    let mut cursor = Cursor::new(build_gpt_disk_image(&[]));
-    let valid = read_gpt_header(&mut cursor, 512).unwrap();
+    let source = build_gpt_disk_image(&[]);
+    let valid = read_gpt_header(&source, 512).unwrap();
 
     for (entry_size, entry_count) in [(0, u32::MAX), (1 << 31, 1), (128, u32::MAX), (192, 4)] {
         let mut header = valid;
         header.partition_entry_size = entry_size.into();
         header.num_partition_entries = entry_count.into();
-        let error = read_gpt_partitions(&mut cursor, &header, 512).unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        let error = read_gpt_partitions(&source, &header, 512).unwrap_err();
+        assert!(matches!(error, GptError::EntryArray { .. }));
     }
 
     let mut header = valid;
     header.partition_entry_lba = u64::MAX.into();
-    let error = read_gpt_partitions(&mut cursor, &header, 512).unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    let error = read_gpt_partitions(&source, &header, 512).unwrap_err();
+    assert!(matches!(error, GptError::Overflow));
 }
 
-#[cfg(feature = "std")]
 #[test]
 fn read_gpt_partitions_uses_entry_size_for_seek_arithmetic() {
     // Build a disk where every entry slot is populated so that the
     // entry-LBA * sector-size offset must be correct or we'd read
     // garbage and see fewer parsed entries.
-    use std::io::Cursor;
     let efi = build_gpt_partition_entry(GptPartitionEntry::EFI_SYSTEM_GUID, 34, 2047, &[]);
     let all = vec![efi; 128];
 
-    let disk = build_gpt_disk_image(&all);
-    let mut cursor = Cursor::new(disk);
-    let header = read_gpt_header(&mut cursor, 512).unwrap();
-    let parts = read_gpt_partitions(&mut cursor, &header, 512).unwrap();
+    let source = build_gpt_disk_image(&all);
+    let header = read_gpt_header(&source, 512).unwrap();
+    let parts = read_gpt_partitions(&source, &header, 512).unwrap();
     assert_eq!(parts.len(), 128);
     for part in &parts {
         assert_eq!(part.type_guid, GptPartitionEntry::EFI_SYSTEM_GUID);

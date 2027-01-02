@@ -26,7 +26,7 @@ pub(crate) fn handle_deleted(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let source = resolve(&args.source, args.source_kind())?;
     let OpenedMedia {
-        mut filesystem,
+        filesystem,
         substitutions,
     } = open_media(&args.media, &source)?;
     let mut files = filesystem.deleted_files(&mut fsmnt::NoProgress)?;
@@ -48,7 +48,7 @@ pub(crate) fn handle_deleted(
     let result = if let Some(target) = &args.to {
         let report = {
             let mut line = ByteProgress::new("copying");
-            fsmnt::recover(filesystem.as_mut(), &files, target, &mut |done, total| {
+            fsmnt::recover(filesystem.as_ref(), &files, target, &mut |done, total| {
                 line.report(done, total)
             })?
         };

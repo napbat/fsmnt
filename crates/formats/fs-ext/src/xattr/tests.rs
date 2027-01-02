@@ -454,7 +454,7 @@ fn build_block_with_one_inline_entry(
     );
     // Hash over the actual padded slot (including any padding bytes),
     // matching `verify_xattr_block_hashes`.
-    let words = read_value_words(&buf[slot_start..slot_start + padded_len]);
+    let words = read_value_words(&buf[slot_start..slot_start + padded_len]).unwrap();
     let e_hash = xattr_hash_entry(name, &words);
     buf[entries_off + 12..entries_off + 16].copy_from_slice(&e_hash.to_le_bytes());
 
@@ -582,7 +582,7 @@ fn verify_block_two_entry_round_trip() {
         0,
         u32::try_from(v1.len()).expect("the test fixture value fits in u32"),
     );
-    let words1 = read_value_words(v1);
+    let words1 = read_value_words(v1).unwrap();
     let e_hash1 = xattr_hash_entry(b"a", &words1);
     buf[entries_off + 12..entries_off + 16].copy_from_slice(&e_hash1.to_le_bytes());
 
@@ -600,7 +600,7 @@ fn verify_block_two_entry_round_trip() {
         0,
         u32::try_from(v2.len()).expect("the test fixture value fits in u32"),
     );
-    let words2 = read_value_words(v2);
+    let words2 = read_value_words(v2).unwrap();
     let e_hash2 = xattr_hash_entry(b"cap", &words2);
     buf[entry2_pos + 12..entry2_pos + 16].copy_from_slice(&e_hash2.to_le_bytes());
 

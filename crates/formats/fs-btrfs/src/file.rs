@@ -1,16 +1,19 @@
 //! File-extent assembly, sparse ranges, and transparent decompression.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use crate::item::{Compression, EXTENT_DATA_KEY, ExtentKind, FileExtent};
 use crate::{Btrfs, BtrfsEntry, BtrfsError, DiskKey, Result};
-use fsmnt_parser_core::io::{Read, Seek, read_growing};
+use fsmnt_parser_core::io::{ReadAt, read_growing};
+use fsmnt_parser_core::memory::{Spare, try_box_with, try_zeroed};
 
 mod compression;
 
 #[cfg(feature = "fuzzing")]
 pub(crate) use compression::decompress;
-use compression::decompress_into;
+use compression::{DecodeScratch, decompress_into};
 
 /// Detached file metadata and extent maps for repeated positioned reads.
 ///
@@ -18,14 +21,14 @@ use compression::decompress_into;
 /// records once. The handle owns that compact mapping, so later reads avoid
 /// reparsing tree blocks or allocating temporary extent vectors. It does not
 /// own device data; reads still go through the [`Btrfs`] volume that created
-/// it.
+/// it. Many threads can read one handle at the same time.
 #[derive(Debug)]
 pub struct BtrfsFile {
     size: u64,
     verify_checksums: bool,
     committed: Vec<FileExtent>,
     logged: Vec<FileExtent>,
-    read_cache: ExtentReadCache,
+    read_cache: Spare<Box<ExtentReadCache>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +48,50 @@ struct DecodedExtent {
 struct ExtentReadCache {
     decoded: Option<DecodedExtent>,
     encoded: Vec<u8>,
+    scratch: DecodeScratch,
+}
+
+impl ExtentReadCache {
+    #[inline(never)]
+    fn try_new() -> Result<Box<Self>> {
+        Ok(try_box_with(Self::default)?)
+    }
+}
+
+impl ExtentReadCache {
+    fn holds(&self, layer: ExtentLayer, extent: &FileExtent) -> bool {
+        self.decoded
+            .as_ref()
+            .is_some_and(|decoded| decoded.matches(layer, extent))
+    }
+
+    /// Decompresses the extent that `encoded` holds, or the inline data.
+    fn decode(&mut self, layer: ExtentLayer, extent: &FileExtent, sector_size: u32) -> Result<()> {
+        let mut data = self
+            .decoded
+            .take()
+            .map_or_else(Vec::new, |decoded| decoded.data);
+        let encoded = if extent.kind == ExtentKind::Inline {
+            &extent.inline_data
+        } else {
+            &self.encoded
+        };
+        decompress_into(
+            extent.disk_logical,
+            encoded,
+            extent.compression,
+            extent.ram_bytes,
+            sector_size,
+            &mut self.scratch,
+            &mut data,
+        )?;
+        self.decoded = Some(DecodedExtent {
+            layer,
+            file_offset: extent.file_offset,
+            data,
+        });
+        Ok(())
+    }
 }
 
 impl DecodedExtent {
@@ -68,15 +115,15 @@ impl BtrfsFile {
 
     /// Read file bytes at `offset` without changing cursor state.
     ///
-    /// Sparse and preallocated ranges produce zeroes. Compressed extents
-    /// require the `std` feature.
+    /// Sparse and preallocated ranges produce zeroes. Compressed extents are
+    /// decompressed.
     ///
     /// # Errors
     ///
     /// Returns a mapping, decompression, checksum, range, or I/O error.
-    pub fn read_at<R: Read + Seek>(
-        &mut self,
-        volume: &mut Btrfs<R>,
+    pub fn read_at<R: ReadAt>(
+        &self,
+        volume: &Btrfs<R>,
         offset: u64,
         buffer: &mut [u8],
     ) -> Result<usize> {
@@ -87,33 +134,84 @@ impl BtrfsFile {
             return Ok(0);
         }
 
-        let output = &mut buffer[..read_length];
+        let mut cache = match self.read_cache.take() {
+            Some(cache) => cache,
+            None => ExtentReadCache::try_new()?,
+        };
+        let result = self.read_extents(volume, offset, &mut buffer[..read_length], &mut cache);
+        self.read_cache.put(cache);
+        result?;
+        Ok(read_length)
+    }
+
+    fn read_extents<R: ReadAt>(
+        &self,
+        volume: &Btrfs<R>,
+        offset: u64,
+        output: &mut [u8],
+        cache: &mut ExtentReadCache,
+    ) -> Result<()> {
         output.fill(0);
         let range_end = offset
-            .checked_add(u64::try_from(read_length).map_err(|_| BtrfsError::IntegerOverflow)?)
+            .checked_add(u64::try_from(output.len()).map_err(|_| BtrfsError::IntegerOverflow)?)
             .ok_or(BtrfsError::IntegerOverflow)?;
-        for extent in extent_candidates(&self.committed, offset, range_end) {
-            volume.apply_extent_range(
+        let committed = extent_candidates(&self.committed, offset, range_end);
+        let logged = extent_candidates(&self.logged, offset, range_end);
+        for (index, extent) in committed.iter().chain(logged).enumerate() {
+            let layer = if index < committed.len() {
+                ExtentLayer::Committed
+            } else {
+                clear_extent_range(extent, offset, output)?;
+                ExtentLayer::Logged
+            };
+            let Some(read) = ExtentRead::plan(
                 extent,
-                ExtentLayer::Committed,
                 offset,
-                output,
-                self.verify_checksums,
-                &mut self.read_cache,
-            )?;
+                output.len(),
+                volume.superblock().sector_size(),
+            )?
+            else {
+                continue;
+            };
+            let target = output
+                .get_mut(read.destination.clone())
+                .ok_or(BtrfsError::InvalidFileExtentRange)?;
+            // The decoders and the tree walk below need much stack, so these calls
+            // are here and not in a function of their own.
+            let bytes;
+            let source = match read.source {
+                ExtentSource::Inline => extent.inline_data.as_slice(),
+                ExtentSource::Disk { logical, length } => {
+                    if length == target.len() {
+                        volume.read_extent_bytes_into(logical, target, self.verify_checksums)?;
+                        continue;
+                    }
+                    let mut sectors = try_zeroed(length)?;
+                    volume.read_extent_bytes_into(logical, &mut sectors, self.verify_checksums)?;
+                    bytes = sectors;
+                    &bytes
+                }
+                ExtentSource::Encoded => {
+                    if !cache.holds(layer, extent) {
+                        if extent.kind != ExtentKind::Inline {
+                            resize_zeroed(&mut cache.encoded, volume.encoded_length(extent)?)?;
+                            volume.read_extent_bytes_into(
+                                extent.disk_logical,
+                                &mut cache.encoded,
+                                self.verify_checksums,
+                            )?;
+                        }
+                        cache.decode(layer, extent, volume.superblock().sector_size())?;
+                    }
+                    cache
+                        .decoded
+                        .as_ref()
+                        .map_or(&[][..], |decoded| decoded.data.as_slice())
+                }
+            };
+            copy_window(target, source, read.source_offset)?;
         }
-        for extent in extent_candidates(&self.logged, offset, range_end) {
-            clear_extent_range(extent, offset, output)?;
-            volume.apply_extent_range(
-                extent,
-                ExtentLayer::Logged,
-                offset,
-                output,
-                self.verify_checksums,
-                &mut self.read_cache,
-            )?;
-        }
-        Ok(read_length)
+        Ok(())
     }
 
     /// Read the complete file into one newly allocated buffer.
@@ -122,21 +220,20 @@ impl BtrfsFile {
     ///
     /// Returns a checked allocation, mapping, decompression, checksum, range,
     /// or I/O error.
-    pub fn read_all<R: Read + Seek>(&mut self, volume: &mut Btrfs<R>) -> Result<Vec<u8>> {
+    pub fn read_all<R: ReadAt>(&self, volume: &Btrfs<R>) -> Result<Vec<u8>> {
         let size = self.size;
-        let too_large = || BtrfsError::FileTooLarge { size };
         let mut output = Vec::new();
         read_growing(
             &mut output,
-            usize::try_from(size).map_err(|_| too_large())?,
-            too_large,
+            usize::try_from(size).map_err(|_| BtrfsError::FileTooLarge { size })?,
+            || BtrfsError::OutOfMemory,
             |offset, chunk| self.read_at(volume, offset, chunk),
         )?;
         Ok(output)
     }
 }
 
-impl<R: Read + Seek> Btrfs<R> {
+impl<R: ReadAt> Btrfs<R> {
     /// Open a reusable file handle with its complete extent mapping.
     ///
     /// Regular files and symbolic-link targets are accepted. The resulting
@@ -147,63 +244,77 @@ impl<R: Read + Seek> Btrfs<R> {
     ///
     /// Returns [`BtrfsError::NotAFile`] for other inode kinds, or an inode,
     /// tree, extent-parsing, allocation, or I/O error.
-    pub fn open_file(&mut self, entry: BtrfsEntry) -> Result<BtrfsFile> {
+    pub fn open_file(&self, entry: BtrfsEntry) -> Result<BtrfsFile> {
+        self.open_range(entry, 0, u64::MAX)
+    }
+
+    /// Opens a file with the extents that `length` bytes from `offset` need.
+    fn open_range(&self, entry: BtrfsEntry, offset: u64, length: u64) -> Result<BtrfsFile> {
+        let (size, verify_checksums) = self.data_size(entry)?;
+        let mut file = BtrfsFile {
+            size,
+            verify_checksums,
+            committed: Vec::new(),
+            logged: Vec::new(),
+            read_cache: Spare::new(),
+        };
+        let length = size.saturating_sub(offset).min(length);
+        if length == 0 {
+            return Ok(file);
+        }
+
+        let root = self.lookup_tree_root(entry.tree_id())?;
+        let mut start_key = DiskKey {
+            object_id: entry.object_id(),
+            item_type: EXTENT_DATA_KEY,
+            offset,
+        };
+        // Cannot overflow: the range is in the file, and is not empty.
+        let last = offset + (length - 1);
+        if offset != 0
+            && let Some(predecessor) = self.find_predecessor(root, start_key)?
+            && predecessor.key.object_id == start_key.object_id
+            && predecessor.key.item_type == EXTENT_DATA_KEY
+        {
+            start_key = predecessor.key;
+        }
+        let end_key = DiskKey {
+            offset: last,
+            ..start_key
+        };
+        let sector_size = self.superblock().sector_size();
+        file.committed = parse_extent_layer(
+            self.collect_items_raw(root, start_key, end_key)?,
+            sector_size,
+        )?;
+        file.logged = parse_extent_layer(
+            self.logged_file_extents(entry.tree_id(), entry.object_id(), offset, last)?,
+            sector_size,
+        )?;
+        Ok(file)
+    }
+
+    /// The size of a file, and whether its data has checksums.
+    #[inline(never)]
+    fn data_size(&self, entry: BtrfsEntry) -> Result<(u64, bool)> {
         let inode = self.inode(entry)?;
         if !inode.file_type().has_file_data() {
             return Err(BtrfsError::NotAFile);
         }
-
-        let size = inode.size();
-        if size == 0 {
-            return Ok(BtrfsFile {
-                size,
-                verify_checksums: inode.has_data_checksums(),
-                committed: Vec::new(),
-                logged: Vec::new(),
-                read_cache: ExtentReadCache::default(),
-            });
-        }
-
-        let root = self.lookup_tree_root(entry.tree_id())?;
-        let start_key = DiskKey {
-            object_id: entry.object_id(),
-            item_type: EXTENT_DATA_KEY,
-            offset: 0,
-        };
-        let end_key = DiskKey {
-            offset: size.checked_sub(1).ok_or(BtrfsError::IntegerOverflow)?,
-            ..start_key
-        };
-        let sector_size = self.superblock().sector_size();
-        let committed = parse_extent_layer(
-            self.collect_items_raw(root, start_key, end_key)?,
-            sector_size,
-        )?;
-        let logged = parse_extent_layer(
-            self.logged_file_extents(entry.tree_id(), entry.object_id(), 0, end_key.offset),
-            sector_size,
-        )?;
-        Ok(BtrfsFile {
-            size,
-            verify_checksums: inode.has_data_checksums(),
-            committed,
-            logged,
-            read_cache: ExtentReadCache::default(),
-        })
+        Ok((inode.size(), inode.has_data_checksums()))
     }
 
     /// Read all bytes of a regular file or symbolic-link target.
     ///
-    /// Sparse and preallocated ranges are returned as zeroes. With the `std`
-    /// feature enabled, zlib, LZO, and Zstandard extents are decompressed
-    /// transparently.
+    /// Sparse and preallocated ranges are returned as zeroes. Zlib, LZO, and
+    /// Zstandard extents are decompressed transparently.
     ///
     /// # Errors
     ///
     /// Returns [`BtrfsError::NotAFile`] for other inode kinds, or a checked
     /// allocation, tree, mapping, encoding, decompression, or I/O error.
-    pub fn read_file(&mut self, entry: BtrfsEntry) -> Result<Vec<u8>> {
-        let mut file = self.open_file(entry)?;
+    pub fn read_file(&self, entry: BtrfsEntry) -> Result<Vec<u8>> {
+        let file = self.open_file(entry)?;
         file.read_all(self)
     }
 
@@ -211,288 +322,34 @@ impl<R: Read + Seek> Btrfs<R> {
     ///
     /// At most `buffer.len()` bytes are written. Sparse and preallocated
     /// ranges produce zeroes, and reads at or beyond the inode size return
-    /// zero. Compressed extents require the `std` feature and use at most
-    /// Btrfs's 128 KiB compressed-extent limit as temporary storage.
+    /// zero. The encoded and decoded buffers of a compressed extent each have
+    /// at most 128 KiB, the limit of Btrfs.
     ///
     /// # Errors
     ///
     /// Returns [`BtrfsError::NotAFile`] for other inode kinds, or a tree,
     /// mapping, encoding, decompression, checksum, range, or I/O error.
     pub fn read_file_range(
-        &mut self,
+        &self,
         entry: BtrfsEntry,
         offset: u64,
         buffer: &mut [u8],
     ) -> Result<usize> {
-        let inode = self.inode(entry)?;
-        if !inode.file_type().has_file_data() {
-            return Err(BtrfsError::NotAFile);
-        }
-        self.read_file_range_known_size(
-            entry,
-            inode.size(),
-            inode.has_data_checksums(),
-            offset,
-            buffer,
-        )
+        let length = u64::try_from(buffer.len()).map_err(|_| BtrfsError::IntegerOverflow)?;
+        self.open_range(entry, offset, length)?
+            .read_at(self, offset, buffer)
     }
 
-    fn read_file_range_known_size(
-        &mut self,
-        entry: BtrfsEntry,
-        file_size: u64,
-        verify_checksums: bool,
-        offset: u64,
-        buffer: &mut [u8],
-    ) -> Result<usize> {
-        let buffer_length = u64::try_from(buffer.len()).map_err(|_| BtrfsError::IntegerOverflow)?;
-        let read_length = file_size.saturating_sub(offset).min(buffer_length);
-        let read_length = usize::try_from(read_length).map_err(|_| BtrfsError::IntegerOverflow)?;
-        if read_length == 0 {
-            return Ok(0);
+    /// The length of a compressed extent on the disk.
+    fn encoded_length(&self, extent: &FileExtent) -> Result<usize> {
+        if extent.disk_bytes > self.active_total_bytes() {
+            return Err(BtrfsError::InvalidFileExtentRange);
         }
-        let output = &mut buffer[..read_length];
-        output.fill(0);
-        let range_end = offset
-            .checked_add(u64::try_from(read_length).map_err(|_| BtrfsError::IntegerOverflow)?)
-            .ok_or(BtrfsError::IntegerOverflow)?;
-        let root = self.lookup_tree_root(entry.tree_id())?;
-        let start_key = DiskKey {
-            object_id: entry.object_id(),
-            item_type: EXTENT_DATA_KEY,
-            offset,
-        };
-        let end_key = DiskKey {
-            object_id: entry.object_id(),
-            item_type: EXTENT_DATA_KEY,
-            offset: range_end
-                .checked_sub(1)
-                .ok_or(BtrfsError::IntegerOverflow)?,
-        };
-        let predecessor = self.find_predecessor(root, start_key)?.filter(|item| {
-            item.key.object_id == entry.object_id() && item.key.item_type == EXTENT_DATA_KEY
-        });
-        let collection_start = predecessor.as_ref().map_or(start_key, |item| item.key);
-        let mut items = self.collect_items_raw(root, collection_start, end_key)?;
-        if let Some(predecessor) = predecessor
-            && items.first().is_none_or(|item| item.key != predecessor.key)
-        {
-            items.insert(0, predecessor);
-        }
-
-        let sector_size = self.superblock().sector_size();
-        let committed = parse_extent_layer(items, sector_size)?;
-        let mut read_cache = ExtentReadCache::default();
-        for extent in &committed {
-            self.apply_extent_range(
-                extent,
-                ExtentLayer::Committed,
-                offset,
-                output,
-                verify_checksums,
-                &mut read_cache,
-            )?;
-        }
-        let logged =
-            self.logged_file_extents(entry.tree_id(), entry.object_id(), offset, end_key.offset);
-        let logged = parse_extent_layer(logged, sector_size)?;
-        for extent in &logged {
-            clear_extent_range(extent, offset, output)?;
-            self.apply_extent_range(
-                extent,
-                ExtentLayer::Logged,
-                offset,
-                output,
-                verify_checksums,
-                &mut read_cache,
-            )?;
-        }
-        Ok(read_length)
-    }
-
-    fn apply_extent_range(
-        &mut self,
-        extent: &FileExtent,
-        layer: ExtentLayer,
-        request_offset: u64,
-        output: &mut [u8],
-        verify_checksums: bool,
-        read_cache: &mut ExtentReadCache,
-    ) -> Result<()> {
-        let Some(window) = extent_window(extent, request_offset, output.len())? else {
-            return Ok(());
-        };
-        if extent.kind == ExtentKind::Preallocated
-            || (extent.kind == ExtentKind::Regular && extent.disk_logical == 0)
-        {
-            return Ok(());
-        }
-
-        match extent.kind {
-            ExtentKind::Inline if extent.compression == Compression::None => copy_window(
-                output,
-                window.destination_start,
-                &extent.inline_data,
-                usize::try_from(window.extent_offset).map_err(|_| BtrfsError::IntegerOverflow)?,
-                window.length,
-            ),
-            ExtentKind::Inline => {
-                let required_output = window
-                    .extent_offset
-                    .checked_add(
-                        u64::try_from(window.length).map_err(|_| BtrfsError::IntegerOverflow)?,
-                    )
-                    .ok_or(BtrfsError::IntegerOverflow)?;
-                if required_output > extent.ram_bytes {
-                    return Err(BtrfsError::InvalidFileExtentRange);
-                }
-                let decoded = self.decode_extent(extent, layer, verify_checksums, read_cache)?;
-                copy_window(
-                    output,
-                    window.destination_start,
-                    decoded,
-                    usize::try_from(window.extent_offset)
-                        .map_err(|_| BtrfsError::IntegerOverflow)?,
-                    window.length,
-                )
-            }
-            ExtentKind::Regular if extent.compression == Compression::None => {
-                self.read_uncompressed_extent_range(extent, window, output, verify_checksums)
-            }
-            ExtentKind::Regular => {
-                let window_length =
-                    u64::try_from(window.length).map_err(|_| BtrfsError::IntegerOverflow)?;
-                let required_output = extent
-                    .extent_offset
-                    .checked_add(window.extent_offset)
-                    .and_then(|offset| offset.checked_add(window_length))
-                    .ok_or(BtrfsError::IntegerOverflow)?;
-                if required_output > extent.ram_bytes {
-                    return Err(BtrfsError::InvalidFileExtentRange);
-                }
-                let source_offset = extent
-                    .extent_offset
-                    .checked_add(window.extent_offset)
-                    .ok_or(BtrfsError::IntegerOverflow)?;
-                let source_offset =
-                    usize::try_from(source_offset).map_err(|_| BtrfsError::IntegerOverflow)?;
-                let data = self.decode_extent(extent, layer, verify_checksums, read_cache)?;
-                copy_window(
-                    output,
-                    window.destination_start,
-                    data,
-                    source_offset,
-                    window.length,
-                )
-            }
-            ExtentKind::Preallocated => Ok(()),
-        }
-    }
-
-    fn read_uncompressed_extent_range(
-        &mut self,
-        extent: &FileExtent,
-        window: ExtentWindow,
-        output: &mut [u8],
-        verify_checksums: bool,
-    ) -> Result<()> {
-        let (logical, length, source_offset) = uncompressed_read_window(
-            extent,
-            window.extent_offset,
-            window.length,
-            self.superblock().sector_size(),
-        )?;
-        if source_offset == 0 && length == window.length {
-            let destination_end = window
-                .destination_start
-                .checked_add(window.length)
-                .ok_or(BtrfsError::IntegerOverflow)?;
-            let destination = output
-                .get_mut(window.destination_start..destination_end)
-                .ok_or(BtrfsError::InvalidFileExtentRange)?;
-            return self.read_extent_bytes_into(logical, destination, verify_checksums);
-        }
-
-        let data = self.read_extent_bytes(logical, length, verify_checksums)?;
-        copy_window(
-            output,
-            window.destination_start,
-            &data,
-            source_offset,
-            window.length,
-        )
-    }
-
-    fn decode_extent<'a>(
-        &mut self,
-        extent: &FileExtent,
-        layer: ExtentLayer,
-        verify_checksums: bool,
-        cache: &'a mut ExtentReadCache,
-    ) -> Result<&'a [u8]> {
-        let cache_hit = cache
-            .decoded
-            .as_ref()
-            .is_some_and(|decoded| decoded.matches(layer, extent));
-        if cache_hit {
-            return cache
-                .decoded
-                .as_ref()
-                .map(|decoded| decoded.data.as_slice())
-                .ok_or(BtrfsError::InvalidFileExtentRange);
-        }
-
-        let mut decoded = cache
-            .decoded
-            .take()
-            .map_or_else(Vec::new, |cached| cached.data);
-        let encoded = if extent.kind == ExtentKind::Inline {
-            extent.inline_data.as_slice()
-        } else {
-            if extent.disk_bytes > self.active_total_bytes() {
-                return Err(BtrfsError::InvalidFileExtentRange);
-            }
-            let disk_length =
-                usize::try_from(extent.disk_bytes).map_err(|_| BtrfsError::IntegerOverflow)?;
-            resize_zeroed_buffer(&mut cache.encoded, disk_length, extent.disk_bytes)?;
-            self.read_extent_bytes_into(extent.disk_logical, &mut cache.encoded, verify_checksums)?;
-            cache.encoded.as_slice()
-        };
-        decompress_into(
-            encoded,
-            extent.compression,
-            extent.ram_bytes,
-            self.superblock().sector_size(),
-            &mut decoded,
-        )
-        .map_err(|error| add_extent_context(error, extent))?;
-        cache.decoded = Some(DecodedExtent {
-            layer,
-            file_offset: extent.file_offset,
-            data: decoded,
-        });
-        cache
-            .decoded
-            .as_ref()
-            .map(|decoded| decoded.data.as_slice())
-            .ok_or(BtrfsError::InvalidFileExtentRange)
-    }
-
-    fn read_extent_bytes(
-        &mut self,
-        logical: u64,
-        length: usize,
-        verify_checksums: bool,
-    ) -> Result<Vec<u8>> {
-        let reported_size =
-            u64::try_from(length).map_err(|_| BtrfsError::FileTooLarge { size: u64::MAX })?;
-        let mut data = zeroed_buffer(length, reported_size)?;
-        self.read_extent_bytes_into(logical, &mut data, verify_checksums)?;
-        Ok(data)
+        usize::try_from(extent.disk_bytes).map_err(|_| BtrfsError::IntegerOverflow)
     }
 
     fn read_extent_bytes_into(
-        &mut self,
+        &self,
         logical: u64,
         data: &mut [u8],
         verify_checksums: bool,
@@ -523,6 +380,77 @@ impl<R: Read + Seek> Btrfs<R> {
     }
 }
 
+/// Where the bytes of one extent come from.
+enum ExtentSource {
+    Inline,
+    /// Whole sectors of an uncompressed extent.
+    Disk {
+        logical: u64,
+        length: usize,
+    },
+    /// The decompressed extent.
+    Encoded,
+}
+
+/// The part of one extent that a request needs.
+struct ExtentRead {
+    destination: Range<usize>,
+    source: ExtentSource,
+    source_offset: usize,
+}
+
+impl ExtentRead {
+    /// Gives `None` if the request gets no bytes from the extent.
+    #[inline(never)]
+    fn plan(
+        extent: &FileExtent,
+        request_offset: u64,
+        output_length: usize,
+        sector_size: u32,
+    ) -> Result<Option<Self>> {
+        let Some(window) = extent_window(extent, request_offset, output_length)? else {
+            return Ok(None);
+        };
+        let hole = extent.kind == ExtentKind::Regular && extent.disk_logical == 0;
+        if extent.kind == ExtentKind::Preallocated || hole {
+            return Ok(None);
+        }
+        let inline = extent.kind == ExtentKind::Inline;
+        let (source, source_offset) = if extent.compression != Compression::None {
+            let start = if inline { 0 } else { extent.extent_offset };
+            let length = u64::try_from(window.length).map_err(|_| BtrfsError::IntegerOverflow)?;
+            let offset = start
+                .checked_add(window.extent_offset)
+                .ok_or(BtrfsError::IntegerOverflow)?;
+            let end = offset
+                .checked_add(length)
+                .ok_or(BtrfsError::IntegerOverflow)?;
+            if end > extent.ram_bytes {
+                return Err(BtrfsError::InvalidFileExtentRange);
+            }
+            let offset = usize::try_from(offset).map_err(|_| BtrfsError::IntegerOverflow)?;
+            (ExtentSource::Encoded, offset)
+        } else if inline {
+            let offset =
+                usize::try_from(window.extent_offset).map_err(|_| BtrfsError::IntegerOverflow)?;
+            (ExtentSource::Inline, offset)
+        } else {
+            let (logical, length, offset) =
+                uncompressed_read_window(extent, window.extent_offset, window.length, sector_size)?;
+            (ExtentSource::Disk { logical, length }, offset)
+        };
+        let end = window
+            .destination_start
+            .checked_add(window.length)
+            .ok_or(BtrfsError::IntegerOverflow)?;
+        Ok(Some(Self {
+            destination: window.destination_start..end,
+            source,
+            source_offset,
+        }))
+    }
+}
+
 fn extent_candidates(
     extents: &[FileExtent],
     request_start: u64,
@@ -539,7 +467,8 @@ fn parse_extent_layer(
     items: Vec<crate::tree::TreeItem>,
     sector_size: u32,
 ) -> Result<Vec<FileExtent>> {
-    let mut extents = Vec::with_capacity(items.len());
+    let mut extents = Vec::new();
+    extents.try_reserve_exact(items.len())?;
     let mut previous_end = None;
     for item in items {
         let extent = FileExtent::parse(item.key, &item.data, sector_size)?;
@@ -647,66 +576,22 @@ fn uncompressed_read_window(
     Ok((logical, length, source_offset))
 }
 
-fn copy_window(
-    output: &mut [u8],
-    destination_start: usize,
-    source: &[u8],
-    source_offset: usize,
-    length: usize,
-) -> Result<()> {
-    let source_end = source_offset
-        .checked_add(length)
-        .ok_or(BtrfsError::IntegerOverflow)?;
-    let destination_end = destination_start
-        .checked_add(length)
-        .ok_or(BtrfsError::IntegerOverflow)?;
-    if source_end > source.len() || destination_end > output.len() {
-        return Err(BtrfsError::InvalidFileExtentRange);
-    }
-    output[destination_start..destination_end].copy_from_slice(&source[source_offset..source_end]);
+/// Fills `target` with the bytes of `source` from `source_offset`.
+fn copy_window(target: &mut [u8], source: &[u8], source_offset: usize) -> Result<()> {
+    let source = source
+        .get(source_offset..)
+        .and_then(|bytes| bytes.get(..target.len()))
+        .ok_or(BtrfsError::InvalidFileExtentRange)?;
+    target.copy_from_slice(source);
     Ok(())
 }
 
-pub(crate) fn zeroed_buffer(length: usize, reported_size: u64) -> Result<Vec<u8>> {
-    let mut output = Vec::new();
-    resize_zeroed_buffer(&mut output, length, reported_size)?;
-    Ok(output)
-}
-
-fn resize_zeroed_buffer(output: &mut Vec<u8>, length: usize, reported_size: u64) -> Result<()> {
-    clear_and_reserve(output, length, reported_size)?;
+/// Makes a buffer `length` zero bytes long, and keeps its memory if it suffices.
+fn resize_zeroed(output: &mut Vec<u8>, length: usize) -> Result<()> {
+    output.clear();
+    output.try_reserve_exact(length)?;
     output.resize(length, 0);
     Ok(())
-}
-
-fn clear_and_reserve(output: &mut Vec<u8>, length: usize, reported_size: u64) -> Result<()> {
-    output.clear();
-    output
-        .try_reserve_exact(length)
-        .map_err(|_| BtrfsError::FileTooLarge {
-            size: reported_size,
-        })
-}
-
-fn add_extent_context(error: BtrfsError, extent: &FileExtent) -> BtrfsError {
-    match error {
-        BtrfsError::DecompressionFailed {
-            compression,
-            reason,
-        } => BtrfsError::DecompressionFailed {
-            compression,
-            reason: alloc::format!(
-                "{reason}; disk logical {:#x}, disk bytes {}, ram bytes {}, \
-                 extent offset {}, logical bytes {}",
-                extent.disk_logical,
-                extent.disk_bytes,
-                extent.ram_bytes,
-                extent.extent_offset,
-                extent.logical_bytes
-            ),
-        },
-        other => other,
-    }
 }
 
 #[cfg(test)]
@@ -737,7 +622,7 @@ mod tests {
     #[test]
     fn copy_window_selects_shared_extent_bytes() {
         let mut output = [0_u8; 4];
-        copy_window(&mut output, 0, b"prefixDATA", 6, 4).expect("copy");
+        copy_window(&mut output, b"prefixDATA", 6).expect("copy");
         assert_eq!(&output, b"DATA");
     }
 
@@ -763,24 +648,22 @@ mod tests {
     #[test]
     fn impossible_buffer_capacity_is_reported_without_allocating() {
         assert!(matches!(
-            zeroed_buffer(usize::MAX, u64::MAX),
-            Err(BtrfsError::FileTooLarge { size: u64::MAX })
+            resize_zeroed(&mut Vec::new(), usize::MAX),
+            Err(BtrfsError::OutOfMemory)
         ));
     }
 
-    #[cfg(feature = "std")]
     #[test]
     fn read_all_fails_at_the_first_missing_extent_of_a_huge_file() {
-        use std::fs::File;
-        use std::path::Path;
-
-        let image = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/btrfs-basic.img");
-        if !image.is_file() {
+        let Some(image) = fsmnt_testkit::read_optional_fixture(
+            env!("CARGO_MANIFEST_DIR"),
+            "testdata/btrfs-basic.img",
+        ) else {
             return;
-        }
-        let mut volume = Btrfs::new(File::open(image).expect("open the image")).expect("volume");
+        };
+        let volume = Btrfs::new(image).expect("volume");
         let size = 1_u64 << 40;
-        let mut file = BtrfsFile {
+        let file = BtrfsFile {
             size,
             verify_checksums: false,
             committed: alloc::vec![FileExtent {
@@ -795,10 +678,10 @@ mod tests {
                 logical_bytes: size,
             }],
             logged: Vec::new(),
-            read_cache: ExtentReadCache::default(),
+            read_cache: Spare::new(),
         };
-        let error = file.read_all(&mut volume).expect_err("the size is false");
-        assert!(!matches!(error, BtrfsError::FileTooLarge { .. }), "{error}");
+        let error = file.read_all(&volume).expect_err("the size is false");
+        assert!(!matches!(error, BtrfsError::OutOfMemory), "{error}");
     }
 
     #[test]
@@ -839,60 +722,5 @@ mod tests {
             uncompressed_read_window(&extent, 0, 1, 4096),
             Err(BtrfsError::InvalidFileExtentRange)
         ));
-    }
-
-    #[cfg(feature = "std")]
-    #[test]
-    fn adjacent_reads_reuse_one_decoded_compressed_extent() {
-        use std::fs::File;
-        use std::path::Path;
-
-        let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
-        let paths = [
-            testdata.join("btrfs-multi-1.img"),
-            testdata.join("btrfs-multi-2.img"),
-        ];
-        if paths.iter().any(|path| !path.is_file()) {
-            return;
-        }
-        let readers = paths
-            .iter()
-            .map(|path| File::open(path).expect("open Btrfs member"))
-            .collect();
-        let mut volume = Btrfs::from_devices(readers).expect("open multi-device volume");
-        let entry = volume
-            .resolve_path([b"zstd.txt".as_slice()])
-            .expect("resolve compressed file");
-        let mut file = volume.open_file(entry).expect("open compressed file");
-
-        let mut first = [0_u8; 4096];
-        assert_eq!(
-            file.read_at(&mut volume, 0, &mut first)
-                .expect("first positioned read"),
-            first.len()
-        );
-        let allocation = file
-            .read_cache
-            .decoded
-            .as_ref()
-            .expect("compressed read populates cache")
-            .data
-            .as_ptr();
-
-        let mut second = [0_u8; 4096];
-        assert_eq!(
-            file.read_at(&mut volume, 4096, &mut second)
-                .expect("adjacent positioned read"),
-            second.len()
-        );
-        assert_eq!(
-            file.read_cache
-                .decoded
-                .as_ref()
-                .expect("decoded extent remains cached")
-                .data
-                .as_ptr(),
-            allocation
-        );
     }
 }

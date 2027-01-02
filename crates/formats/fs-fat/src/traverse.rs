@@ -171,10 +171,9 @@ impl<'n, R: Read + Seek> FsDirEntry<R> for FatDirectoryEntry<'n> {
 mod tests {
     use super::*;
     use crate::dir_entry::DirFileEntryData;
-    use alloc::collections::BTreeSet;
     use alloc::string::String;
     use alloc::vec::Vec;
-    use fsmnt_parser_core::traverse::walk_dir;
+    use fsmnt_parser_core::traverse::{FsIdSet, walk_dir};
     use fsmnt_testkit::Cursor;
     use zerocopy::FromBytes;
 
@@ -415,10 +414,10 @@ mod tests {
 
     /// Collect entry names from a `walk_dir` traversal.
     fn walk_names(cursor: &mut Cursor<Vec<u8>>, dir: &mut FatDirectory<'_>) -> Vec<String> {
-        let mut seen = BTreeSet::new();
+        let mut seen = FsIdSet::new();
         let mut names = Vec::new();
         walk_dir(cursor, dir, &mut seen, &mut |e: FatDirectoryEntry<'_>| {
-            names.push(e.inner().short_name_string());
+            names.push(e.inner().short_name_string().expect("memory"));
         })
         .expect("walk_dir failed");
         names
@@ -443,7 +442,7 @@ mod tests {
 
         let mut names = Vec::new();
         while let Some(entry) = iter.try_next(&mut cur).expect("next") {
-            names.push(entry.inner().short_name_string());
+            names.push(entry.inner().short_name_string().expect("memory"));
         }
 
         assert_eq!(names, vec!["CHILD.TXT"]);
@@ -586,7 +585,7 @@ mod tests {
 
         loop {
             match entries.next(&mut cur) {
-                Some(Ok(entry)) => names.push(entry.short_name_string()),
+                Some(Ok(entry)) => names.push(entry.short_name_string().expect("memory")),
                 Some(Err(e)) => {
                     errors.push(e);
                     // After an error, iteration is finished — this is
@@ -705,7 +704,7 @@ mod tests {
         let mut names = Vec::new();
 
         while let Some(Ok(entry)) = entries.next(&mut cur) {
-            names.push(entry.short_name_string());
+            names.push(entry.short_name_string().expect("memory"));
         }
 
         assert!(

@@ -17,22 +17,24 @@
 //! volume by construction, so both refuse [`SourceSelection::Logical`]
 //! rather than quietly reading something else.
 
+mod error;
 mod members;
 
-use std::io::{Read, Seek};
 use std::sync::Arc;
 
 use tracing::debug;
 
 use fsmnt_device::{
-    AbsentHead, DetectedBootSector, DeviceReader, HostDriveEnumerator, HostDriveId, HostDriveInfo,
+    AbsentHead, DetectedBootSector, HostDriveEnumerator, HostDriveId, HostDriveInfo,
     HostVolumeResolver, LeadingGapReader, PartitionAddress, PartitionReader, PhysicalExtent,
-    ReadSubstitutions, SectorReader, SourceOrigin, SourceSelection,
+    ReadAt, ReadSubstitutions, SectorReader, SourceOrigin, SourceSelection,
 };
 use fsmnt_driver_api::{DriverRegistry, FilesystemOpenOptions, FilesystemRoot};
 use fsmnt_vfs::TargetFilesystem;
 
+use crate::DriveLayoutError;
 use crate::layout::{DEFAULT_SECTOR_SIZE, DriveLayoutOptions, LayoutOrigin};
+pub use error::OpenDeviceError;
 use members::{ReadPolicy, open_logical_partition, open_raw_partitions};
 
 /// A partition opened from a block device, ready to mount.
@@ -75,12 +77,6 @@ impl std::fmt::Debug for OpenedPartition {
             .finish_non_exhaustive()
     }
 }
-
-/// Why a filesystem on a drive could not be opened. The
-/// [source](std::error::Error::source) is the error of the layer that failed.
-#[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub struct OpenDeviceError(#[source] pub(crate) Box<dyn std::error::Error + Send + Sync>);
 
 /// Independent source-layer, geometry and filesystem-root choices for
 /// opening a partition.
@@ -317,20 +313,11 @@ pub fn open_device_partition_with_options<E: HostVolumeResolver>(
     drivers: &DriverRegistry,
     options: PartitionOpenOptions,
 ) -> Result<OpenedPartition, OpenDeviceError> {
-    open_partition::<E>(drive, partition, drivers, options).map_err(OpenDeviceError)
-}
-
-fn open_partition<E: HostVolumeResolver>(
-    drive: &HostDriveId,
-    partition: usize,
-    drivers: &DriverRegistry,
-    options: PartitionOpenOptions,
-) -> Result<OpenedPartition, Box<dyn std::error::Error + Send + Sync>> {
     if options.head_absent > 0 {
-        return Err(head_absent_conflict(
-            options.head_absent,
-            "a partition ordinal",
-        ));
+        return Err(OpenDeviceError::HeadAbsentConflictsWithLocation {
+            head_absent: options.head_absent,
+            location: "a partition ordinal",
+        });
     }
     if let Some(stride) = options.scan_stride {
         return open_scanned_partition::<E>(drive, partition, stride, drivers, options);
@@ -363,15 +350,6 @@ pub fn open_device_at_offset<E: HostVolumeResolver>(
     drivers: &DriverRegistry,
     options: PartitionOpenOptions,
 ) -> Result<OpenedPartition, OpenDeviceError> {
-    open_at_offset::<E>(drive, offset, drivers, options).map_err(OpenDeviceError)
-}
-
-fn open_at_offset<E: HostVolumeResolver>(
-    drive: &HostDriveId,
-    offset: u64,
-    drivers: &DriverRegistry,
-    options: PartitionOpenOptions,
-) -> Result<OpenedPartition, Box<dyn std::error::Error + Send + Sync>> {
     let policy = options.read_policy();
     let PartitionOpenOptions {
         source,
@@ -380,28 +358,28 @@ fn open_at_offset<E: HostVolumeResolver>(
         filesystem,
         ..
     } = options;
-    if let SourceSelection::Logical(id) = &source {
-        return Err(format!(
-            "a byte offset has no logical volume; use --raw or a partition ordinal instead of \
-             --volume {id}"
-        )
-        .into());
+    if let SourceSelection::Logical(volume) = source {
+        return Err(OpenDeviceError::OffsetInLogicalVolume { volume });
     }
     if head_absent > 0 && offset > 0 {
-        return Err(head_absent_conflict(head_absent, "a positive byte offset"));
+        return Err(OpenDeviceError::HeadAbsentConflictsWithLocation {
+            head_absent,
+            location: "a positive byte offset",
+        });
     }
 
     let info = E::get_drive_info(drive).ok();
     let sector_size = resolved_sector_size(requested_sector_size, info.as_ref());
-    let mut reader = E::open_drive(drive)?;
-    let size_bytes = crate::layout::drive_length(info.as_ref(), &mut reader);
-    if let Some(size) = size_bytes
-        && offset >= size
+    let reader = E::open_drive(drive)?;
+    let size_bytes = crate::layout::drive_length(info.as_ref(), &reader);
+    if let Some(size_bytes) = size_bytes
+        && offset >= size_bytes
     {
-        return Err(format!(
-            "offset {offset} is at or past the end of drive {drive} ({size} bytes)"
-        )
-        .into());
+        return Err(OpenDeviceError::OffsetOutOfRange {
+            drive: drive.clone(),
+            offset,
+            size_bytes,
+        });
     }
     // An absent head lengthens the volume by exactly the bytes the drive
     // does not carry: the extent starts at 0 of the *filesystem*, not of
@@ -422,11 +400,11 @@ fn open_at_offset<E: HostVolumeResolver>(
         detected,
         DetectedBootSector::MbrPartitioned | DetectedBootSector::GptPartitioned
     ) {
-        return Err(format!(
-            "drive {drive} contains a partition table at offset {offset} ({detected:?}); select a \
-             partition with `--partition N` (see `fsmnt partitions {drive}`)"
-        )
-        .into());
+        return Err(OpenDeviceError::PartitionTable {
+            drive: drive.clone(),
+            offset,
+            detected,
+        });
     }
 
     let located = LocatedPartition {
@@ -451,7 +429,7 @@ fn open_located<E: HostVolumeResolver>(
     located: &LocatedPartition,
     drivers: &DriverRegistry,
     options: PartitionOpenOptions,
-) -> Result<OpenedPartition, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<OpenedPartition, OpenDeviceError> {
     let policy = options.read_policy();
     let PartitionOpenOptions {
         source,
@@ -496,7 +474,7 @@ fn open_scanned_partition<E: HostVolumeResolver>(
     stride: u64,
     drivers: &DriverRegistry,
     options: PartitionOpenOptions,
-) -> Result<OpenedPartition, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<OpenedPartition, OpenDeviceError> {
     let policy = options.read_policy();
     let PartitionOpenOptions {
         source,
@@ -504,13 +482,8 @@ fn open_scanned_partition<E: HostVolumeResolver>(
         filesystem,
         ..
     } = options;
-    if let SourceSelection::Logical(id) = &source {
-        return Err(format!(
-            "a scanned offset has no logical volume; the scan finds filesystems where they sit on \
-             the drive, not the volumes the operating system publishes, so drop --volume {id} or \
-             drop --scan"
-        )
-        .into());
+    if let SourceSelection::Logical(volume) = source {
+        return Err(OpenDeviceError::ScanInLogicalVolume { volume });
     }
 
     let mut layout_options = DriveLayoutOptions::new()
@@ -521,12 +494,12 @@ fn open_scanned_partition<E: HostVolumeResolver>(
     }
     let layout = crate::drive_layout::<E>(drive, layout_options)?;
     let (offset, length) = crate::layout::scanned_extent(&layout, partition).ok_or_else(|| {
-        format!(
-            "partition {partition} not found on drive {drive}: the scan found {} \
-                 filesystem(s); list them with `fsmnt partitions {drive} --scan{}`",
-            layout.partitions.len(),
-            stride_flag(stride),
-        )
+        OpenDeviceError::ScannedPartitionNotFound {
+            drive: drive.clone(),
+            partition,
+            available: layout.partitions.len(),
+            stride,
+        }
     })?;
     debug!(
         drive = %drive,
@@ -554,33 +527,6 @@ fn open_scanned_partition<E: HostVolumeResolver>(
     )
 }
 
-/// Refuse an absent head that was combined with a location inside the
-/// drive.
-///
-/// A filesystem that begins before the device cannot also begin at one of
-/// its extents, and picking one of the two claims for the caller would put
-/// every structure at the wrong offset.
-fn head_absent_conflict(
-    head_absent: u64,
-    location: &str,
-) -> Box<dyn std::error::Error + Send + Sync> {
-    format!(
-        "the drive was declared to begin {head_absent} bytes into its filesystem, which puts the \
-         filesystem's start before the device; {location} names a location on the drive instead, \
-         and the two cannot both be where the filesystem is"
-    )
-    .into()
-}
-
-/// The `--stride` a hint has to repeat, or nothing when it is the default.
-fn stride_flag(stride: u64) -> String {
-    if stride == crate::DEFAULT_STRIDE {
-        String::new()
-    } else {
-        format!(" --stride {stride}")
-    }
-}
-
 /// Classify the boot sector at `offset` on an opened drive.
 ///
 /// The probe goes through the same bounded, sector-aligned view the
@@ -591,20 +537,20 @@ fn stride_flag(stride: u64) -> String {
 /// of the bytes it does not carry, so the probe reports `Unknown` rather
 /// than failing: the caller's `--backup-superblock` request is what selects
 /// the driver in that case (see [`ext_backup::detection_with_backup_request`]).
-fn detect_at_offset<R: Read + Seek + Send + 'static>(
+fn detect_at_offset<R: ReadAt + 'static>(
     reader: R,
     offset: u64,
     length: u64,
     sector_size: u32,
     head_absent: u64,
-) -> std::io::Result<DetectedBootSector> {
+) -> Result<DetectedBootSector, OpenDeviceError> {
     let length = whole_sectors(length, sector_size);
     let window = PartitionReader::new(gapped_reader(reader, head_absent)?, offset, length);
-    let mut window = SectorReader::new(window, length, sector_size)?;
-    match fsmnt_device::detect_boot_sector_at(&mut window, 0) {
+    let window = SectorReader::new(window, length, sector_size)?;
+    match fsmnt_device::detect_boot_sector_at(&window, 0) {
         Ok(detected) => Ok(detected),
         Err(error) if AbsentHead::in_error(&error).is_some() => Ok(DetectedBootSector::Unknown),
-        Err(error) => Err(error),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -614,10 +560,10 @@ fn detect_at_offset<R: Read + Seek + Send + 'static>(
 /// The two cases have to produce one type, so both are boxed: the extra
 /// indirection costs one virtual call per read on a path that is already
 /// doing device I/O.
-pub(crate) fn gapped_reader<R: Read + Seek + Send + 'static>(
+pub(crate) fn gapped_reader<R: ReadAt + 'static>(
     reader: R,
     head_absent: u64,
-) -> std::io::Result<Box<dyn DeviceReader>> {
+) -> std::io::Result<Box<dyn ReadAt>> {
     if head_absent == 0 {
         return Ok(Box::new(reader));
     }
@@ -666,11 +612,14 @@ pub(crate) fn locate_partition<E: HostDriveEnumerator>(
     drive: &HostDriveId,
     partition: usize,
     sector_size: Option<u32>,
-) -> Result<LocatedPartition, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<LocatedPartition, OpenDeviceError> {
     locate_partitions::<E>(drive, sector_size)?
         .get(partition)
         .cloned()
-        .ok_or_else(|| format!("partition {partition} not found on drive {drive}").into())
+        .ok_or_else(|| OpenDeviceError::PartitionNotFound {
+            drive: drive.clone(),
+            partition,
+        })
 }
 
 /// Enumerate every partition on `drive` as an openable extent.
@@ -680,7 +629,7 @@ pub(crate) fn locate_partition<E: HostDriveEnumerator>(
 pub(crate) fn locate_partitions<E: HostDriveEnumerator>(
     drive: &HostDriveId,
     sector_size: Option<u32>,
-) -> Result<Vec<LocatedPartition>, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<Vec<LocatedPartition>, DriveLayoutError> {
     let mut options = DriveLayoutOptions::new();
     if let Some(sector_size) = sector_size {
         options = options.with_sector_size(sector_size);

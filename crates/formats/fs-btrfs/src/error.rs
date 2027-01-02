@@ -1,5 +1,6 @@
-use alloc::string::String;
+use alloc::collections::TryReserveError;
 
+use fsmnt_parser_core::memory::OutOfMemory;
 use thiserror::Error;
 
 use crate::io;
@@ -328,20 +329,24 @@ pub enum BtrfsError {
         /// Other encoding flags.
         other_encoding: u16,
     },
-    /// Compressed data requires the parser's `std` feature.
-    #[error("Btrfs compression type {compression} requires the std feature")]
-    CompressionUnavailable {
-        /// On-disk compression identifier.
-        compression: u8,
-    },
+    /// A zstd extent needs the feature `zstd` of this crate.
+    #[error("a zstd extent needs the feature `zstd` of the crate fs-btrfs")]
+    ZstdDisabled,
     /// Compressed extent bytes are malformed or do not expand to the declared size.
-    #[error("Btrfs compression type {compression} failed to decode an extent: {reason}")]
+    #[error(
+        "Btrfs compression type {compression} failed to decode the extent at {logical:#x}: {fault}"
+    )]
     DecompressionFailed {
         /// On-disk compression identifier.
         compression: u8,
-        /// Decoder or extent-range failure.
-        reason: String,
+        /// Logical address of the extent, or zero if it is in the tree.
+        logical: u64,
+        /// What is wrong with the encoded bytes.
+        fault: DecompressionFault,
     },
+    /// The system has no memory for the operation.
+    #[error("out of memory")]
+    OutOfMemory,
     /// A compressed extent has an empty or oversized encoded/decoded length.
     #[error(
         "invalid Btrfs compressed extent lengths: encoded {disk_bytes}, \
@@ -375,6 +380,47 @@ pub enum BtrfsError {
         /// Logical file length.
         size: u64,
     },
+}
+
+/// What is wrong with a compressed extent.
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+#[non_exhaustive]
+pub enum DecompressionFault {
+    /// The encoded bytes do not follow the format.
+    #[error("the encoded bytes are malformed")]
+    Malformed,
+    /// The encoded bytes end too early.
+    #[error("the encoded bytes end too early")]
+    Truncated,
+    /// The decoded bytes do not match the checksum in the encoded bytes.
+    #[error("the decoded bytes do not match their checksum")]
+    Checksum,
+    /// The extent states another length than its encoded bytes have.
+    #[error("{actual} byte(s) decoded, but the extent requires {expected}")]
+    Length {
+        /// Length that the extent states.
+        expected: usize,
+        /// Length of the decoded bytes.
+        actual: usize,
+    },
+    /// The zstd frame needs more memory than this crate permits.
+    #[error("the zstd frame declares a window of {requested} bytes")]
+    Window {
+        /// Window that the frame declares, in bytes.
+        requested: u64,
+    },
+}
+
+impl From<OutOfMemory> for BtrfsError {
+    fn from(_: OutOfMemory) -> Self {
+        Self::OutOfMemory
+    }
+}
+
+impl From<TryReserveError> for BtrfsError {
+    fn from(_: TryReserveError) -> Self {
+        Self::OutOfMemory
+    }
 }
 
 impl From<io::Error> for BtrfsError {

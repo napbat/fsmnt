@@ -21,9 +21,94 @@ use alloc::vec::Vec;
 use core::char::ToLowercase;
 
 use fsmnt_parser_core::crc32c_update;
-use unicode_normalization::UnicodeNormalization;
+use fsmnt_parser_core::memory::{OutOfMemory, try_collect};
+use unicode_normalization::char::{canonical_combining_class, decompose_canonical};
 
 use crate::directory::{J_DREC_HASH_SHIFT, J_DREC_LEN_MASK};
+
+/// A combining mark: its class, its place in the decomposition, and the mark.
+type Mark = (u8, usize, char);
+
+/// The canonical decomposition (NFD) of a text.
+///
+/// It needs no memory. NFD sorts each run of combining marks by their class, and
+/// a run has no limit but the length of the name. So the iterator searches the
+/// run again for each mark.
+struct Decomposed<'a> {
+    /// The text, without the characters that are complete.
+    text: &'a str,
+    /// The number of finished characters of the decomposition of `text`.
+    finished: usize,
+    /// The class and the place of the last mark of the current run.
+    last: Option<(u8, usize)>,
+}
+
+impl<'a> Decomposed<'a> {
+    const fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            finished: 0,
+            last: None,
+        }
+    }
+
+    /// Finds the next mark of the current run, and the starter that ends it. Both
+    /// have their place in the decomposition.
+    fn find_next(&self) -> (Option<Mark>, Option<(usize, char)>) {
+        let mut next: Option<Mark> = None;
+        let mut starter = None;
+        let mut place = 0;
+        for character in self.text.chars() {
+            decompose_canonical(character, |part| {
+                if place >= self.finished && starter.is_none() {
+                    let class = canonical_combining_class(part);
+                    if class == 0 {
+                        starter = Some((place, part));
+                    } else if self.last.is_none_or(|last| (class, place) > last)
+                        && next.is_none_or(|(least, ..)| class < least)
+                    {
+                        next = Some((class, place, part));
+                    }
+                }
+                place += 1;
+            });
+            if starter.is_some() {
+                break;
+            }
+        }
+        (next, starter)
+    }
+
+    /// Ends the run with the starter at `place`.
+    fn finish_run(&mut self, place: usize) {
+        self.last = None;
+        self.finished = place + 1;
+        while let Some(character) = self.text.chars().next() {
+            let mut length = 0;
+            decompose_canonical(character, |_| length += 1);
+            if length > self.finished {
+                break;
+            }
+            self.finished -= length;
+            self.text = &self.text[character.len_utf8()..];
+        }
+    }
+}
+
+impl Iterator for Decomposed<'_> {
+    type Item = char;
+
+    fn next(&mut self) -> Option<char> {
+        let (mark, starter) = self.find_next();
+        if let Some((class, place, mark)) = mark {
+            self.last = Some((class, place));
+            return Some(mark);
+        }
+        let (place, starter) = starter?;
+        self.finish_run(place);
+        Some(starter)
+    }
+}
 
 /// Streaming normalization and optional case folding.
 struct NormalizedChars<I> {
@@ -59,7 +144,7 @@ where
 
 fn normalized_chars(name: &str, case_fold: bool) -> impl Iterator<Item = char> + '_ {
     NormalizedChars {
-        chars: name.nfd(),
+        chars: Decomposed::new(name),
         lowercase: None,
         case_fold,
     }
@@ -71,9 +156,12 @@ fn normalized_chars(name: &str, case_fold: bool) -> impl Iterator<Item = char> +
 /// This is the canonical form APFS hashes and compares; the hash and the
 /// fallback comparison in [`crate::directory`] both go through it, so they
 /// always agree.
-#[must_use]
-pub fn normalize_fold(name: &str, case_fold: bool) -> Vec<char> {
-    normalized_chars(name, case_fold).collect()
+///
+/// # Errors
+///
+/// Returns an error without memory for the sequence.
+pub fn normalize_fold(name: &str, case_fold: bool) -> Result<Vec<char>, OutOfMemory> {
+    try_collect(normalized_chars(name, case_fold))
 }
 
 /// Compares two APFS names without materializing their normalized forms.
@@ -118,6 +206,35 @@ fn pack_hash_len(hash: u32, name_len: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use unicode_normalization::UnicodeNormalization;
+
+    #[test]
+    fn decomposition_agrees_with_the_unicode_crate() {
+        // Each character alone, and between marks of other classes.
+        for character in '\0'..=char::MAX {
+            let text = alloc::format!("{character}\u{301}\u{316}{character}");
+            assert!(Decomposed::new(&text).eq(text.nfd()), "{character:?}");
+        }
+        // Long runs of marks in each order, at the start and after a starter.
+        let marks = [
+            '\u{301}',
+            '\u{316}',
+            '\u{334}',
+            '\u{345}',
+            '\u{1D165}',
+            '\u{344}',
+        ];
+        for seed in 0..500_usize {
+            let text: alloc::string::String = (0..seed % 90)
+                .map(|index| match (seed * 31 + index * index * 7) % 8 {
+                    other @ 0..6 => marks[other],
+                    6 => '\u{1E69}',
+                    _ => 'q',
+                })
+                .collect();
+            assert!(Decomposed::new(&text).eq(text.nfd()), "{text:?}");
+        }
+    }
 
     #[test]
     fn crc32c_matches_the_standard_check_vector() {
@@ -132,11 +249,11 @@ mod tests {
     #[test]
     fn normalize_fold_lowercases_ascii_when_folding() {
         assert_eq!(
-            normalize_fold("ReadMe", true),
+            normalize_fold("ReadMe", true).unwrap(),
             vec!['r', 'e', 'a', 'd', 'm', 'e']
         );
         assert_eq!(
-            normalize_fold("ReadMe", false),
+            normalize_fold("ReadMe", false).unwrap(),
             vec!['R', 'e', 'a', 'd', 'M', 'e']
         );
     }
@@ -144,7 +261,10 @@ mod tests {
     #[test]
     fn normalize_fold_decomposes_a_precomposed_accent() {
         // U+00E9 (é) decomposes to 'e' + U+0301 (combining acute accent).
-        assert_eq!(normalize_fold("\u{00E9}", false), vec!['e', '\u{0301}']);
+        assert_eq!(
+            normalize_fold("\u{00E9}", false).unwrap(),
+            vec!['e', '\u{0301}']
+        );
     }
 
     #[test]

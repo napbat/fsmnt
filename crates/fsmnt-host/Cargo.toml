@@ -9,26 +9,29 @@ license.workspace = true
 repository.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-fsmnt-device = { workspace = true }
+fsmnt-device = { workspace = true, features = ["std"] }
+fsmnt-hostfile = { workspace = true }
 fsmnt-proxy = { workspace = true }
 libc = { workspace = true }
 linux-raw-sys = { workspace = true, features = ["ioctl"] }
+thiserror = { workspace = true, features = ["std"] }
 tracing = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-fsmnt-device = { workspace = true }
+fsmnt-device = { workspace = true, features = ["std"] }
+fsmnt-hostfile = { workspace = true }
 fsmnt-proxy = { workspace = true }
 libc = { workspace = true }
 tracing = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-fsmnt-device = { workspace = true }
+fsmnt-device = { workspace = true, features = ["std"] }
+fsmnt-hostfile = { workspace = true }
 fsmnt-proxy = { workspace = true }
 tracing = { workspace = true }
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
-    "Win32_System_IO",
     "Win32_System_Ioctl",
 ] }
 

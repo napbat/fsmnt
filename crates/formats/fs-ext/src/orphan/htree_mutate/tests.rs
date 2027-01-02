@@ -208,7 +208,7 @@ where
     F: FnOnce(&mut HtreeSurgeon<'_, '_, fsmnt_testkit::Cursor<Vec<u8>>>) -> DirReplayOutcome,
 {
     let mut cursor = fsmnt_testkit::Cursor::new(image.to_vec());
-    let mut mutator = Mutator::new(ext, &sb_host_block(ext, image));
+    let mut mutator = Mutator::new(ext, &sb_host_block(ext, image)).expect("the mutator");
     let outcome = {
         let mut surgeon = HtreeSurgeon::new(ext, &mut cursor, &mut mutator);
         body(&mut surgeon)
@@ -274,7 +274,7 @@ fn add_entry_skips_unsupported_htree_variant_without_aborting() {
     image[off..off + 4].copy_from_slice(&flags.to_le_bytes());
 
     let mut cursor = fsmnt_testkit::Cursor::new(image.clone());
-    let mut mutator = Mutator::new(&ext, &sb_host_block(&ext, &image));
+    let mut mutator = Mutator::new(&ext, &sb_host_block(&ext, &image)).expect("the mutator");
     let outcome = {
         let mut surgeon = HtreeSurgeon::new(&ext, &mut cursor, &mut mutator);
         surgeon
@@ -430,7 +430,7 @@ fn unlink_from_htree_parent_removes_entry() {
 fn unlink_missing_name_reports_target_missing() {
     let (ext, image) = fixture();
     let mut cursor = fsmnt_testkit::Cursor::new(image.clone());
-    let mut mutator = Mutator::new(&ext, &sb_host_block(&ext, &image));
+    let mut mutator = Mutator::new(&ext, &sb_host_block(&ext, &image)).expect("the mutator");
     let outcome = {
         let mut surgeon = HtreeSurgeon::new(&ext, &mut cursor, &mut mutator);
         surgeon
@@ -441,15 +441,15 @@ fn unlink_missing_name_reports_target_missing() {
 }
 
 #[test]
-fn unlink_emptying_leaf_prunes_dx_entry() {
-    // The fourth leaf (dx_entry 3) holds only 8 entries; remove all of
-    // them so the leaf empties and its dx_entry is pruned.
+fn unlink_keeps_an_empty_leaf_in_the_index() {
+    // The fourth leaf (dx_entry 3) holds only 8 entries. Linux keeps the
+    // empty leaf, and e2fsck reports a block that the index does not have.
     let (ext, image) = fixture();
     let mut cursor = fsmnt_testkit::Cursor::new(image.clone());
     let names = leaf_three_entry_names(&ext, &image);
     assert!(!names.is_empty(), "fourth leaf must hold entries");
 
-    let mut mutator = Mutator::new(&ext, &sb_host_block(&ext, &image));
+    let mut mutator = Mutator::new(&ext, &sb_host_block(&ext, &image)).expect("the mutator");
     {
         let mut surgeon = HtreeSurgeon::new(&ext, &mut cursor, &mut mutator);
         for (inode, name) in &names {
@@ -462,7 +462,6 @@ fn unlink_emptying_leaf_prunes_dx_entry() {
     let delta = mutator.finalize(&mut cursor).expect("finalize");
     let after = apply_delta(&ext, &image, &delta);
 
-    // dx_root lost the now-empty leaf's dx_entry (count 4 -> 3).
     let bs = ext.block_size() as usize;
     let mut rc = fsmnt_testkit::Cursor::new(after.clone());
     let reopened = Ext::open_lenient(&mut rc).expect("reopen");
@@ -476,7 +475,7 @@ fn unlink_emptying_leaf_prunes_dx_entry() {
     let root = &after[usize::try_from(root_pblk).expect("the test fixture value fits in usize") * bs
         ..usize::try_from(root_pblk).expect("the test fixture value fits in usize") * bs + bs];
     let count = u16::from_le_bytes([root[0x22], root[0x23]]);
-    assert_eq!(count, 3, "emptied leaf's dx_entry must be pruned");
+    assert_eq!(count, 4, "the index must keep the empty leaf");
     assert_dx_and_leaf_checksums(&ext, &after);
 }
 

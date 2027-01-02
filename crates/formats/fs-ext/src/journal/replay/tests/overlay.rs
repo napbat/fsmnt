@@ -11,7 +11,7 @@ fn block_overlay_overlay_source_accessors_return_stored_fields() {
     let canary_bytes: alloc::vec::Vec<u8> = (10u8..18).collect();
     let overlay = BlockOverlay {
         block_size: 1024,
-        blocks: BTreeMap::new(),
+        blocks: SortedMap::new(),
         // The value 2 differs from both real host blocks, 0 and 1.
         sb_host_block: 2,
         sb_host_block_content: canary_bytes.clone().into_boxed_slice(),
@@ -61,7 +61,7 @@ fn apply_restores_escape_and_suppresses_revoked() {
         u32::try_from(bs).expect("the test fixture value fits in u32"),
         mode,
     );
-    let mut st = WalkState::new(&source);
+    let mut st = WalkState::new(&source).expect("the walk state");
 
     st.plan_committed.push(CommittedTx {
         sequence: 1,
@@ -77,10 +77,12 @@ fn apply_restores_escape_and_suppresses_revoked() {
     let mut escaped_content = alloc::vec![0u8; bs];
     escaped_content[0..4].copy_from_slice(&0u32.to_be_bytes());
     st.latest
-        .insert(10, (1, 0, escaped_content.into_boxed_slice(), true));
+        .insert(10, (1, 0, escaped_content.into_boxed_slice(), true))
+        .expect("memory for the test");
     st.latest
-        .insert(20, (1, 0, alloc::vec![0u8; bs].into_boxed_slice(), false));
-    st.revocations.insert(20, 2);
+        .insert(20, (1, 0, alloc::vec![0u8; bs].into_boxed_slice(), false))
+        .expect("memory for the test");
+    st.revocations.insert(20, 2).expect("memory for the test");
 
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/ext4.img");
     let bytes = std::fs::read(&path).expect("ext4.img fixture");
@@ -109,7 +111,7 @@ fn apply_drops_out_of_range_blocks() {
         u32::try_from(bs).expect("the test fixture value fits in u32"),
         JournalChecksumMode::None,
     );
-    let mut st = WalkState::new(&source);
+    let mut st = WalkState::new(&source).expect("the walk state");
 
     st.plan_committed.push(CommittedTx {
         sequence: 1,
@@ -126,11 +128,14 @@ fn apply_drops_out_of_range_blocks() {
     st.committed_meta.push((10, 1, 0, false));
     st.committed_meta.push((u64::MAX - 1, 1, 0, false));
     st.latest
-        .insert(10, (1, 0, alloc::vec![0u8; bs].into_boxed_slice(), false));
-    st.latest.insert(
-        u64::MAX - 1,
-        (1, 0, alloc::vec![0u8; bs].into_boxed_slice(), false),
-    );
+        .insert(10, (1, 0, alloc::vec![0u8; bs].into_boxed_slice(), false))
+        .expect("memory for the test");
+    st.latest
+        .insert(
+            u64::MAX - 1,
+            (1, 0, alloc::vec![0u8; bs].into_boxed_slice(), false),
+        )
+        .expect("memory for the test");
 
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/ext4.img");
     let bytes = std::fs::read(&path).expect("ext4.img fixture");

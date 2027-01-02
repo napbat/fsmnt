@@ -1,8 +1,8 @@
 //! File data, the allocation and the marks of the volume.
 
 use fs_fat::{Fat, FatError, FatType, FatWriter};
-use fsmnt_testkit::Cursor;
 use fsmnt_testkit::fat::EmptyFat;
+use fsmnt_testkit::{Cursor, checked_locks};
 
 use crate::support::{FAT12, FAT16, FAT32, TIME, check, pattern};
 
@@ -10,7 +10,7 @@ use crate::support::{FAT12, FAT16, FAT32, TIME, check, pattern};
 fn a_write_beyond_the_end_leaves_zeros() {
     for layout in [FAT12, FAT16, FAT32] {
         let mut fs = Cursor::new(layout.build());
-        let mut volume = FatWriter::new(&mut fs).expect("open for writes");
+        let mut volume = FatWriter::new(&mut fs, checked_locks()).expect("open for writes");
         // Old data in the free clusters must not appear.
         let old = volume.create_file(&mut fs, "old", TIME).expect("create");
         volume
@@ -43,15 +43,15 @@ fn a_write_beyond_the_end_leaves_zeros() {
 fn a_full_volume_keeps_what_fits() {
     for layout in [FAT12, FAT16, FAT32] {
         let mut fs = Cursor::new(layout.build());
-        let mut volume = FatWriter::new(&mut fs).expect("open for writes");
-        let free = volume.free_clusters(&mut fs).expect("count");
+        let mut volume = FatWriter::new(&mut fs, checked_locks()).expect("open for writes");
+        let free = volume.free_clusters();
         let space = usize::try_from(free * volume.fat().cluster_size()).expect("small");
         let data = pattern(3, space + 1);
 
         let big = volume.create_file(&mut fs, "BIG", TIME).expect("create");
         let result = volume.set_size(&mut fs, &big, data.len() as u64, TIME);
         assert!(matches!(result, Err(FatError::DiskFull)));
-        assert_eq!(volume.free_clusters(&mut fs).expect("count"), free);
+        assert_eq!(volume.free_clusters(), free);
 
         let count = volume
             .write(&mut fs, &big, 0, &data, TIME)
@@ -78,7 +78,7 @@ fn a_full_volume_keeps_what_fits() {
 #[test]
 fn a_file_has_less_than_4_gib() {
     let mut fs = Cursor::new(FAT32.build());
-    let mut volume = FatWriter::new(&mut fs).expect("open for writes");
+    let volume = FatWriter::new(&mut fs, checked_locks()).expect("open for writes");
     let file = volume.create_file(&mut fs, "file", TIME).expect("create");
     for offset in [u64::from(u32::MAX), u64::MAX] {
         let result = volume.write(&mut fs, &file, offset, b"x", TIME);
@@ -91,8 +91,8 @@ fn a_file_has_less_than_4_gib() {
 #[test]
 fn a_handle_outlives_the_name() {
     let mut fs = Cursor::new(FAT32.build());
-    let mut volume = FatWriter::new(&mut fs).expect("open for writes");
-    let free = volume.free_clusters(&mut fs).expect("count");
+    let volume = FatWriter::new(&mut fs, checked_locks()).expect("open for writes");
+    let free = volume.free_clusters();
     let file = volume.create_file(&mut fs, "file", TIME).expect("create");
     volume
         .create_directory(&mut fs, "sub", TIME)
@@ -141,7 +141,7 @@ fn a_handle_outlives_the_name() {
         .remove_file(&mut fs, "sub/a long new name")
         .expect("remove");
     volume.remove_directory(&mut fs, "sub").expect("remove");
-    assert_eq!(volume.free_clusters(&mut fs).expect("count"), free);
+    assert_eq!(volume.free_clusters(), free);
 }
 
 #[test]
@@ -149,7 +149,7 @@ fn the_marks_follow_the_changes() {
     for (layout, state) in [(FAT12, 0x25), (FAT16, 0x25), (FAT32, 0x41)] {
         let clean = layout.build();
         let mut fs = Cursor::new(clean.clone());
-        let mut volume = FatWriter::new(&mut fs).expect("open for writes");
+        let mut volume = FatWriter::new(&mut fs, checked_locks()).expect("open for writes");
         volume.finish(&mut fs).expect("finish");
         assert!(*fs.get_ref() == clean, "no change, no write");
 
@@ -158,12 +158,12 @@ fn the_marks_follow_the_changes() {
             .write(&mut fs, &file, 0, &pattern(1, 5000), TIME)
             .expect("write");
         assert_eq!(fs.get_ref()[state], 1);
-        let again = FatWriter::new(&mut fs).expect("open the dirty volume");
+        let again = FatWriter::new(&mut fs, checked_locks()).expect("open the dirty volume");
         assert!(again.was_dirty());
 
         volume.finish(&mut fs).expect("finish");
         assert_eq!(fs.get_ref()[state], 0);
-        let again = FatWriter::new(&mut fs).expect("open the clean volume");
+        let again = FatWriter::new(&mut fs, checked_locks()).expect("open the clean volume");
         assert!(!again.was_dirty());
 
         let fat = Fat::new(&mut fs).expect("open the volume");
@@ -183,7 +183,7 @@ fn a_dirty_volume_stays_dirty() {
     let mut image = FAT16.build();
     image[0x25] = 1;
     let mut fs = Cursor::new(image);
-    let mut volume = FatWriter::new(&mut fs).expect("open for writes");
+    let mut volume = FatWriter::new(&mut fs, checked_locks()).expect("open for writes");
     assert!(volume.was_dirty());
     volume.create_file(&mut fs, "file", TIME).expect("create");
     volume.finish(&mut fs).expect("finish");
@@ -198,7 +198,7 @@ fn one_active_copy_of_the_table_is_the_only_one_to_change() {
     let start = 32 * 512;
     image[start..start + 512].fill(0xAB);
     let mut fs = Cursor::new(image);
-    let mut volume = FatWriter::new(&mut fs).expect("open for writes");
+    let mut volume = FatWriter::new(&mut fs, checked_locks()).expect("open for writes");
     let file = volume.create_file(&mut fs, "file", TIME).expect("create");
     volume
         .write(&mut fs, &file, 0, &pattern(1, 5000), TIME)
@@ -227,7 +227,7 @@ fn a_damaged_layout_is_not_writable() {
     for damage in damages {
         let mut image = FAT16.build();
         damage(&mut image);
-        let result = FatWriter::new(&mut Cursor::new(image));
+        let result = FatWriter::new(&mut Cursor::new(image), checked_locks());
         assert!(matches!(result, Err(FatError::NotWritable { .. })));
     }
 }
@@ -236,7 +236,7 @@ fn a_damaged_layout_is_not_writable() {
 fn a_damaged_chain_is_an_error_and_changes_nothing() {
     for link in [0_u16, 1, 2, 3, 0xFFF0] {
         let mut fs = Cursor::new(FAT16.build());
-        let mut volume = FatWriter::new(&mut fs).expect("open for writes");
+        let mut volume = FatWriter::new(&mut fs, checked_locks()).expect("open for writes");
         let file = volume.create_file(&mut fs, "file", TIME).expect("create");
         volume
             .write(&mut fs, &file, 0, &pattern(1, 4096), TIME)
@@ -247,7 +247,7 @@ fn a_damaged_chain_is_an_error_and_changes_nothing() {
         let mut image = fs.into_inner();
         image[512 + 6..512 + 8].copy_from_slice(&link.to_le_bytes());
         let mut fs = Cursor::new(image);
-        let mut volume = FatWriter::new(&mut fs).expect("open for writes");
+        let volume = FatWriter::new(&mut fs, checked_locks()).expect("open for writes");
         let result = volume.remove_file(&mut fs, "file");
         assert!(result.is_err(), "{link}");
         let file = volume.open(&mut fs, "file").expect("open");
@@ -270,7 +270,7 @@ fn entries_of_all_widths_cross_sectors() {
         ..FAT12
     };
     let mut fs = Cursor::new(layout.build());
-    let mut volume = FatWriter::new(&mut fs).expect("open for writes");
+    let mut volume = FatWriter::new(&mut fs, checked_locks()).expect("open for writes");
     let data = pattern(5, 3900 * 512);
     let file = volume.create_file(&mut fs, "file", TIME).expect("create");
     volume.write(&mut fs, &file, 0, &data, TIME).expect("write");

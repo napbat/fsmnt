@@ -1,4 +1,4 @@
-use alloc::vec;
+use fsmnt_parser_core::memory::{try_push, try_zeroed};
 use zerocopy::byteorder::{U16, U32};
 use zerocopy::{FromBytes, Immutable, KnownLayout, LittleEndian as LE, Unaligned};
 
@@ -134,7 +134,7 @@ pub(crate) fn read_child_node<T: Read + Seek>(
         return Err(ExtError::BlockOutOfRange { block });
     }
     fs.seek(SeekFrom::Start(block * u64::from(ext.block_size)))?;
-    let mut node = vec![0u8; ext.block_size as usize];
+    let mut node = try_zeroed(ext.block_size as usize)?;
     fs.read_exact(&mut node)?;
 
     // On METADATA_CSUM filesystems, external extent blocks must have a valid
@@ -210,6 +210,11 @@ fn collect_tagged_node<T: Read + Seek>(
     }
 
     let entry_data = &node[12..];
+    // Each item has at least one block of its own, unless the tree is damaged
+    // and leads to one block again and again.
+    if out.len() as u64 > ext.blocks_count {
+        return Err(ExtError::InvalidExtentHeader { inode });
+    }
 
     if depth == 0 {
         collect_tagged_leaf_blocks(ext, entry_data, entries, out)?;
@@ -256,11 +261,12 @@ fn collect_tagged_leaf_blocks(
                 block: first_invalid,
             });
         }
-        out.push(ExtentAllocation::Data {
+        let data = ExtentAllocation::Data {
             physical_start: decoded.physical_block,
             block_len: decoded.len,
             logical_block_start: decoded.logical_block,
-        });
+        };
+        try_push(out, data)?;
     }
     Ok(())
 }
@@ -291,7 +297,7 @@ fn collect_tagged_index_blocks<T: Read + Seek>(
         }
 
         // The index block itself is metadata — tag it accordingly.
-        out.push(ExtentAllocation::IndexBlock(child_block));
+        try_push(out, ExtentAllocation::IndexBlock(child_block))?;
 
         let depth = hdr.eh_depth.get();
         let buf = read_child_node(ext, fs, inode, generation, child_block, depth)?;
@@ -319,8 +325,11 @@ pub(crate) fn collect_extents_into<T: Read + Seek>(
                 physical_start,
                 block_len,
                 ..
-            } => out.extend(physical_start..physical_start + u64::from(block_len)),
-            ExtentAllocation::IndexBlock(block) => out.push(block),
+            } => {
+                out.try_reserve(block_len as usize)?;
+                out.extend(physical_start..physical_start + u64::from(block_len));
+            }
+            ExtentAllocation::IndexBlock(block) => try_push(out, block)?,
         }
     }
     Ok(())
@@ -387,7 +396,10 @@ fn search_leaf(entry_data: &[u8], entries: u16, logical_block: u32) -> Option<Ex
 
         let ext = decode_extent(raw);
         let start = ext.logical_block;
-        if logical_block >= start && logical_block < start + ext.len {
+        if logical_block
+            .checked_sub(start)
+            .is_some_and(|before| before < ext.len)
+        {
             return Some(ext);
         }
     }

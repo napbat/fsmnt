@@ -12,13 +12,7 @@
 //!
 //! Apple File System Reference, `15-sealed-volumes.md`.
 
-use alloc::vec;
 use alloc::vec::Vec;
-
-#[cfg(not(feature = "std"))]
-use alloc::collections::{BTreeMap, BTreeSet};
-#[cfg(feature = "std")]
-use std::collections::{BTreeMap, BTreeSet};
 
 use crate::btree::BtreeNode;
 use crate::checkpoint::read_block;
@@ -26,6 +20,8 @@ use crate::checksum;
 use crate::error::{ApfsError, Result};
 use crate::extent::{FileExtent, J_FILE_EXTENT_LEN_MASK};
 use crate::io::{Read, Seek};
+use fsmnt_parser_core::memory::{sort_by_key, try_push, try_to_vec};
+use fsmnt_parser_core::traverse::{FsId, FsIdSet};
 
 /// Size of a `fext_tree_key_t` — `private_id` (8) + `logical_addr` (8).
 const FEXT_TREE_KEY_SIZE: usize = 16;
@@ -59,7 +55,8 @@ impl FextTree {
     ///
     /// Each node is Fletcher-64 verified, and the walk is bounded by
     /// `MAX_FEXT_TREE_NODES` so a corrupt or cyclic tree cannot loop.
-    /// Each file's extents are returned sorted by logical offset.
+    /// The files are sorted by their id, and the extents of a file by their
+    /// logical offset.
     ///
     /// # Errors
     ///
@@ -71,11 +68,12 @@ impl FextTree {
         &self,
         reader: &mut T,
         block_size: u32,
-    ) -> Result<BTreeMap<u64, Vec<FileExtent>>> {
-        let mut extents: BTreeMap<u64, Vec<FileExtent>> = BTreeMap::new();
-        let mut pending = vec![self.root];
+    ) -> Result<Vec<(u64, Vec<FileExtent>)>> {
+        let mut extents = Vec::new();
+        let mut pending = try_to_vec(&[self.root])?;
         // A node has one parent, so each address enters the queue one time.
-        let mut queued = BTreeSet::from([self.root]);
+        let mut queued = FsIdSet::new();
+        queued.insert(FsId(self.root))?;
         let mut visited = 0usize;
         while let Some(addr) = pending.pop() {
             check_fext_visit_budget(&mut visited)?;
@@ -89,8 +87,7 @@ impl FextTree {
             if node.is_leaf() {
                 for index in 0..node.key_count() {
                     let entry = node.entry(index, FEXT_TREE_KEY_SIZE, FEXT_TREE_VAL_SIZE)?;
-                    let (private_id, extent) = parse_fext_record(entry.key, entry.value)?;
-                    extents.entry(private_id).or_default().push(extent);
+                    try_push(&mut extents, parse_fext_record(entry.key, entry.value)?)?;
                 }
             } else {
                 for index in 0..node.key_count() {
@@ -107,20 +104,25 @@ impl FextTree {
                             reason: "non-leaf child link is not a block address",
                         })?;
                     let child = u64::from_le_bytes(oid);
-                    if !queued.insert(child) {
+                    if !queued.insert(FsId(child))? {
                         return Err(ApfsError::Malformed {
                             structure: "fext_tree",
                             reason: "node has more than one parent",
                         });
                     }
-                    pending.push(child);
+                    try_push(&mut pending, child)?;
                 }
             }
         }
-        for runs in extents.values_mut() {
-            runs.sort_by_key(|extent| extent.logical_addr);
+        sort_by_key(&mut extents, |(id, extent)| (*id, extent.logical_addr));
+        let mut files = Vec::new();
+        for file in extents.chunk_by(|(left, _), (right, _)| left == right) {
+            let mut runs = Vec::new();
+            runs.try_reserve_exact(file.len())?;
+            runs.extend(file.iter().map(|(_, extent)| *extent));
+            try_push(&mut files, (file[0].0, runs))?;
         }
-        Ok(extents)
+        Ok(files)
     }
 }
 
@@ -207,14 +209,16 @@ mod tests {
                 u32::try_from(BLK).expect("the test fixture value fits in u32"),
             )
             .unwrap();
-        let file7 = &extents[&7];
+        let [(7, file7), (9, file9)] = extents.as_slice() else {
+            panic!("two files, sorted by id: {extents:?}");
+        };
         // Extents are returned sorted by logical offset.
         assert_eq!(file7.len(), 2);
         assert_eq!(file7[0].logical_addr, 0);
         assert_eq!(file7[0].phys_block_num, 40);
         assert_eq!(file7[1].logical_addr, 4096);
-        assert_eq!(extents[&9].len(), 1);
-        assert_eq!(extents[&9][0].length, 8192);
+        assert_eq!(file9.len(), 1);
+        assert_eq!(file9[0].length, 8192);
     }
 
     #[test]
@@ -256,15 +260,10 @@ mod tests {
     fn an_empty_tree_yields_no_extents() {
         let mut image = vec![0u8; BLK];
         image.extend(fext_leaf(&[]));
-        let mut reader = Cursor::new(image);
-        assert!(
-            FextTree::new(1)
-                .collect(
-                    &mut reader,
-                    u32::try_from(BLK).expect("the test fixture value fits in u32")
-                )
-                .unwrap()
-                .is_empty()
+        let files = FextTree::new(1).collect(
+            &mut Cursor::new(image),
+            u32::try_from(BLK).expect("the test fixture value fits in u32"),
         );
+        assert_eq!(files.unwrap(), []);
     }
 }

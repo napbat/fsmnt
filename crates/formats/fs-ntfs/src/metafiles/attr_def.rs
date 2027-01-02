@@ -10,6 +10,7 @@ use crate::file::KnownNtfsFileRecordNumber;
 use crate::io::{Read, Seek};
 use crate::ntfs::Ntfs;
 use fsmnt_parser_core::io::FsReadSeek;
+use fsmnt_parser_core::memory::try_zeroed;
 
 /// Size of a single `$AttrDef` entry on disk, in bytes.
 const ATTR_DEF_ENTRY_SIZE: usize = 160;
@@ -178,7 +179,7 @@ impl NtfsAttrDef {
                 expected: u64::try_from(usize::MAX).unwrap_or(u64::MAX),
                 actual: value_length,
             })?;
-        let mut data = alloc::vec![0u8; len];
+        let mut data = try_zeroed(len)?;
         data_value.read_exact(fs, &mut data)?;
 
         Ok(Self { data })

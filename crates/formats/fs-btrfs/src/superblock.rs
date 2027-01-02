@@ -3,12 +3,14 @@
 mod backup;
 mod zoned;
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use crate::checksum::ChecksumType;
 use crate::chunk::{MIN_SYSTEM_CHUNK_ARRAY_SIZE, parse_system_chunks};
 use crate::error::{BtrfsError, Result};
-use fsmnt_parser_core::io::{Read, Seek, SeekFrom};
+use fsmnt_parser_core::io::ReadAt;
+use fsmnt_parser_core::memory::{try_box, try_to_vec, try_zeroed};
 use zerocopy::{
     FromBytes, Immutable, IntoBytes, KnownLayout, LittleEndian as LE, U16, U32, U64, Unaligned,
 };
@@ -161,9 +163,9 @@ pub struct BtrfsSuperblock {
     log_root_level: u8,
     device_id: u64,
     device_uuid: [u8; 16],
-    label: [u8; LABEL_SIZE],
-    system_chunk_array: [u8; SYSTEM_CHUNK_ARRAY_CAPACITY],
-    system_chunk_array_size: usize,
+    /// Without the bytes after the first null byte.
+    label: Vec<u8>,
+    system_chunk_array: Vec<u8>,
     root_backups: Vec<BtrfsRootBackup>,
 }
 
@@ -235,14 +237,11 @@ impl BtrfsSuperblock {
             &raw.root_backups,
             geometry.sector_size,
             raw.generation.get(),
-        );
-        validate_device_item(raw, incompat_flags, geometry.sector_size)?;
-        let (system_chunk_array, system_chunk_array_size) = parse_system_chunk_array(raw)?;
-        parse_system_chunks(
-            &system_chunk_array[..system_chunk_array_size],
-            geometry.sector_size,
-            incompat_flags,
         )?;
+        validate_device_item(raw, incompat_flags, geometry.sector_size)?;
+        let label = raw.label.split(|byte| *byte == 0).next().unwrap_or(&[]);
+        let system_chunk_array = parse_system_chunk_array(raw)?;
+        parse_system_chunks(&system_chunk_array, geometry.sector_size, incompat_flags)?;
 
         Ok(Self {
             fsid: raw.fsid,
@@ -274,9 +273,8 @@ impl BtrfsSuperblock {
             log_root_level: roots.log_root_level,
             device_id: raw.device.device_id.get(),
             device_uuid: raw.device.uuid,
-            label: raw.label,
+            label: try_to_vec(label)?,
             system_chunk_array,
-            system_chunk_array_size,
             root_backups,
         })
     }
@@ -506,7 +504,7 @@ impl BtrfsSuperblock {
     /// Serialized bootstrap chunk records.
     #[must_use]
     pub fn system_chunk_array(&self) -> &[u8] {
-        &self.system_chunk_array[..self.system_chunk_array_size]
+        &self.system_chunk_array
     }
 
     /// Valid historical root sets embedded in this superblock mirror.
@@ -521,12 +519,7 @@ impl BtrfsSuperblock {
     /// Volume label bytes, truncated at the first null byte.
     #[must_use]
     pub fn label_bytes(&self) -> &[u8] {
-        let length = self
-            .label
-            .iter()
-            .position(|byte| *byte == 0)
-            .unwrap_or(self.label.len());
-        &self.label[..length]
+        &self.label
     }
 
     /// UTF-8 volume label, or `None` when the on-disk label is not UTF-8.
@@ -536,7 +529,7 @@ impl BtrfsSuperblock {
     }
 }
 
-pub(crate) fn read_best_superblock<R: Read + Seek>(reader: &mut R) -> Result<BtrfsSuperblock> {
+pub(crate) fn read_best_superblock<R: ReadAt>(reader: &R) -> Result<Box<BtrfsSuperblock>> {
     let locations = SUPERBLOCK_MIRROR_OFFSETS.map(|mirror_address| SuperblockLocation {
         read_offset: mirror_address,
         mirror_address,
@@ -544,10 +537,10 @@ pub(crate) fn read_best_superblock<R: Read + Seek>(reader: &mut R) -> Result<Btr
     read_best_superblock_at_locations(reader, locations)
 }
 
-pub(crate) fn read_best_zoned_superblock<R: Read + Seek>(
-    reader: &mut R,
+pub(crate) fn read_best_zoned_superblock<R: ReadAt>(
+    reader: &R,
     zoned: &BtrfsZonedDevice,
-) -> Result<BtrfsSuperblock> {
+) -> Result<Box<BtrfsSuperblock>> {
     let locations = zoned.superblock_locations()?;
     let superblock = read_best_superblock_at_locations(reader, locations)?;
     if !superblock.is_zoned() {
@@ -562,34 +555,17 @@ pub(crate) fn read_best_zoned_superblock<R: Read + Seek>(
 /// Probe the current superblock-log records of a zoned device for Btrfs
 /// identity without fully validating the filesystem.
 ///
-/// The reader position is restored before this function returns.
-///
 /// # Errors
 ///
-/// Returns an error when the zone report is inconsistent, a candidate cannot
-/// be read, or the original reader position cannot be restored.
-pub fn probe_zoned_superblock<R: Read + Seek + ?Sized>(
-    reader: &mut R,
+/// Returns an error when the zone report is inconsistent or a candidate cannot
+/// be read.
+pub fn probe_zoned_superblock<R: ReadAt + ?Sized>(
+    reader: &R,
     zoned: &BtrfsZonedDevice,
 ) -> Result<bool> {
-    let original_position = reader.stream_position()?;
-    let result = probe_zoned_superblock_inner(reader, zoned);
-    let restored = reader.seek(SeekFrom::Start(original_position));
-    match (result, restored) {
-        (Ok(found), Ok(_)) => Ok(found),
-        (Err(error), _) => Err(error),
-        (Ok(_), Err(error)) => Err(error.into()),
-    }
-}
-
-fn probe_zoned_superblock_inner<R: Read + Seek + ?Sized>(
-    reader: &mut R,
-    zoned: &BtrfsZonedDevice,
-) -> Result<bool> {
+    let mut data = try_zeroed(SUPERBLOCK_SIZE)?;
     for location in zoned.superblock_locations()? {
-        reader.seek(SeekFrom::Start(location.read_offset))?;
-        let mut data = [0_u8; SUPERBLOCK_SIZE];
-        reader.read_exact(&mut data)?;
+        reader.read_exact_at(location.read_offset, &mut data)?;
         let raw = RawSuperblock::ref_from_bytes(&data).map_err(|_| BtrfsError::BufferTooSmall {
             expected: SUPERBLOCK_SIZE,
             actual: data.len(),
@@ -604,12 +580,12 @@ fn probe_zoned_superblock_inner<R: Read + Seek + ?Sized>(
     Ok(false)
 }
 
-fn read_best_superblock_at_locations<R, I>(reader: &mut R, locations: I) -> Result<BtrfsSuperblock>
+fn read_best_superblock_at_locations<R, I>(reader: &R, locations: I) -> Result<Box<BtrfsSuperblock>>
 where
-    R: Read + Seek,
+    R: ReadAt,
     I: IntoIterator<Item = SuperblockLocation>,
 {
-    let mut best: Option<(BtrfsSuperblock, u64)> = None;
+    let mut best: Option<Box<BtrfsSuperblock>> = None;
     let mut first_error = None;
     for location in locations {
         let candidate = read_superblock_at(reader, location);
@@ -617,9 +593,9 @@ where
             Ok(candidate)
                 if best
                     .as_ref()
-                    .is_none_or(|(current, _)| candidate.generation() > current.generation()) =>
+                    .is_none_or(|current| candidate.generation() > current.generation()) =>
             {
-                best = Some((candidate, location.read_offset));
+                best = Some(candidate);
             }
             Ok(_) => {}
             Err(error) => {
@@ -629,25 +605,18 @@ where
             }
         }
     }
-    let (best, read_offset) =
-        best.ok_or_else(|| first_error.unwrap_or(BtrfsError::ZonedSuperblockNotFound))?;
-    let superblock_size =
-        u64::try_from(SUPERBLOCK_SIZE).map_err(|_| BtrfsError::IntegerOverflow)?;
-    let position = read_offset
-        .checked_add(superblock_size)
-        .ok_or(BtrfsError::IntegerOverflow)?;
-    reader.seek(SeekFrom::Start(position))?;
-    Ok(best)
+    best.ok_or_else(|| first_error.unwrap_or(BtrfsError::ZonedSuperblockNotFound))
 }
 
-fn read_superblock_at<R: Read + Seek>(
-    reader: &mut R,
+#[inline(never)]
+fn read_superblock_at<R: ReadAt>(
+    reader: &R,
     location: SuperblockLocation,
-) -> Result<BtrfsSuperblock> {
-    reader.seek(SeekFrom::Start(location.read_offset))?;
-    let mut data = [0_u8; SUPERBLOCK_SIZE];
-    reader.read_exact(&mut data)?;
-    BtrfsSuperblock::from_bytes_at(&data, location.mirror_address)
+) -> Result<Box<BtrfsSuperblock>> {
+    let mut data = try_zeroed(SUPERBLOCK_SIZE)?;
+    reader.read_exact_at(location.read_offset, &mut data)?;
+    let superblock = BtrfsSuperblock::from_bytes_at(&data, location.mirror_address)?;
+    Ok(try_box(superblock)?)
 }
 
 fn validate_header(
@@ -892,17 +861,13 @@ fn validate_device_item(raw: &RawSuperblock, incompat_flags: u64, sector_size: u
     Ok(())
 }
 
-fn parse_system_chunk_array(
-    raw: &RawSuperblock,
-) -> Result<([u8; SYSTEM_CHUNK_ARRAY_CAPACITY], usize)> {
+fn parse_system_chunk_array(raw: &RawSuperblock) -> Result<Vec<u8>> {
     let size_raw = raw.system_chunk_array_size.get();
     let size = usize::try_from(size_raw).map_err(|_| BtrfsError::IntegerOverflow)?;
     if !(MIN_SYSTEM_CHUNK_ARRAY_SIZE..=SYSTEM_CHUNK_ARRAY_CAPACITY).contains(&size) {
         return Err(BtrfsError::InvalidSystemChunkArraySize { actual: size_raw });
     }
-    let mut chunks = [0_u8; SYSTEM_CHUNK_ARRAY_CAPACITY];
-    chunks[..size].copy_from_slice(&raw.system_chunk_array[..size]);
-    Ok((chunks, size))
+    Ok(try_to_vec(&raw.system_chunk_array[..size])?)
 }
 
 fn validate_tree_root(tree: &'static str, logical: u64, level: u8, sector_size: u32) -> Result<()> {

@@ -29,7 +29,7 @@ fn free_allocations_non_bigalloc_clears_bits_and_tallies() {
     assert!(!ext.has_bigalloc(), "test assumes non-bigalloc fixture");
 
     let sb_host_block = alloc::vec![0u8; usize::try_from(ext.block_size()).expect("the test block size fits in usize")];
-    let mut mutator = Mutator::new(&ext, &sb_host_block);
+    let mut mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
 
     let first_data_block = first_data_block_of_root(&ext, &mut cursor)
         .expect("root inode has at least one data block");
@@ -60,7 +60,7 @@ fn free_allocations_non_bigalloc_dedupes_and_is_idempotent() {
     let mut cursor = fsmnt_testkit::Cursor::new(bytes);
     let ext = Ext::new(&mut cursor).expect("open ext4.img");
     let sb_host_block = alloc::vec![0u8; usize::try_from(ext.block_size()).expect("the test block size fits in usize")];
-    let mut mutator = Mutator::new(&ext, &sb_host_block);
+    let mut mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
 
     let first_data_block = first_data_block_of_root(&ext, &mut cursor)
         .expect("root inode has at least one data block");
@@ -88,7 +88,7 @@ fn free_allocations_bigalloc_detects_logical_cluster_overlap() {
     // Synthetic Ext with blocks_per_cluster = 4 → blocks 0..4 share cluster 0.
     let ext = Ext::dummy_for_test_bigalloc(4);
     let sb_host_block = alloc::vec![0u8; usize::try_from(ext.block_size()).expect("the test block size fits in usize")];
-    let mut mutator = Mutator::new(ext, &sb_host_block);
+    let mut mutator = Mutator::new(ext, &sb_host_block).expect("the mutator");
 
     let mut dummy_overlay = fsmnt_testkit::Cursor::new(alloc::vec![0u8; 1 << 20]);
 
@@ -137,7 +137,7 @@ fn free_allocations_bigalloc_same_logical_cluster_no_overlap() {
     // pass 1 didn't trip BigallocClusterOverlap.
     let ext = Ext::dummy_for_test_bigalloc(4);
     let sb_host_block = alloc::vec![0u8; usize::try_from(ext.block_size()).expect("the test block size fits in usize")];
-    let mut mutator = Mutator::new(ext, &sb_host_block);
+    let mut mutator = Mutator::new(ext, &sb_host_block).expect("the mutator");
 
     let mut dummy_overlay = fsmnt_testkit::Cursor::new(alloc::vec![0u8; 1 << 20]);
 
@@ -175,7 +175,7 @@ fn free_allocations_bigalloc_same_logical_cluster_no_overlap() {
 fn free_allocations_rejects_overflow_physical_start_plus_len() {
     let ext = Ext::dummy_for_test_bigalloc(1);
     let sb_host_block = alloc::vec![0u8; usize::try_from(ext.block_size()).expect("the test block size fits in usize")];
-    let mut mutator = Mutator::new(ext, &sb_host_block);
+    let mut mutator = Mutator::new(ext, &sb_host_block).expect("the mutator");
     let mut dummy = fsmnt_testkit::Cursor::new(alloc::vec![0u8; 1 << 20]);
     let runs = [AllocationRun {
         physical_start: u64::MAX,
@@ -196,7 +196,7 @@ fn free_allocations_rejects_physical_block_at_blocks_count() {
     let mut cursor = fsmnt_testkit::Cursor::new(bytes);
     let ext = Ext::new(&mut cursor).expect("open ext4.img");
     let sb_host_block = alloc::vec![0u8; usize::try_from(ext.block_size()).expect("the test block size fits in usize")];
-    let mut mutator = Mutator::new(&ext, &sb_host_block);
+    let mut mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
 
     let runs = [AllocationRun {
         physical_start: ext.blocks_count,
@@ -225,7 +225,7 @@ fn free_allocations_finalize_updates_superblock_free_count() {
         .expect("root inode has at least one data block");
     let sb_host_block = read_sb_block(&ext, &mut cursor);
     let pre_sb_free = decode_sb_free_blocks_count(&sb_host_block, &ext);
-    let mut mutator = Mutator::new(&ext, &sb_host_block);
+    let mut mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
 
     let runs = [AllocationRun {
         physical_start: first_data_block,

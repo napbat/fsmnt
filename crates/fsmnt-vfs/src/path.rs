@@ -1,6 +1,6 @@
 //! The form of a path in a filesystem.
 
-use std::borrow::Cow;
+use alloc::borrow::Cow;
 
 /// Normalizes a filesystem path by converting backslashes to forward slashes
 /// and stripping a leading drive letter (for example, `C:\foo` becomes
@@ -11,21 +11,24 @@ use std::borrow::Cow;
 /// remaining backslash requires an owned result.
 #[must_use]
 pub fn normalize_path(path: &str) -> Cow<'_, str> {
-    let without_drive = if path.len() >= 2
-        && path.as_bytes()[0].is_ascii_alphabetic()
-        && path.as_bytes()[1] == b':'
-    {
-        &path[2..]
-    } else {
-        path
-    };
-    let relative = without_drive.trim_start_matches(['/', '\\']);
-
+    let relative = relative_path(path);
     if relative.contains('\\') {
         Cow::Owned(relative.replace('\\', "/"))
     } else {
         Cow::Borrowed(relative)
     }
+}
+
+/// Removes a leading drive letter and the separators at the start of a path, as
+/// [`normalize_path`] does. It does not change the separators, so it needs no
+/// memory.
+#[must_use]
+pub fn relative_path(path: &str) -> &str {
+    let without_drive = match path.as_bytes() {
+        [drive, b':', ..] if drive.is_ascii_alphabetic() => &path[2..],
+        _ => path,
+    };
+    without_drive.trim_start_matches(['/', '\\'])
 }
 
 #[cfg(test)]

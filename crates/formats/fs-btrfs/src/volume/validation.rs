@@ -27,7 +27,8 @@ pub(super) fn should_select_primary(
 
 pub(super) fn validate_devices<R>(primary: &Device<R>, additional: &[Device<R>]) -> Result<()> {
     let devices = || core::iter::once(primary).chain(additional.iter());
-    let mut identities = Vec::with_capacity(additional.len().saturating_add(1));
+    let mut identities = Vec::new();
+    identities.try_reserve_exact(additional.len().saturating_add(1))?;
     for device in devices() {
         let superblock = &device.superblock;
         if superblock.sector_size() != primary.superblock.sector_size()

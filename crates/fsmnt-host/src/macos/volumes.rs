@@ -6,52 +6,35 @@ use std::path::PathBuf;
 use fsmnt_device::{
     HostDriveResult, HostVolumeResolver, LogicalVolume, LogicalVolumeId, PhysicalExtent,
 };
-use tracing::debug;
 
-use crate::macos::drives::{HostDrives, open_device};
+use crate::HostDrives;
+use crate::common::{log_volumes, open_volume, with_sizes};
 use crate::macos::iokit;
 
 impl HostVolumeResolver for HostDrives {
-    type VolumeReader = std::fs::File;
+    type VolumeReader = fsmnt_hostfile::HostFile;
 
     fn logical_volumes(extent: &PhysicalExtent) -> HostDriveResult<Vec<LogicalVolume>> {
         let volumes: Vec<LogicalVolume> = iokit::logical_media_for_extent(extent)
             .into_iter()
             .map(|media| {
                 let device_path = preferred_device_path(&media.bsd_name);
-                let mut volume = LogicalVolume::new(
+                let volume = LogicalVolume::new(
                     LogicalVolumeId::new(media.id),
                     device_path,
                     vec![extent.clone()],
                 )
-                .with_mount_points(mount_points_for(&media.bsd_name))
-                .with_length(media.length);
-                if let Some(sector_size) = media.sector_size {
-                    volume = volume.with_sector_size(sector_size);
-                }
-                volume
+                .with_mount_points(mount_points_for(&media.bsd_name));
+                with_sizes(volume, Some(media.length), media.sector_size)
             })
             .collect();
 
-        debug!(
-            drive = %extent.drive(),
-            offset = extent.offset(),
-            count = volumes.len(),
-            "logical-volume candidates for extent"
-        );
-        for volume in &volumes {
-            debug!(
-                volume = %volume.id(),
-                mount_points = ?volume.mount_points(),
-                "logical-volume candidate"
-            );
-        }
-
+        log_volumes(extent, &volumes);
         Ok(volumes)
     }
 
     fn open_logical_volume(volume: &LogicalVolume) -> HostDriveResult<Self::VolumeReader> {
-        open_device(&volume.device_path().to_string_lossy())
+        open_volume(volume)
     }
 }
 

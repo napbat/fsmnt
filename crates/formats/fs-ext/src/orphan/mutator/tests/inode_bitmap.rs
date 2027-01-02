@@ -8,7 +8,7 @@ fn clear_inode_bitmap_bit_tallies_decrement_and_seeds_bitmap_scratch() {
     let mut cursor = fsmnt_testkit::Cursor::new(bytes);
     let ext = Ext::new(&mut cursor).expect("open ext4.img");
     let sb_host_block = alloc::vec![0u8; usize::try_from(ext.block_size()).expect("the test block size fits in usize")];
-    let mut mutator = Mutator::new(&ext, &sb_host_block);
+    let mut mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
 
     mutator
         .clear_inode_bitmap_bit(&mut cursor, 2, false)
@@ -31,7 +31,7 @@ fn clear_inode_bitmap_bit_tallies_dir_when_was_dir_true() {
     let mut cursor = fsmnt_testkit::Cursor::new(bytes);
     let ext = Ext::new(&mut cursor).expect("open ext4.img");
     let sb_host_block = alloc::vec![0u8; usize::try_from(ext.block_size()).expect("the test block size fits in usize")];
-    let mut mutator = Mutator::new(&ext, &sb_host_block);
+    let mut mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
 
     mutator
         .clear_inode_bitmap_bit(&mut cursor, 2, true)
@@ -47,7 +47,7 @@ fn clear_inode_bitmap_bit_is_idempotent_when_bit_already_clear() {
     let mut cursor = fsmnt_testkit::Cursor::new(bytes);
     let ext = Ext::new(&mut cursor).expect("open ext4.img");
     let sb_host_block = alloc::vec![0u8; usize::try_from(ext.block_size()).expect("the test block size fits in usize")];
-    let mut mutator = Mutator::new(&ext, &sb_host_block);
+    let mut mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
 
     // The largest inode number on a clean fs is almost certainly free;
     // its bitmap bit is zero.

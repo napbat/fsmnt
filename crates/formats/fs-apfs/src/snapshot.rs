@@ -11,6 +11,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use bitflags::bitflags;
+use fsmnt_parser_core::memory::{try_lossy_string, try_push};
 
 use crate::catalog::{Catalog, J_KEY_SIZE, JObjType};
 use crate::error::{ApfsError, Result};
@@ -68,7 +69,10 @@ impl Snapshot {
     pub fn list<T: Read + Seek>(snap_meta_tree: &Catalog, reader: &mut T) -> Result<Vec<Self>> {
         let mut snapshots = Vec::new();
         for record in snap_meta_tree.records_of_kind(reader, JObjType::SnapMetadata)? {
-            snapshots.push(parse_snapshot(record.key_header.obj_id, &record.value)?);
+            try_push(
+                &mut snapshots,
+                parse_snapshot(record.key_header.obj_id, &record.value)?,
+            )?;
         }
         Ok(snapshots)
     }
@@ -105,7 +109,7 @@ fn parse_snapshot(xid: u64, value: &[u8]) -> Result<Snapshot> {
         flags: SnapMetaFlags::from_bits_retain(u32::from_le_bytes(
             value[44..48].try_into().expect("4 bytes"),
         )),
-        name: String::from_utf8_lossy(&name_raw[..name_end]).into_owned(),
+        name: try_lossy_string(&name_raw[..name_end])?,
     })
 }
 

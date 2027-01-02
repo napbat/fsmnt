@@ -8,6 +8,7 @@
 
 use alloc::vec::Vec;
 
+use fsmnt_parser_core::memory::{sort_by_key, try_push};
 use zerocopy::{FromBytes, Immutable, KnownLayout, LittleEndian as LE, U64, Unaligned};
 
 use crate::catalog::{Catalog, J_KEY_SIZE, JObjType};
@@ -136,12 +137,11 @@ impl File {
         let mut extents = Vec::new();
         catalog.visit_records_for(reader, obj_id, |header, key, value| {
             if header.kind == JObjType::FileExtent {
-                extents.push(parse_file_extent(key, value)?);
+                try_push(&mut extents, parse_file_extent(key, value)?)?;
             }
             Ok(())
         })?;
-        extents.sort_by_key(|extent| extent.logical_addr);
-        Ok(Self { size, extents })
+        Ok(Self::from_extents(size, extents))
     }
 
     /// Builds a file handle from extents already resolved elsewhere.
@@ -151,7 +151,9 @@ impl File {
     /// `FILE_EXTENT` records.
     #[must_use]
     pub fn from_extents(size: u64, mut extents: Vec<FileExtent>) -> Self {
-        extents.sort_by_key(|extent| extent.logical_addr);
+        sort_by_key(&mut extents, |extent| {
+            (extent.logical_addr, extent.phys_block_num)
+        });
         Self { size, extents }
     }
 
@@ -259,10 +261,7 @@ impl File {
         read_growing(
             &mut buf,
             len,
-            || ApfsError::Malformed {
-                structure: "j_dstream_t",
-                reason: "logical file size does not fit in memory",
-            },
+            || ApfsError::OutOfMemory,
             |offset, chunk| self.read_at(reader, block_size, offset, chunk),
         )?;
         Ok(buf)

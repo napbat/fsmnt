@@ -7,10 +7,11 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 use bitflags::bitflags;
+use fsmnt_parser_core::memory::try_push;
 
 use crate::Ntfs;
 use crate::cluster::bitmap::{ClusterRangeStatus, NtfsClusterBitmap};
-use crate::error::Result;
+use crate::error::{NtfsError, Result};
 use crate::file::NtfsFileFlags;
 use crate::mft::NtfsMftEntries;
 use crate::time::{NtfsTime, TimestampBounds};
@@ -336,26 +337,28 @@ impl NtfsDeletedFileScanner {
         &mut self,
         file: &crate::file::NtfsFile<'_>,
         fs: &mut T,
-    ) -> (Vec<DeletedDataRun>, u64, bool, bool)
+    ) -> Result<(Vec<DeletedDataRun>, u64, bool, bool)>
     where
         T: crate::io::Read + crate::io::Seek,
     {
-        let Some(Ok(data_item)) = file.data(fs, "") else {
-            return (Vec::new(), 0, false, false);
+        let data_item = match file.data(fs, "") {
+            Some(Ok(data_item)) => data_item,
+            Some(Err(NtfsError::OutOfMemory)) => return Err(NtfsError::OutOfMemory),
+            Some(Err(_)) | None => return Ok((Vec::new(), 0, false, false)),
         };
 
         let Ok(attr) = data_item.to_attribute() else {
-            return (Vec::new(), 0, false, false);
+            return Ok((Vec::new(), 0, false, false));
         };
 
         let logical_size = attr.value_length();
 
         if attr.is_resident() {
-            return (Vec::new(), logical_size, false, false);
+            return Ok((Vec::new(), logical_size, false, false));
         }
 
         let Ok(non_resident) = attr.non_resident_value() else {
-            return (Vec::new(), logical_size, false, false);
+            return Ok((Vec::new(), logical_size, false, false));
         };
 
         let mut runs = Vec::new();
@@ -370,11 +373,12 @@ impl NtfsDeletedFileScanner {
 
             let pos = run.data_position();
             let Some(byte_offset) = pos.value().map(core::num::NonZero::get) else {
-                runs.push(DeletedDataRun {
+                let hole = DeletedDataRun {
                     cluster_offset: 0,
                     cluster_count: run.allocated_size() / u64::from(self.cluster_size),
                     status: ClusterStatus::Sparse,
-                });
+                };
+                try_push(&mut runs, hole)?;
                 continue;
             };
 
@@ -390,18 +394,19 @@ impl NtfsDeletedFileScanner {
             };
             all_free &= status == ClusterStatus::AllFree;
 
-            runs.push(DeletedDataRun {
+            let run = DeletedDataRun {
                 cluster_offset,
                 cluster_count,
                 status,
-            });
+            };
+            try_push(&mut runs, run)?;
         }
 
         let has_runs = !runs.is_empty();
         if !has_runs {
             all_free = false;
         }
-        (runs, logical_size, has_runs, all_free)
+        Ok((runs, logical_size, has_runs, all_free))
     }
 
     /// Advance to the next deleted file record.
@@ -439,11 +444,12 @@ impl NtfsDeletedFileScanner {
             // Use name_pair() to prefer Win32/Posix names over DOS 8.3
             let (name, parent, fn_data_size, name_parse_failed) = match file.name_pair(fs, None) {
                 Some(Ok(pair)) => {
-                    let n = pair.primary.name().to_string_lossy();
+                    let n = iter_try!(pair.primary.try_name());
                     let parent = pair.primary.parent_directory_reference();
                     let size = pair.primary.data_size();
                     (Some(n), Some(parent), size, false)
                 }
+                Some(Err(NtfsError::OutOfMemory)) => return Some(Err(NtfsError::OutOfMemory)),
                 Some(Err(_)) => (None, None, 0, true),
                 None => (None, None, 0, false),
             };
@@ -460,17 +466,17 @@ impl NtfsDeletedFileScanner {
                             Some(m),
                             Some(a),
                             Some(mm),
-                            alloc::vec![c, m, a, mm],
+                            Some([c, m, a, mm]),
                             false,
                         )
                     }
-                    Err(_) => (None, None, None, None, Vec::new(), true),
+                    Err(_) => (None, None, None, None, None, true),
                 };
 
             let attributes_parseable = name.is_some() || created.is_some();
 
             let (data_runs, data_logical_size, data_runs_present, clusters_free) =
-                self.extract_data_runs(&file, fs);
+                iter_try!(self.extract_data_runs(&file, fs));
 
             let logical_size = if data_logical_size > 0 {
                 data_logical_size
@@ -491,7 +497,7 @@ impl NtfsDeletedFileScanner {
             checks.set(RecoveryChecks::NAME_RECOVERED, name.is_some());
             checks.set(
                 RecoveryChecks::TIMESTAMPS_PLAUSIBLE,
-                self.timestamps_plausible(&ts_list),
+                ts_list.is_some_and(|times| self.timestamps_plausible(&times)),
             );
             checks.set(RecoveryChecks::DATA_RUNS_PRESENT, data_runs_present);
             checks.set(RecoveryChecks::CLUSTERS_FREE, clusters_free);

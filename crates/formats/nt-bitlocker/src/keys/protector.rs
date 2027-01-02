@@ -1,6 +1,11 @@
 use alloc::vec::Vec;
 
 use crate::{BitLockerError, Result};
+use aes::cipher::{BlockCipher, BlockEncrypt, BlockSizeUser, KeyInit};
+use ccm::Ccm;
+use ccm::aead::AeadInPlace;
+use ccm::consts::{U12, U16};
+use fsmnt_parser_core::memory::{try_box_with, try_to_vec};
 use zeroize::Zeroizing;
 
 /// Unwrap a key encrypted with AES-CCM (16-byte MAC tag, 12-byte nonce).
@@ -13,32 +18,41 @@ use zeroize::Zeroizing;
 /// Returns `KeyUnwrapFailed` if authentication fails (wrong key or corrupt data).
 /// Returns `InvalidCredentialFormat` if key or nonce sizes are invalid.
 pub fn unwrap_aes_ccm(kek: &[u8], nonce: &[u8; 12], wrapped: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-    use ccm::aead::{Aead, KeyInit};
+    const TAG_SIZE: usize = 16;
 
-    type Aes128Ccm16 = ccm::Ccm<aes::Aes128, ccm::consts::U16, ccm::consts::U12>;
-    type Aes256Ccm16 = ccm::Ccm<aes::Aes256, ccm::consts::U16, ccm::consts::U12>;
-
-    let plaintext = match kek.len() {
-        16 => Aes128Ccm16::new(kek.into())
-            .decrypt(nonce.into(), wrapped)
-            .map_err(|_| BitLockerError::KeyUnwrapFailed)?,
-        32 => Aes256Ccm16::new(kek.into())
-            .decrypt(nonce.into(), wrapped)
-            .map_err(|_| BitLockerError::KeyUnwrapFailed)?,
+    let (data, tag) = wrapped
+        .split_last_chunk::<TAG_SIZE>()
+        .ok_or(BitLockerError::KeyUnwrapFailed)?;
+    let mut plaintext = Zeroizing::new(try_to_vec(data)?);
+    match kek.len() {
+        16 => decrypt::<aes::Aes128>(kek, nonce, &mut plaintext, tag)?,
+        32 => decrypt::<aes::Aes256>(kek, nonce, &mut plaintext, tag)?,
         _ => {
             return Err(BitLockerError::InvalidCredentialFormat {
                 detail: "AES-CCM key must be 16 or 32 bytes",
             });
         }
-    };
+    }
+    Ok(plaintext)
+}
 
-    Ok(Zeroizing::new(plaintext))
+/// Decrypts `data` in its place, and checks the tag.
+// Not inline, and with the key schedule on the heap, because it takes much of the stack.
+#[inline(never)]
+fn decrypt<C>(kek: &[u8], nonce: &[u8; 12], data: &mut [u8], tag: &[u8; 16]) -> Result<()>
+where
+    C: BlockCipher + BlockEncrypt + BlockSizeUser<BlockSize = U16> + KeyInit,
+{
+    let cipher = try_box_with(|| Ccm::<C, U16, U12>::new(kek.into()))?;
+    cipher
+        .decrypt_in_place_detached(nonce.into(), &[], data, tag.into())
+        .map_err(|_| BitLockerError::KeyUnwrapFailed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ccm::aead::{Aead, KeyInit};
+    use ccm::aead::Aead;
 
     type Aes256Ccm16 = ccm::Ccm<aes::Aes256, ccm::consts::U16, ccm::consts::U12>;
 

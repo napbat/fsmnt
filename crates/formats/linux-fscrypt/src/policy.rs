@@ -244,17 +244,9 @@ pub fn validate_supported(
     }
 
     // The kernel only wires IV_INO_LBLK_* up for AES-256-XTS contents
-    // (`fscrypt_supported_iv_ino_lblk_policy` lines 136-141). Adiantum,
-    // AES-128-CBC, and SM4-XTS contents are rejected outright. For
-    // (XTS, HCTR2) the kernel allows IV_INO_LBLK_* (contents is XTS),
-    // but issue #153 scopes HCTR2 + IV_INO_LBLK_* out as a separate
-    // follow-up, so reject it fail-closed here.
-    if (iv64 || iv32)
-        && (policy.contents_mode == FSCRYPT_MODE_ADIANTUM
-            || policy.contents_mode == FSCRYPT_MODE_AES_128_CBC
-            || policy.contents_mode == FSCRYPT_MODE_SM4_XTS
-            || policy.filenames_mode == FSCRYPT_MODE_AES_256_HCTR2)
-    {
+    // (`supported_iv_ino_lblk_policy`). It does not look at the mode of the
+    // names, so both AES-256-CTS and AES-256-HCTR2 are possible.
+    if (iv64 || iv32) && policy.contents_mode != FSCRYPT_MODE_AES_256_XTS {
         return Err(unsupported());
     }
 

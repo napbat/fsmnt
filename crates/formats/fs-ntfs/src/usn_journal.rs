@@ -1,4 +1,3 @@
-use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -17,6 +16,7 @@ use crate::time::NtfsTime;
 use crate::types::NtfsPosition;
 use fsmnt_parser_core::io::FsReadSeek;
 use fsmnt_parser_core::iter::FsTryIterator;
+use fsmnt_parser_core::memory::{try_resize, try_zeroed};
 
 // ---------------------------------------------------------------------------
 // Common header constants (USN_RECORD_COMMON_HEADER, shared by V2 and V3)
@@ -734,7 +734,7 @@ impl NtfsUsnJournal {
         let max_len = usize::try_from(max_value.len())
             .unwrap_or(USN_MAX_MIN_SIZE)
             .min(USN_MAX_MIN_SIZE);
-        let mut buf = vec![0u8; max_len];
+        let mut buf = try_zeroed(max_len)?;
         max_value.read_exact(fs, &mut buf)?;
 
         let position = max_value.data_position();
@@ -948,7 +948,7 @@ impl<'j> NtfsUsnRecords<'j> {
             }
 
             // Read full record into buf.
-            buf.resize(record_length, 0);
+            try_resize(buf, record_length)?;
             buf[..4].copy_from_slice(&len_buf);
             fs.read_exact(&mut buf[4..])?;
 

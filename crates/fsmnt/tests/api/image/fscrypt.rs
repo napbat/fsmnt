@@ -206,7 +206,7 @@ fn the_same_spec_grammar_the_command_line_takes_registers_a_key() {
                 acc
             });
     let spec: FscryptKeySpec = hex.parse().expect("64 bytes of hex is a v2 key");
-    let mut fs = mount(vec![spec]);
+    let fs = mount(vec![spec]);
     assert_eq!(
         fs.read("/v2_dir/hello.txt").expect("v2 hello"),
         b"v2 hello\n"
@@ -242,7 +242,7 @@ fn the_optional_cipher_directories_are_reported_when_the_fixture_has_them() {
     // SM4 and HCTR2 need kernel modules the fixture generator may not have
     // had, so the directories are optional — but when they are there the
     // census must name their keys like any other.
-    let mut fs = mount(Vec::new());
+    let fs = mount(Vec::new());
     for (directory, policy) in [
         ("v2_sm4_dir", "v2, SM4-XTS/SM4-CTS, PAD_16"),
         ("v2_hctr2_dir", "v2, AES-256-XTS/AES-256-HCTR2, PAD_16"),

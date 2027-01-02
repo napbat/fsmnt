@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::support::EmptyFilesystem;
 use fsmnt::device::{
-    DetectedBootSector, DeviceReader, DeviceSet, HostDriveEnumerator, HostDriveId, HostDriveInfo,
-    HostDriveResult, HostVolumeResolver, LogicalVolume, PartitionAddress, PhysicalExtent,
+    DetectedBootSector, DeviceSet, HostDriveEnumerator, HostDriveId, HostDriveInfo,
+    HostDriveResult, HostVolumeResolver, LogicalVolume, PartitionAddress, PhysicalExtent, ReadAt,
     SourceOrigin, SourceSelection,
 };
 use fsmnt::driver::FilesystemDriver;
@@ -81,12 +81,10 @@ impl FilesystemDriver for MultiDeviceDriver {
 
     fn open(
         &self,
-        _reader: Box<dyn DeviceReader>,
+        _reader: Box<dyn ReadAt>,
         _detected: DetectedBootSector,
     ) -> FsResult<Box<dyn TargetFilesystem>> {
-        Err(FsError::Filesystem(
-            "integration driver requires a device set".to_string(),
-        ))
+        Err(FsError::damaged("integration driver requires a device set"))
     }
 
     fn open_devices(
@@ -96,13 +94,13 @@ impl FilesystemDriver for MultiDeviceDriver {
     ) -> FsResult<Box<dyn TargetFilesystem>> {
         OPENED_MEMBER_COUNT.store(devices.len(), Ordering::SeqCst);
         let mut markers = Vec::new();
-        for mut member in devices.into_members() {
+        for member in devices.members() {
             let mut prefix = [0_u8; 1025];
-            member.reader_mut().read_exact(&mut prefix)?;
+            member.reader().read_exact_at(0, &mut prefix)?;
             markers.push(prefix[1024]);
         }
         if markers != [0x11, 0x22] {
-            return Err(FsError::Filesystem(format!(
+            return Err(FsError::damaged(format!(
                 "unexpected raw member order: {markers:?}"
             )));
         }

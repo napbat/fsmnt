@@ -8,6 +8,7 @@ fn numbers(ext: &Ext, fs: &mut Cursor<Vec<u8>>, length: u64) -> (Vec<u32>, u64) 
     let mut numbers = Vec::new();
     let unreadable = ext
         .inode_scan(length)
+        .expect("memory")
         .for_each(fs, &mut NoProgress, |inode| {
             numbers.push(inode.inode_number());
         })

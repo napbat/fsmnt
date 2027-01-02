@@ -1,3 +1,5 @@
+use fsmnt_parser_core::memory::try_to_vec;
+
 use super::parser::usize_from_u32;
 use super::{
     ATTR_TYPE_DATA, FILE_SIGNATURE, FR_MIN_HEADER_SIZE, FR_OFF_ALLOCATED_SIZE,
@@ -300,7 +302,7 @@ impl<'a> LogFileRecordView<'a> {
     where
         F: FnOnce(&[u8]) -> Result<T>,
     {
-        let mut buf = self.data.to_vec();
+        let mut buf = try_to_vec(self.data)?;
         let usa_offset = usize::from(le_u16(self.data, FR_OFF_USA_OFFSET));
         let usa_count = le_u16(self.data, FR_OFF_USA_COUNT);
         apply_usa_fixup(&mut buf, usa_offset, usa_count, NtfsPosition::none())?;

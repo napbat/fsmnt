@@ -1,6 +1,8 @@
 //! Truncate-completion apply path for orphan Level-3. See
 //! `docs/superpowers/specs/2026-04-24-fs-ext-orphan-level3-design.md` §2.1.
 
+use fsmnt_parser_core::memory::{OutOfMemory, try_push, try_to_vec, try_zeroed};
+
 use zerocopy::FromBytes;
 
 use crate::error::{ExtError, Result};
@@ -13,6 +15,16 @@ use crate::orphan::mutator::{AllocationKind, AllocationRun, Mutator, MutatorErro
 mod indirect;
 
 pub(crate) use indirect::walk_indirect_map;
+
+/// Moves the entries of `more` to the end of `list`.
+fn try_extend<T>(
+    list: &mut alloc::vec::Vec<T>,
+    more: alloc::vec::Vec<T>,
+) -> core::result::Result<(), OutOfMemory> {
+    list.try_reserve(more.len())?;
+    list.extend(more);
+    Ok(())
+}
 
 /// Magic number present in every extent tree node header.
 const EXTENT_MAGIC: u16 = 0xF30A;
@@ -45,6 +57,9 @@ pub(crate) struct IndirectTruncateResult {
     /// verbatim. Indirect-pointer slots whose subtrees were fully freed
     /// are zeroed (collapsed).
     pub(crate) new_i_block: [u8; 60],
+    /// Number of data blocks that remain. It is zero if the caller did not ask
+    /// for the counts.
+    pub(crate) surviving_data_blocks: u64,
     /// Number of indirect-pointer blocks (single-, double-, triple-indirect)
     /// that remain live after truncation. Used to compute `i_blocks`
     /// accurately for partial indirect-tree truncations.
@@ -120,7 +135,7 @@ fn walk_extent_node<T: Read + Seek>(
     if depth == 0 {
         Ok(walk_extent_leaf(
             p, entry_data, entries, node_bytes, this_block,
-        ))
+        )?)
     } else {
         walk_extent_index(
             p, overlay, entry_data, entries, node_bytes, this_block, depth,
@@ -135,7 +150,7 @@ fn walk_extent_leaf(
     entries: usize,
     node_bytes: &[u8],
     this_block: Option<u64>,
-) -> ExtentNodeResult {
+) -> Result<ExtentNodeResult> {
     let mut surviving: alloc::vec::Vec<[u8; 12]> = alloc::vec::Vec::new();
     let mut freed_runs: alloc::vec::Vec<AllocationRun> = alloc::vec::Vec::new();
     let mut surviving_data_blocks: u64 = 0;
@@ -163,17 +178,20 @@ fn walk_extent_leaf(
 
         if lc_last < p.retain_cutoff_blocks / p.blocks_per_cluster {
             // Entire extent before cutoff — keep.
-            surviving.push(leaf_record(ee_block, ee_len_raw, ee_start));
+            try_push(&mut surviving, leaf_record(ee_block, ee_len_raw, ee_start))?;
             surviving_data_blocks = surviving_data_blocks.saturating_add(u64::from(ee_len));
         } else if lc_first >= p.retain_cutoff_blocks / p.blocks_per_cluster {
             // Entire extent at or past cutoff — free.
-            freed_runs.push(AllocationRun {
-                physical_start: ee_start,
-                block_len: u32::from(ee_len),
-                kind: AllocationKind::Data {
-                    logical_cluster_start: lc_first,
+            try_push(
+                &mut freed_runs,
+                AllocationRun {
+                    physical_start: ee_start,
+                    block_len: u32::from(ee_len),
+                    kind: AllocationKind::Data {
+                        logical_cluster_start: lc_first,
+                    },
                 },
-            });
+            )?;
         } else {
             // Straddles — split.
             let cutoff_block = p.retain_cutoff_blocks;
@@ -184,18 +202,24 @@ fn walk_extent_leaf(
             } else {
                 survive_len
             };
-            surviving.push(leaf_record(ee_block, survive_len_enc, ee_start));
+            try_push(
+                &mut surviving,
+                leaf_record(ee_block, survive_len_enc, ee_start),
+            )?;
             surviving_data_blocks = surviving_data_blocks.saturating_add(u64::from(survive_len));
 
             let suffix_start = ee_start + u64::from(survive_len);
             let suffix_len = ee_len - survive_len;
-            freed_runs.push(AllocationRun {
-                physical_start: suffix_start,
-                block_len: u32::from(suffix_len),
-                kind: AllocationKind::Data {
-                    logical_cluster_start: p.retain_cutoff_blocks / p.blocks_per_cluster,
+            try_push(
+                &mut freed_runs,
+                AllocationRun {
+                    physical_start: suffix_start,
+                    block_len: u32::from(suffix_len),
+                    kind: AllocationKind::Data {
+                        logical_cluster_start: p.retain_cutoff_blocks / p.blocks_per_cluster,
+                    },
                 },
-            });
+            )?;
         }
     }
 
@@ -240,25 +264,28 @@ fn finish_extent_node(
     patches: alloc::vec::Vec<(u64, alloc::boxed::Box<[u8]>)>,
     surviving_child_metadata_blocks: u64,
     surviving_data_blocks: u64,
-) -> ExtentNodeResult {
+) -> Result<ExtentNodeResult> {
     if surviving.is_empty() {
         if let Some(physical) = this_block {
-            freed_runs.push(AllocationRun {
-                physical_start: physical,
-                block_len: 1,
-                kind: AllocationKind::Metadata,
-            });
+            try_push(
+                &mut freed_runs,
+                AllocationRun {
+                    physical_start: physical,
+                    block_len: 1,
+                    kind: AllocationKind::Metadata,
+                },
+            )?;
         }
-        return ExtentNodeResult {
+        return Ok(ExtentNodeResult {
             freed_runs,
             surviving_metadata_blocks: 0,
             surviving_data_blocks: 0,
             survivor: None,
             surviving_extent_patches: patches,
-        };
+        });
     }
 
-    let mut new_content = node_bytes.to_vec();
+    let mut new_content = try_to_vec(node_bytes)?;
     new_content[2..4].copy_from_slice(
         &u16::try_from(surviving.len())
             .expect("an extent node cannot contain more than u16::MAX records")
@@ -274,14 +301,14 @@ fn finish_extent_node(
         *content = surviving.get(slot).copied().unwrap_or_default();
     }
 
-    ExtentNodeResult {
+    Ok(ExtentNodeResult {
         freed_runs,
         surviving_metadata_blocks: surviving_child_metadata_blocks
             + u64::from(this_block.is_some()),
         surviving_data_blocks,
         survivor: Some(new_content.into_boxed_slice()),
         surviving_extent_patches: patches,
-    }
+    })
 }
 
 /// Handle an index node: walk index entries, recurse into children.
@@ -350,14 +377,14 @@ fn walk_extent_index<T: Read + Seek>(
                     inode: p.inode_num,
                 }));
             }
-            surviving_idx.push(index_record(ei_block, child_phys));
+            try_push(&mut surviving_idx, index_record(ei_block, child_phys))?;
             surviving_meta = surviving_meta.saturating_add(child_result.surviving_metadata_blocks);
             surviving_data = surviving_data.saturating_add(child_result.surviving_data_blocks);
         } else if entirely_past {
             // Free this child's entire subtree + the child block itself.
             let child_bytes = read_extent_block_checked(p, overlay, child_phys)?;
             let child_result = walk_extent_node(p, overlay, &child_bytes, Some(child_phys))?;
-            freed_runs.extend(child_result.freed_runs);
+            try_extend(&mut freed_runs, child_result.freed_runs)?;
             // child_result.freed_runs already includes the child_phys Metadata run
             // when the leaf is empty (or sub-nodes collapse). But for an entirely-past
             // index block, we need to ensure the child phys is freed.
@@ -371,15 +398,15 @@ fn walk_extent_index<T: Read + Seek>(
             // Child straddles the cutoff — recurse.
             let child_bytes = read_extent_block_checked(p, overlay, child_phys)?;
             let child_result = walk_extent_node(p, overlay, &child_bytes, Some(child_phys))?;
-            freed_runs.extend(child_result.freed_runs);
-            patches.extend(child_result.surviving_extent_patches);
+            try_extend(&mut freed_runs, child_result.freed_runs)?;
+            try_extend(&mut patches, child_result.surviving_extent_patches)?;
             if let Some(new_child_content) = child_result.survivor {
                 // Child survived — keep entry, count metadata, publish patch.
-                surviving_idx.push(index_record(ei_block, child_phys));
+                try_push(&mut surviving_idx, index_record(ei_block, child_phys))?;
                 surviving_meta =
                     surviving_meta.saturating_add(child_result.surviving_metadata_blocks);
                 surviving_data = surviving_data.saturating_add(child_result.surviving_data_blocks);
-                patches.push((child_phys, new_child_content));
+                try_push(&mut patches, (child_phys, new_child_content))?;
             } else {
                 // Child fully collapsed — nothing to keep.
             }
@@ -394,7 +421,7 @@ fn walk_extent_index<T: Read + Seek>(
         patches,
         surviving_meta,
         surviving_data,
-    ))
+    )?)
 }
 
 /// Read and validate an external extent-tree block from the overlay.
@@ -408,7 +435,7 @@ fn read_extent_block_checked<T: Read + Seek>(
     }
     let block_size = usize::try_from(p.block_size)
         .map_err(|_| MutatorError::Ext(ExtError::InvalidExtentHeader { inode: p.inode_num }))?;
-    let mut buf = alloc::vec![0u8; block_size];
+    let mut buf = try_zeroed(block_size)?;
     let byte_offset = phys
         .checked_mul(p.block_size)
         .ok_or(MutatorError::Ext(ExtError::BlockOutOfRange { block: phys }))?;
@@ -511,18 +538,6 @@ fn complete_truncate_deep_extent<T: Read + Seek>(
     Ok(())
 }
 
-/// Count non-zero direct block pointers in the first 48 bytes of `i_block`.
-fn count_surviving_direct_blocks(i_block: &[u8; 60]) -> u64 {
-    let count = (0..12u64)
-        .filter(|&slot| {
-            let off = usize::try_from(slot * 4)
-                .expect("the twelve direct block pointers occupy only 48 bytes");
-            u32::from_le_bytes(i_block[off..off + 4].try_into().unwrap()) != 0
-        })
-        .count();
-    u64::try_from(count).expect("the direct block count cannot exceed twelve")
-}
-
 /// Rewrite `i_blocks` and (for the indirect path) `i_block` after truncation.
 ///
 /// `surviving_blocks` counts filesystem-sized blocks that remain allocated
@@ -545,6 +560,37 @@ fn write_i_blocks_field(inode_bytes: &mut [u8], surviving_blocks: u64, block_siz
     inode_bytes[0x74..0x76].copy_from_slice(&encoded[4..6]);
 }
 
+/// Frees the blocks of a block map from the logical block `cutoff`.
+///
+/// The caller stores `new_i_block` of the result in the inode. Without
+/// `count_kept`, the walk skips the pointer blocks before the cutoff.
+pub(crate) fn cut_block_map<T: Read + Seek>(
+    ext: &Ext,
+    fs: &mut T,
+    mutator: &mut Mutator<'_>,
+    inode_num: u32,
+    i_block_raw: &[u8; 60],
+    cutoff: u64,
+    count_kept: bool,
+) -> MutatorResult<IndirectTruncateResult> {
+    let mut result = indirect::walk_block_map(
+        ext,
+        &mut mutator.view(fs),
+        inode_num,
+        i_block_raw,
+        cutoff,
+        count_kept,
+    )?;
+    mutator.free_allocations(fs, inode_num, &result.freed_runs)?;
+    for (block, content) in result.surviving_indirect_patches.drain(..) {
+        mutator.patch_indirect_block(fs, block, |buf| {
+            buf.copy_from_slice(&content);
+            Ok(())
+        })?;
+    }
+    Ok(result)
+}
+
 /// Handle `complete_truncate` for pre-EXTENTS_FL (indirect-block-map) inodes.
 fn complete_truncate_indirect<T: Read + Seek>(
     ext: &Ext,
@@ -555,27 +601,17 @@ fn complete_truncate_indirect<T: Read + Seek>(
     retain_cutoff_blocks: u64,
     block_size: u64,
 ) -> MutatorResult<()> {
-    let result = walk_indirect_map(ext, overlay, inode_num, i_block_raw, retain_cutoff_blocks)
-        .map_err(MutatorError::Ext)?;
-
-    mutator.free_allocations(overlay, inode_num, &result.freed_runs)?;
-
-    // Publish surviving indirect blocks with freed child pointers zeroed.
-    // Must happen before i_blocks recomputation so the final delta is coherent.
-    for (phys_block, new_content) in result.surviving_indirect_patches {
-        mutator.patch_indirect_block(overlay, phys_block, |buf| {
-            buf.copy_from_slice(&new_content);
-            Ok(())
-        })?;
-    }
-
+    let result = cut_block_map(
+        ext,
+        overlay,
+        mutator,
+        inode_num,
+        i_block_raw,
+        retain_cutoff_blocks,
+        true,
+    )?;
     let new_i_block = result.new_i_block;
-
-    // Count surviving blocks for i_blocks recomputation:
-    // surviving direct data blocks + all surviving indirect-metadata blocks
-    // (the walker threads the accurate count bottom-up through the tree).
-    let surviving_direct = count_surviving_direct_blocks(&new_i_block);
-    let surviving_blocks = surviving_direct + result.surviving_metadata_blocks;
+    let surviving_blocks = result.surviving_data_blocks + result.surviving_metadata_blocks;
 
     mutator.patch_inode_scratch(overlay, inode_num, |inode_bytes| {
         write_i_blocks_field(inode_bytes, surviving_blocks, block_size);
@@ -600,7 +636,7 @@ fn plan_inline_extent_truncate(
     retain_cutoff: u64,
     retain_cutoff_blocks: u64,
     blocks_per_cluster: u64,
-) -> InlineTruncatePlan {
+) -> Result<InlineTruncatePlan> {
     let mut surviving = alloc::vec::Vec::new();
     let mut freed_runs = alloc::vec::Vec::new();
     for index in 0..usize::from(entries) {
@@ -627,15 +663,18 @@ fn plan_inline_extent_truncate(
             (u64::from(logical_start) + u64::from(extent_len) - 1) / blocks_per_cluster;
 
         if last_cluster < retain_cutoff {
-            surviving.push((logical_start, encoded_len, physical_start));
+            try_push(&mut surviving, (logical_start, encoded_len, physical_start))?;
         } else if first_cluster >= retain_cutoff {
-            freed_runs.push(AllocationRun {
-                physical_start,
-                block_len: u32::from(extent_len),
-                kind: AllocationKind::Data {
-                    logical_cluster_start: first_cluster,
+            try_push(
+                &mut freed_runs,
+                AllocationRun {
+                    physical_start,
+                    block_len: u32::from(extent_len),
+                    kind: AllocationKind::Data {
+                        logical_cluster_start: first_cluster,
+                    },
                 },
-            });
+            )?;
         } else {
             let surviving_len = u16::try_from(retain_cutoff_blocks - u64::from(logical_start))
                 .expect("a surviving extent prefix cannot exceed its u16 extent length");
@@ -644,20 +683,26 @@ fn plan_inline_extent_truncate(
             } else {
                 surviving_len
             };
-            surviving.push((logical_start, encoded_surviving_len, physical_start));
-            freed_runs.push(AllocationRun {
-                physical_start: physical_start + u64::from(surviving_len),
-                block_len: u32::from(extent_len - surviving_len),
-                kind: AllocationKind::Data {
-                    logical_cluster_start: retain_cutoff,
+            try_push(
+                &mut surviving,
+                (logical_start, encoded_surviving_len, physical_start),
+            )?;
+            try_push(
+                &mut freed_runs,
+                AllocationRun {
+                    physical_start: physical_start + u64::from(surviving_len),
+                    block_len: u32::from(extent_len - surviving_len),
+                    kind: AllocationKind::Data {
+                        logical_cluster_start: retain_cutoff,
+                    },
                 },
-            });
+            )?;
         }
     }
-    InlineTruncatePlan {
+    Ok(InlineTruncatePlan {
         surviving,
         freed_runs,
-    }
+    })
 }
 
 fn write_inline_extent_root(
@@ -761,7 +806,7 @@ pub(crate) fn complete_truncate<T: Read + Seek>(
         retain_cutoff,
         retain_cutoff_blocks,
         blocks_per_cluster,
-    );
+    )?;
     mutator.free_allocations(overlay, inode_num, &plan.freed_runs)?;
     let surviving_blocks: u64 = plan
         .surviving

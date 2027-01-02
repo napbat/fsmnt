@@ -74,7 +74,7 @@ impl TryFrom<u32> for WindowSize {
             25 => Ok(Self::MB32),
             _ => Err(crate::Error::InvalidData {
                 offset: 0,
-                reason: alloc::format!("LZXD window size exponent {bits} out of range 17..=25"),
+                reason: "LZXD window size exponent is not in 17..=25",
             }),
         }
     }

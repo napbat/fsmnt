@@ -57,6 +57,23 @@ impl NtfsAttributeValue<'_, '_> {
         fsmnt_parser_core::io::Attached::new(self, fs)
     }
 
+    /// Copies this reader, with its position, to new memory.
+    ///
+    /// Returns an error for a compressed value.
+    pub(crate) fn try_clone(&self) -> Result<Self> {
+        Ok(match self {
+            Self::Resident(inner) => Self::Resident(inner.clone()),
+            Self::NonResident(inner) => Self::NonResident(inner.clone()),
+            Self::AttributeListNonResident(inner) => {
+                Self::AttributeListNonResident(inner.try_clone()?)
+            }
+            #[cfg(feature = "compression")]
+            Self::CompressedNonResident(_) => {
+                return Err(NtfsError::CompressedAttributeNotSupported);
+            }
+        })
+    }
+
     /// Extracts the data runs from this non-resident attribute value
     /// into an owned [`DataRunMap`].
     ///
@@ -78,15 +95,14 @@ impl NtfsAttributeValue<'_, '_> {
     ///
     /// Resident bytes are copied into a tightly sized allocation. For a
     /// non-resident value, only its decoded data-run map is retained.
-    /// Compressed values also retain their reusable compression-unit buffers.
     ///
     /// # Errors
     ///
-    /// Returns an error when data runs are malformed or connected attribute
-    /// records cannot be read.
+    /// Returns an error when data runs are malformed, connected attribute
+    /// records cannot be read, or an allocation fails.
     pub fn into_owned<T: Read + Seek>(self, fs: &mut T) -> Result<NtfsAttributeValueOwned> {
         match self {
-            Self::Resident(value) => Ok(NtfsAttributeValueOwned::resident(value.data())),
+            Self::Resident(value) => NtfsAttributeValueOwned::resident(value.data()),
             Self::NonResident(value) => {
                 let data_size = value.len();
                 let initialized_size = value.initialized_size();

@@ -1,8 +1,10 @@
 # fs-btrfs
 
 `fs-btrfs` is a safe, read-only Btrfs parser. Its default build is `no_std`
-with `alloc`; the `std` feature adds zlib, LZO, and Zstandard decompression.
-The crate forbids unsafe Rust.
+with `alloc`, and it reads zlib and LZO extents. The `zstd` feature adds
+Zstandard extents. Its decoder has the license Apache-2.0 only, which is not
+compatible with GPL-2.0-only. All decoders are in Rust, and the crate forbids
+unsafe Rust.
 
 ## Validation model
 

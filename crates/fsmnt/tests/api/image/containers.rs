@@ -1,11 +1,11 @@
 //! Public-API coverage for decoded disk-image containers.
 
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Write;
 
 use crate::support::EmptyFilesystem;
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
-use fsmnt::device::{DetectedBootSector, DeviceReader, DiskLayout, DiskReader};
+use fsmnt::device::{DetectedBootSector, DiskLayout, DiskReader, ReadAt};
 use fsmnt::driver::FilesystemDriver;
 use fsmnt::{
     FsError, FsResult, ImageOpenOptions, OpenImageError, TargetFilesystem, open_image,
@@ -39,7 +39,7 @@ impl FilesystemDriver for AcceptingImageDriver {
 
     fn open(
         &self,
-        _reader: Box<dyn DeviceReader>,
+        _reader: Box<dyn ReadAt>,
         _detected: DetectedBootSector,
     ) -> FsResult<Box<dyn TargetFilesystem>> {
         Ok(Box::new(EmptyFilesystem))
@@ -57,16 +57,16 @@ impl FilesystemDriver for InspectingNtfsDriver {
 
     fn open(
         &self,
-        mut reader: Box<dyn DeviceReader>,
+        reader: Box<dyn ReadAt>,
         _detected: DetectedBootSector,
     ) -> FsResult<Box<dyn TargetFilesystem>> {
         let mut sector = [0_u8; SECTOR_SIZE];
         reader
-            .read_exact(&mut sector)
-            .map_err(|error| FsError::Filesystem(error.to_string()))?;
+            .read_exact_at(0, &mut sector)
+            .map_err(FsError::from)?;
         if sector[3..11] != *b"NTFS    " || sector[MARKER_OFFSET] != self.marker {
-            return Err(FsError::Filesystem(
-                "driver did not receive decoded image bytes".to_string(),
+            return Err(FsError::damaged(
+                "driver did not receive decoded image bytes",
             ));
         }
         Ok(Box::new(EmptyFilesystem))
@@ -703,10 +703,10 @@ fn differencing_vhd_resolves_its_parent_by_name() {
     let opened =
         open_image(&partial_child, &registry(CHILD_MARKER)).expect("open partial VHD chain");
     assert_eq!(opened.format, ImageFormat::Vhd);
-    let mut image = ImageReader::open(&partial_child).expect("open partial VHD reader");
+    let image = ImageReader::open(&partial_child).expect("open partial VHD reader");
     let mut sectors = [0_u8; SECTOR_SIZE * 2];
     image
-        .read_exact(&mut sectors)
+        .read_exact_at(0, &mut sectors)
         .expect("read partial VHD sectors");
     assert_eq!(sectors[MARKER_OFFSET], CHILD_MARKER);
     assert_eq!(sectors[SECTOR_SIZE + 9], 0x87);
@@ -760,16 +760,14 @@ fn avhdx_uses_sector_bitmap_and_parent_fallback() {
     assert_eq!(opened.format, ImageFormat::Vhdx);
     assert_eq!(opened.detected, DetectedBootSector::Ntfs);
 
-    let mut image = ImageReader::open(&child_path).expect("open AVHDX reader");
+    let image = ImageReader::open(&child_path).expect("open AVHDX reader");
     let mut sectors = [0_u8; SECTOR_SIZE * 2];
-    image.read_exact(&mut sectors).expect("read AVHDX sectors");
+    image
+        .read_exact_at(0, &mut sectors)
+        .expect("read AVHDX sectors");
     assert_eq!(sectors[MARKER_OFFSET], CHILD_MARKER);
     assert_eq!(sectors[SECTOR_SIZE + 7], 0xc3);
-    image.seek(SeekFrom::End(-1)).expect("seek within AVHDX");
-    assert_eq!(
-        image.stream_position().expect("query AVHDX position"),
-        32_767
-    );
+    assert_eq!(image.size().expect("length"), 32_768);
 }
 
 #[test]
@@ -820,7 +818,7 @@ fn configured_hyper_v_directory_opens_every_vhdx_layer_read_only() {
     paths.sort();
     assert!(!paths.is_empty(), "configured directory has no VHDX layers");
     for path in paths {
-        let mut image = ImageReader::open(&path)
+        let image = ImageReader::open(&path)
             .unwrap_or_else(|error| panic!("failed to open {}: {error}", path.display()));
         assert_eq!(image.format(), ImageFormat::Vhdx);
         assert!(!image.is_empty());
@@ -833,18 +831,15 @@ fn configured_hyper_v_directory_opens_every_vhdx_layer_read_only() {
             length.saturating_sub(sector_size),
         ];
         for offset in sample_offsets {
-            image
-                .seek(SeekFrom::Start(offset))
-                .unwrap_or_else(|error| panic!("failed to seek {}: {error}", path.display()));
             let mut sector = [0_u8; SECTOR_SIZE];
             image
-                .read_exact(&mut sector)
+                .read_exact_at(offset, &mut sector)
                 .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
         }
 
         let reader = ImageReader::open(&path)
             .unwrap_or_else(|error| panic!("failed to reopen {}: {error}", path.display()));
-        let mut disk = DiskReader::new(reader)
+        let disk = DiskReader::new(reader)
             .unwrap_or_else(|error| panic!("failed to parse {}: {error}", path.display()));
         assert!(matches!(disk.layout(), DiskLayout::Gpt { .. }));
         let sector_size = disk.sector_size();
@@ -859,12 +854,13 @@ fn configured_hyper_v_directory_opens_every_vhdx_layer_read_only() {
             let offset = entry
                 .start_offset(sector_size)
                 .unwrap_or_else(|| panic!("invalid GPT entry in {}", path.display()));
-            let detected = disk.detect_boot_sector_at(offset).unwrap_or_else(|error| {
-                panic!(
-                    "failed to inspect a partition in {}: {error}",
-                    path.display()
-                )
-            });
+            let detected = fsmnt::device::detect_boot_sector_at(disk.reader(), offset)
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "failed to inspect a partition in {}: {error}",
+                        path.display()
+                    )
+                });
             if detected.is_filesystem() || detected == DetectedBootSector::BitLocker {
                 selected = Some((offset, detected));
                 break;

@@ -16,10 +16,15 @@
 //! records a notice so the CLI can say which copy stood in. FAT12/16 have
 //! no backup; a damaged FAT12/16 boot sector stays unrecoverable here.
 
-use std::io::{self, Read, Seek, SeekFrom};
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use fsmnt_device::DetectedBootSector;
 use fsmnt_parser_core::FS_DETECT_PROBE_SIZE;
+use fsmnt_parser_core::io::ReadAt;
+use fsmnt_parser_core::memory::{OutOfMemory, try_box, try_format};
+use fsmnt_vfs::FsResult;
 use tracing::debug;
 
 use crate::adapter::read_available;
@@ -28,6 +33,19 @@ use crate::patched::PatchedReader;
 /// Sector sizes at which the backup regions are looked for: the classic
 /// 512-byte layout and 4 KiB-sector media.
 const SECTOR_SIZES: [u16; 2] = [512, 4096];
+
+/// A volume does not open for writes while its boot sector is damaged.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[error(
+    "cannot write to a volume whose primary boot sector is not a valid {structure}; \
+     a backup copy is at byte {backup_offset}"
+)]
+pub struct DamagedBootSector {
+    /// The structure that the volume must have at its start.
+    pub structure: &'static str,
+    /// The place of the copy on the volume.
+    pub backup_offset: u64,
+}
 
 /// A backup boot region found on the volume, ready to stand in for sector 0.
 pub(crate) struct BootBackup {
@@ -42,20 +60,48 @@ pub(crate) struct BootBackup {
 impl BootBackup {
     /// Human-readable explanation of the fallback for
     /// [`fsmnt_vfs::TargetFilesystem::notices`].
-    pub(crate) fn notice(&self) -> String {
-        format!(
+    pub(crate) fn notice(&self) -> Result<String, OutOfMemory> {
+        try_format(format_args!(
             "primary boot sector is not a valid {}; opened through the backup copy at byte {} \
              ({} bytes) — the view reflects that copy",
             self.what,
             self.source_offset,
             self.bytes.len()
-        )
+        ))
+    }
+
+    /// The error for a caller that wants to write.
+    #[cfg(any(feature = "exfat", feature = "fat"))]
+    pub(crate) const fn as_error(&self) -> DamagedBootSector {
+        DamagedBootSector {
+            structure: self.what,
+            backup_offset: self.source_offset,
+        }
     }
 
     /// Wrap `reader` so that the copy is presented at byte 0.
-    pub(crate) fn apply<R: Read + Seek>(&self, reader: R) -> PatchedReader<R> {
-        PatchedReader::new(reader).with_patch(0, self.bytes.clone())
+    fn apply<R>(self, reader: R) -> Result<PatchedReader<R>, OutOfMemory> {
+        PatchedReader::new(reader).with_patch(0, self.bytes)
     }
+}
+
+/// Returns the reader to open a volume with, and a notice if it presents the
+/// backup copy at byte 0. A healthy volume keeps its own reader.
+///
+/// # Errors
+///
+/// Returns an error when the source cannot be read.
+pub(crate) fn repair(
+    reader: Box<dyn ReadAt>,
+    family: Family,
+) -> FsResult<(Box<dyn ReadAt>, Option<String>)> {
+    Ok(match find_if_primary_damaged(&reader, family)? {
+        Some(backup) => {
+            let notice = backup.notice()?;
+            (try_box(backup.apply(reader)?)?, Some(notice))
+        }
+        None => (reader, None),
+    })
 }
 
 /// The boot-sector families that keep a backup copy.
@@ -63,10 +109,13 @@ impl BootBackup {
 pub(crate) enum Family {
     /// FAT12/16/32 (only FAT32 has a backup, but any FAT type counts as an
     /// intact primary).
+    #[cfg(feature = "fat")]
     Fat,
     /// exFAT.
+    #[cfg(feature = "exfat")]
     ExFat,
     /// NTFS.
+    #[cfg(feature = "ntfs")]
     Ntfs,
 }
 
@@ -74,26 +123,27 @@ impl Family {
     /// Whether `detected` is a healthy primary boot sector for this family.
     fn accepts(self, detected: DetectedBootSector) -> bool {
         match self {
+            #[cfg(feature = "fat")]
             Self::Fat => matches!(
                 detected,
                 DetectedBootSector::Fat12 | DetectedBootSector::Fat16 | DetectedBootSector::Fat32
             ),
+            #[cfg(feature = "exfat")]
             Self::ExFat => detected == DetectedBootSector::ExFat,
+            #[cfg(feature = "ntfs")]
             Self::Ntfs => detected == DetectedBootSector::Ntfs,
         }
     }
 }
 
 /// Classify the bytes at `offset` the way volume detection does.
-fn classify_at(
-    reader: &mut (impl Read + Seek + ?Sized),
-    offset: u64,
-) -> io::Result<DetectedBootSector> {
+fn classify_at(reader: &(impl ReadAt + ?Sized), offset: u64) -> FsResult<DetectedBootSector> {
     let probe = read_available(reader, offset, FS_DETECT_PROBE_SIZE)?;
     Ok(DetectedBootSector::from_bytes(&probe))
 }
 
 /// `BPB_BytsPerSec` of a FAT/NTFS boot sector (`u16` at 0x0B).
+#[cfg(any(feature = "fat", feature = "ntfs"))]
 fn bpb_bytes_per_sector(sector: &[u8]) -> u16 {
     u16::from_le_bytes([sector[0x0B], sector[0x0C]])
 }
@@ -103,23 +153,23 @@ fn bpb_bytes_per_sector(sector: &[u8]) -> u16 {
 /// fallback needed" or "no usable backup either" — the caller opens the
 /// volume normally in both cases and lets the parser report the damage.
 ///
-/// Leaves `reader` at its start.
-///
 /// # Errors
 ///
 /// Returns an error when the source cannot be read.
 pub(crate) fn find_if_primary_damaged(
-    reader: &mut (impl Read + Seek + ?Sized),
+    reader: &(impl ReadAt + ?Sized),
     family: Family,
-) -> io::Result<Option<BootBackup>> {
+) -> FsResult<Option<BootBackup>> {
     let primary = classify_at(reader, 0)?;
     if family.accepts(primary) {
-        reader.rewind()?;
         return Ok(None);
     }
     let backup = match family {
+        #[cfg(feature = "fat")]
         Family::Fat => fat32_backup(reader),
+        #[cfg(feature = "exfat")]
         Family::ExFat => exfat_backup(reader),
+        #[cfg(feature = "ntfs")]
         Family::Ntfs => ntfs_backup(reader),
     }?;
     if let Some(found) = &backup {
@@ -138,13 +188,13 @@ pub(crate) fn find_if_primary_damaged(
              opening from sector 0 regardless"
         );
     }
-    reader.rewind()?;
     Ok(backup)
 }
 
 /// FAT32 keeps the boot sector, `FSInfo` and the third boot sector again at
 /// sector 6 (`BPB_BkBootSec` is always 6 in practice).
-fn fat32_backup(reader: &mut (impl Read + Seek + ?Sized)) -> io::Result<Option<BootBackup>> {
+#[cfg(feature = "fat")]
+fn fat32_backup(reader: &(impl ReadAt + ?Sized)) -> FsResult<Option<BootBackup>> {
     for sector_size in SECTOR_SIZES {
         let offset = 6 * u64::from(sector_size);
         if classify_at(reader, offset)? != DetectedBootSector::Fat32 {
@@ -166,7 +216,8 @@ fn fat32_backup(reader: &mut (impl Read + Seek + ?Sized)) -> io::Result<Option<B
 }
 
 /// exFAT mirrors its whole 12-sector main boot region at sector 12.
-fn exfat_backup(reader: &mut (impl Read + Seek + ?Sized)) -> io::Result<Option<BootBackup>> {
+#[cfg(feature = "exfat")]
+fn exfat_backup(reader: &(impl ReadAt + ?Sized)) -> FsResult<Option<BootBackup>> {
     for sector_size in SECTOR_SIZES {
         let offset = 12 * u64::from(sector_size);
         if classify_at(reader, offset)? != DetectedBootSector::ExFat {
@@ -190,8 +241,9 @@ fn exfat_backup(reader: &mut (impl Read + Seek + ?Sized)) -> io::Result<Option<B
 /// volume — which is why an NTFS partition is one sector larger than the
 /// filesystem it holds. This needs the reader to end where the volume ends
 /// (a bounded partition reader does; a whole-disk image does not).
-fn ntfs_backup(reader: &mut (impl Read + Seek + ?Sized)) -> io::Result<Option<BootBackup>> {
-    let end = reader.seek(SeekFrom::End(0))?;
+#[cfg(feature = "ntfs")]
+fn ntfs_backup(reader: &(impl ReadAt + ?Sized)) -> FsResult<Option<BootBackup>> {
+    let end = reader.size()?;
     for sector_size in SECTOR_SIZES {
         let Some(offset) = end.checked_sub(u64::from(sector_size)) else {
             continue;
@@ -212,10 +264,9 @@ fn ntfs_backup(reader: &mut (impl Read + Seek + ?Sized)) -> io::Result<Option<Bo
     Ok(None)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "all"))]
 mod tests {
     use super::*;
-    use std::io::Cursor;
 
     /// A minimal FAT32 boot sector that `DetectedBootSector::from_bytes`
     /// classifies as FAT32.
@@ -245,9 +296,9 @@ mod tests {
     fn healthy_primary_needs_no_fallback() {
         let mut image = vec![0u8; 16 * 512];
         image[..512].copy_from_slice(&fat32_boot_sector());
-        let mut reader = Cursor::new(image);
+        let reader = image;
         assert!(
-            find_if_primary_damaged(&mut reader, Family::Fat)
+            find_if_primary_damaged(&reader, Family::Fat)
                 .unwrap()
                 .is_none()
         );
@@ -259,19 +310,19 @@ mod tests {
         // Sector 0 zeroed (damaged); sectors 6..9 hold the backup region.
         image[6 * 512..7 * 512].copy_from_slice(&fat32_boot_sector());
         image[7 * 512..7 * 512 + 4].copy_from_slice(b"RRaA"); // FSInfo lead sig
-        let mut reader = Cursor::new(image.clone());
-        let backup = find_if_primary_damaged(&mut reader, Family::Fat)
+        let reader = image.clone();
+        let backup = find_if_primary_damaged(&reader, Family::Fat)
             .unwrap()
             .expect("backup boot sector must be found");
         assert_eq!(backup.source_offset, 3072);
         assert_eq!(backup.bytes.len(), 1536);
-        assert!(backup.notice().contains("byte 3072"));
+        assert!(backup.notice().expect("memory").contains("byte 3072"));
 
         // Through the patch, sector 0 now reads as the FAT32 boot sector and
         // sector 1 as the FSInfo copy.
-        let mut patched = backup.apply(Cursor::new(image));
+        let patched = backup.apply(image).expect("memory");
         let mut head = vec![0u8; 1024];
-        patched.read_exact(&mut head).unwrap();
+        patched.read_exact_at(0, &mut head).unwrap();
         assert_eq!(&head[0x52..0x5A], b"FAT32   ");
         assert_eq!(&head[512..516], b"RRaA");
         assert_eq!(
@@ -282,19 +333,19 @@ mod tests {
 
     #[test]
     fn no_backup_means_no_fallback() {
-        let mut reader = Cursor::new(vec![0u8; 64 * 512]);
+        let reader = vec![0u8; 64 * 512];
         assert!(
-            find_if_primary_damaged(&mut reader, Family::Fat)
+            find_if_primary_damaged(&reader, Family::Fat)
                 .unwrap()
                 .is_none()
         );
         assert!(
-            find_if_primary_damaged(&mut reader, Family::ExFat)
+            find_if_primary_damaged(&reader, Family::ExFat)
                 .unwrap()
                 .is_none()
         );
         assert!(
-            find_if_primary_damaged(&mut reader, Family::Ntfs)
+            find_if_primary_damaged(&reader, Family::Ntfs)
                 .unwrap()
                 .is_none()
         );
@@ -328,8 +379,8 @@ mod tests {
         let mut image = vec![0u8; 100 * 512];
         let last = image.len() - 512;
         image[last..].copy_from_slice(&boot);
-        let mut reader = Cursor::new(image);
-        let backup = find_if_primary_damaged(&mut reader, Family::Ntfs)
+        let reader = image;
+        let backup = find_if_primary_damaged(&reader, Family::Ntfs)
             .unwrap()
             .expect("NTFS backup at the end must be found");
         assert_eq!(backup.source_offset, last as u64);

@@ -2,12 +2,13 @@
 
 use alloc::vec::Vec;
 
+use fsmnt_parser_core::io::FsReadSeek;
+use fsmnt_parser_core::memory::try_zeroed;
+
 use super::non_resident::NtfsNonResidentAttributeValue;
 use super::non_resident::attribute_list::NtfsAttributeListNonResidentAttributeValue;
 use super::owned::NtfsAttributeValueOwned;
 use super::seek_contiguous;
-use fsmnt_parser_core::io::FsReadSeek;
-
 use crate::data_run_map::DataRunMap;
 use crate::error::{NtfsError, Result};
 use crate::io::{Read, Seek, SeekFrom};
@@ -24,6 +25,169 @@ pub enum CompressionRecoveryMode {
     BestEffort,
 }
 
+/// The facts about a compressed value that do not change while it is read.
+#[derive(Clone, Debug)]
+pub(super) struct CompressedData {
+    /// Decoded mapping of logical compression-unit bytes to disk extents.
+    map: DataRunMap,
+    /// Size of a compression unit in bytes (typically 64 KiB). It is not zero.
+    unit_size: usize,
+    /// Size of the initialized portion of the decompressed data. The bytes
+    /// after it read as zero.
+    initialized_size: u64,
+    /// How to handle decompression errors.
+    recovery_mode: CompressionRecoveryMode,
+}
+
+/// The memory that the reads of a compressed value use again.
+#[derive(Clone, Debug, Default)]
+pub(super) struct UnitBuffers {
+    /// The bytes of one unit as the disk has them.
+    compressed: Vec<u8>,
+    /// The content of `unit`.
+    decompressed: Vec<u8>,
+    /// The index of the unit in `decompressed`.
+    unit: Option<u64>,
+}
+
+/// Gives `buffer` the length `size`. Its content is not relevant.
+fn prepare(buffer: &mut Vec<u8>, size: usize) -> Result<()> {
+    if buffer.len() != size {
+        *buffer = try_zeroed(size)?;
+    }
+    Ok(())
+}
+
+pub(super) fn slice_length(bytes: usize) -> u64 {
+    u64::try_from(bytes).expect("a slice length fits u64")
+}
+
+impl CompressedData {
+    pub(super) fn new(
+        map: DataRunMap,
+        size: u64,
+        initialized_size: u64,
+        unit_size: u64,
+    ) -> Result<Self> {
+        let unit_size = usize::try_from(unit_size)
+            .ok()
+            .filter(|&size| size != 0)
+            .ok_or(NtfsError::InvalidCompressionUnit)?;
+        Ok(Self {
+            map,
+            unit_size,
+            initialized_size: initialized_size.min(size),
+            recovery_mode: CompressionRecoveryMode::default(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test(map: DataRunMap, unit_size: usize, initialized_size: u64) -> Self {
+        Self {
+            map,
+            unit_size,
+            initialized_size,
+            recovery_mode: CompressionRecoveryMode::Strict,
+        }
+    }
+
+    /// Fills `destination` with the content from `offset`. The caller checks
+    /// that the value has these bytes.
+    pub(super) fn read_at<T: Read + Seek>(
+        &self,
+        fs: &mut T,
+        buffers: &mut UnitBuffers,
+        offset: u64,
+        mut destination: &mut [u8],
+    ) -> Result<()> {
+        let unit_size = slice_length(self.unit_size);
+        let mut position = offset;
+        while !destination.is_empty() {
+            let unit = position / unit_size;
+            let start = usize::try_from(position % unit_size)
+                .expect("the offset in a unit is less than its usize length");
+            let count = destination.len().min(self.unit_size - start);
+            let (part, rest) = destination.split_at_mut(count);
+            if count == self.unit_size && buffers.unit != Some(unit) {
+                self.decode_unit(fs, &mut buffers.compressed, unit, part)?;
+            } else {
+                self.fill_buffers(fs, buffers, unit)?;
+                part.copy_from_slice(&buffers.decompressed[start..start + count]);
+            }
+            position += slice_length(count);
+            destination = rest;
+        }
+        Ok(())
+    }
+
+    /// Makes sure that `buffers` has the content of `unit`.
+    fn fill_buffers<T: Read + Seek>(
+        &self,
+        fs: &mut T,
+        buffers: &mut UnitBuffers,
+        unit: u64,
+    ) -> Result<()> {
+        if buffers.unit == Some(unit) {
+            return Ok(());
+        }
+        // An error leaves a part of the new unit in the buffer.
+        buffers.unit = None;
+        prepare(&mut buffers.decompressed, self.unit_size)?;
+        self.decode_unit(fs, &mut buffers.compressed, unit, &mut buffers.decompressed)?;
+        buffers.unit = Some(unit);
+        Ok(())
+    }
+
+    /// Writes the content of `unit` to `output`, which has the size of a unit.
+    fn decode_unit<T: Read + Seek>(
+        &self,
+        fs: &mut T,
+        compressed: &mut Vec<u8>,
+        unit: u64,
+        output: &mut [u8],
+    ) -> Result<()> {
+        prepare(compressed, self.unit_size)?;
+        let unit_start = unit * slice_length(self.unit_size);
+        let allocated = match self
+            .map
+            .read_allocated_prefix_at(fs, unit_start, compressed)
+        {
+            Ok(allocated) => allocated,
+            Err(_) if self.recovery_mode == CompressionRecoveryMode::BestEffort => 0,
+            Err(error) => return Err(error),
+        };
+
+        if allocated == output.len() {
+            // A unit without a hole is not compressed.
+            output.copy_from_slice(compressed);
+        } else {
+            let input = &compressed[..allocated];
+            let written = if input.is_empty() {
+                0
+            } else {
+                match self.recovery_mode {
+                    CompressionRecoveryMode::Strict => {
+                        nt_compression::lznt1::decompress(input, output)?
+                    }
+                    CompressionRecoveryMode::BestEffort => {
+                        nt_compression::lznt1::decompress_lenient(input, output).bytes_written
+                    }
+                }
+            };
+            output[written..].fill(0);
+        }
+
+        let initialized = self.initialized_size.saturating_sub(unit_start);
+        if let Some(rest) = usize::try_from(initialized)
+            .ok()
+            .and_then(|initialized| output.get_mut(initialized..))
+        {
+            rest.fill(0);
+        }
+        Ok(())
+    }
+}
+
 /// Reader for compressed non-resident attribute values.
 ///
 /// This type wraps a non-resident attribute value and transparently
@@ -32,53 +196,35 @@ pub enum CompressionRecoveryMode {
 pub struct NtfsCompressedNonResidentAttributeValue<'n> {
     /// Filesystem geometry and collation state associated with the value.
     ntfs: &'n Ntfs,
-    /// Decoded mapping of logical compression-unit bytes to disk extents.
-    map: DataRunMap,
-    /// Size of a compression unit in bytes (typically 64KB)
-    compression_unit_size: u64,
+    data: CompressedData,
     /// Decompressed data size (from attribute header)
     decompressed_size: u64,
-    /// Size of the initialized portion of the decompressed data.
-    /// Bytes beyond this offset (up to `decompressed_size`) read as zero.
-    initialized_size: u64,
-    /// How to handle decompression errors
-    recovery_mode: CompressionRecoveryMode,
     /// Current position in the decompressed stream
     stream_position: u64,
-    /// Buffer for reading compressed data (one compression unit)
-    compressed_buffer: Vec<u8>,
-    /// Buffer for decompressed data (one compression unit)
-    decompressed_buffer: Vec<u8>,
-    /// Index of the currently buffered compression unit.
-    buffered_unit: Option<u64>,
+    buffers: UnitBuffers,
 }
 
 impl<'n> NtfsCompressedNonResidentAttributeValue<'n> {
     /// Creates a new compressed value reader.
     ///
-    /// # Panics
-    ///
-    /// Panics when the compression-unit size is zero or exceeds the target's
-    /// addressable memory. Valid NTFS compression units satisfy both bounds.
-    ///
     /// # Errors
     ///
-    /// Returns an error when the attribute's data-run stream is malformed.
+    /// Returns an error when the attribute's data-run stream is malformed, or
+    /// when the compression-unit size is zero or exceeds the addressable memory.
     pub fn new(
         inner: &NtfsNonResidentAttributeValue<'n, '_>,
         compression_unit_size: u64,
         decompressed_size: u64,
         initialized_size: u64,
     ) -> Result<Self> {
-        let ntfs = inner.ntfs();
         let map = DataRunMap::from_data_runs(inner.data_runs())?;
-        Ok(Self::from_map(
-            ntfs,
+        Self::from_map(
+            inner.ntfs(),
             map,
             compression_unit_size,
             decompressed_size,
             initialized_size,
-        ))
+        )
     }
 
     fn from_map(
@@ -87,25 +233,19 @@ impl<'n> NtfsCompressedNonResidentAttributeValue<'n> {
         compression_unit_size: u64,
         decompressed_size: u64,
         initialized_size: u64,
-    ) -> Self {
-        assert!(
-            compression_unit_size != 0,
-            "an NTFS compression unit cannot be empty"
-        );
-        let cu_size = usize::try_from(compression_unit_size)
-            .expect("an NTFS compression unit must fit in addressable memory");
-        Self {
+    ) -> Result<Self> {
+        Ok(Self {
             ntfs,
-            map,
-            compression_unit_size,
+            data: CompressedData::new(
+                map,
+                decompressed_size,
+                initialized_size,
+                compression_unit_size,
+            )?,
             decompressed_size,
-            initialized_size: initialized_size.min(decompressed_size),
-            recovery_mode: CompressionRecoveryMode::default(),
             stream_position: 0,
-            compressed_buffer: alloc::vec![0u8; cu_size],
-            decompressed_buffer: alloc::vec![0u8; cu_size],
-            buffered_unit: None,
-        }
+            buffers: UnitBuffers::default(),
+        })
     }
 
     pub(crate) fn from_attribute_list<T: Read + Seek>(
@@ -116,13 +256,13 @@ impl<'n> NtfsCompressedNonResidentAttributeValue<'n> {
         initialized_size: u64,
     ) -> Result<Self> {
         let map = inner.data_run_map(fs)?;
-        Ok(Self::from_map(
+        Self::from_map(
             inner.ntfs(),
             map,
             compression_unit_size,
             decompressed_size,
             initialized_size,
-        ))
+        )
     }
 
     /// Returns `true` if the attribute value contains no data.
@@ -157,143 +297,12 @@ impl<'n> NtfsCompressedNonResidentAttributeValue<'n> {
     /// are recovered by zero-filling damaged compression units instead of
     /// returning an error.
     pub fn set_recovery_mode(&mut self, mode: CompressionRecoveryMode) {
-        self.recovery_mode = mode;
+        self.data.recovery_mode = mode;
     }
 
-    /// Detaches this compressed value from its file record while preserving
-    /// its reusable compression-unit work buffers.
+    /// Detaches this compressed value from its file record.
     pub(super) fn into_owned(self) -> NtfsAttributeValueOwned {
-        let Self {
-            map,
-            compression_unit_size,
-            decompressed_size,
-            initialized_size,
-            recovery_mode,
-            compressed_buffer,
-            decompressed_buffer,
-            ..
-        } = self;
-        NtfsAttributeValueOwned::compressed(
-            map,
-            compression_unit_size,
-            decompressed_size,
-            initialized_size,
-            recovery_mode,
-            compressed_buffer,
-            decompressed_buffer,
-        )
-    }
-
-    /// Ensures the compression unit containing `position` is decompressed.
-    fn ensure_unit_buffered<T>(&mut self, fs: &mut T, position: u64) -> Result<()>
-    where
-        T: Read + Seek,
-    {
-        let unit_index = position / self.compression_unit_size;
-
-        if self.buffered_unit == Some(unit_index) {
-            return Ok(()); // Already buffered
-        }
-
-        let raw_offset = unit_index * self.compression_unit_size;
-
-        // Read the compression unit. In BestEffort mode, I/O errors
-        // result in a zero-filled buffer instead of propagating.
-        let bytes_read =
-            match self
-                .map
-                .read_allocated_prefix_at(fs, raw_offset, &mut self.compressed_buffer)
-            {
-                Ok(n) => n,
-                Err(e) => {
-                    if self.recovery_mode == CompressionRecoveryMode::BestEffort {
-                        self.decompressed_buffer.fill(0);
-                        self.enforce_initialized_size(unit_index);
-                        self.buffered_unit = Some(unit_index);
-                        return Ok(());
-                    }
-                    return Err(e);
-                }
-            };
-
-        if bytes_read == 0 {
-            // Past end of data — zero-fill.
-            self.decompressed_buffer.fill(0);
-        } else if bytes_read == self.compressed_buffer.len() {
-            // Full unit read — data is uncompressed (incompressible).
-            self.decompressed_buffer[..bytes_read]
-                .copy_from_slice(&self.compressed_buffer[..bytes_read]);
-        } else {
-            // Partial read — data is compressed, decompress it.
-            match self.recovery_mode {
-                CompressionRecoveryMode::Strict => {
-                    self.decompress_unit(bytes_read)?;
-                }
-                CompressionRecoveryMode::BestEffort => {
-                    crate::compression_recovery::decompress_lznt1_lenient(
-                        &self.compressed_buffer[..bytes_read],
-                        &mut self.decompressed_buffer,
-                    );
-                }
-            }
-        }
-
-        // Enforce initialized_size: zero bytes beyond initialized_size.
-        self.enforce_initialized_size(unit_index);
-
-        self.buffered_unit = Some(unit_index);
-        Ok(())
-    }
-
-    /// Zeros bytes in the decompressed buffer that are beyond `initialized_size`.
-    // mutants::skip: the `unit_end > initialized_size` (line 166) and
-    // `zero_from < buffer.len()` (line 168) guards have provably-equivalent
-    // boundary flips. When `unit_end == initialized_size`, `zero_from` is
-    // exactly `buffer.len()`, so the inner guard skips the fill regardless of
-    // `>` vs `>=`; and flipping that inner `<` to `<=` only ever fills the
-    // empty tail slice `buffer[len..]`, a no-op. The observable behavior —
-    // real bytes through `initialized_size`, zeros beyond it within a unit —
-    // is pinned by `enforce_initialized_size_zeros_within_first_unit` and
-    // `read_returns_initialized_bytes_then_zeros`.
-    #[cfg_attr(test, mutants::skip)]
-    fn enforce_initialized_size(&mut self, unit_index: u64) {
-        let unit_start = unit_index * self.compression_unit_size;
-        let unit_end = unit_start + self.compression_unit_size;
-        if unit_end > self.initialized_size {
-            let zero_from = usize::try_from(self.initialized_size.saturating_sub(unit_start))
-                .unwrap_or(usize::MAX);
-            if zero_from < self.decompressed_buffer.len() {
-                self.decompressed_buffer[zero_from..].fill(0);
-            }
-        }
-    }
-
-    /// Decompresses the current compression unit using LZNT1.
-    #[cfg(feature = "compression")]
-    fn decompress_unit(&mut self, compressed_len: usize) -> Result<()> {
-        self.decompressed_buffer.fill(0);
-
-        nt_compression::lznt1::decompress(
-            &self.compressed_buffer[..compressed_len],
-            &mut self.decompressed_buffer,
-        )
-        .map(|_bytes_written| ())
-        .map_err(|e| NtfsError::DecompressionError {
-            message: alloc::format!("{e}"),
-        })
-    }
-
-    // mutants::skip: this body only compiles when the `compression` feature is
-    // off. The verify gate runs with `--all-features`, so this code is cfg'd
-    // out and any mutation of it is a no-op (provably equivalent under the
-    // test configuration). The active `#[cfg(feature = "compression")]` variant
-    // above is covered by `strict_mode_decompresses_partial_unit`.
-    #[cfg(not(feature = "compression"))]
-    #[cfg_attr(test, mutants::skip)]
-    fn decompress_unit(&mut self, _compressed_len: usize) -> Result<()> {
-        Err(NtfsError::UnsupportedFeature {
-            feature: "compression",
-        })
+        NtfsAttributeValueOwned::compressed(self.data, self.decompressed_size)
     }
 }
 
@@ -301,37 +310,18 @@ impl<R: Read + Seek> FsReadSeek<R> for NtfsCompressedNonResidentAttributeValue<'
     type Error = NtfsError;
 
     fn read(&mut self, fs: &mut R, buf: &mut [u8]) -> Result<usize> {
-        if self.stream_position >= self.decompressed_size {
-            return Ok(0);
-        }
-
-        let mut bytes_read = 0;
-
-        while bytes_read < buf.len() && self.stream_position < self.decompressed_size {
-            // Ensure we have the right compression unit buffered
-            self.ensure_unit_buffered(fs, self.stream_position)?;
-
-            // Calculate position within the decompressed buffer
-            let offset_in_unit = usize::try_from(self.stream_position % self.compression_unit_size)
-                .expect("a buffered compression-unit offset fits usize");
-            let remaining_in_unit = self.decompressed_buffer.len() - offset_in_unit;
-            let remaining_in_file = usize::try_from(self.decompressed_size - self.stream_position)
-                .unwrap_or(usize::MAX);
-            let remaining_in_buf = buf.len() - bytes_read;
-
-            let to_copy = remaining_in_unit
-                .min(remaining_in_file)
-                .min(remaining_in_buf);
-
-            buf[bytes_read..bytes_read + to_copy].copy_from_slice(
-                &self.decompressed_buffer[offset_in_unit..offset_in_unit + to_copy],
-            );
-
-            bytes_read += to_copy;
-            self.stream_position += u64::try_from(to_copy).expect("a copied slice length fits u64");
-        }
-
-        Ok(bytes_read)
+        let remaining = self.decompressed_size.saturating_sub(self.stream_position);
+        let count = buf
+            .len()
+            .min(usize::try_from(remaining).unwrap_or(usize::MAX));
+        self.data.read_at(
+            fs,
+            &mut self.buffers,
+            self.stream_position,
+            &mut buf[..count],
+        )?;
+        self.stream_position += slice_length(count);
+        Ok(count)
     }
 
     fn seek(&mut self, _fs: &mut R, pos: SeekFrom) -> Result<u64> {

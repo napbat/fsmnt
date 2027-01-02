@@ -2,11 +2,12 @@
 
 use alloc::vec::Vec;
 
+use fsmnt_parser_core::memory::OutOfMemory;
 use zerocopy::{FromBytes, IntoBytes};
 
 use super::name::{NewName, ShortNames};
 use super::slots::{Directory, Slot, SlotWalk};
-use super::{FatWriter, read_at, write_at, write_zeros};
+use super::{Metadata, read_at, write_at, write_zeros};
 use crate::dir_entry::{
     DIR_ENTRY_DELETED, DIR_ENTRY_SIZE, DIR_MAX_SLOTS, DirFileEntryData, SFN_SIZE,
 };
@@ -46,7 +47,7 @@ pub(super) struct Place {
     short: [u8; SFN_SIZE],
 }
 
-impl FatWriter {
+impl Metadata {
     /// The root directory.
     pub(super) fn root(&self) -> Directory {
         match self.fat.fat_type() {
@@ -72,8 +73,8 @@ impl FatWriter {
     ///
     /// The path must not go through the directory with the first cluster
     /// `moving`, because that directory would move into itself.
-    pub(super) fn directory<T: Read + Write + Seek>(
-        &mut self,
+    pub(super) fn directory<T: Read + Seek>(
+        &self,
         fs: &mut T,
         components: &[&str],
         moving: Option<u32>,
@@ -98,21 +99,21 @@ impl FatWriter {
     }
 
     /// Finds an entry by its long or its short name.
-    pub(super) fn lookup<T: Read + Write + Seek>(
-        &mut self,
+    pub(super) fn lookup<T: Read + Seek>(
+        &self,
         fs: &mut T,
         directory: Directory,
         name: &str,
     ) -> Result<Option<Located>> {
         let mut walk = SlotWalk::new(&self.fat, directory);
-        while let Some(slot) = walk.next(&self.fat, &mut self.table, fs)? {
+        while let Some(slot) = walk.next(&self.fat, fs)? {
             match slot {
                 Slot::Unused(..) => break,
                 Slot::Entry(offset, data) if !data.is_volume_id() && walk.matches(&data, name) => {
                     return Ok(Some(Located {
-                        long: walk.long_slots().to_vec(),
                         offset,
                         same_case: walk.equals(&data, name),
+                        long: walk.into_long_slots(),
                         data,
                     }));
                 }
@@ -123,13 +124,13 @@ impl FatWriter {
     }
 
     /// Whether a directory has only the entries `.` and `..`.
-    pub(super) fn is_empty<T: Read + Write + Seek>(
-        &mut self,
+    pub(super) fn is_empty<T: Read + Seek>(
+        &self,
         fs: &mut T,
         directory: Directory,
     ) -> Result<bool> {
         let mut walk = SlotWalk::new(&self.fat, directory);
-        while let Some(slot) = walk.next(&self.fat, &mut self.table, fs)? {
+        while let Some(slot) = walk.next(&self.fat, fs)? {
             match slot {
                 Slot::Unused(..) => break,
                 Slot::Entry(_, data) if !data.is_dot_or_dotdot() => return Ok(false),
@@ -143,8 +144,8 @@ impl FatWriter {
     ///
     /// The entries in `leaving` are about to go, so their slots and names count
     /// as free.
-    pub(super) fn find_place<T: Read + Write + Seek>(
-        &mut self,
+    pub(super) fn find_place<T: Read + Seek>(
+        &self,
         fs: &mut T,
         directory: Directory,
         name: &NewName,
@@ -152,12 +153,13 @@ impl FatWriter {
     ) -> Result<Place> {
         let needed = name.slot_count();
         let mut short_names = ShortNames::new(name);
-        let mut slots = Vec::with_capacity(needed);
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(needed).map_err(OutOfMemory::from)?;
         let mut end = None;
         // Whether the last free slot is after the end of the directory.
         let mut beyond_end = false;
         let mut walk = SlotWalk::new(&self.fat, directory);
-        while let Some(slot) = walk.next(&self.fat, &mut self.table, fs)? {
+        while let Some(slot) = walk.next(&self.fat, fs)? {
             let found = slots.len() == needed;
             match slot {
                 Slot::Unused(offset, first) => {
@@ -184,7 +186,7 @@ impl FatWriter {
                         slots.clear();
                     }
                     if !data.is_volume_id() {
-                        short_names.add(&data.name);
+                        short_names.add(&data.name)?;
                     }
                 }
             }
@@ -218,7 +220,7 @@ impl FatWriter {
     ) -> Result<()> {
         let count = self.clusters_for(place)?;
         if let Some(directory_end) = place.last_cluster.filter(|_| count > 0) {
-            let (first, _) = self.table.allocate(fs, count)?;
+            let first = self.table.allocate(fs, count)?.first;
             if let Err(error) = self.add_clusters(fs, place, first) {
                 // Nothing uses the clusters yet. Report the first error.
                 let _ = self.table.free_chain(fs, first);
@@ -266,8 +268,7 @@ impl FatWriter {
         self.table.flush(fs)?;
         data.name = place.short;
         data.nt_reserved = name.case();
-        let mut bytes = name.long_slots(&place.short);
-        bytes.extend_from_slice(data.as_bytes());
+        let bytes = name.slots(&place.short, &data)?;
 
         let (slots, _) = bytes.as_chunks::<DIR_ENTRY_SIZE>();
         let mut written = 0;

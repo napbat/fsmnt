@@ -149,7 +149,7 @@ fn add_range_rejects_misaligned_pblk_under_bigalloc() {
     let ext = Ext::dummy_for_test_bigalloc(4);
     let mut cursor = fsmnt_testkit::Cursor::new(Vec::<u8>::new());
     let sb_host_block = vec![0u8; ext.block_size() as usize].into_boxed_slice();
-    let mut mutator = Mutator::new(ext, &sb_host_block);
+    let mut mutator = Mutator::new(ext, &sb_host_block).expect("the mutator");
     let mut surgeon = ExtentSurgeon::new(ext, &mut cursor, &mut mutator);
 
     let outcome = surgeon

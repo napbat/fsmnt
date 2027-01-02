@@ -13,6 +13,7 @@ use crate::upcase::ExFatUpcaseTable;
 use zerocopy::FromBytes;
 
 use fsmnt_parser_core::boot_sector::ExFatBootSector;
+use fsmnt_parser_core::memory::OutOfMemory;
 
 /// Largest up-case table: one 16-bit entry for each UTF-16 code unit.
 const MAX_UPCASE_TABLE_BYTES: u64 = 2 * 65_536;
@@ -123,8 +124,10 @@ impl ExFat {
         } else {
             0
         };
-        let checksum_valid =
-            verify_boot_checksum(fs, pf.bytes_per_sector, checksum_base).unwrap_or(false);
+        let checksum_valid = match verify_boot_checksum(fs, pf.bytes_per_sector, checksum_base) {
+            Err(ExFatError::OutOfMemory) => return Err(ExFatError::OutOfMemory),
+            result => result.unwrap_or(false),
+        };
 
         Ok(Self {
             bytes_per_sector: pf.bytes_per_sector,
@@ -484,7 +487,11 @@ impl ExFat {
             fs.seek(crate::io::SeekFrom::Start(offset))?;
 
             let start = data.len();
-            data.resize(start + (len - start).min(cluster_size), 0);
+            let length = start + (len - start).min(cluster_size);
+            // The buffer doubles, so that a large bitmap has few copies.
+            data.try_reserve(length - start)
+                .map_err(OutOfMemory::from)?;
+            data.resize(length, 0);
             fs.read_exact(&mut data[start..])?;
         }
 

@@ -16,17 +16,18 @@
 //! This module is private to the `fscrypt` parent module; callers use
 //! [`Hctr2Cipher::new`] + [`Hctr2Cipher::decrypt_in_place`] only.
 
+use alloc::boxed::Box;
+
 use aes::Aes256;
 use aes::cipher::generic_array::GenericArray;
-use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
+use aes::cipher::{BlockDecrypt, BlockEncrypt};
+use fsmnt_parser_core::memory::OutOfMemory;
 use polyval::Polyval;
 use polyval::universal_hash::UniversalHash;
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize, Zeroizing};
 
+use crate::cipher::schedule;
 use crate::error::{FscryptError, Result};
-
-/// HCTR2 master key length: AES-256 → 32 bytes.
-pub(crate) const HCTR2_KEY_SIZE: usize = 32;
 
 /// HCTR2 fscrypt tweak length: kernel `crypto/hctr2.c` defines
 /// `TWEAK_SIZE = 32` (two POLYVAL blocks). The kernel's HCTR2 instance
@@ -52,14 +53,11 @@ const TWEAK_LEN_REM: u64 = HCTR2_TWEAK_LEN_BITS * 2 + 3;
 ///
 /// The cached values are derived once via the kernel `hctr2_setkey`
 /// recipe: `H = E(0)` (POLYVAL key), `L = E([0x01 || zero[15]])`
-/// (XCTR IV mask). The AES key itself is stored so per-call AES
-/// instances can be reconstructed without holding a `Aes256` value
-/// directly (`Aes256` does not implement `Zeroize`).
-#[derive(Zeroize, ZeroizeOnDrop)]
+/// (XCTR IV mask).
 pub(crate) struct Hctr2Cipher {
-    aes_key: [u8; HCTR2_KEY_SIZE],
-    h: [u8; BLOCK],
-    l: [u8; BLOCK],
+    aes: Box<Aes256>,
+    h: Zeroizing<[u8; BLOCK]>,
+    l: Zeroizing<[u8; BLOCK]>,
 }
 
 impl Hctr2Cipher {
@@ -69,18 +67,14 @@ impl Hctr2Cipher {
     /// `L = AES_256_E_K([0x01 || zero[15]])`. The same key is used by
     /// the inner AES (E for setup + finish, D for the middle pass) and
     /// by the XCTR keystream.
-    pub(crate) fn new(key: &[u8; HCTR2_KEY_SIZE]) -> Self {
-        let aes = Aes256::new_from_slice(key).expect("32-byte key is a valid AES-256 key");
-        let mut h = [0u8; BLOCK];
-        aes.encrypt_block(GenericArray::from_mut_slice(&mut h));
-        let mut l = [0u8; BLOCK];
+    pub(crate) fn new(key: &[u8]) -> Result<Self, OutOfMemory> {
+        let aes = schedule::<Aes256>(key)?;
+        let mut h = Zeroizing::new([0u8; BLOCK]);
+        aes.encrypt_block(GenericArray::from_mut_slice(&mut *h));
+        let mut l = Zeroizing::new([0u8; BLOCK]);
         l[0] = 0x01;
-        aes.encrypt_block(GenericArray::from_mut_slice(&mut l));
-        Self {
-            aes_key: *key,
-            h,
-            l,
-        }
+        aes.encrypt_block(GenericArray::from_mut_slice(&mut *l));
+        Ok(Self { aes, h, l })
     }
 
     /// Decrypt one HCTR2 ciphertext block in place. `buf.len()` must
@@ -109,8 +103,6 @@ impl Hctr2Cipher {
             });
         }
 
-        let aes =
-            Aes256::new_from_slice(&self.aes_key).expect("32-byte key is a valid AES-256 key");
         let n = buf.len();
         let bulk_len = n - BLOCK;
         let has_remainder = !bulk_len.is_multiple_of(BLOCK);
@@ -126,7 +118,8 @@ impl Hctr2Cipher {
 
         // Step 4: MM = D(UU)
         let mut mm = uu;
-        aes.decrypt_block(GenericArray::from_mut_slice(&mut mm));
+        self.aes
+            .decrypt_block(GenericArray::from_mut_slice(&mut mm));
 
         // Step 5: S = MM ⊕ UU ⊕ L
         let mut s = Zeroizing::new([0u8; BLOCK]);
@@ -137,7 +130,7 @@ impl Hctr2Cipher {
         // Step 6: N = V ⊕ XCTR(K, S, bulk_len). Updates `buf[BLOCK..]`
         // in place from V to N.
         if bulk_len > 0 {
-            xctr_in_place(&aes, &s, &mut buf[BLOCK..]);
+            xctr_in_place(&self.aes, &s, &mut buf[BLOCK..]);
         }
 
         // Step 7: h_TN over the now-recovered plaintext bulk N.
@@ -303,6 +296,7 @@ mod tests {
         let ct = hex("2738784716d971352e7edd7e433cb840");
         let mut buf: alloc::vec::Vec<u8> = ct.clone();
         Hctr2Cipher::new(&key)
+            .expect("memory")
             .decrypt_in_place(&tweak, &mut buf)
             .unwrap();
         assert_eq!(buf, pt);
@@ -321,6 +315,7 @@ mod tests {
         assert_eq!(pt.len(), 17);
         let mut buf: alloc::vec::Vec<u8> = ct.clone();
         Hctr2Cipher::new(&key)
+            .expect("memory")
             .decrypt_in_place(&tweak, &mut buf)
             .unwrap();
         assert_eq!(buf, pt);
@@ -339,6 +334,7 @@ mod tests {
         assert_eq!(pt.len(), 31);
         let mut buf: alloc::vec::Vec<u8> = ct.clone();
         Hctr2Cipher::new(&key)
+            .expect("memory")
             .decrypt_in_place(&tweak, &mut buf)
             .unwrap();
         assert_eq!(buf, pt);
@@ -346,7 +342,7 @@ mod tests {
 
     #[test]
     fn decrypt_too_short_rejected() {
-        let cipher = Hctr2Cipher::new(&[0u8; HCTR2_KEY_SIZE]);
+        let cipher = Hctr2Cipher::new(&[0u8; 32]).expect("memory");
         let tweak = [0u8; HCTR2_TWEAK_SIZE];
         let mut buf = [0u8; 15];
         assert!(matches!(

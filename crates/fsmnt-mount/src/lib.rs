@@ -1,18 +1,34 @@
 //! Shows a [`TargetFilesystem`] as a volume of the system: with FUSE on Linux
 //! and macOS, and with Dokan on Windows.
 
+#[cfg(any(unix, windows))]
+mod changes;
+mod error;
+#[cfg(any(unix, windows))]
+mod paths;
+#[cfg(all(test, any(unix, windows)))]
+mod paused;
+#[cfg(any(unix, windows))]
+mod volume;
+
 #[cfg(windows)]
 mod dokan;
 #[cfg(unix)]
 mod fuse;
+#[cfg(not(any(unix, windows)))]
+mod unsupported;
+
+#[cfg(windows)]
+use self::dokan as backend;
+#[cfg(unix)]
+use self::fuse as backend;
+#[cfg(not(any(unix, windows)))]
+use self::unsupported as backend;
 
 use fsmnt_vfs::{MountConfig, TargetFilesystem};
+use tracing::debug;
 
-/// Why the system did not mount or unmount a volume. The
-/// [source](std::error::Error::source) is the error of the backend.
-#[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub struct MountError(#[source] Box<dyn std::error::Error + Send + Sync>);
+pub use error::MountError;
 
 /// Mount a [`TargetFilesystem`] as a volume.
 ///
@@ -29,31 +45,40 @@ pub struct MountError(#[source] Box<dyn std::error::Error + Send + Sync>);
 /// unmounted from elsewhere, by [`unmount`], `fusermount -u`, or `umount`.
 /// The volume is unmounted by the time the function returns.
 ///
+/// A writable volume stores its changes (see
+/// [`WritableFilesystem::sync`](fsmnt_vfs::WritableFilesystem::sync)) five seconds after
+/// the first one, when a program flushes a file, and at the end of the mount.
+///
 /// # Errors
 ///
-/// Returns an error if the platform mount backend fails to create the
-/// volume (e.g. missing FUSE/Dokan driver or an invalid mountpoint), if `config`
-/// asks for a read-write mount of a filesystem that cannot write, or on
-/// platforms with no mount backend.
+/// Returns an error if the system does not create the volume. [`MountError`] tells
+/// apart a missing driver, a mount point that cannot be used or that another
+/// volume uses, and a `config` that `fs` or the system cannot follow. Returns
+/// [`MountError::Flush`] after the end of the mount if the last changes are not stored.
 pub fn mount(
     fs: Box<dyn TargetFilesystem>,
     mountpoint: &str,
     config: &MountConfig,
     on_mount: impl FnOnce(),
 ) -> Result<(), MountError> {
-    #[cfg(unix)]
-    {
-        fuse::mount(fs, mountpoint, config, on_mount).map_err(MountError)
+    config.check_access(&*fs).map_err(MountError::Access)?;
+    for label in [&config.fsname, &config.volname] {
+        if label.contains('\0') {
+            return Err(MountError::InvalidLabel(label.clone()));
+        }
     }
-    #[cfg(windows)]
-    {
-        dokan::mount(fs, mountpoint, config, on_mount).map_err(MountError)
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (fs, mountpoint, config, on_mount);
-        Err(MountError("fsmnt is not supported on this platform".into()))
-    }
+    backend::mount(fs, mountpoint, config, || {
+        debug!(
+            mountpoint,
+            fsname = config.fsname,
+            volname = config.volname,
+            access = ?config.access,
+            "volume mounted"
+        );
+        on_mount();
+    })?;
+    debug!(mountpoint, "volume unmounted");
+    Ok(())
 }
 
 /// Unmount the volume at `mountpoint`, from any process.
@@ -69,23 +94,11 @@ pub fn mount(
 ///
 /// # Errors
 ///
-/// Returns an error if nothing is mounted at `mountpoint`, the unmount is
-/// refused (for example a busy volume on Unix), or the platform has no
-/// mount backend.
+/// Returns [`MountError::NotMounted`] if nothing is mounted at `mountpoint`, and
+/// [`MountError::Refused`] if the system does not unmount the volume, for example
+/// because a program uses it.
 pub fn unmount(mountpoint: &str) -> Result<(), MountError> {
-    #[cfg(unix)]
-    {
-        fuse::unmount(mountpoint).map_err(MountError)
-    }
-    #[cfg(windows)]
-    {
-        dokan::unmount(mountpoint).map_err(MountError)
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = mountpoint;
-        Err(MountError("fsmnt is not supported on this platform".into()))
-    }
+    backend::unmount(mountpoint)
 }
 
 /// Whether a volume appears to be mounted at `mountpoint`.
@@ -99,17 +112,5 @@ pub fn unmount(mountpoint: &str) -> Result<(), MountError> {
 /// still needs [`unmount`] to become reusable.
 #[must_use]
 pub fn is_mounted(mountpoint: &str) -> bool {
-    #[cfg(unix)]
-    {
-        fuse::is_mounted(mountpoint)
-    }
-    #[cfg(windows)]
-    {
-        dokan::is_mounted(mountpoint)
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = mountpoint;
-        false
-    }
+    backend::is_mounted(mountpoint)
 }

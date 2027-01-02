@@ -1,7 +1,9 @@
 //! The transaction states that the dump and the records give.
 
-use crate::logfile::recovery::{build_transaction_states, parse_transaction_table_dump};
-use crate::logfile::tests::support::{build_transaction_table_entry, build_txn_record};
+use crate::logfile::recovery::parse_transaction_table_dump;
+use crate::logfile::tests::support::{
+    build_transaction_table_entry, build_txn_record, states_by_id,
+};
 use crate::logfile::{
     NtfsLogOperation, NtfsLogOperationData, TTE_ALLOCATED_MARKER, TransactionState,
 };
@@ -16,8 +18,8 @@ fn test_build_txn_states_dump_only() {
         400,
         0,
     ));
-    let dump = parse_transaction_table_dump(&dump_data);
-    let states = build_transaction_states(&dump, &[], 0);
+    let dump = parse_transaction_table_dump(&dump_data).unwrap();
+    let states = states_by_id(&dump, &[], 0);
     assert_eq!(states.len(), 2);
     let e0 = &states[&0];
     assert_eq!(e0.state(), TransactionState::Active);
@@ -59,7 +61,7 @@ fn test_build_txn_states_scan_only() {
             NtfsLogOperationData::Unit,
         ),
     ];
-    let states = build_transaction_states(&[], &records, 0);
+    let states = states_by_id(&[], &records, 0);
     assert_eq!(states.len(), 1);
     let e = &states[&0];
     assert_eq!(e.state(), TransactionState::Forgotten);
@@ -79,7 +81,7 @@ fn test_build_txn_states_scan_only() {
 #[test]
 fn test_build_txn_states_dump_then_scan() {
     let dump_data = build_transaction_table_entry(TTE_ALLOCATED_MARKER, 1, 50, 80, 0);
-    let dump = parse_transaction_table_dump(&dump_data);
+    let dump = parse_transaction_table_dump(&dump_data).unwrap();
     let records = vec![
         build_txn_record(
             0,
@@ -94,7 +96,7 @@ fn test_build_txn_states_dump_then_scan() {
             NtfsLogOperationData::Unit,
         ),
     ];
-    let states = build_transaction_states(&dump, &records, 50);
+    let states = states_by_id(&dump, &records, 50);
     let e = &states[&0];
     assert_eq!(e.state(), TransactionState::Forgotten);
     assert!(e.seeded_from_dump());
@@ -105,14 +107,14 @@ fn test_build_txn_states_dump_then_scan() {
 #[test]
 fn test_build_txn_states_dump_prepared_then_committed() {
     let dump_data = build_transaction_table_entry(TTE_ALLOCATED_MARKER, 2, 50, 80, 70);
-    let dump = parse_transaction_table_dump(&dump_data);
+    let dump = parse_transaction_table_dump(&dump_data).unwrap();
     let records = vec![build_txn_record(
         0,
         100,
         NtfsLogOperation::CommitTransaction,
         NtfsLogOperationData::Unit,
     )];
-    let states = build_transaction_states(&dump, &records, 50);
+    let states = states_by_id(&dump, &records, 50);
     let e = &states[&0];
     assert_eq!(e.state(), TransactionState::Committed);
     assert!(e.saw_prepare());
@@ -127,7 +129,7 @@ fn test_build_txn_states_incomplete() {
         NtfsLogOperation::UpdateResidentValue,
         NtfsLogOperationData::Bytes { data: vec![1] },
     )];
-    let states = build_transaction_states(&[], &records, 0);
+    let states = states_by_id(&[], &records, 0);
     let e = &states[&0];
     assert!(e.is_incomplete());
     assert!(!e.is_committed());
@@ -156,7 +158,7 @@ fn test_build_txn_states_recycled() {
             NtfsLogOperationData::Bytes { data: vec![1] },
         ),
     ];
-    let states = build_transaction_states(&[], &records, 0);
+    let states = states_by_id(&[], &records, 0);
     let e = &states[&0];
     assert!(e.recycled());
     assert_eq!(e.recycle_lsn(), Some(300));
@@ -179,7 +181,7 @@ fn test_build_txn_states_baseline_filtering() {
             NtfsLogOperationData::Unit,
         ),
     ];
-    let states = build_transaction_states(&[], &records, 100);
+    let states = states_by_id(&[], &records, 100);
     let e = &states[&0];
     assert!(!e.saw_prepare());
     assert!(e.saw_commit());
@@ -208,7 +210,7 @@ fn test_build_txn_states_operation_count() {
             NtfsLogOperationData::Bytes { data: vec![2] },
         ),
     ];
-    let states = build_transaction_states(&[], &records, 0);
+    let states = states_by_id(&[], &records, 0);
     assert_eq!(states[&0].operation_count(), 2);
 }
 
@@ -221,7 +223,7 @@ fn test_build_txn_states_undo_next_lsn() {
         NtfsLogOperationData::Bytes { data: vec![1] },
     );
     record.client_undo_next_lsn = 75;
-    let states = build_transaction_states(&[], &[record], 0);
+    let states = states_by_id(&[], &[record], 0);
     assert_eq!(states[&0].undo_next_lsn(), Some(75));
 }
 
@@ -233,7 +235,7 @@ fn test_build_txn_states_undo_next_lsn_zero() {
         NtfsLogOperation::UpdateResidentValue,
         NtfsLogOperationData::Bytes { data: vec![1] },
     );
-    let states = build_transaction_states(&[], &[record], 0);
+    let states = states_by_id(&[], &[record], 0);
     assert_eq!(states[&0].undo_next_lsn(), None);
 }
 
@@ -259,7 +261,7 @@ fn test_build_txn_states_multiple_transactions() {
             NtfsLogOperationData::Unit,
         ),
     ];
-    let states = build_transaction_states(&[], &records, 0);
+    let states = states_by_id(&[], &records, 0);
     assert_eq!(states.len(), 2);
     assert!(states[&0].is_forgotten());
     assert!(states[&1].is_incomplete());
@@ -269,8 +271,8 @@ fn test_build_txn_states_multiple_transactions() {
 fn test_build_txn_states_dump_state_match_arm() {
     // transaction_state == 3 -> Committed (kills delete-arm-3).
     let dump_data = build_transaction_table_entry(TTE_ALLOCATED_MARKER, 3, 10, 20, 0);
-    let dump = parse_transaction_table_dump(&dump_data);
-    let states = build_transaction_states(&dump, &[], 0);
+    let dump = parse_transaction_table_dump(&dump_data).unwrap();
+    let states = states_by_id(&dump, &[], 0);
     assert_eq!(states[&0].state(), TransactionState::Committed);
     assert!(states[&0].saw_commit());
 }
@@ -281,8 +283,8 @@ fn test_build_txn_states_allocated_marker_filter() {
     // `== -> !=` flip would seed free slots and skip allocated ones.
     let mut dump_data = build_transaction_table_entry(TTE_ALLOCATED_MARKER, 1, 10, 20, 0);
     dump_data.extend(build_transaction_table_entry(5, 1, 30, 40, 0)); // free slot
-    let dump = parse_transaction_table_dump(&dump_data);
-    let states = build_transaction_states(&dump, &[], 0);
+    let dump = parse_transaction_table_dump(&dump_data).unwrap();
+    let states = states_by_id(&dump, &[], 0);
     // Only slot 0 (allocated) is seeded.
     assert_eq!(states.len(), 1);
     assert!(states.contains_key(&0));
@@ -314,7 +316,7 @@ fn test_build_txn_states_lsn_bounds_update() {
             NtfsLogOperationData::Bytes { data: vec![1] },
         ),
     ];
-    let states = build_transaction_states(&[], &records, 0);
+    let states = states_by_id(&[], &records, 0);
     let e = &states[&0];
     assert_eq!(e.first_lsn(), 100);
     assert_eq!(e.last_lsn(), 500);
@@ -332,7 +334,7 @@ fn test_build_txn_states_baseline_inclusive_boundary() {
         NtfsLogOperation::CommitTransaction,
         NtfsLogOperationData::Unit,
     )];
-    let states = build_transaction_states(&[], &records, 100);
+    let states = states_by_id(&[], &records, 100);
     // lsn 100 == baseline 100 -> included -> commit observed.
     assert!(states[&0].saw_commit());
 
@@ -343,7 +345,7 @@ fn test_build_txn_states_baseline_inclusive_boundary() {
         NtfsLogOperation::CommitTransaction,
         NtfsLogOperationData::Unit,
     )];
-    let states = build_transaction_states(&[], &records, 100);
+    let states = states_by_id(&[], &records, 100);
     assert!(states.is_empty());
 }
 
@@ -359,7 +361,7 @@ fn test_build_txn_states_baseline_zero_includes_all() {
         NtfsLogOperation::CommitTransaction,
         NtfsLogOperationData::Unit,
     )];
-    let states = build_transaction_states(&[], &records, 0);
+    let states = states_by_id(&[], &records, 0);
     assert!(states[&0].saw_commit());
 }
 
@@ -387,7 +389,7 @@ fn test_build_txn_states_first_last_lsn_strict_update() {
             NtfsLogOperationData::Bytes { data: vec![1] },
         ),
     ];
-    let states = build_transaction_states(&[], &records, 0);
+    let states = states_by_id(&[], &records, 0);
     assert_eq!(states[&0].first_lsn(), 100);
     assert_eq!(states[&0].last_lsn(), 200);
 }

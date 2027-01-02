@@ -45,7 +45,7 @@ fn sample() -> FsTree {
     builder.add(12, 13, "sub", directory());
     builder.add(13, ROOT, "top", directory());
     builder.add(14, ROOT, "last", file(4));
-    builder.finish()
+    builder.finish().expect("memory")
 }
 
 #[test]
@@ -94,7 +94,7 @@ fn entries_without_a_way_to_the_root_are_orphans() {
     // A file holds nothing.
     builder.add(7, ROOT, "file", file(0));
     builder.add(8, 7, "in a file", file(0));
-    let tree = builder.finish();
+    let tree = builder.finish().expect("memory");
 
     assert_eq!(paths(&tree), ["file"]);
     assert_eq!(tree.len(), 8, "no entry gets lost");
@@ -121,7 +121,7 @@ fn a_chain_that_is_too_deep_is_cut() {
     for id in 1..=length {
         builder.add(id, id - 1, "d", directory());
     }
-    let tree = builder.finish();
+    let tree = builder.finish().expect("memory");
     assert_eq!(paths(&tree).len(), MAX_DEPTH + 1);
     assert_eq!(orphans(&tree).len(), 9);
 }
@@ -139,7 +139,7 @@ fn the_content_of_a_system_file_is_a_system_file() {
             ..directory()
         },
     );
-    let tree = builder.finish();
+    let tree = builder.finish().expect("memory");
     assert!(
         tree.entries()
             .all(|entry| entry.metadata().flags == FsEntryFlags::SYSTEM_FILE)
@@ -171,7 +171,7 @@ fn a_host_directory_has_a_tree() {
     assert_eq!(file.expect("the file").metadata().size, 5);
     assert_eq!(tree.unreadable(), 0);
 
-    let mut missing = DirFilesystem::new(host.path().join("missing"));
+    let missing = DirFilesystem::new(host.path().join("missing"));
     assert!(missing.tree().is_err(), "the root must be readable");
 }
 
@@ -182,7 +182,7 @@ fn a_path_finds_its_entry() {
     builder.add(2, 1, "FILE", file(1));
     builder.add(3, 1, "File", file(2));
     builder.add(4, ROOT, "\u{c4}rger", file(3));
-    let tree = builder.finish();
+    let tree = builder.finish().expect("memory");
     for (path, size) in [
         ("Top/File", Some(2)),
         ("top/FILE", Some(1)),
@@ -207,7 +207,7 @@ fn a_file_number_and_an_allocated_size_can_be_unknown() {
     };
     builder.add(1, ROOT, "known", known);
     builder.add(2, ROOT, "unknown", file(7));
-    let tree = builder.finish();
+    let tree = builder.finish().expect("memory");
     let metadata: Vec<_> = tree.entries().map(super::TreeEntry::metadata).collect();
     assert_eq!(metadata, [known, file(7)]);
 }
@@ -217,7 +217,7 @@ fn the_caller_sees_the_progress_and_can_cancel() {
     let host = tempfile::tempdir().expect("temp dir");
     std::fs::create_dir(host.path().join("a")).expect("directory");
     std::fs::create_dir(host.path().join("b")).expect("directory");
-    let mut filesystem = DirFilesystem::new(host.path());
+    let filesystem = DirFilesystem::new(host.path());
     let mut reports = Vec::new();
     let mut stop_at_one = |done: u64, _: u64| {
         reports.push(done);

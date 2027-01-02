@@ -179,7 +179,7 @@ fn complete_truncate_depth_one_prunes_leaf_blocks_past_cutoff() {
     }
 
     let sb_bytes = dummy_sb_bytes();
-    let mut mutator = crate::orphan::mutator::Mutator::new(ext, &sb_bytes);
+    let mut mutator = crate::orphan::mutator::Mutator::new(ext, &sb_bytes).expect("the mutator");
 
     // Call complete_truncate with target_size = 10 * block_size.
     complete_truncate(ext, &mut overlay, &mut mutator, 1, target_size)
@@ -236,7 +236,7 @@ fn complete_truncate_depth_one_preserves_index_block_when_any_leaf_survives() {
     }
 
     let sb_bytes = dummy_sb_bytes();
-    let mut mutator = crate::orphan::mutator::Mutator::new(ext, &sb_bytes);
+    let mut mutator = crate::orphan::mutator::Mutator::new(ext, &sb_bytes).expect("the mutator");
 
     complete_truncate(ext, &mut overlay, &mut mutator, 1, target_size)
         .expect("depth-1 partial truncate should succeed");
@@ -275,7 +275,7 @@ fn complete_truncate_depth_one_partial_recomputes_i_blocks_exactly() {
     }
 
     let sb_bytes = dummy_sb_bytes();
-    let mut mutator = crate::orphan::mutator::Mutator::new(ext, &sb_bytes);
+    let mut mutator = crate::orphan::mutator::Mutator::new(ext, &sb_bytes).expect("the mutator");
 
     complete_truncate(ext, &mut overlay, &mut mutator, 1, 15u64 * 4096)
         .expect("depth-1 partial truncate should succeed");
@@ -330,7 +330,7 @@ fn complete_truncate_depth_one_rejects_bad_checksum_in_kept_child() {
     }
 
     let sb_bytes = dummy_sb_bytes();
-    let mut mutator = crate::orphan::mutator::Mutator::new(ext, &sb_bytes);
+    let mut mutator = crate::orphan::mutator::Mutator::new(ext, &sb_bytes).expect("the mutator");
 
     match complete_truncate(ext, &mut overlay, &mut mutator, 1, 15u64 * 4096) {
         Err(MutatorError::Ext(ExtError::InvalidExtentHeader { inode })) => {
@@ -377,7 +377,7 @@ fn complete_truncate_depth_one_collapses_index_block_when_all_children_freed() {
     }
 
     let sb_bytes = dummy_sb_bytes();
-    let mut mutator = crate::orphan::mutator::Mutator::new(ext, &sb_bytes);
+    let mut mutator = crate::orphan::mutator::Mutator::new(ext, &sb_bytes).expect("the mutator");
 
     complete_truncate(ext, &mut overlay, &mut mutator, 1, 0)
         .expect("depth-1 truncate-to-zero should succeed");

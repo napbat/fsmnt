@@ -52,6 +52,25 @@ pub fn read_optional_fixture(
     }
 }
 
+/// Reads an optional fixture and decompresses it, for a file that `zstd --long=27` made.
+///
+/// # Panics
+///
+/// Panics when the fixture exists but cannot be read or decompressed.
+#[cfg(feature = "zstd")]
+#[must_use]
+pub fn read_zstd_fixture(
+    manifest_dir: impl AsRef<Path>,
+    relative_path: impl AsRef<Path>,
+) -> Option<Vec<u8>> {
+    let data = read_optional_fixture(manifest_dir, relative_path)?;
+    let mut decoder = zstd::stream::read::Decoder::new(data.as_slice()).expect("a zstd file");
+    decoder.window_log_max(27).expect("a window of 128 MiB");
+    let mut output = Vec::new();
+    std::io::Read::read_to_end(&mut decoder, &mut output).expect("decompress the fixture");
+    Some(output)
+}
+
 /// Read a non-empty host device identifier from an environment variable.
 ///
 /// Live-device integration tests use this opt-in boundary so ordinary test

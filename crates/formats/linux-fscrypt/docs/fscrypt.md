@@ -385,10 +385,10 @@ against the kernel `aes_hctr2_tv_template` AES-256 vectors at
 len=16 / len=17 / len=31 (covering the no-remainder, 1-byte-tail, and
 15-byte-tail XCTR paths).
 
-`IV_INO_LBLK_*` is rejected for HCTR2 fail-closed even though the
-kernel allows it (the kernel `supported_iv_ino_lblk_policy` whitelists
-XTS contents, which (XTS, HCTR2) satisfies). Issue #153 scopes that
-combination as a separate follow-up.
+HCTR2 also works with `IV_INO_LBLK_64` and `IV_INO_LBLK_32`: the kernel
+function `supported_iv_ino_lblk_policy` only needs AES-256-XTS contents. The
+index of a name is 0, so the tweak has only the inode number. The F2FS image
+`hctr2` of `fs-f2fs` has both, made by Linux 6.8.
 
 ## Adiantum (`adiantum(xchacha12, aes)`)
 

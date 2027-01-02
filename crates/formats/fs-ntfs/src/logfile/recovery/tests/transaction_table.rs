@@ -3,12 +3,11 @@
 use crate::logfile::recovery::{parse_transaction_table_dump, select_transaction_table_dump};
 use crate::logfile::tests::support::build_transaction_table_entry;
 use crate::logfile::{NtfsClientRestartArea, TTE_ALLOCATED_MARKER, TransactionTableDumpEntry};
-use alloc::vec::Vec;
 
 #[test]
 fn test_parse_transaction_table_dump_single() {
     let data = build_transaction_table_entry(TTE_ALLOCATED_MARKER, 1, 100, 200, 150);
-    let entries = parse_transaction_table_dump(&data);
+    let entries = parse_transaction_table_dump(&data).unwrap();
     assert_eq!(entries.len(), 1);
     let e = &entries[0];
     assert_eq!(e.entry_index(), 0);
@@ -34,7 +33,7 @@ fn test_parse_transaction_table_dump_two_entries() {
         400,
         350,
     ));
-    let entries = parse_transaction_table_dump(&data);
+    let entries = parse_transaction_table_dump(&data).unwrap();
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].entry_index(), 0);
     assert!(entries[0].is_active());
@@ -45,7 +44,7 @@ fn test_parse_transaction_table_dump_two_entries() {
 #[test]
 fn test_parse_transaction_table_dump_free_entry() {
     let data = build_transaction_table_entry(2, 0, 0, 0, 0);
-    let entries = parse_transaction_table_dump(&data);
+    let entries = parse_transaction_table_dump(&data).unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].allocated_or_next_free(), 2);
 }
@@ -61,7 +60,7 @@ fn test_parse_transaction_table_dump_mixed() {
         600,
         550,
     ));
-    let entries = parse_transaction_table_dump(&data);
+    let entries = parse_transaction_table_dump(&data).unwrap();
     assert_eq!(entries.len(), 3);
     assert_eq!(entries[0].entry_index(), 0);
     assert_eq!(entries[1].entry_index(), 1);
@@ -72,20 +71,20 @@ fn test_parse_transaction_table_dump_mixed() {
 fn test_parse_transaction_table_dump_truncated() {
     let mut data = build_transaction_table_entry(TTE_ALLOCATED_MARKER, 1, 100, 200, 150);
     data.extend([0u8; 10]);
-    let entries = parse_transaction_table_dump(&data);
+    let entries = parse_transaction_table_dump(&data).unwrap();
     assert_eq!(entries.len(), 1);
 }
 
 #[test]
 fn test_parse_transaction_table_dump_empty() {
-    let entries = parse_transaction_table_dump(&[]);
+    let entries = parse_transaction_table_dump(&[]).unwrap();
     assert!(entries.is_empty());
 }
 
 #[test]
 fn test_parse_transaction_table_dump_unknown_state() {
     let data = build_transaction_table_entry(TTE_ALLOCATED_MARKER, 99, 100, 200, 150);
-    let entries = parse_transaction_table_dump(&data);
+    let entries = parse_transaction_table_dump(&data).unwrap();
     assert_eq!(entries[0].raw_state(), 99);
     assert!(!entries[0].is_active());
     assert!(!entries[0].is_prepared());
@@ -95,11 +94,11 @@ fn test_parse_transaction_table_dump_unknown_state() {
 #[test]
 fn test_parse_transaction_table_dump_prepared() {
     let data = build_transaction_table_entry(TTE_ALLOCATED_MARKER, 2, 100, 200, 150);
-    let entries = parse_transaction_table_dump(&data);
+    let entries = parse_transaction_table_dump(&data).unwrap();
     assert!(entries[0].is_prepared());
 }
 
-fn tte_entry(index: u32) -> Vec<TransactionTableDumpEntry> {
+fn tte_entry(index: u32) -> &'static [TransactionTableDumpEntry] {
     vec![TransactionTableDumpEntry {
         entry_index: index,
         allocated_or_next_free: TTE_ALLOCATED_MARKER,
@@ -110,6 +109,7 @@ fn tte_entry(index: u32) -> Vec<TransactionTableDumpEntry> {
         undo_records: 0,
         undo_bytes: 0,
     }]
+    .leak()
 }
 
 #[test]

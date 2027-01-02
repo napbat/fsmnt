@@ -3,6 +3,7 @@
 use alloc::vec::Vec;
 
 use fsmnt_parser_core::crc32c_update;
+use fsmnt_parser_core::memory::{try_push, try_to_vec};
 use zerocopy::FromBytes;
 
 use super::raw::{DIR_ITEM_HEADER_SIZE, RawDirectoryItemHeader};
@@ -43,12 +44,13 @@ pub(crate) fn parse_directory_entries(key: DiskKey, data: &[u8]) -> Result<Vec<R
     let mut position = 0;
     while position < data.len() {
         let (entry, next) = parse_entry(key, data, position)?;
-        entries.push(RawDirectoryEntry {
+        let entry = RawDirectoryEntry {
             location: entry.location,
             trans_id: entry.trans_id,
             file_type: entry.file_type,
-            name: entry.name.to_vec(),
-        });
+            name: try_to_vec(entry.name)?,
+        };
+        try_push(&mut entries, entry)?;
         position = next;
     }
     Ok(entries)

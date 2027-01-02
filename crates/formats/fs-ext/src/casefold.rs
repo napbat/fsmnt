@@ -20,9 +20,9 @@
 use alloc::borrow::Cow;
 #[cfg(feature = "unicode-casefold")]
 use alloc::string::String;
-use alloc::vec::Vec;
+use fsmnt_parser_core::memory::{OutOfMemory, try_to_vec};
 #[cfg(feature = "unicode-casefold")]
-use unicode_normalization::UnicodeNormalization;
+use fsmnt_parser_core::{casefold::folded, memory::try_string};
 
 /// Casefold a directory entry name for htree hashing.
 ///
@@ -34,28 +34,33 @@ use unicode_normalization::UnicodeNormalization;
 ///   `nfdicf` decomposition). Without the feature — or when the name
 ///   is not valid UTF-8 — `None` is returned, signalling the caller to
 ///   fall back to sequential scan.
-pub(crate) fn casefold_for_hash(name: &[u8]) -> Option<Cow<'_, [u8]>> {
+///
+/// # Errors
+///
+/// Returns an error if there is no memory for the folded name.
+pub(crate) fn casefold_for_hash(name: &[u8]) -> Result<Option<Cow<'_, [u8]>>, OutOfMemory> {
     if name.iter().all(|&b| b <= 0x7F) {
         // ASCII fast path — no Unicode tables needed.
         if name.iter().all(|&b| !b.is_ascii_uppercase()) {
-            return Some(Cow::Borrowed(name));
+            return Ok(Some(Cow::Borrowed(name)));
         }
-        let mut result = Vec::with_capacity(name.len());
-        for &b in name {
-            result.push(b.to_ascii_lowercase());
-        }
-        return Some(Cow::Owned(result));
+        let mut result = try_to_vec(name)?;
+        result.make_ascii_lowercase();
+        return Ok(Some(Cow::Owned(result)));
     }
 
     // Non-ASCII: fold through the Unicode NFD + CaseFold pipeline.
     #[cfg(feature = "unicode-casefold")]
     {
-        let name_str = core::str::from_utf8(name).ok()?;
-        Some(Cow::Owned(unicode_casefold_string(name_str).into_bytes()))
+        let Ok(name_str) = core::str::from_utf8(name) else {
+            return Ok(None);
+        };
+        let folded = unicode_casefold_string(name_str)?;
+        Ok(Some(Cow::Owned(folded.into_bytes())))
     }
     #[cfg(not(feature = "unicode-casefold"))]
     {
-        None
+        Ok(None)
     }
 }
 
@@ -98,25 +103,39 @@ impl PreparedLookupName<'_> {
 }
 
 /// Prepare a reusable lookup key for repeated directory-entry matching.
-pub(crate) fn prepare_lookup_name(name: &[u8], casefold: bool) -> PreparedLookupName<'_> {
+///
+/// # Errors
+///
+/// Returns an error if there is no memory for the folded name.
+#[cfg_attr(
+    not(feature = "unicode-casefold"),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "only the Unicode form needs memory"
+    )
+)]
+pub(crate) fn prepare_lookup_name(
+    name: &[u8],
+    casefold: bool,
+) -> Result<PreparedLookupName<'_>, OutOfMemory> {
     if !casefold {
-        return PreparedLookupName::Exact(name);
+        return Ok(PreparedLookupName::Exact(name));
     }
 
     #[cfg(feature = "unicode-casefold")]
     {
         if let Ok(name_str) = core::str::from_utf8(name) {
-            PreparedLookupName::UnicodeCasefold {
+            Ok(PreparedLookupName::UnicodeCasefold {
                 ascii_query: name.is_ascii().then_some(name),
-                folded_query: unicode_casefold_string(name_str),
-            }
+                folded_query: unicode_casefold_string(name_str)?,
+            })
         } else {
-            PreparedLookupName::Exact(name)
+            Ok(PreparedLookupName::Exact(name))
         }
     }
     #[cfg(not(feature = "unicode-casefold"))]
     {
-        PreparedLookupName::AsciiCasefold(name)
+        Ok(PreparedLookupName::AsciiCasefold(name))
     }
 }
 
@@ -128,7 +147,7 @@ pub(crate) fn prepare_lookup_name(name: &[u8], casefold: bool) -> PreparedLookup
 /// `CaseFold` for proper UTF-8 handling.
 #[cfg(test)]
 pub(crate) fn casefold_eq(a: &[u8], b: &[u8]) -> bool {
-    prepare_lookup_name(b, true).matches(a)
+    prepare_lookup_name(b, true).expect("memory").matches(a)
 }
 
 /// Unicode NFD + `CaseFold` equality comparison.
@@ -137,30 +156,8 @@ pub(crate) fn casefold_eq(a: &[u8], b: &[u8]) -> bool {
 /// back to byte-exact comparison (a non-matching pair of invalid
 /// sequences will never falsely match).
 #[cfg(feature = "unicode-casefold")]
-fn unicode_casefold_string(name: &str) -> String {
-    name.nfd().flat_map(case_fold).collect()
-}
-
-/// Returns the full, non-Turkic `CaseFold` of `character`.
-///
-/// For almost each character, this is the lowercase form of its uppercase
-/// form. The exceptions are the dotless `ı`, which stays, the capital `ẞ`,
-/// whose uppercase form is not `SS`, and the Cherokee letters, which fold to
-/// uppercase.
-#[cfg(feature = "unicode-casefold")]
-fn case_fold(character: char) -> impl Iterator<Item = char> {
-    let stays = character == 'ı';
-    let to_uppercase = matches!(character, '\u{13A0}'..='\u{13FD}' | '\u{AB70}'..='\u{ABBF}');
-    let source = if character == 'ẞ' { 'ß' } else { character };
-    source.to_uppercase().flat_map(move |upper| {
-        let single = if stays {
-            Some(character)
-        } else {
-            to_uppercase.then_some(upper)
-        };
-        let lower = single.is_none().then(|| upper.to_lowercase());
-        single.into_iter().chain(lower.into_iter().flatten())
-    })
+fn unicode_casefold_string(name: &str) -> Result<String, OutOfMemory> {
+    try_string(folded(name))
 }
 
 /// Compare a candidate entry against a pre-folded Unicode query.
@@ -170,25 +167,26 @@ fn unicode_casefold_matches(candidate: &[u8], query: &str) -> bool {
         return false;
     };
 
-    candidate_str.nfd().flat_map(case_fold).eq(query.chars())
+    folded(candidate_str).eq(query.chars())
 }
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
 
     // --- casefold_for_hash tests ---
 
     #[test]
     fn hash_ascii_lowercased() {
-        let result = casefold_for_hash(b"Hello.TXT").unwrap();
+        let result = casefold_for_hash(b"Hello.TXT").unwrap().unwrap();
         assert_eq!(&*result, b"hello.txt");
         assert!(matches!(result, Cow::Owned(_)));
     }
 
     #[test]
     fn hash_already_lowercase_borrows() {
-        let result = casefold_for_hash(b"readme.md").unwrap();
+        let result = casefold_for_hash(b"readme.md").unwrap().unwrap();
         assert_eq!(&*result, b"readme.md");
         assert!(matches!(result, Cow::Borrowed(_)));
     }
@@ -198,7 +196,7 @@ mod tests {
     fn hash_non_ascii_returns_none_without_feature() {
         // Without the Unicode tables, non-ASCII names bail to
         // sequential scan.
-        assert!(casefold_for_hash("café".as_bytes()).is_none());
+        assert!(casefold_for_hash("café".as_bytes()).unwrap().is_none());
     }
 
     #[cfg(feature = "unicode-casefold")]
@@ -206,7 +204,7 @@ mod tests {
     fn hash_non_ascii_invalid_utf8_returns_none() {
         // Even with the feature, a name that is not valid UTF-8 cannot
         // be folded — bail to sequential scan.
-        assert!(casefold_for_hash(&[0xFF, 0xFE, 0x80]).is_none());
+        assert!(casefold_for_hash(&[0xFF, 0xFE, 0x80]).unwrap().is_none());
     }
 
     /// Every name in a `CASEFOLD_FL` directory hashes the *folded* form,
@@ -284,8 +282,8 @@ mod tests {
             ("ԴԵԶ", "դեզ"),
         ];
         for (a, b) in equal_pairs {
-            let fa = casefold_for_hash(a.as_bytes()).expect("fold a");
-            let fb = casefold_for_hash(b.as_bytes()).expect("fold b");
+            let fa = casefold_for_hash(a.as_bytes()).unwrap().expect("fold a");
+            let fb = casefold_for_hash(b.as_bytes()).unwrap().expect("fold b");
             assert_eq!(
                 &*fa, &*fb,
                 "casefold_for_hash must collapse {a:?} and {b:?} to one key",
@@ -302,17 +300,20 @@ mod tests {
     #[test]
     fn hash_known_fold_outputs() {
         // Full casefold of sharp-s.
-        assert_eq!(&*casefold_for_hash("ß".as_bytes()).unwrap(), b"ss");
+        assert_eq!(&*casefold_for_hash("ß".as_bytes()).unwrap().unwrap(), b"ss");
         // NFD decomposes the precomposed accent; casefold lowercases.
         assert_eq!(
-            &*casefold_for_hash("É".as_bytes()).unwrap(),
+            &*casefold_for_hash("É".as_bytes()).unwrap().unwrap(),
             "e\u{0301}".as_bytes(),
         );
         // Greek final sigma ς (U+03C2) folds to medial sigma σ (U+03C3).
-        assert_eq!(&*casefold_for_hash("ς".as_bytes()).unwrap(), "σ".as_bytes(),);
+        assert_eq!(
+            &*casefold_for_hash("ς".as_bytes()).unwrap().unwrap(),
+            "σ".as_bytes(),
+        );
         // A pure-ASCII name still takes the borrowed fast path.
         assert!(matches!(
-            casefold_for_hash(b"plain.txt"),
+            casefold_for_hash(b"plain.txt").unwrap(),
             Some(Cow::Borrowed(_)),
         ));
     }
@@ -330,22 +331,22 @@ mod tests {
             ("über", "uber"),
         ];
         for (a, b) in distinct {
-            let fa = casefold_for_hash(a.as_bytes()).expect("fold a");
-            let fb = casefold_for_hash(b.as_bytes()).expect("fold b");
+            let fa = casefold_for_hash(a.as_bytes()).unwrap().expect("fold a");
+            let fb = casefold_for_hash(b.as_bytes()).unwrap().expect("fold b");
             assert_ne!(&*fa, &*fb, "{a:?} and {b:?} must fold distinctly");
         }
     }
 
     #[test]
     fn hash_empty_borrows() {
-        let result = casefold_for_hash(b"").unwrap();
+        let result = casefold_for_hash(b"").unwrap().unwrap();
         assert_eq!(&*result, b"");
         assert!(matches!(result, Cow::Borrowed(_)));
     }
 
     #[test]
     fn hash_digits_borrow() {
-        let result = casefold_for_hash(b"123_test.log").unwrap();
+        let result = casefold_for_hash(b"123_test.log").unwrap().unwrap();
         assert!(matches!(result, Cow::Borrowed(_)));
     }
 
@@ -365,7 +366,7 @@ mod tests {
 
     #[test]
     fn prepared_lookup_ascii_casefold_matches_without_rebuilding_query() {
-        let prepared = prepare_lookup_name(b"README.MD", true);
+        let prepared = prepare_lookup_name(b"README.MD", true).expect("memory");
         assert!(prepared.matches(b"readme.md"));
         assert!(!prepared.matches(b"other.md"));
     }
@@ -385,7 +386,7 @@ mod tests {
     #[cfg(feature = "unicode-casefold")]
     #[test]
     fn prepared_lookup_unicode_casefold_matches_multiple_candidates() {
-        let prepared = prepare_lookup_name("straße".as_bytes(), true);
+        let prepared = prepare_lookup_name("straße".as_bytes(), true).expect("memory");
         assert!(prepared.matches("STRASSE".as_bytes()));
         assert!(prepared.matches("Straße".as_bytes()));
         assert!(!prepared.matches("strasbourg".as_bytes()));
@@ -422,20 +423,5 @@ mod tests {
         // We use non-Turkic locale (standard Unicode casefold).
         // I (U+0049) folds to i (U+0069), not ı (U+0131).
         assert!(casefold_eq(b"I", b"i"));
-    }
-
-    #[cfg(feature = "unicode-casefold")]
-    #[test]
-    fn case_fold_matches_the_reference_crate() {
-        use unicode_casefold::UnicodeCaseFold;
-
-        for character in '\0'..=char::MAX {
-            let reference: Vec<char> = character.case_fold().collect();
-            // The reference has the tables of Unicode 9. A later version adds
-            // folds, but does not change a fold.
-            if reference != [character] || matches!(character, 'ı' | '\u{13A0}'..='\u{13F5}') {
-                assert!(case_fold(character).eq(reference), "{character:?}");
-            }
-        }
     }
 }

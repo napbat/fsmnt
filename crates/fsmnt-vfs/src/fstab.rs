@@ -1,6 +1,9 @@
 //! Parser for Linux-style filesystem tables.
 
-use std::str::FromStr;
+use alloc::string::String;
+use alloc::string::ToString;
+use alloc::vec::Vec;
+use core::str::FromStr;
 
 /// A parsed filesystem table.
 #[derive(Clone, Debug, Eq, PartialEq)]

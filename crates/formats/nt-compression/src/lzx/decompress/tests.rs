@@ -598,7 +598,10 @@ fn repeat_offset_r0_r1_r2() {
 fn decode_table_without_short_codes_stays_in_bounds() {
     let mut lens = [0u8; MAIN_TREE_SIZE];
     lens[0x41] = 12;
-    let table = LzxDecodeTable::build(&lens, MAIN_TABLE_BITS).expect("undersubscribed table");
+    let mut table = zeroed_box::<LzxDecodeTable>().expect("memory");
+    table
+        .rebuild(&lens, MAIN_TABLE_BITS)
+        .expect("undersubscribed table");
 
     assert_eq!(table.decode(0), (0x41, 12));
     for next_bits in [1 << 20, 1 << 21, 0x8000_0000, u32::MAX] {
@@ -718,7 +721,7 @@ fn lenient_corrupt_block() {
     // return partial output with had_errors = true.
     let input = [0xFF, 0xFF, 0x00, 0x00]; // garbage
     let mut output = [0xCC; 32];
-    let r = decompress_lenient(&input, &mut output);
+    let r = decompress_lenient(&input, &mut output).expect("memory");
     assert!(r.had_errors);
     // Output should be zero-filled (lenient fills zeros upfront).
     assert!(output.iter().all(|&b| b == 0));
@@ -733,7 +736,7 @@ fn lenient_valid_matches_strict() {
     let strict_n = decompress(&input, &mut strict_out).expect("strict failed");
 
     let mut lenient_out = [0u8; 4];
-    let r = decompress_lenient(&input, &mut lenient_out);
+    let r = decompress_lenient(&input, &mut lenient_out).expect("memory");
 
     assert!(!r.had_errors);
     assert_eq!(r.bytes_written, strict_n);

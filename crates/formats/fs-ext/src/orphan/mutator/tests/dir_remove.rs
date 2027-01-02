@@ -30,7 +30,7 @@ fn dir_remove_entry_removes_from_linear_directory() {
     let target = find_raw_dir_entry(&original_dir_data, b"lost+found")
         .expect("fixture root has lost+found entry");
     let sb_host_block = read_sb_block(&ext, &mut cursor);
-    let mut mutator = Mutator::new(&ext, &sb_host_block);
+    let mut mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
 
     let outcome = mutator
         .dir_remove_entry(&mut cursor, parent_inum, target.inode, b"lost+found")
@@ -66,7 +66,7 @@ fn dir_remove_entry_returns_skipped_target_missing_without_patching() {
     let mut cursor = fsmnt_testkit::Cursor::new(bytes);
     let ext = Ext::open_lenient(&mut cursor).expect("open ext4.img");
     let sb_host_block = read_sb_block(&ext, &mut cursor);
-    let mut mutator = Mutator::new(&ext, &sb_host_block);
+    let mut mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
 
     let outcome = mutator
         .dir_remove_entry(&mut cursor, 2, 99, b"missing-target")
@@ -93,7 +93,7 @@ fn dir_remove_entry_returns_skipped_when_name_matches_different_inode() {
     let wrong_child = 99u32;
     assert_ne!(target.inode, wrong_child);
     let sb_host_block = read_sb_block(&ext, &mut cursor);
-    let mut mutator = Mutator::new(&ext, &sb_host_block);
+    let mut mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
 
     let outcome = mutator
         .dir_remove_entry(&mut cursor, 2, wrong_child, b"lost+found")
@@ -117,7 +117,7 @@ fn dir_remove_entry_returns_skipped_htree_for_indexed_directory() {
     set_inode_flags_in_image(&mut bytes, &ext, 2, crate::inode::InodeFlags::INDEX_FL);
     let mut cursor = fsmnt_testkit::Cursor::new(bytes);
     let sb_host_block = read_sb_block(&ext, &mut cursor);
-    let mut mutator = Mutator::new(&ext, &sb_host_block);
+    let mut mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
 
     let outcome = mutator
         .dir_remove_entry(&mut cursor, 2, 11, b"lost+found")
@@ -146,7 +146,7 @@ fn dir_remove_entry_observes_parent_flags_from_inode_scratch() {
     let dir_block =
         dir_physical_block(&ext, &mut cursor, 2, 0).expect("resolve root directory block");
     let sb_host_block = read_sb_block(&ext, &mut cursor);
-    let mut mutator = Mutator::new(&ext, &sb_host_block);
+    let mut mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
 
     mutator
         .patch_inode_scratch(&mut cursor, 2, |inode_bytes| {
@@ -185,7 +185,7 @@ fn dir_remove_entry_composes_with_append_before_finalize() {
     let dir_block = dir_physical_block(&ext, &mut cursor, parent_inum, 0)
         .expect("resolve root directory block");
     let sb_host_block = read_sb_block(&ext, &mut cursor);
-    let mut mutator = Mutator::new(&ext, &sb_host_block);
+    let mut mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
 
     assert_eq!(
         mutator
@@ -223,7 +223,7 @@ fn dir_remove_entry_clears_inode_for_head_entry_in_later_block() {
         .expect("read parent")
         .generation();
     let sb_host_block = read_sb_block(&ext, &mut cursor);
-    let mut mutator = Mutator::new(&ext, &sb_host_block);
+    let mut mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
 
     mutator
         .patch_inode_scratch(&mut cursor, parent_inum, |inode_bytes| {
@@ -295,7 +295,7 @@ fn dir_remove_entry_rejects_invalid_dir_tail_checksum() {
     let tail = dir_tail_bytes(&original_dir_data).expect("root dir has dir-tail");
     let tail_offset = original_dir_data.len() - tail.len();
     let sb_host_block = read_sb_block(&ext, &mut cursor);
-    let mut mutator = Mutator::new(&ext, &sb_host_block);
+    let mut mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
 
     mutator
         .patch_directory_block(&mut cursor, dir_block, parent_inum, |block| {

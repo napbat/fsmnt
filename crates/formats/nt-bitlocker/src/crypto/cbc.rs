@@ -2,6 +2,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
+use fsmnt_parser_core::memory::try_box_with;
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -21,20 +22,17 @@ use crate::redacted::Redacted;
 pub struct AesCbcDecryptor {
     inner: CbcInner,
     /// Pre-expanded AES-256 key derived from `SHA-256(FVEK)`, used for ESSIV.
-    essiv_cipher: aes::Aes256,
+    essiv_cipher: Box<aes::Aes256>,
     /// Raw key bytes kept for zeroization on drop.
     raw_key: Redacted<Vec<u8>>,
 }
 
-/// Holds the pre-expanded CBC key schedule.
+/// Holds the pre-expanded CBC key schedule. It is on the heap, because a schedule has
+/// up to 960 bytes, and a move over the stack of a kernel needs too much of it.
 #[derive(Debug)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "expanded AES schedules remain inline to avoid heap allocation in sector decryption"
-)]
 enum CbcInner {
-    Aes128(aes::Aes128),
-    Aes256(aes::Aes256),
+    Aes128(Box<aes::Aes128>),
+    Aes256(Box<aes::Aes256>),
 }
 
 impl Zeroize for AesCbcDecryptor {
@@ -58,14 +56,14 @@ impl AesCbcDecryptor {
     ///
     /// # Errors
     ///
-    /// Returns `SectorLayoutError` if key is not 16 or 32 bytes.
+    /// Returns `SectorLayoutError` if key is not 16 or 32 bytes, or `OutOfMemory`.
     pub fn new(key: Vec<u8>) -> crate::Result<Self> {
         let essiv_hash = Sha256::digest(&key);
-        let essiv_cipher = aes::Aes256::new(&essiv_hash);
+        let essiv_cipher = try_box_with(|| aes::Aes256::new(&essiv_hash))?;
 
         let inner = match key.len() {
-            16 => CbcInner::Aes128(aes::Aes128::new(key[..16].into())),
-            32 => CbcInner::Aes256(aes::Aes256::new(key[..32].into())),
+            16 => CbcInner::Aes128(try_box_with(|| aes::Aes128::new(key[..16].into()))?),
+            32 => CbcInner::Aes256(try_box_with(|| aes::Aes256::new(key[..32].into()))?),
             _ => {
                 return Err(crate::BitLockerError::SectorLayoutError {
                     detail: "AES-CBC key must be 16 or 32 bytes",
@@ -94,87 +92,37 @@ impl AesCbcDecryptor {
 impl SectorDecryptor for AesCbcDecryptor {
     fn decrypt_sector_in_place(&self, sector_num: u64, data: &mut [u8]) {
         let iv = self.compute_essiv_iv(sector_num);
-        // Hand-rolled CBC decrypt: walk blocks in reverse so each block's
-        // "previous ciphertext" (needed for XOR) is still intact when we
-        // reach it.  No key clone, no wrapper allocation.
         cbc_decrypt_in_place(&self.inner, &iv, data);
     }
 }
 
-/// CBC-decrypt `data` in-place using the pre-expanded key in `inner`.
+/// CBC-decrypt `data` in-place using the pre-expanded key in `key`.
 ///
-/// Two-pass approach that enables AES-NI pipelining:
-///
-/// 1. **Batch ECB decrypt** — save a copy of each ciphertext block, then
-///    decrypt all blocks in-place via `decrypt_blocks_mut`.  AES-NI can
-///    pipeline 8 blocks per call (~4× throughput vs one-at-a-time).
-///
-/// 2. **XOR pass** — walk backwards `XORing` each decrypted block with the
-///    *original* ciphertext of the previous block (or the IV for block 0).
-///
-/// The saved ciphertext costs one stack-allocated array per sector (512 bytes
-/// for a 512-byte sector), but eliminates all per-block function calls in
-/// the decrypt pass.
+/// It goes from the end to the start, because each block needs the ciphertext
+/// of the block before it. The batch matters for a processor without AES
+/// instructions: the software cipher works on several blocks at the same time.
 fn cbc_decrypt_in_place(key: &CbcInner, iv: &[u8; 16], data: &mut [u8]) {
-    let n_blocks = data.len() / 16;
-    if n_blocks == 0 {
-        return;
-    }
-
-    // Save original ciphertext for the XOR pass (stack-allocated for
-    // typical 512-byte sectors; heap-fallback for larger sector sizes).
-    let mut ct_copy = [0u8; 512];
-    let ct: &[u8] = if data.len() <= 512 {
-        ct_copy[..data.len()].copy_from_slice(data);
-        &ct_copy[..data.len()]
-    } else {
-        // Sector sizes > 512 are rare (4096 at most).  One allocation
-        // per sector in this path is acceptable.
-        &Box::from(&*data)
-    };
-
-    // Pass 1: batch ECB-decrypt all blocks in-place.
-    // Process 8 blocks at a time — `decrypt_blocks` pipelines AES-NI
-    // rounds across all 8 blocks for ~4× throughput.
-    let mut i = 0;
-    while i + 8 <= n_blocks {
-        let off = i * 16;
-        let mut batch: [aes::Block; 8] = Default::default();
-        for (j, b) in batch.iter_mut().enumerate() {
-            b.copy_from_slice(&data[off + j * 16..off + j * 16 + 16]);
+    const BATCH: usize = 8;
+    let (blocks, _) = data.as_chunks_mut::<16>();
+    let mut end = blocks.len();
+    while end != 0 {
+        let start = end.saturating_sub(BATCH);
+        let mut batch = [aes::Block::default(); BATCH];
+        let batch = &mut batch[..end - start];
+        for (copy, block) in batch.iter_mut().zip(&blocks[start..end]) {
+            copy.copy_from_slice(block);
         }
         match key {
-            CbcInner::Aes128(c) => c.decrypt_blocks(&mut batch),
-            CbcInner::Aes256(c) => c.decrypt_blocks(&mut batch),
+            CbcInner::Aes128(cipher) => cipher.decrypt_blocks(batch),
+            CbcInner::Aes256(cipher) => cipher.decrypt_blocks(batch),
         }
-        for (j, b) in batch.iter().enumerate() {
-            data[off + j * 16..off + j * 16 + 16].copy_from_slice(b);
+        for (index, plain) in (start..end).zip(batch).rev() {
+            let previous = if index == 0 { *iv } else { blocks[index - 1] };
+            for ((byte, plain), previous) in blocks[index].iter_mut().zip(plain).zip(previous) {
+                *byte = *plain ^ previous;
+            }
         }
-        i += 8;
-    }
-    // Remaining blocks (< 8).
-    for idx in i..n_blocks {
-        let off = idx * 16;
-        let mut b = aes::Block::default();
-        b.copy_from_slice(&data[off..off + 16]);
-        match key {
-            CbcInner::Aes128(c) => c.decrypt_block(&mut b),
-            CbcInner::Aes256(c) => c.decrypt_block(&mut b),
-        }
-        data[off..off + 16].copy_from_slice(&b);
-    }
-
-    // Pass 2: XOR each decrypted block with the previous ciphertext.
-    // Block 0 XORs with the IV; blocks 1..n XOR with ct[i-1].
-    for i in (1..n_blocks).rev() {
-        let ct_off = (i - 1) * 16;
-        let d_off = i * 16;
-        for j in 0..16 {
-            data[d_off + j] ^= ct[ct_off + j];
-        }
-    }
-    for j in 0..16 {
-        data[j] ^= iv[j];
+        end = start;
     }
 }
 
@@ -203,13 +151,9 @@ fn xor_sector_key_in_place(tweak_cipher: &TweakCipher, sector_num: u64, data: &m
 
 /// Pre-expanded tweak key for the Elephant diffuser.
 #[derive(Debug)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "expanded AES tweak schedules remain inline to avoid per-sector heap indirection"
-)]
 enum TweakCipher {
-    Aes128(aes::Aes128),
-    Aes256(aes::Aes256),
+    Aes128(Box<aes::Aes128>),
+    Aes256(Box<aes::Aes256>),
 }
 
 impl Zeroize for TweakCipher {
@@ -265,11 +209,11 @@ impl AesCbcDiffuserDecryptor {
     /// # Errors
     ///
     /// Returns `SectorLayoutError` if `cbc_key` is not 16/32 bytes
-    /// or `tweak_key` is not 16/32 bytes.
+    /// or `tweak_key` is not 16/32 bytes, or `OutOfMemory`.
     pub fn new(cbc_key: Vec<u8>, tweak_key: Vec<u8>) -> crate::Result<Self> {
         let tweak_cipher = match tweak_key.len() {
-            16 => TweakCipher::Aes128(aes::Aes128::new(tweak_key[..16].into())),
-            32 => TweakCipher::Aes256(aes::Aes256::new(tweak_key[..32].into())),
+            16 => TweakCipher::Aes128(try_box_with(|| aes::Aes128::new(tweak_key[..16].into()))?),
+            32 => TweakCipher::Aes256(try_box_with(|| aes::Aes256::new(tweak_key[..32].into()))?),
             _ => {
                 return Err(crate::BitLockerError::SectorLayoutError {
                     detail: "Elephant tweak key must be 16 or 32 bytes",
@@ -340,7 +284,7 @@ mod tests {
 
     #[test]
     fn cbc_round_trip_256() {
-        let key = CbcInner::Aes256(aes::Aes256::new([0x42u8; 32].as_ref().into()));
+        let key = CbcInner::Aes256(Box::new(aes::Aes256::new([0x42u8; 32].as_ref().into())));
         let iv = [0u8; 16];
         let plaintext = [0xABu8; 512];
 
@@ -353,8 +297,22 @@ mod tests {
     }
 
     #[test]
+    fn cbc_round_trip_of_each_sector_size() {
+        let key = CbcInner::Aes128(Box::new(aes::Aes128::new([0x42u8; 16].as_ref().into())));
+        for blocks in [1, 7, 8, 9, 32, 256] {
+            let plaintext: Vec<u8> = (0..blocks * 16)
+                .map(|i: usize| i.to_le_bytes()[0])
+                .collect();
+            let mut data = plaintext.clone();
+            cbc_encrypt_in_place(&key, &[7; 16], &mut data);
+            cbc_decrypt_in_place(&key, &[7; 16], &mut data);
+            assert_eq!(data, plaintext, "{blocks} block(s)");
+        }
+    }
+
+    #[test]
     fn cbc_round_trip_128() {
-        let key = CbcInner::Aes128(aes::Aes128::new([0x42u8; 16].as_ref().into()));
+        let key = CbcInner::Aes128(Box::new(aes::Aes128::new([0x42u8; 16].as_ref().into())));
         let iv = [0x99u8; 16];
         let plaintext = [0xCDu8; 512];
 
@@ -387,7 +345,7 @@ mod tests {
 
     #[test]
     fn xor_sector_key_deterministic() {
-        let tc = TweakCipher::Aes256(aes::Aes256::new([0x42u8; 32].as_ref().into()));
+        let tc = TweakCipher::Aes256(Box::new(aes::Aes256::new([0x42u8; 32].as_ref().into())));
         let mut d1 = [0u8; 512];
         let mut d2 = [0u8; 512];
         xor_sector_key_in_place(&tc, 0, &mut d1);
@@ -397,7 +355,7 @@ mod tests {
 
     #[test]
     fn xor_sector_key_different_sectors() {
-        let tc = TweakCipher::Aes256(aes::Aes256::new([0x42u8; 32].as_ref().into()));
+        let tc = TweakCipher::Aes256(Box::new(aes::Aes256::new([0x42u8; 32].as_ref().into())));
         let mut d1 = [0u8; 512];
         let mut d2 = [0u8; 512];
         xor_sector_key_in_place(&tc, 0, &mut d1);

@@ -158,7 +158,7 @@ fn fat_dir_entries_assembles_multi_entry_lfn_into_short_name_target() {
     // pointed at — anchors the checksum match.
     assert_eq!(entry.short_name(), &short_name);
     assert_eq!(
-        entry.long_name_string(),
+        entry.long_name_string().expect("memory"),
         Some(String::from("TwoEntryLfnSpansBoth.txt")),
     );
 }

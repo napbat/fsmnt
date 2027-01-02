@@ -1,3 +1,5 @@
+use fsmnt_parser_core::memory::{try_push, try_to_vec};
+
 use super::parser::{u64_from_usize, usize_from_u32};
 use super::{
     ANE_OFF_INDEX, ANE_OFF_NAME, ANE_OFF_NAME_LENGTH, AttributeNameEntry, LFS_CLIENT_RECORD,
@@ -17,29 +19,31 @@ use super::{
     TTE_OFF_UNDO_RECORDS, TTE_SIZE, TransactionEntry, TransactionState, TransactionTableDumpEntry,
     Vec, apply_usa_fixup, le_u16, le_u32, le_u64, parse_operation_data,
 };
+use crate::error::Result;
+use crate::helpers::{utf16_to_string, utf16le_units};
 
 /// Parse an `OpenNonresidentAttribute` redo payload.
 pub(super) fn parse_open_nonresident_attribute(
     data: &[u8],
     restart_info: &LfsRestartInfo,
-) -> (u64, u32, Option<String>) {
+) -> Result<(u64, u32, Option<String>)> {
     let is_v0 = restart_info.major_version() == 1;
     if is_v0 {
         if data.len() < OAE0_SIZE {
-            return (0, 0, None);
+            return Ok((0, 0, None));
         }
         let file_ref = le_u64(data, OAE0_OFF_FILE_REFERENCE);
         let attr_type = le_u32(data, OAE0_OFF_ATTR_TYPE);
-        let name = parse_utf16le_name(&data[OAE0_SIZE..]);
-        (file_ref, attr_type, name)
+        let name = parse_utf16le_name(&data[OAE0_SIZE..])?;
+        Ok((file_ref, attr_type, name))
     } else {
         if data.len() < OAE1_SIZE {
-            return (0, 0, None);
+            return Ok((0, 0, None));
         }
         let file_ref = le_u64(data, OAE1_OFF_FILE_REFERENCE);
         let attr_type = le_u32(data, OAE1_OFF_ATTR_TYPE);
-        let name = parse_utf16le_name(&data[OAE1_SIZE..]);
-        (file_ref, attr_type, name)
+        let name = parse_utf16le_name(&data[OAE1_SIZE..])?;
+        Ok((file_ref, attr_type, name))
     }
 }
 
@@ -47,10 +51,11 @@ pub(super) fn parse_open_nonresident_attribute(
 pub(super) fn parse_open_attribute_table_dump(
     data: &[u8],
     restart_info: &LfsRestartInfo,
-) -> Vec<OpenAttributeEntry> {
+) -> Result<Vec<OpenAttributeEntry>> {
     let is_v0 = restart_info.major_version() == 1;
     let entry_size = if is_v0 { OAE0_SIZE } else { OAE1_SIZE };
     let mut entries = Vec::new();
+    entries.try_reserve_exact(data.len() / entry_size)?;
     let mut offset = 0;
 
     while offset + entry_size <= data.len() {
@@ -75,11 +80,11 @@ pub(super) fn parse_open_attribute_table_dump(
         offset += entry_size;
     }
 
-    entries
+    Ok(entries)
 }
 
 /// Parse an `AttributeNamesDump` payload into entries.
-pub(super) fn parse_attribute_names_dump(data: &[u8]) -> Vec<AttributeNameEntry> {
+pub(super) fn parse_attribute_names_dump(data: &[u8]) -> Result<Vec<AttributeNameEntry>> {
     let mut entries = Vec::new();
     let mut offset = 0;
 
@@ -95,20 +100,14 @@ pub(super) fn parse_attribute_names_dump(data: &[u8]) -> Vec<AttributeNameEntry>
         }
 
         let name_bytes = &data[name_start..name_end];
-        let u16s: Vec<u16> = name_bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| u16::from_le_bytes(*c))
-            .collect();
-        let name = String::from_utf16_lossy(&u16s);
+        let name = utf16_to_string(utf16le_units(name_bytes))?;
 
-        entries.push(AttributeNameEntry { index, name });
+        try_push(&mut entries, AttributeNameEntry { index, name })?;
 
         offset = name_end + 2;
     }
 
-    entries
+    Ok(entries)
 }
 
 /// Parse a `TransactionTableDump` (0x20) payload into entries.
@@ -117,8 +116,9 @@ pub(super) fn parse_attribute_names_dump(data: &[u8]) -> Vec<AttributeNameEntry>
 /// `allocated_or_next_free != TTE_ALLOCATED_MARKER` are
 /// free-list slots and are included with their raw values
 /// (filtering is left to callers).
-pub(super) fn parse_transaction_table_dump(data: &[u8]) -> Vec<TransactionTableDumpEntry> {
-    let mut entries = Vec::with_capacity(data.len() / TTE_SIZE);
+pub(super) fn parse_transaction_table_dump(data: &[u8]) -> Result<Vec<TransactionTableDumpEntry>> {
+    let mut entries = Vec::new();
+    entries.try_reserve_exact(data.len() / TTE_SIZE)?;
     let mut offset = 0;
     let mut index: u32 = 0;
 
@@ -140,7 +140,7 @@ pub(super) fn parse_transaction_table_dump(data: &[u8]) -> Vec<TransactionTableD
         index += 1;
     }
 
-    entries
+    Ok(entries)
 }
 
 /// Select the best `TransactionTableDump` from collected
@@ -151,12 +151,12 @@ pub(super) fn parse_transaction_table_dump(data: &[u8]) -> Vec<TransactionTableD
 /// 2. Closest candidate at or after `target_lsn`
 /// 3. Closest candidate before `target_lsn`
 /// 4. Fallback: last candidate (if no client restart)
-pub(super) fn select_transaction_table_dump(
-    candidates: &[(u64, Vec<TransactionTableDumpEntry>)],
+pub(super) fn select_transaction_table_dump<'c>(
+    candidates: &[(u64, &'c [TransactionTableDumpEntry])],
     client_restart: Option<&NtfsClientRestartArea>,
-) -> Vec<TransactionTableDumpEntry> {
+) -> &'c [TransactionTableDumpEntry] {
     if candidates.is_empty() {
-        return Vec::new();
+        return &[];
     }
 
     let target_lsn = client_restart.map_or(
@@ -165,12 +165,12 @@ pub(super) fn select_transaction_table_dump(
     );
 
     if target_lsn == 0 {
-        return candidates.last().map_or_default(|(_, e)| e.clone());
+        return candidates.last().map_or(&[], |(_, e)| *e);
     }
 
     // Tier 1: exact match.
     if let Some((_, entries)) = candidates.iter().find(|(lsn, _)| *lsn == target_lsn) {
-        return entries.clone();
+        return entries;
     }
 
     // Tier 2: closest at or after target_lsn.
@@ -179,7 +179,7 @@ pub(super) fn select_transaction_table_dump(
         .filter(|(lsn, _)| *lsn >= target_lsn)
         .min_by_key(|(lsn, _)| *lsn)
     {
-        return entries.clone();
+        return entries;
     }
 
     // Tier 3: closest before target_lsn.
@@ -188,10 +188,10 @@ pub(super) fn select_transaction_table_dump(
         .filter(|(lsn, _)| *lsn < target_lsn)
         .max_by_key(|(lsn, _)| *lsn)
     {
-        return entries.clone();
+        return entries;
     }
 
-    Vec::new()
+    &[]
 }
 
 /// Build transaction lifecycle states from a checkpoint dump
@@ -200,9 +200,8 @@ pub(super) fn build_transaction_states(
     transaction_table_dump: &[TransactionTableDumpEntry],
     records: &[NtfsLogRecord],
     baseline_lsn: u64,
-) -> alloc::collections::BTreeMap<u32, TransactionEntry> {
-    let mut map: alloc::collections::BTreeMap<u32, TransactionEntry> =
-        alloc::collections::BTreeMap::new();
+) -> Result<Vec<TransactionEntry>> {
+    let mut states: Vec<TransactionEntry> = Vec::new();
 
     // Phase 1: Seed from dump (in-use entries only).
     for entry in transaction_table_dump {
@@ -216,8 +215,8 @@ pub(super) fn build_transaction_states(
             _ => TransactionState::Active,
         };
 
-        map.insert(
-            entry.entry_index,
+        try_push(
+            &mut states,
             TransactionEntry {
                 transaction_id: entry.entry_index,
                 state,
@@ -237,106 +236,118 @@ pub(super) fn build_transaction_states(
                 recycled: false,
                 recycle_lsn: None,
             },
-        );
+        )?;
     }
+    // The dump has its entries in the order of their index.
+    let seeded = states.len();
 
-    // Phase 2: Forward scan from baseline.
-    for record in records {
-        if record.record_type() != LogRecordType::ClientRecord {
-            continue;
+    // Phase 2: Forward scan from baseline, one transaction after the other.
+    let mut order: Vec<(u32, usize)> = Vec::new();
+    for (place, record) in records.iter().enumerate() {
+        if record.record_type() == LogRecordType::ClientRecord
+            && (baseline_lsn == 0 || record.lsn() >= baseline_lsn)
+        {
+            try_push(&mut order, (record.transaction_id(), place))?;
         }
-        if baseline_lsn > 0 && record.lsn() < baseline_lsn {
-            continue;
-        }
-
-        let txn_id = record.transaction_id();
+    }
+    order.sort_unstable();
+    for (txn_id, place) in order {
+        let record = &records[place];
         let lsn = record.lsn();
 
-        let entry = map.entry(txn_id).or_insert_with(|| TransactionEntry {
-            transaction_id: txn_id,
-            state: TransactionState::Active,
-            seeded_from_dump: false,
-            first_lsn: lsn,
-            last_lsn: lsn,
-            undo_next_lsn: None,
-            operation_count: 0,
-            saw_prepare: false,
-            saw_commit: false,
-            saw_forget: false,
-            forgotten_lsn: None,
-            recycled: false,
-            recycle_lsn: None,
-        });
-
-        // Recycling: activity after Forgotten.
-        if entry.state == TransactionState::Forgotten {
-            entry.recycled = true;
-            if entry.recycle_lsn.is_none() {
-                entry.recycle_lsn = Some(lsn);
-            }
-            continue;
-        }
-
-        // Update LSN bounds.
-        if lsn < entry.first_lsn {
-            entry.first_lsn = lsn;
-        }
-        if lsn > entry.last_lsn {
-            entry.last_lsn = lsn;
-        }
-
-        // Update undo chain.
-        if record.client_undo_next_lsn() != 0 {
-            entry.undo_next_lsn = Some(record.client_undo_next_lsn());
-        }
-
-        // Count payload-carrying redo operations.
-        if !matches!(
-            record.redo_data(),
-            NtfsLogOperationData::Unit | NtfsLogOperationData::Empty
-        ) {
-            entry.operation_count += 1;
-        }
-
-        // Lifecycle transitions.
-        match record.redo_operation() {
-            Some(NtfsLogOperation::PrepareTransaction) => {
-                entry.state = TransactionState::Prepared;
-                entry.saw_prepare = true;
-            }
-            Some(NtfsLogOperation::CommitTransaction) => {
-                entry.state = TransactionState::Committed;
-                entry.saw_commit = true;
-            }
-            Some(NtfsLogOperation::ForgetTransaction) => {
-                entry.state = TransactionState::Forgotten;
-                entry.saw_forget = true;
-                entry.forgotten_lsn = Some(lsn);
-            }
-            _ => {}
-        }
+        let known = match states[..seeded].binary_search_by_key(&txn_id, |e| e.transaction_id) {
+            Ok(known) => Some(known),
+            Err(_) => (states.len() > seeded)
+                .then(|| states.len() - 1)
+                .filter(|last| states[*last].transaction_id == txn_id),
+        };
+        let known = if let Some(known) = known {
+            known
+        } else {
+            try_push(
+                &mut states,
+                TransactionEntry {
+                    transaction_id: txn_id,
+                    state: TransactionState::Active,
+                    seeded_from_dump: false,
+                    first_lsn: lsn,
+                    last_lsn: lsn,
+                    undo_next_lsn: None,
+                    operation_count: 0,
+                    saw_prepare: false,
+                    saw_commit: false,
+                    saw_forget: false,
+                    forgotten_lsn: None,
+                    recycled: false,
+                    recycle_lsn: None,
+                },
+            )?;
+            states.len() - 1
+        };
+        update_transaction(&mut states[known], record);
     }
 
-    map
+    states.sort_unstable_by_key(|entry| entry.transaction_id);
+    Ok(states)
+}
+
+/// Applies a record of a transaction to its state.
+fn update_transaction(entry: &mut TransactionEntry, record: &NtfsLogRecord) {
+    let lsn = record.lsn();
+
+    // Recycling: activity after Forgotten.
+    if entry.state == TransactionState::Forgotten {
+        entry.recycled = true;
+        if entry.recycle_lsn.is_none() {
+            entry.recycle_lsn = Some(lsn);
+        }
+        return;
+    }
+
+    // Update LSN bounds.
+    if lsn < entry.first_lsn {
+        entry.first_lsn = lsn;
+    }
+    if lsn > entry.last_lsn {
+        entry.last_lsn = lsn;
+    }
+
+    // Update undo chain.
+    if record.client_undo_next_lsn() != 0 {
+        entry.undo_next_lsn = Some(record.client_undo_next_lsn());
+    }
+
+    // Count payload-carrying redo operations.
+    if !matches!(
+        record.redo_data(),
+        NtfsLogOperationData::Unit | NtfsLogOperationData::Empty
+    ) {
+        entry.operation_count += 1;
+    }
+
+    // Lifecycle transitions.
+    match record.redo_operation() {
+        Some(NtfsLogOperation::PrepareTransaction) => {
+            entry.state = TransactionState::Prepared;
+            entry.saw_prepare = true;
+        }
+        Some(NtfsLogOperation::CommitTransaction) => {
+            entry.state = TransactionState::Committed;
+            entry.saw_commit = true;
+        }
+        Some(NtfsLogOperation::ForgetTransaction) => {
+            entry.state = TransactionState::Forgotten;
+            entry.saw_forget = true;
+            entry.forgotten_lsn = Some(lsn);
+        }
+        _ => {}
+    }
 }
 
 /// Try to parse a UTF-16LE name from a byte slice.
-pub(super) fn parse_utf16le_name(data: &[u8]) -> Option<String> {
-    if data.len() < 2 {
-        return None;
-    }
-    let u16s: Vec<u16> = data
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|c| u16::from_le_bytes(*c))
-        .take_while(|&c| c != 0)
-        .collect();
-    if u16s.is_empty() {
-        None
-    } else {
-        Some(String::from_utf16_lossy(&u16s))
-    }
+pub(super) fn parse_utf16le_name(data: &[u8]) -> Result<Option<String>> {
+    let name = utf16_to_string(utf16le_units(data).take_while(|unit| *unit != 0))?;
+    Ok((!name.is_empty()).then_some(name))
 }
 
 /// Parse a single log record from LFS header + client data bytes.
@@ -344,9 +355,9 @@ pub(super) fn parse_single_log_record(
     lfs_header: &[u8],
     client_data: &[u8],
     restart_info: &LfsRestartInfo,
-) -> Option<NtfsLogRecord> {
+) -> Result<Option<NtfsLogRecord>> {
     if lfs_header.len() < LR_HEADER_SIZE {
-        return None;
+        return Ok(None);
     }
 
     let this_lsn = le_u64(lfs_header, LR_OFF_THIS_LSN);
@@ -360,11 +371,11 @@ pub(super) fn parse_single_log_record(
     let record_type = match record_type_raw {
         LFS_CLIENT_RECORD => LogRecordType::ClientRecord,
         LFS_CLIENT_RESTART => LogRecordType::ClientRestart,
-        _ => return None,
+        _ => return Ok(None),
     };
 
     if record_type == LogRecordType::ClientRestart {
-        return Some(NtfsLogRecord {
+        return Ok(Some(NtfsLogRecord {
             lsn: this_lsn,
             client_previous_lsn,
             client_undo_next_lsn,
@@ -381,14 +392,14 @@ pub(super) fn parse_single_log_record(
             attribute_offset: 0,
             cluster_block_offset: 0,
             redo_data: NtfsLogOperationData::Raw {
-                data: client_data.to_vec(),
+                data: try_to_vec(client_data)?,
             },
             undo_data: NtfsLogOperationData::Empty,
-        });
+        }));
     }
 
     if client_data.len() < NR_FIXED_HEADER_SIZE {
-        return None;
+        return Ok(None);
     }
 
     let redo_op = le_u16(client_data, NR_OFF_REDO_OP);
@@ -410,7 +421,7 @@ pub(super) fn parse_single_log_record(
         let start = data_start + redo_offset;
         let end = start + redo_length;
         if end <= client_data.len() {
-            parse_operation_data(redo_op, &client_data[start..end], restart_info)
+            parse_operation_data(redo_op, &client_data[start..end], restart_info)?
         } else {
             NtfsLogOperationData::Empty
         }
@@ -422,7 +433,7 @@ pub(super) fn parse_single_log_record(
         let start = data_start + undo_offset;
         let end = start + undo_length;
         if end <= client_data.len() {
-            parse_operation_data(undo_op, &client_data[start..end], restart_info)
+            parse_operation_data(undo_op, &client_data[start..end], restart_info)?
         } else {
             NtfsLogOperationData::Empty
         }
@@ -430,7 +441,7 @@ pub(super) fn parse_single_log_record(
         NtfsLogOperationData::Empty
     };
 
-    Some(NtfsLogRecord {
+    Ok(Some(NtfsLogRecord {
         lsn: this_lsn,
         client_previous_lsn,
         client_undo_next_lsn,
@@ -448,7 +459,7 @@ pub(super) fn parse_single_log_record(
         cluster_block_offset,
         redo_data,
         undo_data,
-    })
+    }))
 }
 
 /// Parse all record pages from the log file data.
@@ -459,12 +470,12 @@ pub(super) fn parse_record_pages(
     data: &[u8],
     restart_info: &LfsRestartInfo,
     _position: NtfsPosition,
-) -> (Vec<NtfsLogRecord>, u32) {
+) -> Result<(Vec<NtfsLogRecord>, u32)> {
     let page_size = usize_from_u32(restart_info.log_page_size());
     let system_page_size = usize_from_u32(restart_info.system_page_size());
 
     if page_size < RCRD_MIN_HEADER_SIZE || system_page_size == 0 {
-        return (Vec::new(), 0);
+        return Ok((Vec::new(), 0));
     }
 
     let log_area_start = if restart_info.major_version() >= 2 {
@@ -475,7 +486,9 @@ pub(super) fn parse_record_pages(
 
     let log_page_data_offset = usize::from(restart_info.log_page_data_offset);
 
-    let mut records = Vec::new();
+    // Each record, with its place in the log.
+    let mut records: Vec<(usize, NtfsLogRecord)> = Vec::new();
+    let mut page_buf = Vec::new();
     let mut skipped_pages: u32 = 0;
     let mut page_offset = log_area_start;
 
@@ -490,7 +503,9 @@ pub(super) fn parse_record_pages(
         }
 
         let page_end = page_offset + page_size;
-        let mut page_buf = data[page_offset..page_end].to_vec();
+        page_buf.clear();
+        page_buf.try_reserve_exact(page_size)?;
+        page_buf.extend_from_slice(&data[page_offset..page_end]);
 
         let usa_offset = usize::from(le_u16(&page_buf, RCRD_OFF_USA_OFFSET));
         let usa_count = le_u16(&page_buf, RCRD_OFF_USA_COUNT);
@@ -536,14 +551,13 @@ pub(super) fn parse_record_pages(
 
             let client_start = record_offset + LR_HEADER_SIZE;
             let client_end = client_start + client_data_in_page;
-            let client_data = if client_end <= page_buf.len() {
-                page_buf[client_start..client_end].to_vec()
-            } else {
+            let Some(client_data) = page_buf.get(client_start..client_end) else {
                 break;
             };
 
-            if let Some(record) = parse_single_log_record(lfs_header, &client_data, restart_info) {
-                records.push(record);
+            if let Some(record) = parse_single_log_record(lfs_header, client_data, restart_info)? {
+                let place = records.len();
+                try_push(&mut records, (place, record))?;
             }
 
             let advance = (total_record_size + 7) & !7;
@@ -553,10 +567,14 @@ pub(super) fn parse_record_pages(
         page_offset += page_size;
     }
 
-    records.sort_by_key(|r| r.lsn);
-    records.dedup_by_key(|r| r.lsn);
+    // The first one of the records with the same LSN stays.
+    records.sort_unstable_by_key(|(place, record)| (record.lsn, *place));
+    records.dedup_by_key(|(_, record)| record.lsn);
+    let mut sorted = Vec::new();
+    sorted.try_reserve_exact(records.len())?;
+    sorted.extend(records.into_iter().map(|(_, record)| record));
 
-    (records, skipped_pages)
+    Ok((sorted, skipped_pages))
 }
 
 #[cfg(test)]

@@ -9,14 +9,30 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+chrono = { workspace = true }
 fsmnt-device = { workspace = true }
+fsmnt-parser-core = { workspace = true }
 fsmnt-vfs = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 # `Zeroizing` for the fscrypt master keys in `FilesystemOpenOptions`.
 zeroize = { workspace = true }
 
+[features]
+default = []
+# The clock of the system, and fscrypt keys from a file.
+std = [
+    "chrono/std",
+    "fsmnt-device/std",
+    "fsmnt-parser-core/std",
+    "fsmnt-vfs/std",
+    "thiserror/std",
+    "tracing/std",
+    "zeroize/std",
+]
+
 [dev-dependencies]
+fsmnt-testkit = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

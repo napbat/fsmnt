@@ -18,8 +18,8 @@ fn a_missing_right_is_found_in_each_error() {
         DiskError::Layout(DriveLayoutError::Drive(denied())),
         DiskError::Io(io()),
         DiskError::Filesystem(FsError::PermissionDenied("a".to_string())),
-        DiskError::Device(OpenDeviceError(Box::new(denied()))),
-        DiskError::Device(OpenDeviceError(Box::new(DriveLayoutError::Drive(denied())))),
+        DiskError::Device(OpenDeviceError::Drive(denied())),
+        DiskError::Device(OpenDeviceError::Layout(DriveLayoutError::Drive(denied()))),
     ] {
         assert!(error.is_access_denied(), "{error:?}");
     }

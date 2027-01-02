@@ -7,39 +7,45 @@
 mod deleted;
 mod link;
 
-use std::io::{self, Read, Seek};
-use std::path::Path;
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
 
 use chrono::{DateTime, Utc};
 use fs_ntfs::NtfsAttributeValueOwned;
 use fs_ntfs::indexes::NtfsFileNameIndex;
 use fs_ntfs::structured_values::NtfsFileAttributeFlags;
-use fs_ntfs::{KnownNtfsFileRecordNumber, Ntfs, NtfsError, NtfsFileReference, NtfsTime};
-use fsmnt_device::{DetectedBootSector, DeviceReader};
+use fs_ntfs::{
+    KnownNtfsFileRecordNumber, Ntfs, NtfsError, NtfsFileNamespace, NtfsFileReference, NtfsTime,
+};
+use fsmnt_device::DetectedBootSector;
 use fsmnt_driver_api::FilesystemDriver;
+use fsmnt_parser_core::io::{ReadAt, ReadCursor};
 use fsmnt_parser_core::iter::FsTryIterator;
+use fsmnt_parser_core::memory::try_push;
 use fsmnt_vfs::{
     DeletedFile, FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, FsTree, FsTreeBuilder,
-    OpenedDirectory, OpenedFile, OpenedTarget, Progress, TargetFilesystem, TreeMetadata,
-    normalize_path,
+    Progress, TargetFilesystem, TreeMetadata, relative_path,
 };
 use tracing::debug;
 
-use crate::adapter::{CachedTarget, TargetCache, found, found_and, read_up_to, with_read_ahead};
+use crate::adapter::{
+    AtPath, Format, FormatError, FormatFilesystem, NodeKind, link_flags, with_read_ahead,
+};
 use crate::boot_backup;
 use crate::identity;
 
-/// Map a parser error of the step `what`.
-fn failed_to(what: &str) -> impl FnOnce(NtfsError) -> FsError {
-    move |e| match e {
-        NtfsError::Cancelled => FsError::Cancelled,
-        e => FsError::Filesystem(format!("failed to {what}: {e}")),
+impl FormatError for NtfsError {
+    fn at(self, path: &str) -> FsError {
+        match self {
+            Self::Cancelled => FsError::Cancelled,
+            Self::Io(error) => FsError::Io(error),
+            Self::OutOfMemory => FsError::OutOfMemory,
+            Self::NotADirectory { .. } => FsError::with_path(FsError::NotADirectory, path),
+            error => FsError::format(error),
+        }
     }
-}
-
-/// Map a failure to read file content.
-fn map_read_error(e: &NtfsError) -> FsError {
-    FsError::Io(io::Error::other(e.to_string()))
 }
 
 /// Convert an [`NtfsTime`] to `DateTime<Utc>`, mapping the zero timestamp
@@ -51,32 +57,53 @@ fn ntfs_time_to_datetime(nt: NtfsTime) -> Option<DateTime<Utc>> {
     Some(DateTime::<Utc>::from(nt))
 }
 
-/// The file record that a path names, with its kind once a caller needs it.
-struct NtfsNode {
-    record_number: u64,
-    is_directory: Option<bool>,
+/// The flags that a name and its file tell.
+fn entry_flags(
+    reference: NtfsFileReference,
+    namespace: NtfsFileNamespace,
+    is_reparse_point: bool,
+) -> FsEntryFlags {
+    let mut flags = link_flags(is_reparse_point);
+    flags.set(FsEntryFlags::SYSTEM_FILE, reference.is_system_metafile());
+    flags.set(
+        FsEntryFlags::SHORT_NAME,
+        namespace == NtfsFileNamespace::Dos,
+    );
+    flags
 }
 
-/// A raw NTFS volume exposed as a [`TargetFilesystem`].
-pub struct NtfsFilesystem<T: Read + Seek> {
+/// Returns `None` for a damaged part that a caller can do without.
+fn readable<T>(result: Result<T, NtfsError>) -> Result<Option<T>, NtfsError> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        // This is no damage, so the result would be wrong.
+        Err(NtfsError::OutOfMemory) => Err(NtfsError::OutOfMemory),
+        Err(_) => Ok(None),
+    }
+}
+
+/// The file record that a path names.
+#[derive(Clone, Copy, Debug)]
+pub struct NtfsNode(u64);
+
+/// The NTFS part of an [`NtfsFilesystem`].
+pub struct NtfsFormat<T> {
     reader: T,
     ntfs: Ntfs,
-    /// How the volume was opened, when that departed from the normal path.
-    notices: Vec<String>,
-    /// Most recently resolved record and any detached data/metadata derived
-    /// from it for adjacent mount operations.
-    resolved: TargetCache<NtfsNode, NtfsAttributeValueOwned>,
 }
 
-impl<T: Read + Seek> std::fmt::Debug for NtfsFilesystem<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("NtfsFilesystem")
-            .field("notices", &self.notices)
+impl<T> fmt::Debug for NtfsFormat<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NtfsFormat")
+            .field("size", &self.ntfs.size())
             .finish_non_exhaustive()
     }
 }
 
-impl<T: Read + Seek> NtfsFilesystem<T> {
+/// A raw NTFS volume exposed as a [`TargetFilesystem`].
+pub type NtfsFilesystem<T> = FormatFilesystem<NtfsFormat<T>>;
+
+impl<T: ReadAt> FormatFilesystem<NtfsFormat<T>> {
     /// Open an NTFS volume from `reader` (offset 0 = start of the volume).
     ///
     /// Reads and caches the `$UpCase` table so filename lookups use NTFS's
@@ -84,13 +111,12 @@ impl<T: Read + Seek> NtfsFilesystem<T> {
     ///
     /// # Errors
     ///
-    /// Returns [`FsError::Filesystem`] if the boot sector or `$MFT` cannot
+    /// Returns [`FsError::Format`] if the boot sector or `$MFT` cannot
     /// be parsed, or if the up-case table cannot be read.
-    pub fn new(mut reader: T) -> FsResult<Self> {
-        let mut ntfs = Ntfs::new(&mut reader).map_err(failed_to("parse NTFS"))?;
-
-        ntfs.read_upcase_table(&mut reader)
-            .map_err(failed_to("read upcase table"))?;
+    pub fn new(reader: T) -> FsResult<Self> {
+        let mut cursor = ReadCursor::new(&reader);
+        let mut ntfs = Ntfs::new(&mut cursor).at("/")?;
+        ntfs.read_upcase_table(&mut cursor).at("/")?;
 
         debug!(
             cluster_size = ntfs.cluster_size(),
@@ -100,273 +126,68 @@ impl<T: Read + Seek> NtfsFilesystem<T> {
             "opened an NTFS volume"
         );
 
-        Ok(Self {
-            reader,
-            ntfs,
-            notices: Vec::new(),
-            resolved: TargetCache::new("NTFS"),
-        })
+        Self::from_format(NtfsFormat { reader, ntfs })
     }
 
     /// The underlying parser handle, for callers that need NTFS-specific
     /// details the [`TargetFilesystem`] interface does not expose.
     #[must_use]
     pub fn ntfs(&self) -> &Ntfs {
-        &self.ntfs
-    }
-
-    /// Resolve `path` to a file record number.
-    ///
-    /// Returning a record number rather than an `NtfsFile` keeps the
-    /// borrow of `self.reader` from escaping the helper.
-    fn navigate_to_record(&mut self, path: &str) -> FsResult<u64> {
-        if let Some(cached) = self.resolved.get(path) {
-            return Ok(cached.node.record_number);
-        }
-        let normalized = normalize_path(path);
-
-        let root = self
-            .ntfs
-            .root_directory(&mut self.reader)
-            .map_err(failed_to("get root directory"))?;
-
-        let mut record = root.file_record_number();
-        for target_name in normalized
-            .split('/')
-            .filter(|component| !component.is_empty())
-        {
-            let dir_file = self
-                .ntfs
-                .file(&mut self.reader, record)
-                .map_err(failed_to("get directory"))?;
-
-            let index = dir_file
-                .directory_index(&mut self.reader)
-                .map_err(|e| FsError::NotADirectory(format!("not a directory: {e}")))?;
-
-            // The B-tree is ordered by the volume's up-case table, so lookups
-            // must go through NTFS's own comparison rather than Rust's.
-            let mut finder = index.finder();
-            let maybe_entry = NtfsFileNameIndex::find_case_insensitive(
-                &mut finder,
-                &self.ntfs,
-                &mut self.reader,
-                target_name,
-            );
-
-            match maybe_entry {
-                Some(Ok(entry)) => {
-                    record = entry.file_reference().file_record_number();
-                }
-                Some(Err(e)) => {
-                    return Err(FsError::Filesystem(format!("error finding entry: {e}")));
-                }
-                None => return Err(FsError::NotFound(target_name.to_string())),
-            }
-        }
-        let node = NtfsNode {
-            record_number: record,
-            is_directory: None,
-        };
-        self.resolved.insert(path, CachedTarget::new(node));
-        Ok(record)
-    }
-
-    /// Whether the record at `path` is a directory.
-    fn is_directory(&mut self, path: &str) -> FsResult<bool> {
-        let record = self.navigate_to_record(path)?;
-        let node = &mut self.resolved.active(path)?.node;
-        if let Some(is_directory) = node.is_directory {
-            return Ok(is_directory);
-        }
-        let is_directory = self
-            .ntfs
-            .file(&mut self.reader, record)
-            .map_err(failed_to("get file"))?
-            .is_directory();
-        node.is_directory = Some(is_directory);
-        Ok(is_directory)
-    }
-
-    /// Detaches and caches the unnamed `$DATA` value for `path`.
-    fn cache_data(&mut self, path: &str) -> FsResult<()> {
-        if self.resolved.has_file(path) {
-            return Ok(());
-        }
-        let record = self.navigate_to_record(path)?;
-        let cached = self.resolved.active(path)?;
-
-        let file = self
-            .ntfs
-            .file(&mut self.reader, record)
-            .map_err(failed_to("get file"))?;
-        if file.is_directory() {
-            cached.node.is_directory = Some(true);
-            return Err(FsError::NotAFile(path.to_string()));
-        }
-        let data_attr = file
-            .data(&mut self.reader, "")
-            .ok_or_else(|| FsError::NotAFile(path.to_string()))?
-            .map_err(failed_to("get data attribute"))?;
-        let data_attr = data_attr
-            .to_attribute()
-            .map_err(failed_to("convert attribute"))?;
-        let data = data_attr
-            .value(&mut self.reader)
-            .and_then(|value| value.into_owned(&mut self.reader))
-            .map_err(failed_to("cache attribute value"))?;
-
-        cached.node.is_directory = Some(false);
-        cached.file = Some(data);
-        Ok(())
-    }
-
-    fn read_record_directory(&mut self, path: &str, record: u64) -> FsResult<Vec<FsEntry>> {
-        let dir = self
-            .ntfs
-            .file(&mut self.reader, record)
-            .map_err(failed_to("get directory"))?;
-
-        if !dir.is_directory() {
-            return Err(FsError::NotADirectory(path.to_string()));
-        }
-
-        let index = dir
-            .directory_index(&mut self.reader)
-            .map_err(failed_to("get directory index"))?;
-
-        let mut entries = Vec::new();
-        let mut iter = index.entries();
-
-        while let Some(entry) = iter
-            .try_next(&mut self.reader)
-            .map_err(failed_to("read entry"))?
-        {
-            let Some(Ok(file_name)) = entry.key() else {
-                continue;
-            };
-            let name = file_name.name().to_string_lossy();
-
-            // NTFS indexes normally hold neither, but a carved or damaged
-            // index can, and they must never escape into a listing.
-            if name == "." || name == ".." {
-                continue;
-            }
-
-            let file_ref = entry.file_reference();
-            let mut flags = FsEntryFlags::empty();
-            if file_name.namespace() == fs_ntfs::NtfsFileNamespace::Dos {
-                flags |= FsEntryFlags::SHORT_NAME;
-            }
-            if file_ref.is_system_metafile() {
-                flags |= FsEntryFlags::SYSTEM_FILE;
-            }
-
-            let file_attrs = file_name.file_attributes();
-            if file_attrs.contains(NtfsFileAttributeFlags::REPARSE_POINT) {
-                flags |= FsEntryFlags::REPARSE_POINT;
-            }
-
-            entries.push(FsEntry {
-                path: Path::new(path).join(&name),
-                name,
-                flags,
-                file_id: Some(file_ref.file_record_number()),
-                metadata: FsMetadata {
-                    size: file_name.data_size(),
-                    allocated: Some(file_name.allocated_size()),
-                    is_dir: file_name.is_directory(),
-                    is_symlink: file_attrs.contains(NtfsFileAttributeFlags::REPARSE_POINT)
-                        && link::is_link(file_name.reparse_point_tag()),
-                    created: ntfs_time_to_datetime(file_name.creation_time()),
-                    modified: ntfs_time_to_datetime(file_name.modification_time()),
-                    accessed: ntfs_time_to_datetime(file_name.access_time()),
-                    readonly: file_attrs.contains(NtfsFileAttributeFlags::READ_ONLY),
-                    hidden: file_attrs.contains(NtfsFileAttributeFlags::HIDDEN),
-                    system: file_attrs.contains(NtfsFileAttributeFlags::SYSTEM),
-                },
-            });
-        }
-
-        Ok(entries)
+        &self.format.ntfs
     }
 }
 
-impl<T: Read + Seek + Send> TargetFilesystem for NtfsFilesystem<T> {
-    fn open(&mut self, path: &str) -> FsResult<OpenedTarget> {
-        let metadata = self.metadata(path)?;
-        if !metadata.is_dir {
-            self.cache_data(path)?;
+impl<T: ReadAt> Format for NtfsFormat<T> {
+    type Node = NtfsNode;
+    type Stream = NtfsAttributeValueOwned;
+    type Error = NtfsError;
+
+    fn resolve(&self, path: &str) -> FsResult<NtfsNode> {
+        let mut reader = ReadCursor::new(&self.reader);
+        let mut record = KnownNtfsFileRecordNumber::RootDirectory.as_u64();
+        for name in relative_path(path)
+            .split(['/', '\\'])
+            .filter(|component| !component.is_empty())
+        {
+            let directory = self.ntfs.file(&mut reader, record).at(path)?;
+            let index = directory.directory_index(&mut reader).at(path)?;
+            // The B-tree is ordered by the volume's up-case table, so lookups
+            // must go through NTFS's own comparison rather than Rust's.
+            let mut finder = index.finder();
+            record = NtfsFileNameIndex::find_case_insensitive(
+                &mut finder,
+                &self.ntfs,
+                &mut reader,
+                name,
+            )
+            .ok_or_else(|| FsError::with_path(FsError::NotFound, path))?
+            .at(path)?
+            .file_reference()
+            .file_record_number();
         }
-        self.resolved.open(path, metadata)
+        Ok(NtfsNode(record))
     }
 
-    fn read_open_file(
-        &mut self,
-        file: &mut OpenedFile,
-        offset: u64,
-        buffer: &mut [u8],
-    ) -> FsResult<usize> {
-        self.resolved
-            .opened_file(file)?
-            .read_at(&mut self.reader, offset, buffer)
-            .map_err(|e| map_read_error(&e))
+    fn kind(&self, node: &NtfsNode, path: &str) -> FsResult<NodeKind> {
+        let file = self.ntfs.file(&mut ReadCursor::new(&self.reader), node.0);
+        Ok(NodeKind::directory_or_file(file.at(path)?.is_directory()))
     }
 
-    fn load_open_directory(&mut self, directory: &mut OpenedDirectory) -> FsResult<Vec<FsEntry>> {
-        let context = self.resolved.directory_context(directory)?;
-        let record = context.node.record_number;
-        self.read_record_directory(directory.path(), record)
-    }
-
-    fn read(&mut self, path: &str) -> FsResult<Vec<u8>> {
-        self.cache_data(path)?;
-        let data = self.resolved.file(path)?;
-        read_up_to(data.len(), |offset, buffer| {
-            data.read_at(&mut self.reader, offset, buffer)
-                .map_err(|e| map_read_error(&e))
-        })
-    }
-
-    fn read_at(&mut self, path: &str, offset: u64, buffer: &mut [u8]) -> FsResult<usize> {
-        self.cache_data(path)?;
-        self.resolved
-            .file(path)?
-            .read_at(&mut self.reader, offset, buffer)
-            .map_err(|e| map_read_error(&e))
-    }
-
-    fn try_exists(&mut self, path: &str) -> FsResult<bool> {
-        found(self.navigate_to_record(path))
-    }
-
-    fn try_is_dir(&mut self, path: &str) -> FsResult<bool> {
-        found_and(self.is_directory(path), |is_dir| is_dir)
-    }
-
-    fn try_is_file(&mut self, path: &str) -> FsResult<bool> {
-        found_and(self.is_directory(path), |is_dir| !is_dir)
-    }
-
-    fn metadata(&mut self, path: &str) -> FsResult<FsMetadata> {
-        if let Some(metadata) = self.resolved.metadata(path) {
-            return Ok(metadata);
-        }
-        let record = self.navigate_to_record(path)?;
-        let cached = self.resolved.active(path)?;
-
+    fn metadata(&self, node: &NtfsNode, path: &str) -> FsResult<FsMetadata> {
+        let mut reader = ReadCursor::new(&self.reader);
         // Parse the record once for both standard information and `$DATA`.
-        let file = self
-            .ntfs
-            .file(&mut self.reader, record)
-            .map_err(failed_to("get file"))?;
-
+        let file = self.ntfs.file(&mut reader, node.0).at(path)?;
         let is_dir = file.is_directory();
-        let info = file.info().map_err(failed_to("get file info"))?;
+        let info = file.info().at(path)?;
         let flags = info.file_attributes();
         // A damaged reparse point is no link.
         let is_symlink = flags.contains(NtfsFileAttributeFlags::REPARSE_POINT)
-            && matches!(file.reparse_point(&mut self.reader), Some(Ok(point)) if link::is_link(point.tag()));
+            && match file.reparse_point(&mut reader) {
+                Some(point) => readable(point)
+                    .at(path)?
+                    .is_some_and(|point| link::is_link(point.tag())),
+                None => false,
+            };
         let mut metadata = FsMetadata {
             size: 0,
             allocated: None,
@@ -379,53 +200,140 @@ impl<T: Read + Seek + Send> TargetFilesystem for NtfsFilesystem<T> {
             hidden: flags.contains(NtfsFileAttributeFlags::HIDDEN),
             system: flags.contains(NtfsFileAttributeFlags::SYSTEM),
         };
-        if !is_dir {
-            if let Some(data) = &cached.file {
-                metadata.size = data.len();
-            } else if let Some(Ok(data_item)) = file.data(&mut self.reader, "")
-                && let Ok(data_attr) = data_item.to_attribute()
-            {
-                metadata.size = data_attr.value_length();
-            }
+        if !is_dir
+            && let Some(data) = file.data(&mut reader, "")
+            && let Some(data) = readable(data).at(path)?
+            && let Some(attribute) = readable(data.to_attribute()).at(path)?
+        {
+            metadata.size = attribute.value_length();
         }
-
-        cached.node.is_directory = Some(is_dir);
-        cached.metadata = Some(metadata.clone());
         Ok(metadata)
     }
 
-    fn read_dir(&mut self, path: &str) -> FsResult<Vec<FsEntry>> {
-        let record = self.navigate_to_record(path)?;
-        self.read_record_directory(path, record)
+    fn list(&self, node: &NtfsNode, path: &str) -> FsResult<Vec<FsEntry>> {
+        let mut reader = ReadCursor::new(&self.reader);
+        let directory = self.ntfs.file(&mut reader, node.0).at(path)?;
+        let index = directory.directory_index(&mut reader).at(path)?;
+
+        let mut entries = Vec::new();
+        let mut iter = index.entries();
+        while let Some(entry) = iter.try_next(&mut reader).at(path)? {
+            let Some(Ok(file_name)) = entry.key_ref() else {
+                continue;
+            };
+            let name = file_name.try_name().at(path)?;
+
+            // NTFS indexes normally hold neither, but a carved or damaged
+            // index can, and they must never escape into a listing.
+            if name == "." || name == ".." {
+                continue;
+            }
+
+            let file_ref = entry.file_reference();
+            let attributes = file_name.file_attributes();
+            let is_reparse_point = attributes.contains(NtfsFileAttributeFlags::REPARSE_POINT);
+            let found = FsEntry {
+                name,
+                flags: entry_flags(file_ref, file_name.namespace(), is_reparse_point),
+                file_id: Some(file_ref.file_record_number()),
+                metadata: FsMetadata {
+                    size: file_name.data_size(),
+                    allocated: Some(file_name.allocated_size()),
+                    is_dir: file_name.is_directory(),
+                    is_symlink: is_reparse_point && link::is_link(file_name.reparse_point_tag()),
+                    created: ntfs_time_to_datetime(file_name.creation_time()),
+                    modified: ntfs_time_to_datetime(file_name.modification_time()),
+                    accessed: ntfs_time_to_datetime(file_name.access_time()),
+                    readonly: attributes.contains(NtfsFileAttributeFlags::READ_ONLY),
+                    hidden: attributes.contains(NtfsFileAttributeFlags::HIDDEN),
+                    system: attributes.contains(NtfsFileAttributeFlags::SYSTEM),
+                },
+            };
+            try_push(&mut entries, found)?;
+        }
+        Ok(entries)
     }
 
-    /// The progress is the number of file records. A file with more than one
-    /// record can miss a part of its content.
-    fn deleted_files(&mut self, progress: &mut dyn Progress) -> FsResult<Vec<DeletedFile>> {
-        deleted::find(&self.ntfs, &mut self.reader, progress)
+    /// Detaches the unnamed `$DATA` value.
+    fn open_stream(&self, node: &NtfsNode, path: &str) -> FsResult<NtfsAttributeValueOwned> {
+        let mut reader = ReadCursor::new(&self.reader);
+        let file = self.ntfs.file(&mut reader, node.0).at(path)?;
+        let is_directory = file.is_directory();
+        let data = file
+            .data(&mut reader, "")
+            .filter(|_| !is_directory)
+            .ok_or_else(|| FsError::with_path(FsError::NotAFile, path))?
+            .at(path)?;
+        data.to_attribute()
+            .and_then(|attribute| attribute.value(&mut reader)?.into_owned(&mut reader))
+            .at(path)
     }
 
-    fn open_deleted(&mut self, file: &DeletedFile) -> FsResult<OpenedFile> {
-        deleted::open(&self.ntfs, &mut self.reader, file)
+    fn length(_node: &NtfsNode, stream: &NtfsAttributeValueOwned) -> u64 {
+        stream.len()
     }
 
-    fn read_link(&mut self, path: &str) -> FsResult<Vec<u8>> {
-        let record = self.navigate_to_record(path)?;
+    fn read_at(
+        &self,
+        _node: &NtfsNode,
+        stream: &NtfsAttributeValueOwned,
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> Result<usize, NtfsError> {
+        stream.read_at(&mut ReadCursor::new(&self.reader), offset, buffer)
+    }
+
+    fn read_link(&self, node: &NtfsNode, path: &str) -> FsResult<Vec<u8>> {
+        let mut reader = ReadCursor::new(&self.reader);
+        let no_link = || FsError::with_path(FsError::InvalidPath, path);
         let point = self
             .ntfs
-            .file(&mut self.reader, record)
-            .map_err(failed_to("get file"))?
-            .reparse_point(&mut self.reader)
-            .ok_or_else(|| FsError::InvalidPath(path.to_string()))?
-            .map_err(failed_to("read the reparse point"))?;
-        link::target(&point)
-            .map_err(failed_to("read the link"))?
-            .ok_or_else(|| FsError::InvalidPath(path.to_string()))
+            .file(&mut reader, node.0)
+            .at(path)?
+            .reparse_point(&mut reader)
+            .ok_or_else(no_link)?
+            .at(path)?;
+        link::target(&point).at(path)?.ok_or_else(no_link)
     }
 
     /// Reads the Master File Table in one pass instead of each directory. The
     /// progress is the number of file records.
-    fn tree_with_progress(&mut self, progress: &mut dyn Progress) -> FsResult<FsTree> {
+    fn tree(&self, progress: &mut dyn Progress) -> Option<FsResult<FsTree>> {
+        Some(self.read_table(progress))
+    }
+
+    fn deleted_files(&self, progress: &mut dyn Progress) -> FsResult<Vec<DeletedFile>> {
+        deleted::find(&self.ntfs, &self.reader, progress)
+    }
+
+    fn open_deleted(&self, file: &DeletedFile) -> FsResult<(NtfsNode, NtfsAttributeValueOwned)> {
+        deleted::open(&self.ntfs, &mut ReadCursor::new(&self.reader), file)
+    }
+
+    fn total_size(&self) -> Option<u64> {
+        Some(self.ntfs.size())
+    }
+
+    fn free_space(&self) -> Option<u64> {
+        let mut bitmap = self
+            .ntfs
+            .cluster_bitmap(&mut ReadCursor::new(&self.reader))
+            .ok()?;
+        let bitmap_length = self.ntfs.size() / u64::from(self.ntfs.cluster_size()) / 8;
+        let free_clusters = with_read_ahead(&self.reader, bitmap_length, |reader| {
+            bitmap.free_clusters(reader)
+        })
+        .ok()?;
+        Some(free_clusters * u64::from(self.ntfs.cluster_size()))
+    }
+
+    fn volume_uuid(&self) -> Option<String> {
+        identity::ntfs_serial(self.ntfs.serial_number()).ok()
+    }
+}
+
+impl<T: ReadAt> NtfsFormat<T> {
+    fn read_table(&self, progress: &mut dyn Progress) -> FsResult<FsTree> {
         let root = KnownNtfsFileRecordNumber::RootDirectory.as_u64();
         // The sequence number of a reference tells whether NTFS used the record
         // again for another file. The one of the root never changes.
@@ -440,37 +348,31 @@ impl<T: Read + Seek + Send> TargetFilesystem for NtfsFilesystem<T> {
         let mut builder = FsTreeBuilder::new(root);
         let table_length = self
             .ntfs
-            .mft_entries(&mut self.reader)
-            .map_err(failed_to("find the Master File Table"))?
+            .mft_entries(&mut ReadCursor::new(&self.reader))
+            .at("/")?
             .total_records()
             * u64::from(self.ntfs.file_record_size());
         let ntfs = &self.ntfs;
-        let unreadable = with_read_ahead(&mut self.reader, table_length, |reader| {
+        let mut is_short = false;
+        let unreadable = with_read_ahead(&self.reader, table_length, |reader| {
             ntfs.for_each_link(reader, progress, |link| {
                 let record = link.reference().file_record_number();
-                let name = link.name().name().to_string_lossy();
+                let Ok(name) = link.name().try_name() else {
+                    is_short = true;
+                    return;
+                };
                 // The root is not an entry. The other names can only come from
                 // a damaged record.
                 if record == root || name == "." || name == ".." {
                     return;
                 }
-                let mut flags = FsEntryFlags::empty();
+                let is_reparse_point = link.info().is_some_and(|info| {
+                    info.file_attributes()
+                        .contains(NtfsFileAttributeFlags::REPARSE_POINT)
+                });
+                let mut flags =
+                    entry_flags(link.reference(), link.name().namespace(), is_reparse_point);
                 flags.set(FsEntryFlags::HARD_LINK, !link.is_first());
-                flags.set(
-                    FsEntryFlags::SYSTEM_FILE,
-                    link.reference().is_system_metafile(),
-                );
-                flags.set(
-                    FsEntryFlags::SHORT_NAME,
-                    link.name().namespace() == fs_ntfs::NtfsFileNamespace::Dos,
-                );
-                flags.set(
-                    FsEntryFlags::REPARSE_POINT,
-                    link.info().is_some_and(|info| {
-                        info.file_attributes()
-                            .contains(NtfsFileAttributeFlags::REPARSE_POINT)
-                    }),
-                );
                 builder.add(
                     id(link.reference()),
                     id(link.name().parent_directory_reference()),
@@ -488,31 +390,12 @@ impl<T: Read + Seek + Send> TargetFilesystem for NtfsFilesystem<T> {
                 );
             })
         })
-        .map_err(failed_to("read the Master File Table"))?;
+        .at("/")?;
+        if is_short {
+            return Err(FsError::OutOfMemory);
+        }
         builder.add_unreadable(unreadable);
-        Ok(builder.finish())
-    }
-
-    fn total_size(&self) -> Option<u64> {
-        Some(self.ntfs.size())
-    }
-
-    fn free_space(&mut self) -> Option<u64> {
-        let mut bitmap = self.ntfs.cluster_bitmap(&mut self.reader).ok()?;
-        let bitmap_length = self.ntfs.size() / u64::from(self.ntfs.cluster_size()) / 8;
-        let free_clusters = with_read_ahead(&mut self.reader, bitmap_length, |reader| {
-            bitmap.free_clusters(reader)
-        })
-        .ok()?;
-        Some(free_clusters * u64::from(self.ntfs.cluster_size()))
-    }
-
-    fn volume_uuid(&self) -> Option<String> {
-        Some(identity::ntfs_serial(self.ntfs.serial_number()))
-    }
-
-    fn notices(&self) -> Vec<String> {
-        self.notices.clone()
+        builder.finish()
     }
 }
 
@@ -535,35 +418,30 @@ impl FilesystemDriver for NtfsDriver {
     /// [`TargetFilesystem::notices`].
     fn open(
         &self,
-        mut reader: Box<dyn DeviceReader>,
+        reader: Box<dyn ReadAt>,
         _detected: DetectedBootSector,
     ) -> FsResult<Box<dyn TargetFilesystem>> {
-        match boot_backup::find_if_primary_damaged(&mut reader, boot_backup::Family::Ntfs)? {
-            Some(backup) => {
-                let mut fs = NtfsFilesystem::new(backup.apply(reader))?;
-                fs.notices.push(backup.notice());
-                Ok(Box::new(fs))
-            }
-            None => Ok(Box::new(NtfsFilesystem::new(reader)?)),
+        let (reader, notice) = boot_backup::repair(reader, boot_backup::Family::Ntfs)?;
+        let mut fs = NtfsFilesystem::new(reader)?;
+        if let Some(notice) = notice {
+            fs.add_notice(&notice)?;
         }
+        fs.boxed()
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "all"))]
 mod tests {
     use super::*;
-    use std::io::Cursor;
+    use fsmnt_parser_core::io::Cursor;
 
     #[test]
     fn opening_a_non_ntfs_image_reports_a_parse_failure() {
-        let reader = Box::new(Cursor::new(vec![0u8; 4096]));
-        let Err(err) = NtfsDriver.open(reader, DetectedBootSector::Ntfs) else {
+        let reader = Box::new(Cursor::new(alloc::vec![0u8; 4096]));
+        let Err(FsError::Format(error)) = NtfsDriver.open(reader, DetectedBootSector::Ntfs) else {
             panic!("an all-zero image must not parse as NTFS");
         };
-        assert!(
-            matches!(&err, FsError::Filesystem(msg) if msg.contains("NTFS")),
-            "expected an NTFS parse error, got {err:?}"
-        );
+        assert!(error.is::<NtfsError>(), "{error:?}");
     }
 
     #[test]

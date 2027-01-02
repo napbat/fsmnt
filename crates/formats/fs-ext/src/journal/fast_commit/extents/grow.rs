@@ -1,3 +1,5 @@
+use fsmnt_parser_core::memory::try_to_vec;
+
 use super::{
     AncestorNode, ExtError, ExtentSurgeon, ExtentSurgeryOutcome, GrowResult, IndexRecord,
     IndexSplitContext, LeafLocation, LeafTarget, MAX_EXTENT_DEPTH, Read, Result, Seek,
@@ -154,7 +156,7 @@ impl<T: Read + Seek> ExtentSurgeon<'_, '_, T> {
                     inum,
                     generation,
                     node_block: block,
-                    node_bytes: ancestor.bytes.clone(),
+                    node_bytes: try_to_vec(&ancestor.bytes)?,
                 };
                 self.split_index_node(ctx, &records, ancestors, level)
             }

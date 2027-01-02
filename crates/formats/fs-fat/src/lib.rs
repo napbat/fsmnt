@@ -24,7 +24,7 @@
 //! let mut entries = fat.root_dir_entries();
 //!
 //! while let Some(entry) = entries.try_next(&mut fs).unwrap() {
-//!     println!("{}", entry.name());
+//!     println!("{}", entry.name().unwrap());
 //! }
 //! ```
 //!
@@ -46,8 +46,9 @@
 //! [`io::Write`].
 //! ```ignore
 //! use fs_fat::{FatTime, FatWriter};
+//! use fsmnt_parser_core::sync::Locks;
 //!
-//! let mut volume = FatWriter::new(&mut fs)?;
+//! let mut volume = FatWriter::new(&mut fs, Locks::DEFAULT)?;
 //! let file = volume.create_file(&mut fs, "/Documents/new.txt", FatTime::default())?;
 //! volume.write(&mut fs, &file, 0, b"hello", FatTime::default())?;
 //! volume.finish(&mut fs)?;

@@ -1,6 +1,6 @@
 [package]
 name = "fsmnt"
-description = "Library to read, list and mount drives, disk images and their filesystems (NTFS, FAT, exFAT, ext, APFS, Btrfs, QNX6, BitLocker)"
+description = "Library to read, list and mount drives, disk images and their filesystems (NTFS, FAT, exFAT, ext, APFS, Btrfs, F2FS, QNX6, BitLocker)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,20 +10,54 @@ repository.workspace = true
 readme = "../../README.md"
 
 [features]
-default = ["mount"]
+default = [
+    "mount",
+    "apfs",
+    "bitlocker",
+    "btrfs",
+    "exfat",
+    "ext",
+    "f2fs",
+    "fat",
+    "ldm",
+    "lvm",
+    "md",
+    "ntfs",
+    "qnx6",
+    "storage-spaces",
+    "zstd",
+]
 # A program that only reads drives, images and filesystems does not need FUSE or
 # Dokan.
 mount = ["dep:fsmnt-mount"]
+# The formats. A program can leave out the ones that it does not need.
+apfs = ["fsmnt-drivers/apfs"]
+bitlocker = ["fsmnt-drivers/bitlocker"]
+btrfs = ["fsmnt-drivers/btrfs"]
+exfat = ["fsmnt-drivers/exfat"]
+ext = ["fsmnt-drivers/ext"]
+f2fs = ["fsmnt-drivers/f2fs"]
+fat = ["fsmnt-drivers/fat"]
+ldm = ["fsmnt-drivers/ldm"]
+lvm = ["fsmnt-drivers/lvm"]
+md = ["fsmnt-drivers/md"]
+ntfs = ["fsmnt-drivers/ntfs"]
+qnx6 = ["fsmnt-drivers/qnx6"]
+storage-spaces = ["fsmnt-drivers/storage-spaces"]
+# Files of Btrfs and F2FS with Zstandard compression. The decoder has the license
+# Apache-2.0 only.
+zstd = ["fsmnt-drivers/zstd"]
 
 [dependencies]
-fsmnt-device = { workspace = true }
-fsmnt-driver-api = { workspace = true }
-fsmnt-drivers = { workspace = true }
+fsmnt-device = { workspace = true, features = ["std"] }
+fsmnt-driver-api = { workspace = true, features = ["std"] }
+fsmnt-drivers = { workspace = true, features = ["std"] }
 fsmnt-host = { workspace = true }
-fsmnt-image = { workspace = true }
+fsmnt-hostfile = { workspace = true }
+fsmnt-image = { workspace = true, features = ["std"] }
 fsmnt-mount = { workspace = true, optional = true }
 fsmnt-proxy = { workspace = true }
-fsmnt-vfs = { workspace = true }
+fsmnt-vfs = { workspace = true, features = ["std"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 
@@ -31,7 +65,7 @@ tracing = { workspace = true }
 crc32c = { workspace = true }
 crc32fast = { workspace = true, features = ["std"] }
 flate2 = { workspace = true }
-fsmnt-testkit = { workspace = true, features = ["device"] }
+fsmnt-testkit = { workspace = true, features = ["device", "zstd"] }
 # The fscrypt fixture's master keys are SHA-512 of fixed labels, so the
 # integration test recomputes them the same way the fixture generator did.
 sha2 = { workspace = true }

@@ -33,7 +33,7 @@ fn test_parse_file_name_fields_valid() {
     assert_eq!(fields.file_attributes(), 0x20);
     assert!(!fields.is_directory());
     assert_eq!(fields.namespace(), 1);
-    assert_eq!(fields.name_string(), "test.txt");
+    assert_eq!(fields.name_string().unwrap(), "test.txt");
 }
 
 #[test]
@@ -168,5 +168,5 @@ fn test_parse_file_name_fields_name_byte_len_multiply() {
         TEST_FN_ERR_NAME_EXCEEDS,
     )
     .unwrap();
-    assert_eq!(fields.name_string(), "abc");
+    assert_eq!(fields.name_string().unwrap(), "abc");
 }

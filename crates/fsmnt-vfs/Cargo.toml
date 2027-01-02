@@ -6,12 +6,36 @@ rust-version.workspace = true
 
 [dependencies]
 bitflags = { workspace = true }
-chrono = { workspace = true, features = ["std"] }
-fs4 = { workspace = true }
-nostdio = { workspace = true, features = ["std"] }
+chrono = { workspace = true }
+fsmnt-parser-core = { workspace = true }
+fsmnt-hostfile = { workspace = true, optional = true }
+fs4 = { workspace = true, optional = true }
+nostdio = { workspace = true }
+once_cell = { workspace = true }
 thiserror = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, optional = true }
+
+[features]
+default = []
+# `DirFilesystem`, `extract` and `recover`, which need a host.
+std = [
+    "chrono/std",
+    "dep:fs4",
+    "dep:fsmnt-hostfile",
+    "dep:rustix",
+    "dep:windows-sys",
+    "fsmnt-parser-core/std",
+    "nostdio/std",
+    "thiserror/std",
+]
+
 [dev-dependencies]
+fsmnt-testkit = { workspace = true, features = ["vfs"] }
 tempfile = { workspace = true }
 
 [lints]

@@ -8,15 +8,14 @@ use fsmnt_device::{
     BlockZoneReporter, HostDriveId, HostDriveResult, HostVolumeResolver, LogicalVolume,
     LogicalVolumeId, PhysicalExtent,
 };
-use tracing::debug;
 
-use crate::linux::drives::{HostDrives, open_device};
-use crate::linux::zones::reporter_for_path;
-
-const SYSFS_SECTOR_SIZE: u64 = 512;
+use super::sysfs;
+use super::zones::reporter_for_path;
+use crate::HostDrives;
+use crate::common::{log_volumes, open_volume, with_sizes};
 
 impl HostVolumeResolver for HostDrives {
-    type VolumeReader = std::fs::File;
+    type VolumeReader = fsmnt_hostfile::HostFile;
 
     fn logical_volumes(extent: &PhysicalExtent) -> HostDriveResult<Vec<LogicalVolume>> {
         let Some(partition) = find_partition_for_extent(extent)? else {
@@ -33,21 +32,7 @@ impl HostVolumeResolver for HostDrives {
             .map(|name| logical_volume(&name, extent))
             .collect();
 
-        debug!(
-            drive = %extent.drive(),
-            offset = extent.offset(),
-            partition = %partition,
-            count = volumes.len(),
-            "logical-volume candidates for extent"
-        );
-        for volume in &volumes {
-            debug!(
-                volume = %volume.id(),
-                mount_points = ?volume.mount_points(),
-                "logical-volume candidate"
-            );
-        }
-
+        log_volumes(extent, &volumes);
         Ok(volumes)
     }
 
@@ -62,7 +47,7 @@ impl HostVolumeResolver for HostDrives {
     }
 
     fn open_logical_volume(volume: &LogicalVolume) -> HostDriveResult<Self::VolumeReader> {
-        open_device(&volume.device_path().to_string_lossy())
+        open_volume(volume)
     }
 
     fn logical_zone_reporter(
@@ -141,24 +126,20 @@ fn logical_volume(name: &str, seed: &PhysicalExtent) -> LogicalVolume {
     backing_extents.dedup();
 
     let sysfs_path = PathBuf::from("/sys/class/block").join(name);
-    let id = read_trimmed(&sysfs_path.join("dm/uuid"))
-        .filter(|uuid| !uuid.is_empty())
+    let id = sysfs::read(&sysfs_path.join("dm/uuid"))
         .map_or_else(|| name.to_string(), |uuid| format!("dm:{uuid}"));
-    let mount_points = mount_points_for(name);
 
-    let mut volume = LogicalVolume::new(
+    let volume = LogicalVolume::new(
         LogicalVolumeId::new(id),
         PathBuf::from("/dev").join(name),
         backing_extents,
     )
-    .with_mount_points(mount_points);
-    if let Some(length) = block_length(&sysfs_path) {
-        volume = volume.with_length(length);
-    }
-    if let Some(sector_size) = block_sector_size(&sysfs_path) {
-        volume = volume.with_sector_size(sector_size);
-    }
-    volume
+    .with_mount_points(mount_points_for(name));
+    with_sizes(
+        volume,
+        sysfs::length(&sysfs_path),
+        sysfs::logical_sector_size(&sysfs_path),
+    )
 }
 
 fn collect_backing_extents(
@@ -188,10 +169,9 @@ fn collect_backing_extents(
 }
 
 fn block_extent(sysfs_path: &Path) -> Option<PhysicalExtent> {
-    let length = block_length(sysfs_path)?;
+    let length = sysfs::length(sysfs_path)?;
     if sysfs_path.join("partition").exists() {
-        let start_sectors: u64 = read_trimmed(&sysfs_path.join("start"))?.parse().ok()?;
-        let offset = start_sectors.checked_mul(SYSFS_SECTOR_SIZE)?;
+        let offset = sysfs::read_sectors(&sysfs_path.join("start"))?;
         let canonical = fs::canonicalize(sysfs_path).ok()?;
         let drive = canonical.parent()?.file_name()?.to_string_lossy();
         return Some(PhysicalExtent::new(
@@ -210,7 +190,7 @@ fn block_extent(sysfs_path: &Path) -> Option<PhysicalExtent> {
 
 fn mount_points_for(name: &str) -> Vec<PathBuf> {
     let sysfs_path = PathBuf::from("/sys/class/block").join(name);
-    let Some(device_number) = read_trimmed(&sysfs_path.join("dev")) else {
+    let Some(device_number) = sysfs::read(&sysfs_path.join("dev")) else {
         return Vec::new();
     };
     let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo") else {
@@ -237,23 +217,6 @@ fn unescape_mount_path(path: &str) -> String {
         .replace("\\011", "\t")
         .replace("\\012", "\n")
         .replace("\\134", "\\")
-}
-
-fn read_trimmed(path: &Path) -> Option<String> {
-    fs::read_to_string(path)
-        .ok()
-        .map(|value| value.trim().to_string())
-}
-
-fn block_length(sysfs_path: &Path) -> Option<u64> {
-    let sectors: u64 = read_trimmed(&sysfs_path.join("size"))?.parse().ok()?;
-    sectors.checked_mul(SYSFS_SECTOR_SIZE)
-}
-
-fn block_sector_size(sysfs_path: &Path) -> Option<u32> {
-    read_trimmed(&sysfs_path.join("queue/logical_block_size"))?
-        .parse()
-        .ok()
 }
 
 #[cfg(test)]

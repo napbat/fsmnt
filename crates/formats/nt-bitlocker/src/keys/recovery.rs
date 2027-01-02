@@ -1,5 +1,3 @@
-use alloc::vec::Vec;
-
 use crate::{BitLockerError, Result};
 
 /// Parse a 48-digit `BitLocker` recovery password into 8 decoded `u16` values.
@@ -13,15 +11,15 @@ use crate::{BitLockerError, Result};
 ///
 /// Returns `InvalidCredentialFormat` if the format is invalid.
 pub fn parse_recovery_password(password: &str) -> Result<[u16; 8]> {
-    let groups: Vec<&str> = password.split('-').collect();
-    if groups.len() != 8 {
+    let groups = password.split('-');
+    if groups.clone().count() != 8 {
         return Err(BitLockerError::InvalidCredentialFormat {
             detail: "recovery password must have 8 groups separated by hyphens",
         });
     }
 
     let mut result = [0u16; 8];
-    for (i, group) in groups.iter().enumerate() {
+    for (i, group) in groups.enumerate() {
         let value: u32 = group
             .parse()
             .map_err(|_| BitLockerError::InvalidCredentialFormat {

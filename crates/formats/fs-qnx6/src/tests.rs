@@ -4,8 +4,11 @@ use fsmnt_testkit::qnx6::{
     self, BLOCK_SIZE, FixtureByteOrder, HELLO_DATA, INDIRECT_FILE_SIZE, INNER_DATA, LONG_DATA,
     LONG_NAME, PRIMARY_SUPERBLOCK_OFFSET, SECONDARY_SUPERBLOCK_OFFSET, SPARSE_FILE_SIZE, VOLUME_ID,
 };
-use fsmnt_testkit::{CountingReader, Cursor};
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use fsmnt_testkit::Cursor;
+
+use crate::io::ReadAt;
 use crate::{ByteOrder, QNX6_SUPERBLOCK_SIZE, Qnx6, Qnx6Error, SuperblockCopy};
 
 fn open(order: FixtureByteOrder) -> Qnx6<Cursor<Vec<u8>>> {
@@ -37,7 +40,7 @@ fn newest_snapshot_opens_and_exposes_geometry() {
 
 #[test]
 fn lists_short_and_long_names_and_nested_directories() {
-    let mut volume = open(FixtureByteOrder::Little);
+    let volume = open(FixtureByteOrder::Little);
     let root = volume.root_inode().expect("root inode");
     let entries = volume.read_directory(&root).expect("root directory");
     let names = entries
@@ -89,8 +92,7 @@ fn recovers_a_name_tombstoned_in_the_newest_snapshot() {
                     .copy_from_slice(&primary);
             }
 
-            let mut volume =
-                Qnx6::new(Cursor::new(bytes)).expect("open snapshot-difference fixture");
+            let volume = Qnx6::new(Cursor::new(bytes)).expect("open snapshot-difference fixture");
             let expected_copy = if swap_copies {
                 SuperblockCopy::Primary
             } else {
@@ -129,7 +131,7 @@ fn recovers_a_name_tombstoned_in_the_newest_snapshot() {
 
 #[test]
 fn reads_direct_and_long_named_files() {
-    let mut volume = open(FixtureByteOrder::Little);
+    let volume = open(FixtureByteOrder::Little);
     let hello = volume.resolve_path(b"hello.txt").expect("hello inode");
     assert_eq!(volume.read_file(&hello).expect("hello data"), HELLO_DATA);
     let long = volume
@@ -140,7 +142,7 @@ fn reads_direct_and_long_named_files() {
 
 #[test]
 fn walks_an_indirect_pointer_level() {
-    let mut volume = open(FixtureByteOrder::Little);
+    let volume = open(FixtureByteOrder::Little);
     let inode = volume
         .resolve_path(b"indirect.bin")
         .expect("indirect inode");
@@ -156,40 +158,89 @@ fn walks_an_indirect_pointer_level() {
     }
 }
 
+/// Counts the reads of an image.
+struct CountedImage {
+    bytes: Vec<u8>,
+    calls: AtomicU64,
+    length: AtomicU64,
+}
+
+impl CountedImage {
+    /// The reads and their bytes since the last call.
+    fn take(&self) -> (u64, u64) {
+        (
+            self.calls.swap(0, Ordering::Relaxed),
+            self.length.swap(0, Ordering::Relaxed),
+        )
+    }
+}
+
+impl ReadAt for CountedImage {
+    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> crate::io::Result<usize> {
+        let count = self.bytes.read_at(offset, buffer)?;
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        self.length.fetch_add(count as u64, Ordering::Relaxed);
+        Ok(count)
+    }
+
+    fn size(&self) -> crate::io::Result<u64> {
+        self.bytes.size()
+    }
+}
+
 #[test]
 fn sequential_reads_cache_the_indirect_pointer_block() {
-    let reader = CountingReader::new(Cursor::new(qnx6::image(FixtureByteOrder::Little, 1, 2)));
-    let mut volume = Qnx6::new(reader).expect("open synthetic QNX6");
+    let volume = Qnx6::new(CountedImage {
+        bytes: qnx6::image(FixtureByteOrder::Little, 1, 2),
+        calls: AtomicU64::new(0),
+        length: AtomicU64::new(0),
+    })
+    .expect("open synthetic QNX6");
     let inode = volume
         .resolve_path(b"indirect.bin")
         .expect("indirect inode");
-    volume.reader_mut().reset_stats();
+    volume.reader().take();
 
     let data = volume.read_file(&inode).expect("indirect data");
     assert_eq!(data.len(), INDIRECT_FILE_SIZE);
-    let stats = volume.reader().stats();
+    let length = u64::try_from(INDIRECT_FILE_SIZE + BLOCK_SIZE).expect("fixture length fits u64");
     assert_eq!(
-        stats.read_calls(),
-        18,
+        volume.reader().take(),
+        (18, length),
         "17 data blocks plus one pointer block"
     );
-    assert_eq!(
-        stats.bytes_read(),
-        u64::try_from(INDIRECT_FILE_SIZE + BLOCK_SIZE).expect("fixture byte count fits u64")
-    );
 
-    volume.reader_mut().reset_stats();
     let mut range = [0_u8; 8];
     volume
         .read_file_range(&inode, BLOCK_SIZE as u64 - 3, &mut range)
         .expect("cached cross-block read");
-    let cached_stats = volume.reader().stats();
     assert_eq!(
-        cached_stats.read_calls(),
-        2,
+        volume.reader().take(),
+        (2, 8),
         "only the two data blocks remain"
     );
-    assert_eq!(cached_stats.bytes_read(), 8);
+}
+
+#[test]
+fn threads_read_one_volume_at_the_same_time() {
+    let volume = open(FixtureByteOrder::Big);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                let inode = volume
+                    .resolve_path(b"indirect.bin")
+                    .expect("indirect inode");
+                let expected = volume.read_file(&inode).expect("indirect data");
+                for start in (0..expected.len()).step_by(777) {
+                    let mut buffer = [0; 1000];
+                    let count = volume
+                        .read_file_range(&inode, start as u64, &mut buffer)
+                        .expect("read at the same time");
+                    assert_eq!(buffer[..count], expected[start..start + count]);
+                }
+            });
+        }
+    });
 }
 
 #[test]
@@ -204,14 +255,14 @@ fn walks_the_maximum_five_indirect_levels() {
         bytes[pointer..pointer + 4].copy_from_slice(&target_block.to_le_bytes());
     }
 
-    let mut volume = Qnx6::new(Cursor::new(bytes)).expect("open five-level fixture");
+    let volume = Qnx6::new(Cursor::new(bytes)).expect("open five-level fixture");
     let hello = volume.resolve_path(b"hello.txt").expect("hello inode");
     assert_eq!(volume.read_file(&hello).expect("hello data"), HELLO_DATA);
 }
 
 #[test]
 fn sparse_pointers_read_as_zeroes() {
-    let mut volume = open(FixtureByteOrder::Little);
+    let volume = open(FixtureByteOrder::Little);
     let inode = volume.resolve_path(b"sparse.bin").expect("sparse inode");
     let data = volume.read_file(&inode).expect("sparse data");
     assert_eq!(data.len(), SPARSE_FILE_SIZE);
@@ -226,7 +277,7 @@ fn sparse_pointers_read_as_zeroes() {
 
 #[test]
 fn ranged_reads_cross_blocks_and_stop_at_eof() {
-    let mut volume = open(FixtureByteOrder::Little);
+    let volume = open(FixtureByteOrder::Little);
     let inode = volume
         .resolve_path(b"indirect.bin")
         .expect("indirect inode");
@@ -253,7 +304,7 @@ fn a_huge_file_size_fails_at_the_first_missing_pointer() {
     // The size is the first field of inode 2.
     let size = qnx6::DATA_AREA_OFFSET + 128;
     bytes[size..size + 8].copy_from_slice(&(1_u64 << 60).to_le_bytes());
-    let mut volume = Qnx6::new(Cursor::new(bytes)).expect("root is still valid");
+    let volume = Qnx6::new(Cursor::new(bytes)).expect("root is still valid");
     let hello = volume.resolve_path(b"hello.txt").expect("hello inode");
     let error = volume.read_file(&hello).expect_err("the size is false");
     assert!(!matches!(error, Qnx6Error::AllocationFailed), "{error}");
@@ -261,7 +312,7 @@ fn a_huge_file_size_fails_at_the_first_missing_pointer() {
 
 #[test]
 fn big_endian_volume_uses_the_same_traversal() {
-    let mut volume = open(FixtureByteOrder::Big);
+    let volume = open(FixtureByteOrder::Big);
     assert_eq!(volume.superblock().byte_order(), ByteOrder::Big);
     let hello = volume.resolve_path(b"hello.txt").expect("big-endian path");
     assert_eq!(
@@ -338,7 +389,7 @@ fn a_directory_larger_than_the_filesystem_is_rejected() {
     let mut bytes = qnx6::image(FixtureByteOrder::Little, 1, 2);
     let root_inode = qnx6::DATA_AREA_OFFSET;
     bytes[root_inode..root_inode + 8].copy_from_slice(&(1_u64 << 40).to_le_bytes());
-    let mut volume = Qnx6::new(Cursor::new(bytes)).expect("the superblocks are valid");
+    let volume = Qnx6::new(Cursor::new(bytes)).expect("the superblocks are valid");
     let root = volume.root_inode().expect("root inode");
     assert!(matches!(
         volume.read_directory(&root),
@@ -355,7 +406,7 @@ fn invalid_file_block_pointer_is_reported_on_read() {
     let mut bytes = qnx6::image(FixtureByteOrder::Little, 1, 2);
     let inode_two_pointer = qnx6::DATA_AREA_OFFSET + 128 + 36;
     bytes[inode_two_pointer..inode_two_pointer + 4].copy_from_slice(&99_u32.to_le_bytes());
-    let mut volume = Qnx6::new(Cursor::new(bytes)).expect("root is still valid");
+    let volume = Qnx6::new(Cursor::new(bytes)).expect("root is still valid");
     let hello = volume.resolve_path(b"hello.txt").expect("hello inode");
     assert!(matches!(
         volume.read_file(&hello),
