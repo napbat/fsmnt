@@ -74,7 +74,11 @@ impl Volume {
         for member in others {
             devices.push(member.member()?)?;
         }
-        Self::from_devices(devices, &first.disk().registry())
+        Self::from_devices(
+            devices,
+            &first.disk().registry(),
+            &FilesystemOpenOptions::new(),
+        )
     }
 
     /// Opens the filesystem in any bytes, for example in an
@@ -86,8 +90,23 @@ impl Volume {
     /// Returns an error if the bytes cannot be read, or if no driver can open
     /// the filesystem.
     pub fn from_reader(
+        reader: impl DeviceReader + 'static,
+        drivers: &DriverRegistry,
+    ) -> Result<Self, DiskError> {
+        Self::from_reader_with_options(reader, drivers, &FilesystemOpenOptions::new())
+    }
+
+    /// Does the same as [`from_reader`](Self::from_reader), with options for the
+    /// driver.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the bytes cannot be read, if the driver does not
+    /// have an option, or if no driver can open the filesystem.
+    pub fn from_reader_with_options(
         mut reader: impl DeviceReader + 'static,
         drivers: &DriverRegistry,
+        options: &FilesystemOpenOptions,
     ) -> Result<Self, DiskError> {
         let length = reader.seek(SeekFrom::End(0))?;
         reader.seek(SeekFrom::Start(0))?;
@@ -97,7 +116,7 @@ impl Volume {
             length,
             crate::layout::DEFAULT_SECTOR_SIZE,
         )?;
-        Self::from_devices(DeviceSet::new(member), drivers)
+        Self::from_devices(DeviceSet::new(member), drivers, options)
     }
 
     fn from_devices(mut devices: DeviceSet, drivers: &DriverRegistry) -> Result<Self, DiskError> {

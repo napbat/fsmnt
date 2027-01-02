@@ -10,9 +10,11 @@ pub(crate) mod mount;
 pub(crate) mod partitions;
 pub(crate) mod scan;
 pub(crate) mod unmount;
+pub(crate) mod volumes;
 
 pub(crate) use list::handle_list;
 pub(crate) use mount::handle_mount;
 pub(crate) use partitions::{handle_drives, handle_partitions};
 pub(crate) use scan::handle_scan;
 pub(crate) use unmount::handle_unmount;
+pub(crate) use volumes::handle_volumes;

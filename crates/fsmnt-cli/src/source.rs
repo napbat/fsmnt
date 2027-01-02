@@ -41,6 +41,20 @@ impl Source {
     pub(crate) const fn describe(&self) -> &'static str {
         self.kind().describe()
     }
+
+    /// The source as an object of the library.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a directory, which is no disk.
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    pub(crate) fn disk(&self) -> Result<fsmnt::Disk, Box<dyn std::error::Error + Send + Sync>> {
+        match self {
+            Self::Directory(path) => Err(refuse_directory(path)),
+            Self::Image(path) => Ok(fsmnt::Disk::image(path)),
+            Self::Drive(id) => Ok(fsmnt::Disk::drive(id.clone())),
+        }
+    }
 }
 
 impl fmt::Display for Source {

@@ -9,7 +9,7 @@ use tracing::info;
 
 use crate::args::MediaOptions;
 use crate::size::DEFAULT_SECTOR_SIZE;
-use crate::source::{Source, SourceKind, check_applicability};
+use crate::source::{Source, SourceKind, check_applicability, resolve};
 use crate::warnings::{warn_if_truncated, warn_layout_origin};
 
 /// Options that describe a filesystem inside a medium: an image or a drive,
@@ -35,6 +35,7 @@ pub(crate) fn check_media_options(
         &[
             ("--partition", media.partition.is_some(), MEDIA),
             ("--offset", media.offset.is_some(), MEDIA),
+            ("--managed", media.managed.is_some(), MEDIA),
             ("--scan", media.scan, MEDIA),
             ("--sector-size", media.sector_size.is_some(), MEDIA),
             ("--raw", media.raw, DRIVE_ONLY),
@@ -171,6 +172,69 @@ pub(crate) fn open_drive(
     _drive: &fsmnt::device::HostDriveId,
     _fstab: Option<&str>,
 ) -> Result<(fsmnt::OpenedPartition, Location), Box<dyn std::error::Error + Send + Sync>> {
+    Err(crate::source::NO_DRIVE_SUPPORT.into())
+}
+
+/// Opens the volume that `--managed` names, on the source and on the disks of
+/// `--with`.
+///
+/// # Errors
+///
+/// Returns an error if a disk cannot be read, if no volume or more than one has
+/// the name, or if its filesystem does not open.
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub(crate) fn open_managed(
+    media: &MediaOptions,
+    source: &Source,
+    name: &str,
+) -> Result<fsmnt::Volume, Box<dyn std::error::Error + Send + Sync>> {
+    let drivers = std::sync::Arc::new(build_registry(
+        media.recovery_password.clone(),
+        media.bek_file.as_deref(),
+    )?);
+    let mut disks = vec![source.disk()?];
+    for other in &media.with {
+        disks.push(resolve(other, SourceKind::Auto)?.disk()?);
+    }
+    let disks: Vec<_> = disks
+        .into_iter()
+        .map(|disk| disk.with_drivers(std::sync::Arc::clone(&drivers)))
+        .collect();
+    let found = fsmnt::ManagedVolume::find(&disks)?;
+    let mut matches = found
+        .volumes
+        .iter()
+        .filter(|volume| volume.name() == name || volume.id() == name);
+    let volume = match (matches.next(), matches.next()) {
+        (Some(volume), None) => volume,
+        (Some(_), Some(_)) => {
+            return Err(format!(
+                "more than one volume has the name {name}; use the identifier that `fsmnt volumes` prints"
+            )
+            .into());
+        }
+        (None, _) => {
+            if let Some(volume) = found.unreadable.iter().find(|volume| volume.name == name) {
+                return Err(format!("{name} cannot be read: {}", volume.reason).into());
+            }
+            return Err(
+                format!("no volume has the name {name}; list them with `fsmnt volumes`").into(),
+            );
+        }
+    };
+    if volume.is_degraded() {
+        tracing::warn!("a disk of {name} is missing; its bytes come from the other disks");
+    }
+    Ok(volume.open_with_options(&media.filesystem.open_options())?)
+}
+
+/// Volumes need the drives of a supported system.
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+pub(crate) fn open_managed(
+    _media: &MediaOptions,
+    _source: &Source,
+    _name: &str,
+) -> Result<fsmnt::Volume, Box<dyn std::error::Error + Send + Sync>> {
     Err(crate::source::NO_DRIVE_SUPPORT.into())
 }
 

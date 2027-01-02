@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use fsmnt_device::{AssembledVolume, BlockMap, DeviceMember, DeviceReader, SourceMemberId};
-use fsmnt_driver_api::DriverRegistry;
+use fsmnt_driver_api::{DriverRegistry, FilesystemOpenOptions};
 use fsmnt_drivers::{SourceKind, UnreadableVolume, VolumeManager, VolumeSource, find_volumes};
 
 use super::{Disk, DiskError, Partition, Volume};
@@ -211,7 +211,17 @@ impl ManagedVolume {
     /// Returns an error if the bytes cannot be read, or if no driver can open
     /// the filesystem.
     pub fn open(&self) -> Result<Volume, DiskError> {
-        Volume::from_reader(self.assemble()?, &self.drivers)
+        self.open_with_options(&FilesystemOpenOptions::new())
+    }
+
+    /// Opens the filesystem with options for its driver.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error as [`open`](Self::open) does, and if the driver does not
+    /// have an option.
+    pub fn open_with_options(&self, options: &FilesystemOpenOptions) -> Result<Volume, DiskError> {
+        Volume::from_reader_with_options(self.assemble()?, &self.drivers, options)
     }
 
     fn assemble(&self) -> Result<AssembledVolume, DiskError> {

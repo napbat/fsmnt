@@ -14,7 +14,7 @@ use tracing::{info, warn};
 
 use crate::args::ListArgs;
 use crate::output::{Output, SCHEMA};
-use crate::source::media::{check_media_options, open_drive, open_image};
+use crate::source::media::{check_media_options, open_drive, open_image, open_managed};
 use crate::source::{Source, refuse_directory, resolve};
 use crate::warnings::{report_substitutions, warn_notices};
 
@@ -34,6 +34,10 @@ pub(crate) fn handle_list(
     let source = resolve(&args.source, args.source_kind())?;
     check_media_options(&args.media, &source)?;
     let (mut filesystem, substitutions) = match &source {
+        Source::Image(_) | Source::Drive(_) if let Some(name) = &args.media.managed => {
+            let volume = open_managed(&args.media, &source, name)?;
+            (volume.into_filesystem(), None)
+        }
         Source::Directory(path) => return Err(refuse_directory(path)),
         Source::Image(path) => {
             let (opened, _) = open_image(&args.media, &source, path, None)?;

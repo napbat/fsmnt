@@ -135,6 +135,9 @@ pub(crate) enum Commands {
     /// List the partitions of a drive or a disk image.
     Partitions(PartitionsArgs),
 
+    /// List the volumes of LVM on disks, also the ones over several disks.
+    Volumes(VolumesArgs),
+
     /// Search a drive or a disk image for filesystems, wherever they sit.
     ///
     /// For media with no partition table, a corrupt one, or one that
@@ -244,6 +247,20 @@ pub(crate) struct MediaOptions {
     #[arg(long, value_name = "DRIVE:PARTITION", requires = "raw")]
     pub(crate) member: Vec<String>,
 
+    /// Open this volume of LVM instead of a partition: the name or the
+    /// identifier that `fsmnt volumes` prints. Name the other disks of the
+    /// volume with `--with`.
+    #[arg(
+        long,
+        value_name = "NAME",
+        conflicts_with_all = ["partition", "offset", "scan", "sector_size", "raw", "volume", "best_effort_reads"]
+    )]
+    pub(crate) managed: Option<String>,
+
+    /// Another disk of the volume, as an image or a drive. Repeatable.
+    #[arg(long, value_name = "SOURCE", requires = "managed")]
+    pub(crate) with: Vec<String>,
+
     /// `BitLocker` recovery password (48 digits, hyphen-separated groups of
     /// six). Images and drives.
     #[arg(long)]
@@ -255,6 +272,15 @@ pub(crate) struct MediaOptions {
 
     #[command(flatten)]
     pub(crate) filesystem: FilesystemMountOptions,
+}
+
+/// Options of `volumes`.
+#[derive(Args, Clone, Debug)]
+pub(crate) struct VolumesArgs {
+    /// The disks: images, or drives as `fsmnt drives` prints them. Without one,
+    /// all drives that this process can read.
+    #[arg(value_name = "SOURCE")]
+    pub(crate) sources: Vec<String>,
 }
 
 /// Everything `fsmnt list` accepts.
@@ -466,6 +492,7 @@ impl Commands {
             Self::Drives
             | Self::Partitions(_)
             | Self::Scan(_)
+            | Self::Volumes(_)
             | Self::List(_)
             | Self::Unmount { .. } => None,
         }

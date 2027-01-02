@@ -19,7 +19,7 @@ use crate::output::{
     BestEffort, MountReport, MountedEvent, OpenedEvent, Output, SourceRef, UnmountedEvent,
     media_size,
 };
-use crate::source::media::{MEDIA, check_media_options, open_drive, open_image};
+use crate::source::media::{MEDIA, check_media_options, open_drive, open_image, open_managed};
 use crate::source::{Source, SourceKind, check_applicability, resolve};
 use crate::warnings::{report_substitutions, warn_notices};
 
@@ -39,6 +39,9 @@ pub(crate) fn handle_mount(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let source = resolve(&args.source, args.source_kind())?;
     check_options(args, &source)?;
+    if let Some(name) = &args.media.managed {
+        return mount_managed(args, &source, name, output);
+    }
     match &source {
         Source::Directory(path) => mount_directory(args, &source, path, output),
         Source::Image(path) => mount_image(args, &source, path, output),
@@ -106,6 +109,41 @@ fn mount_directory(
         head_absent: None,
     };
     block_on_mount(Box::new(fs), &args.mountpoint, &report, None, output)
+}
+
+/// Mount a volume that is on one disk or on several.
+fn mount_managed(
+    args: &MountArgs,
+    source: &Source,
+    name: &str,
+    output: Output,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if args.fstab.is_some() {
+        return Err("--fstab does not work with --managed".into());
+    }
+    let volume = open_managed(&args.media, source, name)?;
+    ensure_unix_mountpoint(&args.mountpoint)?;
+    let label = volume.format().map_or("unknown", fs_label);
+    let report = MountReport {
+        source: SourceRef::new(source),
+        filesystem: label,
+        volname: args.volname.clone().unwrap_or_else(|| name.to_string()),
+        fsname: args.fsname.clone().unwrap_or_else(|| label.to_string()),
+        offset: None,
+        partition: None,
+        size_bytes: volume.size_bytes(),
+        access: MountAccess::ReadOnly,
+        layout_origin: None,
+        truncated_by: None,
+        head_absent: None,
+    };
+    block_on_mount(
+        volume.into_filesystem(),
+        &args.mountpoint,
+        &report,
+        None,
+        output,
+    )
 }
 
 /// Mount a filesystem inside a raw, EWF, VHD, or VHDX image.
