@@ -8,16 +8,16 @@
 //! Automatic selection opens one unambiguous [`LogicalVolume`] and does not
 //! fall back to physical access. Explicit raw selection produces a
 //! [`DeviceSet`]. A filesystem-native mapper such as Btrfs consumes that set
-//! directly; a storage-volume parser can instead derive a [`RawVolumeLayout`]
-//! and call [`assemble_raw_volume`] before opening a single-device
+//! directly; a storage-volume parser can instead derive a [`BlockMap`](fsmnt_parser_core::block_map::BlockMap)
+//! and make an [`AssembledVolume`] before opening a single-device
 //! filesystem.
 
-mod assembly;
+mod assembled;
 mod device_set;
 mod volume;
 mod zones;
 
-pub use assembly::{AssembledVolume, RawAssemblyError, RawVolumeLayout, assemble_raw_volume};
+pub use assembled::{AssembledVolume, AssemblyError};
 pub use device_set::{DeviceMember, DeviceSet, DeviceSetError, SourceMemberId};
 pub use volume::{
     HostVolumeResolver, LogicalVolume, LogicalVolumeId, PartitionAddress, PhysicalExtent,

@@ -17,7 +17,7 @@
 //! - [`HostVolumeResolver`] / [`LogicalVolume`] — the graph edge from a
 //!   physical partition extent to one or more operating-system logical block
 //!   views, including stacked and multi-disk storage.
-//! - [`DeviceSet`] / [`assemble_raw_volume`] — native multi-device
+//! - [`DeviceSet`] / [`AssembledVolume`] — native multi-device
 //!   filesystem input and reusable linear, striped, or mirrored raw mappings.
 //! - [`DetectedBootSector`] — filesystem/partition-table classification
 //!   from raw boot-sector bytes. The portable parsing types and functions
@@ -57,6 +57,10 @@ pub use driver::{
     ResolvedFilesystem, ResolvedMemberDiscovery, reject_unsupported_recovery,
 };
 pub use fscrypt::{FscryptKeySpec, FscryptKeySpecParseError};
+pub use fsmnt_parser_core::block_map::{
+    BlockMap, BlockMapError, ManagedVolume, Mapping, ParityLayout, Place, SecondParity, Segment,
+    Syndrome,
+};
 pub use fsmnt_parser_core::boot_sector::{
     BOOT_SECTOR_SIZE, BTRFS_PRIMARY_SUPERBLOCK_OFFSET, BTRFS_SUPERBLOCK_MAGIC,
     BTRFS_SUPERBLOCK_PROBE_SIZE, BootSectorDiagnosis, BootSectorHeader, BootSectorUnknownReason,
@@ -74,9 +78,8 @@ pub use reader::{
     AbsentHead, LeadingGapReader, PartitionReader, ReadSubstitutions, SectorReader, TolerantReader,
 };
 pub use source::{
-    AssembledVolume, BlockZone, BlockZoneCondition, BlockZoneReporter, BlockZoneType, DeviceMember,
-    DeviceSet, DeviceSetError, HostVolumeResolver, LogicalVolume, LogicalVolumeId,
-    PartitionAddress, PhysicalExtent, RawAssemblyError, RawVolumeLayout, SourceMemberId,
-    SourceOrigin, SourceSelection, VolumeSelectionError, assemble_raw_volume,
-    select_logical_volume,
+    AssembledVolume, AssemblyError, BlockZone, BlockZoneCondition, BlockZoneReporter,
+    BlockZoneType, DeviceMember, DeviceSet, DeviceSetError, HostVolumeResolver, LogicalVolume,
+    LogicalVolumeId, PartitionAddress, PhysicalExtent, SourceMemberId, SourceOrigin,
+    SourceSelection, VolumeSelectionError, select_logical_volume,
 };

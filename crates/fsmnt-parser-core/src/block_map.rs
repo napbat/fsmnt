@@ -35,6 +35,30 @@ pub enum ParityLayout {
     Last,
 }
 
+/// Where a RAID 6 puts Q, the second parity.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum SecondParity {
+    /// In the column after P. After the last column comes the first one.
+    AfterP,
+    /// In the column before P. The data starts after P, as in a symmetric
+    /// layout.
+    BeforeP,
+    /// Always in the last column. The others are a RAID 5 with the
+    /// [`ParityLayout`].
+    LastColumn,
+}
+
+/// Which power of the generator each data column has in Q.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Syndrome {
+    /// The data columns count 0, 1, 2 from the column after Q, go round after
+    /// the last column, and leave out P. This is the normal order of md.
+    AfterQ,
+    /// The power is the index of the column. P and Q have an index too, but add
+    /// nothing. This is the order of DDF and of the default RAID 6 of LVM.
+    ByColumn,
+}
+
 /// How the bytes of a [`Segment`] are on the members.
 ///
 /// A column is `None` if its member is missing. The offset of a [`Place`] is
@@ -68,15 +92,25 @@ pub enum Mapping {
         chunk: u64,
         /// The place of the parity.
         layout: ParityLayout,
+        /// The place of the first stripe of the segment in the rotation of the
+        /// parity. It does not change the offset in a column.
+        first_stripe: u64,
         /// The columns in their order.
         columns: Vec<Option<Place>>,
     },
-    /// Two parity chunks in each stripe (RAID 6): P, and Q in the next column.
+    /// Two parity chunks in each stripe (RAID 6): P as in RAID 5, and Q.
     DoubleParity {
         /// The bytes of one chunk.
         chunk: u64,
-        /// The place of P. Q follows it, and goes round after the last column.
+        /// The place of P.
         layout: ParityLayout,
+        /// The place of Q.
+        second: SecondParity,
+        /// How Q counts the data columns.
+        syndrome: Syndrome,
+        /// The place of the first stripe of the segment in the rotation of the
+        /// parity. It does not change the offset in a column.
+        first_stripe: u64,
         /// The columns in their order.
         columns: Vec<Option<Place>>,
     },
@@ -216,6 +250,11 @@ impl Mapping {
         if chunk == 0 || no_copy || self.columns().len() < least {
             return Err(BlockMapError::Geometry);
         }
+        if let Self::Parity { first_stripe, .. } | Self::DoubleParity { first_stripe, .. } = self {
+            first_stripe
+                .checked_add(length)
+                .ok_or(BlockMapError::Overflow)?;
+        }
         // No column holds more than the segment and one chunk.
         let end = length.checked_add(chunk).ok_or(BlockMapError::Overflow)?;
         for place in self.columns().iter().flatten() {
@@ -261,6 +300,7 @@ mod tests {
             mapping: Mapping::Parity {
                 chunk,
                 layout: ParityLayout::LeftSymmetric,
+                first_stripe: 0,
                 columns: vec![None; count],
             },
         };
