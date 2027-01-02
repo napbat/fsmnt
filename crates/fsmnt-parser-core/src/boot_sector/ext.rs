@@ -20,6 +20,7 @@
 //! directory for [`ext_root_inode_plausible`] to judge.
 
 use super::{read_u16_le, read_u32_le};
+use crate::crc32c_update;
 
 /// Byte offset of the superblock within an ext filesystem, and of the copy
 /// within any detection prefix that starts at a candidate offset.
@@ -659,7 +660,7 @@ fn descriptor_checksum_holds(buf: &[u8], info: &ExtSuperblockInfo, desc: &[u8]) 
         // `INCOMPAT_CSUM_SEED` exists so the UUID can be changed on a live
         // filesystem; the seed then no longer derives from it.
         let seed = if info.feature_incompat & EXT_INCOMPAT_CSUM_SEED == 0 {
-            ext4_crc32c(!0, &info.uuid)
+            crc32c_update(!0, &info.uuid)
         } else {
             read_u32_le_at(buf, EXT_SUPERBLOCK_OFFSET + SB_S_CHECKSUM_SEED).unwrap_or(0)
         };
@@ -675,11 +676,11 @@ fn descriptor_checksum_holds(buf: &[u8], info: &ExtSuperblockInfo, desc: &[u8]) 
 /// group number and the descriptor with its own checksum field zeroed,
 /// truncated to 16 bits.
 fn descriptor_crc32c(seed: u32, desc: &[u8]) -> u16 {
-    let mut crc = ext4_crc32c(seed, &0_u32.to_le_bytes());
-    crc = ext4_crc32c(crc, &desc[..BG_CHECKSUM]);
-    crc = ext4_crc32c(crc, &[0_u8; 2]);
+    let mut crc = crc32c_update(seed, &0_u32.to_le_bytes());
+    crc = crc32c_update(crc, &desc[..BG_CHECKSUM]);
+    crc = crc32c_update(crc, &[0_u8; 2]);
     if desc.len() > BG_CHECKSUM + 2 {
-        crc = ext4_crc32c(crc, &desc[BG_CHECKSUM + 2..]);
+        crc = crc32c_update(crc, &desc[BG_CHECKSUM + 2..]);
     }
     let bytes = crc.to_le_bytes();
     u16::from_le_bytes([bytes[0], bytes[1]])
@@ -705,21 +706,9 @@ fn descriptor_crc16(uuid: &[u8; 16], desc: &[u8]) -> u16 {
     crc
 }
 
-/// The kernel's raw `__crc32c_le(crc, data)`, which every ext4 metadata
-/// checksum accumulates.
-///
-/// The `crc32c` crate offers only the pre- and post-inverted form, so the
-/// raw accumulation is `!crc32c_append(!crc, data)`. It lives here rather
-/// than in the ext parser because this crate is the lower layer: `fs-ext`
-/// depends on it, so this is the one place both can share.
-#[must_use]
-pub fn ext4_crc32c(crc: u32, data: &[u8]) -> u32 {
-    !crc32c::crc32c_append(!crc, data)
-}
-
 /// ext4's legacy `GDT_CSUM` CRC-16: reflected polynomial 0xA001, initial
-/// value 0xFFFF, no final inversion. Shared with `fs-ext` for the same
-/// reason as [`ext4_crc32c`].
+/// value 0xFFFF, no final inversion. It is here because `fs-ext` also uses
+/// it, and this crate is the lower layer.
 #[must_use]
 pub fn ext4_crc16(crc: u16, data: &[u8]) -> u16 {
     const POLY: u16 = 0xA001;

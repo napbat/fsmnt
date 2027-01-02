@@ -1,8 +1,12 @@
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use super::SectorDecryptor;
+use crate::redacted::Redacted;
 
 /// AES-CBC sector decryptor with ESSIV IV generation.
 ///
@@ -19,7 +23,7 @@ pub struct AesCbcDecryptor {
     /// Pre-expanded AES-256 key derived from `SHA-256(FVEK)`, used for ESSIV.
     essiv_cipher: aes::Aes256,
     /// Raw key bytes kept for zeroization on drop.
-    raw_key: Vec<u8>,
+    raw_key: Redacted<Vec<u8>>,
 }
 
 /// Holds the pre-expanded CBC key schedule.
@@ -35,7 +39,7 @@ enum CbcInner {
 
 impl Zeroize for AesCbcDecryptor {
     fn zeroize(&mut self) {
-        self.raw_key.zeroize();
+        self.raw_key.0.zeroize();
     }
 }
 
@@ -71,7 +75,7 @@ impl AesCbcDecryptor {
         Ok(Self {
             inner,
             essiv_cipher,
-            raw_key: key,
+            raw_key: Redacted(key),
         })
     }
 
@@ -237,13 +241,13 @@ pub struct AesCbcDiffuserDecryptor {
     cbc: AesCbcDecryptor,
     tweak_cipher: TweakCipher,
     /// Raw tweak key bytes kept for zeroization on drop.
-    raw_tweak_key: Vec<u8>,
+    raw_tweak_key: Redacted<Vec<u8>>,
 }
 
 impl Zeroize for AesCbcDiffuserDecryptor {
     fn zeroize(&mut self) {
         self.cbc.zeroize();
-        self.raw_tweak_key.zeroize();
+        self.raw_tweak_key.0.zeroize();
     }
 }
 
@@ -276,7 +280,7 @@ impl AesCbcDiffuserDecryptor {
         Ok(Self {
             cbc: AesCbcDecryptor::new(cbc_key)?,
             tweak_cipher,
-            raw_tweak_key: tweak_key,
+            raw_tweak_key: Redacted(tweak_key),
         })
     }
 }
@@ -296,6 +300,8 @@ impl SectorDecryptor for AesCbcDiffuserDecryptor {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+
     use super::*;
 
     #[test]

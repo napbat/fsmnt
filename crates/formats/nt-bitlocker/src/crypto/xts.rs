@@ -1,7 +1,11 @@
+use alloc::vec::Vec;
+use core::fmt;
+
 use aes::cipher::KeyInit;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use super::SectorDecryptor;
+use crate::redacted::Redacted;
 
 /// AES-XTS sector decryptor with pre-expanded key schedule.
 ///
@@ -11,7 +15,7 @@ use super::SectorDecryptor;
 pub struct AesXtsDecryptor {
     inner: XtsInner,
     /// Raw key bytes kept for zeroization on drop.
-    raw_key: Vec<u8>,
+    raw_key: Redacted<Vec<u8>>,
 }
 
 #[expect(
@@ -23,8 +27,8 @@ enum XtsInner {
     Aes256(xts_mode::Xts128<aes::Aes256>),
 }
 
-impl std::fmt::Debug for XtsInner {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for XtsInner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Aes128(_) => f.write_str("XtsInner::Aes128(...)"),
             Self::Aes256(_) => f.write_str("XtsInner::Aes256(...)"),
@@ -34,7 +38,7 @@ impl std::fmt::Debug for XtsInner {
 
 impl Zeroize for AesXtsDecryptor {
     fn zeroize(&mut self) {
-        self.raw_key.zeroize();
+        self.raw_key.0.zeroize();
     }
 }
 
@@ -74,7 +78,7 @@ impl AesXtsDecryptor {
         };
         Ok(Self {
             inner,
-            raw_key: key,
+            raw_key: Redacted(key),
         })
     }
 
@@ -98,6 +102,8 @@ impl SectorDecryptor for AesXtsDecryptor {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+
     use super::*;
 
     #[test]

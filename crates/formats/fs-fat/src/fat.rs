@@ -555,6 +555,75 @@ impl Fat {
         self.file_geometry().next_cluster_cached(fs, cluster, cache)
     }
 
+    /// Returns the number of free clusters. It reads the whole table.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the table cannot be read.
+    pub fn free_clusters<T>(&self, fs: &mut T) -> Result<u32>
+    where
+        T: Read + Seek,
+    {
+        // Two entries of FAT12 share three bytes, so each block holds whole
+        // entries of every type.
+        const BLOCK: u16 = 24 * 1024;
+        let bits = match self.fat_type {
+            FatType::Fat12 => 12,
+            FatType::Fat16 => 16,
+            FatType::Fat32 => 32,
+        };
+        // The first two entries do not belong to a cluster.
+        let entries = u64::from(self.total_clusters) + 2;
+        let mut left = (entries * bits).div_ceil(8);
+        let mut entries_left = entries;
+        let mut reserved = 2;
+        let mut free = 0;
+        let mut block = alloc::vec![0; usize::from(BLOCK)];
+
+        let start = u64::from(self.fat_start_sector) * u64::from(self.sector_size);
+        fs.seek(crate::io::SeekFrom::Start(start))?;
+        while left > 0 {
+            let length = u16::try_from(left).map_or(BLOCK, |left| left.min(BLOCK));
+            let bytes = &mut block[..usize::from(length)];
+            fs.read_exact(bytes)?;
+            left -= u64::from(length);
+
+            let mut count = |is_free: bool| {
+                if reserved > 0 {
+                    reserved -= 1;
+                } else if entries_left > 2 {
+                    entries_left -= 1;
+                    free += u32::from(is_free);
+                }
+            };
+            match self.fat_type {
+                FatType::Fat12 => {
+                    for pair in bytes.chunks(3) {
+                        count(
+                            pair[0] == 0
+                                && pair.get(1).is_some_and(|byte| byte.trailing_zeros() >= 4),
+                        );
+                        if let [_, middle, last] = pair {
+                            count(middle & 0xF0 == 0 && *last == 0);
+                        }
+                    }
+                }
+                FatType::Fat16 => bytes
+                    .as_chunks()
+                    .0
+                    .iter()
+                    .for_each(|entry: &[u8; 2]| count(*entry == [0; 2])),
+                // The high four bits are reserved.
+                FatType::Fat32 => bytes
+                    .as_chunks()
+                    .0
+                    .iter()
+                    .for_each(|entry| count(u32::from_le_bytes(*entry).trailing_zeros() >= 28)),
+            }
+        }
+        Ok(free)
+    }
+
     /// Read next cluster for FAT12.
     fn next_cluster_fat12<T>(&self, fs: &mut T, cluster: u32) -> Result<Option<u32>>
     where

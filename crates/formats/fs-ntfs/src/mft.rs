@@ -1,10 +1,13 @@
 use alloc::boxed::Box;
+use alloc::vec::Vec;
+
+use fsmnt_parser_core::{ErrorKind, io_error_kind};
 
 use crate::attribute::NtfsAttributeType;
 use crate::data_run_map::DataRunMap;
 use crate::error::{NtfsError, Result};
-use crate::file::NtfsFile;
-use crate::io::{self, Read, Seek};
+use crate::file::{NtfsFile, NtfsFileFlags};
+use crate::io::{Progress, Read, Seek};
 use crate::ntfs::Ntfs;
 
 /// Sequential iterator over all MFT file records.
@@ -110,6 +113,16 @@ impl NtfsMftEntries {
         ntfs: &'n Ntfs,
         fs: &mut T,
     ) -> Option<Result<NtfsFile<'n>>> {
+        self.next_with_buffer(ntfs, fs, Vec::new())
+    }
+
+    /// See [`Self::next`]. The record gets the allocation of `buffer`.
+    fn next_with_buffer<'n, T: Read + Seek>(
+        &mut self,
+        ntfs: &'n Ntfs,
+        fs: &mut T,
+        buffer: Vec<u8>,
+    ) -> Option<Result<NtfsFile<'n>>> {
         if self.current_record >= self.total_records {
             return None;
         }
@@ -142,9 +155,9 @@ impl NtfsMftEntries {
             }));
         };
 
-        let file = NtfsFile::new(ntfs, fs, disk_position, record_number);
+        let file = NtfsFile::with_buffer(ntfs, fs, disk_position, record_number, buffer);
         if let Err(NtfsError::Io(e)) = &file
-            && e.kind() == io::ErrorKind::UnexpectedEof
+            && io_error_kind(e) == ErrorKind::UnexpectedEof
         {
             self.skip_rest_of_segment(seg_size);
         }
@@ -153,6 +166,58 @@ impl NtfsMftEntries {
             record_number,
             source: Box::new(e),
         }))
+    }
+
+    /// Calls `visit` with each record in use, from the current one to the last
+    /// one. This includes the records that hold more attributes of a file.
+    ///
+    /// Returns the number of records that could not be read. A record without
+    /// any signature was never used, so it does not count.
+    ///
+    /// `progress` gets the number of records that are done, and all records.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NtfsError::Cancelled`] if `progress` cancels.
+    pub(crate) fn for_each_in_use<T: Read + Seek>(
+        mut self,
+        ntfs: &Ntfs,
+        fs: &mut T,
+        progress: &mut dyn Progress,
+        mut visit: impl FnMut(&NtfsFile<'_>),
+    ) -> Result<u64> {
+        /// A call for each record would cost more than the record.
+        const RECORDS_PER_REPORT: u64 = 1024;
+        let mut unreadable = 0;
+        let mut buffer = Vec::new();
+        let mut next_report = 0;
+        while let Some(result) = self.next_with_buffer(ntfs, fs, core::mem::take(&mut buffer)) {
+            // A damaged segment can skip many records at one time.
+            if self.current_record >= next_report {
+                if !progress.report(self.current_record, self.total_records) {
+                    return Err(NtfsError::Cancelled);
+                }
+                next_report = self.current_record + RECORDS_PER_REPORT;
+            }
+            match result {
+                Ok(file) => {
+                    if file.flags().contains(NtfsFileFlags::IN_USE) {
+                        visit(&file);
+                    }
+                    buffer = file.into_buffer();
+                }
+                Err(NtfsError::MftRecordParseFailed { source, .. })
+                    if matches!(
+                        *source,
+                        NtfsError::InvalidFileSignature {
+                            actual: [0, 0, 0, 0],
+                            ..
+                        }
+                    ) => {}
+                Err(_) => unreadable += 1,
+            }
+        }
+        Ok(unreadable)
     }
 
     /// Moves past the records that remain in the current segment.

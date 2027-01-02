@@ -46,7 +46,7 @@ fn mount_takes_one_source_of_any_kind() {
 #[test]
 fn one_mount_command_replaces_the_three_that_split_by_source_kind() {
     let args = mount(&["fsmnt", "mount", "disk.bin", "Z:", "--partition", "2"]);
-    assert_eq!(args.partition, Some(2));
+    assert_eq!(args.media.partition, Some(2));
     for gone in ["mount-image", "mount-device"] {
         assert!(
             Cli::try_parse_from(["fsmnt", gone, "disk.bin", "Z:"]).is_err(),
@@ -177,16 +177,16 @@ fn a_location_is_stated_once() {
     );
 
     let args = mount(&["fsmnt", "mount", "disk.bin", "Z:", "--offset", "32768"]);
-    assert_eq!(args.partition, None);
+    assert_eq!(args.media.partition, None);
     assert_eq!(
-        args.offset.map(SignedSizeExpr::magnitude),
+        args.media.offset.map(SignedSizeExpr::magnitude),
         Some(SizeExpr::Bytes(32_768))
     );
 
     let args = mount(&["fsmnt", "mount", "disk.bin", "Z:"]);
-    assert_eq!(args.partition, None);
+    assert_eq!(args.media.partition, None);
     assert_eq!(
-        args.offset, None,
+        args.media.offset, None,
         "an unstated location is not the same as offset 0"
     );
 }
@@ -204,9 +204,9 @@ fn scan_ordinals_require_a_partition_and_a_stride_requires_a_scan() {
         "--stride",
         "512",
     ]);
-    assert!(args.scan);
-    assert_eq!(args.stride, 512);
-    assert_eq!(args.partition, Some(2));
+    assert!(args.media.scan);
+    assert_eq!(args.media.stride, 512);
+    assert_eq!(args.media.partition, Some(2));
 
     assert!(
         Cli::try_parse_from(["fsmnt", "mount", "disk.bin", "Z:", "--scan"]).is_err(),
@@ -264,7 +264,7 @@ fn a_logical_volume_excludes_every_way_of_bypassing_it() {
     }
 
     let args = mount(&["fsmnt", "mount", "0", "Z:", "--volume", "logical-id"]);
-    assert_eq!(args.volume.as_deref(), Some("logical-id"));
+    assert_eq!(args.media.volume.as_deref(), Some("logical-id"));
 }
 
 #[test]
@@ -276,7 +276,7 @@ fn raw_members_are_only_meaningful_with_raw() {
     let args = mount(&[
         "fsmnt", "mount", "0", "Z:", "--raw", "--member", "1:0", "--member", "2:1",
     ]);
-    assert_eq!(args.member, ["1:0", "2:1"]);
+    assert_eq!(args.media.member, ["1:0", "2:1"]);
 }
 
 #[test]
@@ -307,7 +307,7 @@ fn offsets_accept_size_suffixes_and_sector_counts() {
         ("528384s", SizeExpr::Sectors(528_384)),
     ] {
         let args = mount(&["fsmnt", "mount", "disk.bin", "Z:", "--offset", argument]);
-        let offset = args.offset.expect("offset");
+        let offset = args.media.offset.expect("offset");
         assert!(!offset.is_negative(), "--offset {argument}");
         assert_eq!(offset.magnitude(), expected, "--offset {argument}");
     }
@@ -327,7 +327,7 @@ fn a_negative_offset_says_the_medium_begins_inside_the_filesystem() {
         ("-917504s", SizeExpr::Sectors(917_504)),
     ] {
         let args = mount(&["fsmnt", "mount", "vendor.img", "Z:", "--offset", argument]);
-        let offset = args.offset.expect("offset");
+        let offset = args.media.offset.expect("offset");
         assert!(
             offset.is_negative(),
             "--offset {argument} is a head, not a place"
@@ -369,9 +369,13 @@ fn a_sector_count_offset_is_resolved_against_the_sector_size() {
         "--sector-size",
         "65536",
     ]);
-    assert_eq!(args.sector_size, Some(65_536));
+    assert_eq!(args.media.sector_size, Some(65_536));
     assert_eq!(
-        args.offset.expect("offset").magnitude().resolve(65_536),
+        args.media
+            .offset
+            .expect("offset")
+            .magnitude()
+            .resolve(65_536),
         Ok(268_435_456)
     );
 }
@@ -470,7 +474,7 @@ fn filesystem_root_supports_cross_format_selectors() {
         ("role:data", FilesystemRoot::Role("data".to_string())),
     ] {
         let args = mount(&["fsmnt", "mount", "image.bin", "Z:", "--fs-root", selector]);
-        assert_eq!(args.filesystem.root(), expected);
+        assert_eq!(args.media.filesystem.root(), expected);
     }
 
     assert!(
@@ -498,9 +502,9 @@ fn default_filesystem_root_is_typed() {
 #[test]
 fn journal_replay_is_on_unless_declined() {
     let args = mount(&["fsmnt", "mount", "image.bin", "Z:"]);
-    assert!(args.filesystem.open_options().journal_replay());
+    assert!(args.media.filesystem.open_options().journal_replay());
     assert_eq!(
-        args.filesystem.open_options(),
+        args.media.filesystem.open_options(),
         fsmnt::device::FilesystemOpenOptions::new(),
         "defaults must round-trip to the driver defaults"
     );
@@ -514,7 +518,7 @@ fn journal_replay_is_on_unless_declined() {
         "--fs-root",
         "role:data",
     ]);
-    let options = args.filesystem.open_options();
+    let options = args.media.filesystem.open_options();
     assert!(!options.journal_replay());
     assert_eq!(options.root(), &FilesystemRoot::Role("data".to_string()));
 }
@@ -533,7 +537,7 @@ fn fscrypt_keys_repeat_and_reach_the_open_options() {
         "--fscrypt-key",
         &v1,
     ]);
-    let options = args.filesystem.open_options();
+    let options = args.media.filesystem.open_options();
     let keys = options.fscrypt_keys();
     assert_eq!(keys.len(), 2, "--fscrypt-key is repeatable");
     assert_eq!(keys[0].version(), "v2");
@@ -631,7 +635,7 @@ fn an_option_that_applies_is_left_alone() {
 /// drive enumerator.
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod device {
-    use crate::cli::mount::parse_partition_address;
+    use crate::cli::media::parse_partition_address;
 
     #[test]
     fn raw_member_address_uses_last_colon() {

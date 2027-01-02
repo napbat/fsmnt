@@ -19,7 +19,7 @@ pub use resident::NtfsResidentAttributeValue;
 #[cfg(feature = "compression")]
 pub use wof::NtfsWofAttributeValue;
 
-use fsmnt_parser_core::error::IoError;
+use fsmnt_parser_core::error::ErrorKind;
 use fsmnt_parser_core::io::{FsReadSeek, seek_target};
 
 use crate::data_run_map::DataRunMap;
@@ -208,8 +208,7 @@ pub(crate) fn seek_contiguous(
     length: u64,
     pos: SeekFrom,
 ) -> Result<u64> {
-    *stream_position =
-        seek_target(pos, *stream_position, length).ok_or_else(IoError::invalid_input)?;
+    *stream_position = seek_target(pos, *stream_position, length).ok_or(ErrorKind::InvalidInput)?;
     Ok(*stream_position)
 }
 

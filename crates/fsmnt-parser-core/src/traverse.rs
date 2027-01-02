@@ -235,15 +235,15 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::{ErrorKind, IoError};
-    use std::io::Cursor;
+    use crate::error::ErrorKind;
+    use crate::io::{self, Cursor};
     use std::vec::Vec;
 
     #[derive(Debug)]
     struct MockError;
 
-    impl From<IoError> for MockError {
-        fn from(_: IoError) -> Self {
+    impl From<io::Error> for MockError {
+        fn from(_: io::Error) -> Self {
             Self
         }
     }

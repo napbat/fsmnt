@@ -1,20 +1,20 @@
 //! The value reader that the unit tests of this module share.
 
-use super::{FsReadSeek, Read, Seek, SeekFrom, seek_target};
-use crate::error::{ErrorKind, IoError, ParserError};
+use super::{Error, FsReadSeek, Read, Seek, SeekFrom, seek_target};
+use crate::error::{ErrorKind, ParserError, io_error_kind};
 
 #[derive(Debug)]
-pub(super) struct TestError(IoError);
+pub(super) struct TestError(Error);
 
-impl From<IoError> for TestError {
-    fn from(error: IoError) -> Self {
+impl From<Error> for TestError {
+    fn from(error: Error) -> Self {
         Self(error)
     }
 }
 
 impl ParserError for TestError {
     fn io_kind(&self) -> Option<ErrorKind> {
-        Some(self.0.kind())
+        Some(io_error_kind(&self.0))
     }
 
     fn byte_offset(&self) -> Option<u64> {
@@ -42,7 +42,8 @@ impl<R: Read + Seek> FsReadSeek<R> for SliceReader {
 
     fn seek(&mut self, _r: &mut R, pos: SeekFrom) -> Result<u64, TestError> {
         let len = u64::try_from(self.data.len()).expect("slice length fits u64");
-        self.pos = seek_target(pos, self.pos, len).ok_or(IoError::invalid_input())?;
+        self.pos =
+            seek_target(pos, self.pos, len).ok_or_else(|| Error::from(ErrorKind::InvalidInput))?;
         Ok(self.pos)
     }
 

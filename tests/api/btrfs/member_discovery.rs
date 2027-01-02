@@ -90,13 +90,13 @@ fn raw_open_discovers_an_ordinary_multi_device_filesystem() {
     if !fixtures_exist(&["first", "second", "unrelated"]) {
         return;
     }
-    let mut opened = fsmnt::open_device_partition_with_selection::<FixtureHost>(
+    let mut opened = fsmnt::open_device_partition_with_options::<FixtureHost>(
         &HostDriveId::new("first"),
         0,
         &drivers::default_registry(),
-        SourceSelection::Raw {
+        fsmnt::PartitionOpenOptions::new().with_source(SourceSelection::Raw {
             additional_partitions: Vec::new(),
-        },
+        }),
     )
     .expect("discover and open both Btrfs members");
 
@@ -117,13 +117,13 @@ fn raw_open_discovers_a_seed_chain_with_distinct_fsids() {
     if !fixtures_exist(&["seed-base", "seed-middle", "seed-top", "unrelated"]) {
         return;
     }
-    let mut opened = fsmnt::open_device_partition_with_selection::<FixtureHost>(
+    let mut opened = fsmnt::open_device_partition_with_options::<FixtureHost>(
         &HostDriveId::new("seed-top"),
         0,
         &drivers::default_registry(),
-        SourceSelection::Raw {
+        fsmnt::PartitionOpenOptions::new().with_source(SourceSelection::Raw {
             additional_partitions: Vec::new(),
-        },
+        }),
     )
     .expect("discover and open the complete Btrfs seed chain");
 

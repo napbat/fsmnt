@@ -206,13 +206,13 @@ fn raw_mode_bypasses_available_mounted_filesystem() {
     let mut drivers = DriverRegistry::new();
     drivers.register(Box::new(StubDriver(DetectedBootSector::BitLocker)));
 
-    let opened = open_device_partition_with_selection::<MountedVolumeEnumerator>(
+    let opened = open_device_partition_with_options::<MountedVolumeEnumerator>(
         &HostDriveId::new("0"),
         0,
         &drivers,
-        SourceSelection::Raw {
+        PartitionOpenOptions::new().with_source(SourceSelection::Raw {
             additional_partitions: Vec::new(),
-        },
+        }),
     )
     .expect("open raw BitLocker partition");
 

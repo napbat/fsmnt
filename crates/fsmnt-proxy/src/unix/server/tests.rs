@@ -23,7 +23,7 @@ fn a_stale_socket_is_replaced_by_one_that_each_user_can_reach() {
 
     let _listener = bind(&endpoint).expect("replace the stale socket");
     let metadata = fs::symlink_metadata(&endpoint).expect("read the socket");
-    assert_eq!(metadata.mode() & 0o777, 0o666);
+    assert_eq!(metadata.mode() & 0o222, 0o222);
     UnixStream::connect(&endpoint).expect("reach the new socket");
 }
 

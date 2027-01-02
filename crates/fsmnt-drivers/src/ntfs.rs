@@ -11,22 +11,25 @@ use chrono::{DateTime, Utc};
 use fs_ntfs::NtfsAttributeValueOwned;
 use fs_ntfs::indexes::NtfsFileNameIndex;
 use fs_ntfs::structured_values::NtfsFileAttributeFlags;
-use fs_ntfs::{Ntfs, NtfsError, NtfsTime};
+use fs_ntfs::{KnownNtfsFileRecordNumber, Ntfs, NtfsError, NtfsFileReference, NtfsTime};
 use fsmnt_core::{
-    FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, OpenedDirectory, OpenedFile,
-    OpenedTarget, TargetFilesystem, normalize_path,
+    FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, FsTree, FsTreeBuilder, OpenedDirectory,
+    OpenedFile, OpenedTarget, Progress, TargetFilesystem, TreeMetadata, normalize_path,
 };
 use fsmnt_device::{DetectedBootSector, DeviceReader, FilesystemDriver};
 use fsmnt_parser_core::iter::FsTryIterator;
 use tracing::debug;
 
-use crate::adapter::{CachedTarget, TargetCache, found, found_and, read_up_to};
+use crate::adapter::{CachedTarget, TargetCache, found, found_and, read_up_to, with_read_ahead};
 use crate::boot_backup;
 use crate::identity;
 
 /// Map a parser error of the step `what`.
 fn failed_to(what: &str) -> impl FnOnce(NtfsError) -> FsError {
-    move |e| FsError::Filesystem(format!("failed to {what}: {e}"))
+    move |e| match e {
+        NtfsError::Cancelled => FsError::Cancelled,
+        e => FsError::Filesystem(format!("failed to {what}: {e}")),
+    }
 }
 
 /// Map a failure to read file content.
@@ -380,13 +383,87 @@ impl<T: Read + Seek + Send> TargetFilesystem for NtfsFilesystem<T> {
         self.read_record_directory(path, record)
     }
 
+    /// Reads the Master File Table in one pass instead of each directory. The
+    /// progress is the number of file records.
+    fn tree_with_progress(&mut self, progress: &mut dyn Progress) -> FsResult<FsTree> {
+        let root = KnownNtfsFileRecordNumber::RootDirectory.as_u64();
+        // The sequence number of a reference tells whether NTFS used the record
+        // again for another file. The one of the root never changes.
+        let id = |reference: NtfsFileReference| {
+            let record = reference.file_record_number();
+            if record == root {
+                root
+            } else {
+                u64::from(reference.sequence_number()) << 48 | record
+            }
+        };
+        let mut builder = FsTreeBuilder::new(root);
+        let table_length = self
+            .ntfs
+            .mft_entries(&mut self.reader)
+            .map_err(failed_to("find the Master File Table"))?
+            .total_records()
+            * u64::from(self.ntfs.file_record_size());
+        let ntfs = &self.ntfs;
+        let unreadable = with_read_ahead(&mut self.reader, table_length, |reader| {
+            ntfs.for_each_link(reader, progress, |link| {
+                let record = link.reference().file_record_number();
+                let name = link.name().name().to_string_lossy();
+                // The root is not an entry. The other names can only come from
+                // a damaged record.
+                if record == root || name == "." || name == ".." {
+                    return;
+                }
+                let mut flags = FsEntryFlags::empty();
+                flags.set(FsEntryFlags::HARD_LINK, !link.is_first());
+                flags.set(
+                    FsEntryFlags::SYSTEM_FILE,
+                    link.reference().is_system_metafile(),
+                );
+                flags.set(
+                    FsEntryFlags::SHORT_NAME,
+                    link.name().namespace() == fs_ntfs::NtfsFileNamespace::Dos,
+                );
+                flags.set(
+                    FsEntryFlags::REPARSE_POINT,
+                    link.info().is_some_and(|info| {
+                        info.file_attributes()
+                            .contains(NtfsFileAttributeFlags::REPARSE_POINT)
+                    }),
+                );
+                builder.add(
+                    id(link.reference()),
+                    id(link.name().parent_directory_reference()),
+                    &name,
+                    TreeMetadata {
+                        file_id: Some(record),
+                        is_dir: link.is_directory(),
+                        size: link.size(),
+                        allocated: Some(link.allocated_size()),
+                        modified: link
+                            .info()
+                            .and_then(|info| ntfs_time_to_datetime(info.modification_time())),
+                        flags,
+                    },
+                );
+            })
+        })
+        .map_err(failed_to("read the Master File Table"))?;
+        builder.add_unreadable(unreadable);
+        Ok(builder.finish())
+    }
+
     fn total_size(&self) -> Option<u64> {
         Some(self.ntfs.size())
     }
 
     fn free_space(&mut self) -> Option<u64> {
         let mut bitmap = self.ntfs.cluster_bitmap(&mut self.reader).ok()?;
-        let free_clusters = bitmap.free_clusters(&mut self.reader).ok()?;
+        let bitmap_length = self.ntfs.size() / u64::from(self.ntfs.cluster_size()) / 8;
+        let free_clusters = with_read_ahead(&mut self.reader, bitmap_length, |reader| {
+            bitmap.free_clusters(reader)
+        })
+        .ok()?;
         Some(free_clusters * u64::from(self.ntfs.cluster_size()))
     }
 

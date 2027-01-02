@@ -7,7 +7,7 @@ pub(super) mod attribute_list;
 use core::iter::FusedIterator;
 use core::mem;
 
-use fsmnt_parser_core::error::IoError;
+use fsmnt_parser_core::error::ErrorKind;
 use fsmnt_parser_core::io::{FsReadSeek, seek_target};
 
 use super::seek_contiguous;
@@ -586,8 +586,8 @@ impl StreamState {
     /// This is necessary, because an NTFS Data Run has necessary information for the next Data Run, but not the other way round.
     /// Hence, we can't efficiently move backwards.
     fn simplify_seek(&self, pos: SeekFrom, data_size: u64) -> Result<SeekFrom> {
-        let target = seek_target(pos, self.stream_position(), data_size)
-            .ok_or_else(IoError::invalid_input)?;
+        let target =
+            seek_target(pos, self.stream_position(), data_size).ok_or(ErrorKind::InvalidInput)?;
         Ok(match pos {
             // This is an optimization for the common case, as we don't need to traverse all
             // data runs from the very beginning.
@@ -648,7 +648,7 @@ impl StreamState {
             let data_run_remaining = data_run.remaining_len();
             let bytes_to_zero = u64::try_from(bytes_to_zero).expect("a slice length fits in u64");
             let advance = u64::min(bytes_to_zero, data_run_remaining);
-            let signed_advance = i64::try_from(advance).map_err(|_| IoError::invalid_input())?;
+            let signed_advance = i64::try_from(advance).map_err(|_| ErrorKind::InvalidInput)?;
             data_run.seek(fs, SeekFrom::Current(signed_advance))?;
 
             *bytes_read += usize::try_from(bytes_to_zero)
@@ -708,7 +708,7 @@ impl StreamState {
                 SeekFrom::Start(_) => SeekFrom::Start(*bytes_left_to_seek),
                 SeekFrom::Current(_) => {
                     let offset =
-                        i64::try_from(*bytes_left_to_seek).map_err(|_| IoError::invalid_input())?;
+                        i64::try_from(*bytes_left_to_seek).map_err(|_| ErrorKind::InvalidInput)?;
                     SeekFrom::Current(offset)
                 }
                 SeekFrom::End(_) => unreachable!(),

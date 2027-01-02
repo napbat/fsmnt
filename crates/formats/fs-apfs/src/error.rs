@@ -72,15 +72,6 @@ impl From<io::Error> for ApfsError {
     }
 }
 
-// In no_std mode, io::Error = IoError, so From<io::Error> already covers this.
-// In std mode, the explicit conversion from fsmnt-parser-core's IoError is still needed.
-#[cfg(feature = "std")]
-impl From<fse::IoError> for ApfsError {
-    fn from(error: fse::IoError) -> Self {
-        Self::Io(error.into())
-    }
-}
-
 impl ParserError for ApfsError {
     fn io_kind(&self) -> Option<fse::ErrorKind> {
         let Self::Io(error) = self else {
@@ -116,7 +107,7 @@ mod tests {
         let apfs_err: ApfsError = io_err.into();
         match apfs_err {
             ApfsError::Io(error) => {
-                assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+                assert_eq!(fse::io_error_kind(&error), io::ErrorKind::InvalidInput);
             }
             _ => panic!("expected ApfsError::Io"),
         }
@@ -126,13 +117,19 @@ mod tests {
     fn into_io_error_unwraps_io_variant() {
         let original: io::Error = io::ErrorKind::InvalidData.into();
         let converted: io::Error = ApfsError::Io(original).into();
-        assert_eq!(converted.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fse::io_error_kind(&converted), io::ErrorKind::InvalidData);
     }
 
     #[test]
     fn into_io_error_wraps_non_io_variant() {
         let converted: io::Error = ApfsError::Unsupported("fusion drives").into();
-        assert_eq!(converted.kind(), io::ErrorKind::Other);
+        // The `no_std` I/O error has no variant for other errors.
+        let expected = if cfg!(feature = "std") {
+            io::ErrorKind::Other
+        } else {
+            io::ErrorKind::InvalidData
+        };
+        assert_eq!(fse::io_error_kind(&converted), expected);
     }
 
     #[test]

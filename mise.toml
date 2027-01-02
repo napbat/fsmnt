@@ -31,6 +31,8 @@ run = [
   'cargo fmt --all -- --check',
   'cargo clippy --workspace --all-targets -- -D warnings',
   'cargo clippy --workspace --all-targets --all-features -- -D warnings',
+  'cargo clippy -p fsmnt --lib --examples --no-default-features -- -D warnings',
+  'rustup target add thumbv7em-none-eabi x86_64-unknown-none',
   'python scripts/check_formats_no_std.py',
   'cargo nextest run --workspace --all-features --no-fail-fast',
   'cargo test --workspace --all-features --doc',

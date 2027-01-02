@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use crate::error::{ExFatError, Result};
 use crate::exfat::ExFat;
 use crate::io::{Read, Seek, SeekFrom, seek_target};
-use fsmnt_parser_core::{FsReadSeek, IoError};
+use fsmnt_parser_core::{ErrorKind, FsReadSeek};
 
 #[derive(Debug, Clone, Copy)]
 struct ClusterRun {
@@ -309,7 +309,7 @@ impl<R: Read + Seek> FsReadSeek<R> for ExFatFile {
 
     fn seek(&mut self, _fs: &mut R, pos: SeekFrom) -> core::result::Result<u64, ExFatError> {
         self.position =
-            seek_target(pos, self.position, self.data_length).ok_or_else(IoError::invalid_input)?;
+            seek_target(pos, self.position, self.data_length).ok_or(ErrorKind::InvalidInput)?;
         Ok(self.position)
     }
 

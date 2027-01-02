@@ -61,7 +61,7 @@ fn main() -> std::process::ExitCode {
 }
 
 /// Dispatch the parsed command line to its handler.
-fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
+fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let output = cli::output::Output::new(cli.log.json);
 
     // `--detach`: hand the whole command to a background process and wait
@@ -79,6 +79,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Commands::Drives => cli::handle_drives(output),
         Commands::Partitions(args) => cli::handle_partitions(&args, output),
         Commands::Scan(args) => cli::handle_scan(&args, output),
+        Commands::List(args) => cli::handle_list(&args, output),
         Commands::Mount(args) => cli::handle_mount(&args, output),
         Commands::Unmount { mountpoint } => cli::handle_unmount(&mountpoint, output),
     }

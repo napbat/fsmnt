@@ -5,7 +5,7 @@
 //! call to [`SimdLevel::detect()`].
 //!
 //! With the `std` feature enabled, detection uses runtime CPUID
-//! probing via [`is_x86_feature_detected!`] to report AVX-512, AVX2,
+//! probing via `is_x86_feature_detected!` to report AVX-512, AVX2,
 //! or SSE2 on `x86_64`.  Without `std`, detection is compile-time only:
 //! `x86_64` maps to SSE2, everything else to Scalar.
 

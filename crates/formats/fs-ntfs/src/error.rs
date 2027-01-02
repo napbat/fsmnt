@@ -16,6 +16,9 @@ pub type Result<T, E = NtfsError> = core::result::Result<T, E>;
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum NtfsError {
+    /// The caller cancelled the operation through its progress function.
+    #[error("the operation was cancelled")]
+    Cancelled,
     #[error(
         "The NTFS file at byte position {position:#x} has no attribute of type {ty:?}, but it was expected"
     )]
@@ -766,12 +769,9 @@ impl From<io::Error> for NtfsError {
     }
 }
 
-// In no_std mode, io::Error = IoError, so From<io::Error> already covers this.
-// In std mode, we need an explicit conversion via From<IoError> for std::io::Error.
-#[cfg(feature = "std")]
-impl From<fse::IoError> for NtfsError {
-    fn from(e: fse::IoError) -> Self {
-        Self::Io(e.into())
+impl From<fse::ErrorKind> for NtfsError {
+    fn from(kind: fse::ErrorKind) -> Self {
+        Self::Io(kind.into())
     }
 }
 
@@ -846,6 +846,7 @@ impl ParserError for NtfsError {
                 position.value().map(core::num::NonZero::get)
             }
             Self::BufferTooSmall { .. }
+            | Self::Cancelled
             | Self::InvalidFileRecordNumber { .. }
             | Self::InvalidMftLcn
             | Self::InvalidMftMirrLcn

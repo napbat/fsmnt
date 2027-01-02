@@ -4,7 +4,6 @@ use alloc::vec::Vec;
 use crate::attribute::NtfsAttributeType;
 use crate::attribute::value::{NtfsAttributeValue, NtfsResidentAttributeValue};
 use crate::error::{NtfsError, Result};
-use crate::helpers::ReadOnlyCursor;
 use crate::io::{Read, Seek};
 use crate::structured_values::{
     NtfsStructuredValue, NtfsStructuredValueFromResidentAttributeValue,
@@ -122,7 +121,7 @@ impl<'f> NtfsStructuredValueFromResidentAttributeValue<'_, 'f> for NtfsLoggedUti
         let position = value.data_position();
         let value_length = value.len();
 
-        let mut cursor = ReadOnlyCursor::new(value.data());
+        let mut cursor: &[u8] = value.data();
         Self::new(&mut cursor, position, value_length)
     }
 }
@@ -146,7 +145,7 @@ mod tests {
     #[test]
     fn parse_valid_data() {
         let data = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
-        let mut cursor = ReadOnlyCursor::new(&data);
+        let mut cursor: &[u8] = &data;
         let lus = NtfsLoggedUtilityStream::new(
             &mut cursor,
             NtfsPosition::new(0x400),
@@ -162,7 +161,7 @@ mod tests {
     #[test]
     fn parse_empty() {
         let data: [u8; 0] = [];
-        let mut cursor = ReadOnlyCursor::new(&data);
+        let mut cursor: &[u8] = &data;
         let lus = NtfsLoggedUtilityStream::new(&mut cursor, NtfsPosition::none(), 0)
             .expect("should parse empty stream");
 
@@ -173,7 +172,7 @@ mod tests {
     #[test]
     fn reject_oversized() {
         let data = [0u8; 8];
-        let mut cursor = ReadOnlyCursor::new(&data);
+        let mut cursor: &[u8] = &data;
         let result = NtfsLoggedUtilityStream::new(
             &mut cursor,
             NtfsPosition::new(0x200),
@@ -189,7 +188,7 @@ mod tests {
             usize::try_from(MAX_LOGGED_UTILITY_STREAM_SIZE)
                 .expect("test value fits usize")
         ];
-        let mut cursor = ReadOnlyCursor::new(&data);
+        let mut cursor: &[u8] = &data;
         let lus = NtfsLoggedUtilityStream::new(
             &mut cursor,
             NtfsPosition::none(),
@@ -216,7 +215,7 @@ mod tests {
         // mutated limit would wrongly reject this otherwise-valid stream.
         let len = 2000u64;
         let data = vec![0x42u8; usize::try_from(len).expect("test value fits usize")];
-        let mut cursor = ReadOnlyCursor::new(&data);
+        let mut cursor: &[u8] = &data;
         let lus = NtfsLoggedUtilityStream::new(&mut cursor, NtfsPosition::none(), len)
             .expect("2000-byte stream is within the 256 KiB limit");
         assert_eq!(lus.data_length(), 2000);
@@ -230,7 +229,7 @@ mod tests {
         data[0x08..0x0C].copy_from_slice(&2u32.to_le_bytes());
         data[0x40..0x44].copy_from_slice(&0x54u32.to_le_bytes());
 
-        let mut cursor = ReadOnlyCursor::new(&data);
+        let mut cursor: &[u8] = &data;
         let lus = NtfsLoggedUtilityStream::new(
             &mut cursor,
             NtfsPosition::new(0x400),
@@ -245,7 +244,7 @@ mod tests {
     #[test]
     fn parse_efs_rejects_non_efs_bytes() {
         let data = [0x01, 0x02, 0x03, 0x04];
-        let mut cursor = ReadOnlyCursor::new(&data);
+        let mut cursor: &[u8] = &data;
         let lus = NtfsLoggedUtilityStream::new(&mut cursor, NtfsPosition::none(), 4)
             .expect("should parse logged utility stream");
         assert!(lus.parse_efs().is_err());
@@ -255,7 +254,7 @@ mod tests {
     fn preserves_bytes() {
         // Simulate plausible EFS header bytes
         let data: Vec<u8> = (0..64).collect();
-        let mut cursor = ReadOnlyCursor::new(&data);
+        let mut cursor: &[u8] = &data;
         let lus = NtfsLoggedUtilityStream::new(
             &mut cursor,
             NtfsPosition::new(0x800),
@@ -272,7 +271,7 @@ mod tests {
         let mut data = vec![0u8; 56];
         data[22..30].copy_from_slice(&0x1234_5678u64.to_le_bytes());
 
-        let mut cursor = ReadOnlyCursor::new(&data);
+        let mut cursor: &[u8] = &data;
         let lus = NtfsLoggedUtilityStream::new(
             &mut cursor,
             NtfsPosition::new(0x600),
@@ -287,7 +286,7 @@ mod tests {
     #[test]
     fn parse_txf_rejects_short_stream() {
         let data = [0u8; 16];
-        let mut cursor = ReadOnlyCursor::new(&data);
+        let mut cursor: &[u8] = &data;
         let lus = NtfsLoggedUtilityStream::new(&mut cursor, NtfsPosition::none(), 16)
             .expect("should parse logged utility stream");
         assert!(lus.parse_txf().is_err());

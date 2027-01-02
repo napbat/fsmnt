@@ -4,8 +4,6 @@ use thiserror::Error;
 
 use crate::SuperblockCopy;
 use crate::io;
-#[cfg(feature = "std")]
-use fsmnt_parser_core::error::IoError;
 use fsmnt_parser_core::error::{self as parser_error, ParserError};
 
 /// Result type returned by the QNX6 parser.
@@ -160,13 +158,6 @@ pub enum Qnx6Error {
 impl From<io::Error> for Qnx6Error {
     fn from(error: io::Error) -> Self {
         Self::Io(error)
-    }
-}
-
-#[cfg(feature = "std")]
-impl From<IoError> for Qnx6Error {
-    fn from(error: IoError) -> Self {
-        Self::Io(error.into())
     }
 }
 

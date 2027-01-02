@@ -1,7 +1,7 @@
 //! Integration tests for ext4 fast-commit and classic-journal replay composition.
 
 use fsmnt_parser_core::bytes::{le_u16, le_u32};
-use fsmnt_parser_core::ext4_crc32c;
+use fsmnt_parser_core::crc32c_update;
 use fsmnt_testkit::Cursor;
 
 use fs_ext::io::{Read, Seek, SeekFrom};
@@ -664,7 +664,7 @@ impl FcTxBuilder {
         tail_crc_input.extend_from_slice(&fc_len.to_le_bytes());
         // TAIL CRC covers the TL header plus fc_tid, but not the stored crc.
         tail_crc_input.extend_from_slice(&self.tid.to_le_bytes());
-        self.running_crc = ext4_crc32c(self.running_crc, &tail_crc_input);
+        self.running_crc = crc32c_update(self.running_crc, &tail_crc_input);
 
         let mut payload = [0u8; 8];
         payload[0..4].copy_from_slice(&self.tid.to_le_bytes());
@@ -681,7 +681,7 @@ impl FcTxBuilder {
     }
 
     fn push_crc_tlv(&mut self, tlv: &[u8]) {
-        self.running_crc = ext4_crc32c(self.running_crc, tlv);
+        self.running_crc = crc32c_update(self.running_crc, tlv);
         self.bytes.extend_from_slice(tlv);
     }
 }

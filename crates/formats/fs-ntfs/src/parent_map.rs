@@ -1,14 +1,11 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
-use crate::attribute::NtfsAttributeType;
 use crate::error::Result;
-use crate::file::NtfsFileFlags;
-use crate::io::{Read, Seek};
-use crate::mft::NtfsMftEntries;
+use crate::io::{NoProgress, Read, Seek};
+use crate::links::{Names, scan};
 use crate::ntfs::Ntfs;
-use crate::structured_values::{NtfsFileName, NtfsFileNamespace};
-use fsmnt_parser_core::iter::FsTryIterator;
+use crate::structured_values::NtfsFileNamespace;
 
 /// A child record in the parent map, representing one MFT entry that names
 /// a particular directory as its parent (via a `$FILE_NAME` attribute).
@@ -75,52 +72,19 @@ impl NtfsParentMap {
     ///
     /// Returns an error if the MFT iterator cannot be initialized.
     pub fn build<T: Read + Seek>(ntfs: &Ntfs, fs: &mut T) -> Result<Self> {
-        let mut iter = NtfsMftEntries::new(ntfs, fs)?;
         let mut map: BTreeMap<u64, Vec<NtfsChildEntry>> = BTreeMap::new();
-
-        while let Some(result) = iter.next(ntfs, fs) {
-            let Ok(file) = result else {
-                continue;
-            };
-            if !file.flags().contains(NtfsFileFlags::IN_USE) {
-                continue;
-            }
-
-            let is_directory = file.flags().contains(NtfsFileFlags::IS_DIRECTORY);
-            let record_number = file.file_record_number();
-            let sequence_number = file.sequence_number();
-
-            let mut attrs = file.attributes();
-            loop {
-                let item = match attrs.try_next(fs) {
-                    Ok(Some(a)) => a,
-                    Ok(None) => break,
-                    Err(_) => continue,
-                };
-                let Ok(attr) = item.to_attribute() else {
-                    continue;
-                };
-                if attr.ty().unwrap_or(NtfsAttributeType::End) != NtfsAttributeType::FileName {
-                    continue;
-                }
-                let Ok(fname) = attr.structured_value::<_, NtfsFileName>(fs) else {
-                    continue;
-                };
-
-                let parent_ref = fname.parent_directory_reference();
-                let entry = NtfsChildEntry {
-                    record_number,
-                    sequence_number,
-                    parent_sequence: parent_ref.sequence_number(),
-                    is_directory,
-                    namespace: fname.namespace(),
-                };
-                map.entry(parent_ref.file_record_number())
-                    .or_default()
-                    .push(entry);
-            }
-        }
-
+        scan(ntfs, fs, Names::All, &mut NoProgress, |link| {
+            let parent = link.name().parent_directory_reference();
+            map.entry(parent.file_record_number())
+                .or_default()
+                .push(NtfsChildEntry {
+                    record_number: link.reference().file_record_number(),
+                    sequence_number: link.reference().sequence_number(),
+                    parent_sequence: parent.sequence_number(),
+                    is_directory: link.is_directory(),
+                    namespace: link.name().namespace(),
+                });
+        })?;
         Ok(Self { map })
     }
 
@@ -294,6 +258,30 @@ mod tests {
         assert_eq!(children[0].record_number(), 1);
         assert_eq!(children[0].parent_sequence(), 1);
         assert!(!pmap.is_empty());
+    }
+
+    #[test]
+    fn build_ignores_the_overflow_record_of_a_file() {
+        use crate::attribute::NtfsAttributeType;
+        use crate::file::synthetic;
+
+        let name = synthetic::ResidentAttr {
+            ty: NtfsAttributeType::FileName,
+            instance: 0,
+            name: "",
+            value: synthetic::file_name_value(5, 1, 1, false, "fragmented"),
+        };
+        let mut overflow = synthetic::file_record(0x0001, 1, 1, &[name]);
+        // The record belongs to record 1 (sequence number 1).
+        synthetic::change_record(&mut overflow, |record| {
+            record[0x20..0x28].copy_from_slice(&(1_u64 | 1 << 48).to_le_bytes());
+        });
+        let base = synthetic::file_record(0x0001, 1, 1, &[]);
+
+        let mut cursor = fsmnt_testkit::Cursor::new(synthetic::mft_image(&[base, overflow]));
+        let ntfs = Ntfs::new(&mut cursor).unwrap();
+        let pmap = NtfsParentMap::build(&ntfs, &mut cursor).unwrap();
+        assert!(pmap.is_empty(), "record 2 is not a file");
     }
 
     #[test]

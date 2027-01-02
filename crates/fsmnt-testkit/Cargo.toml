@@ -10,12 +10,11 @@ license.workspace = true
 fsmnt-device = { workspace = true, optional = true }
 fsmnt-parser-core = { workspace = true, default-features = false }
 libloading = { workspace = true, optional = true }
-nostdio = { workspace = true, features = ["std"], optional = true }
 
 [features]
 default = []
 compression = ["dep:libloading"]
-device = ["dep:fsmnt-device", "dep:nostdio"]
+device = ["dep:fsmnt-device"]
 
 [lints]
 workspace = true

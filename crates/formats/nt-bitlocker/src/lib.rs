@@ -3,19 +3,28 @@
 //! The crate validates all three FVE metadata copies, identifies the selected
 //! encryption method and key protectors, unwraps a volume master key from a
 //! supplied credential, and exposes decrypted volume bytes through
-//! [`std::io::Read`] and [`std::io::Seek`].
+//! [`io::Read`] and [`io::Seek`].
 //!
 //! `BitLocker` cryptographic keys are held in zeroizing containers where
-//! practical. This crate is the workspace's intentionally `std`-only format
-//! component because unlocked volumes wrap seekable host readers.
+//! practical, and no `Debug` output holds key material.
+//!
+//! The crate is `no_std` by default and needs `alloc`. With the `std` feature,
+//! the I/O traits are those of `std::io`.
 
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
+
+extern crate alloc;
 
 mod crypto;
 mod error;
 mod keys;
 mod metadata;
+mod redacted;
 mod unlock;
+
+/// The I/O traits through which a volume is read.
+pub use fsmnt_parser_core::io;
 
 pub use crypto::Decryptor;
 pub use crypto::cbc::{AesCbcDecryptor, AesCbcDiffuserDecryptor};

@@ -3,7 +3,7 @@ use zerocopy::{FromBytes, Immutable, KnownLayout, LittleEndian, U32, U64, Unalig
 use crate::attribute::NtfsAttributeType;
 use crate::attribute::value::{NtfsAttributeValue, NtfsResidentAttributeValue};
 use crate::error::{NtfsError, Result};
-use crate::helpers::{ReadOnlyCursor, read_pod};
+use crate::helpers::read_pod;
 use crate::io::{Read, Seek};
 use crate::structured_values::{
     NtfsFileAttributeFlags, NtfsStructuredValue, NtfsStructuredValueFromResidentAttributeValue,
@@ -174,7 +174,7 @@ impl NtfsStandardInformation {
     /// Test-only constructor that reads from a byte slice.
     pub(crate) fn from_bytes_for_test(data: &[u8]) -> Self {
         let position = NtfsPosition::none();
-        let mut cursor = ReadOnlyCursor::new(data);
+        let mut cursor: &[u8] = data;
         Self::new(
             &mut cursor,
             position,
@@ -189,7 +189,7 @@ impl<'f> NtfsStructuredValueFromResidentAttributeValue<'_, 'f> for NtfsStandardI
         let position = value.data_position();
         let value_length = value.len();
 
-        let mut cursor = ReadOnlyCursor::new(value.data());
+        let mut cursor: &[u8] = value.data();
         Self::new(&mut cursor, position, value_length)
     }
 }

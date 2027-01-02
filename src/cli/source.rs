@@ -116,7 +116,10 @@ impl SourceKind {
 /// # Errors
 ///
 /// Returns an error if `--dir` names something that is not a directory.
-pub(crate) fn resolve(text: &str, kind: SourceKind) -> Result<Source, Box<dyn std::error::Error>> {
+pub(crate) fn resolve(
+    text: &str,
+    kind: SourceKind,
+) -> Result<Source, Box<dyn std::error::Error + Send + Sync>> {
     match kind {
         SourceKind::Directory => {
             let path = PathBuf::from(text);
@@ -194,6 +197,15 @@ fn normalize_drive_id(text: &str) -> Option<String> {
     Some(node.to_string())
 }
 
+/// The error of a command that looks into a medium, for a host directory.
+pub(crate) fn refuse_directory(path: &Path) -> Box<dyn std::error::Error + Send + Sync> {
+    format!(
+        "{} is a directory; this command takes a disk image or a drive",
+        path.display()
+    )
+    .into()
+}
+
 /// Refuse an option the resolved source cannot use.
 ///
 /// `flags` lists what the command line set, each with the source kinds it
@@ -207,7 +219,7 @@ fn normalize_drive_id(text: &str) -> Option<String> {
 pub(crate) fn check_applicability(
     source: &Source,
     flags: &[(&str, bool, &[SourceKind])],
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let kind = source.kind();
     for (flag, is_set, applies_to) in flags {
         if *is_set && !applies_to.contains(&kind) {

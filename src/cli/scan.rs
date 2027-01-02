@@ -21,7 +21,7 @@ use super::output::{
     BackupSuperblockEntry, Output, Report, ScanDocument, ScanHitEntry, Shape, media_size,
 };
 use super::size::DEFAULT_SECTOR_SIZE;
-use super::source::{Source, resolve};
+use super::source::{Source, refuse_directory, resolve};
 use crate::cli::args::ScanArgs;
 
 /// What the medium is, gathered before the scan and spent on the document.
@@ -44,16 +44,10 @@ struct Medium {
 pub(crate) fn handle_scan(
     args: &ScanArgs,
     output: Output,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let source = resolve(&args.source, args.source_kind())?;
     let (medium, hits) = match &source {
-        Source::Directory(path) => {
-            return Err(format!(
-                "{} is a directory; this command takes a disk image or a drive",
-                path.display()
-            )
-            .into());
-        }
+        Source::Directory(path) => return Err(refuse_directory(path)),
         Source::Image(path) => scan_image(args, &source, path)?,
         Source::Drive(drive) => scan_drive(args, &source, drive)?,
     };
@@ -76,7 +70,7 @@ fn scan_image(
     args: &ScanArgs,
     source: &Source,
     path: &std::path::Path,
-) -> Result<(Medium, Vec<ScanHit>), Box<dyn std::error::Error>> {
+) -> Result<(Medium, Vec<ScanHit>), Box<dyn std::error::Error + Send + Sync>> {
     let reader = fsmnt::ImageReader::open(path)?;
     let medium = Medium {
         size_bytes: media_size(reader.len()),
@@ -95,7 +89,7 @@ fn scan_drive(
     args: &ScanArgs,
     source: &Source,
     drive: &fsmnt::device::HostDriveId,
-) -> Result<(Medium, Vec<ScanHit>), Box<dyn std::error::Error>> {
+) -> Result<(Medium, Vec<ScanHit>), Box<dyn std::error::Error + Send + Sync>> {
     use fsmnt::HostDrives;
     use fsmnt::device::HostDriveEnumerator;
 
@@ -116,7 +110,7 @@ fn scan_drive(
     _args: &ScanArgs,
     _source: &Source,
     _drive: &fsmnt::device::HostDriveId,
-) -> Result<(Medium, Vec<ScanHit>), Box<dyn std::error::Error>> {
+) -> Result<(Medium, Vec<ScanHit>), Box<dyn std::error::Error + Send + Sync>> {
     Err(super::NO_DRIVE_SUPPORT.into())
 }
 

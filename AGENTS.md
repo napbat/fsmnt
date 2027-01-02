@@ -98,14 +98,19 @@ The root `Cargo.toml` holds the shared configuration. The layer policy checks ea
 Most format crates are vendored from tracium. `fs-qnx6` is first-party. All of them follow all
 rules of this file. In a vendored crate, prefer a change that also fits upstream.
 
-A format crate is `no_std` by default and must stay so. `nt-bitlocker` is the one exception.
-`scripts/check_formats_no_std.py` checks these rules. It also runs Clippy over the `no_std` feature
-sets, because a run over the workspace turns on `std` in each parser.
+A format crate is `no_std` by default and must stay so. `scripts/check_formats_no_std.py` checks
+these rules. It also runs Clippy over the `no_std` feature sets, because a run over the workspace
+turns on `std` in each parser. It builds each crate for two targets that have no `std`, because a
+build for the host accepts a dependency that links `std`.
 
 - Keep `#![cfg_attr(not(feature = "std"), no_std)]`. `nt-compression` is always `#![no_std]`.
+- Take the I/O traits and `ErrorKind` from `fsmnt_parser_core::io`. The traits are those of `std::io`
+  with `std`, and those of `nostdio` without it. The `std` feature turns on `fsmnt-parser-core/std`.
 - Do not put `std` in the default features. Do not let another feature turn on `std`.
 - Set `default-features = false` for each format crate in `[workspace.dependencies]`. A consumer
   that needs `std` asks for it with `features = ["std"]`.
+- Put a dependency that links `std` behind the `std` feature or in `[dev-dependencies]`. The one
+  exception is the feature `arbitrary`, which serves fuzz targets on a host.
 
 ## Rust guidelines
 

@@ -15,7 +15,7 @@ pub fn memory_device_member(
     let length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     fsmnt_device::DeviceMember::new(
         fsmnt_device::SourceMemberId::Synthetic(id.into()),
-        Box::new(nostdio::Cursor::new(bytes)),
+        Box::new(crate::Cursor::new(bytes)),
         length,
         sector_size,
     )
@@ -156,7 +156,7 @@ mod tests {
 
     #[cfg(feature = "device")]
     #[test]
-    fn memory_member_uses_nostdio_cursor() {
+    fn memory_member_reads_its_bytes() {
         let mut member =
             super::memory_device_member("memory", vec![1, 2, 3], 512).expect("memory member");
         let mut bytes = [0_u8; 3];

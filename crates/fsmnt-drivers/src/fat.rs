@@ -321,6 +321,11 @@ impl<T: Read + Seek + Send> TargetFilesystem for FatFilesystem<T> {
         Some(self.fat.size())
     }
 
+    fn free_space(&mut self) -> Option<u64> {
+        let clusters = self.fat.free_clusters(&mut self.reader).ok()?;
+        Some(u64::from(clusters) * u64::from(self.fat.cluster_size()))
+    }
+
     fn volume_uuid(&self) -> Option<String> {
         Some(identity::fat_serial(self.fat.serial_number()))
     }

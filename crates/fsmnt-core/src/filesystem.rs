@@ -16,10 +16,16 @@ use std::io;
 use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
+use nostdio::{NoProgress, Progress};
+
+use crate::tree::{FsTree, read_directories};
 
 /// Errors returned by [`TargetFilesystem`] operations.
 #[derive(Debug, thiserror::Error)]
 pub enum FsError {
+    /// The caller cancelled the operation through its progress function.
+    #[error("the operation was cancelled")]
+    Cancelled,
     /// Underlying I/O failure.
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
@@ -106,13 +112,15 @@ bitflags::bitflags! {
     /// These are filesystem-agnostic — different backends set whichever
     /// flags apply.  Consumers can filter on them: e.g. a mount hides
     /// `SHORT_NAME` entries, while a forensic export keeps everything.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
     pub struct FsEntryFlags: u16 {
         /// DOS 8.3 short name (NTFS `Dos` namespace, FAT SFN).
         const SHORT_NAME       = 0x0001;
         /// NTFS alternate data stream (e.g. `file.txt:hidden:$DATA`).
         const ALTERNATE_STREAM = 0x0002;
-        /// Hard link — same file, different name/directory.
+        /// Another name of a file. In a [`FsTree`], the first name of the file
+        /// does not have this flag, so its content counts one time. In a
+        /// directory listing, a backend can set it on each name.
         const HARD_LINK        = 0x0004;
         /// Reparse point (symlink, junction, mount point).
         const REPARSE_POINT    = 0x0008;
@@ -522,6 +530,37 @@ pub trait TargetFilesystem: Send {
     /// Returns an error if the path does not exist, is not a directory,
     /// or cannot be listed.
     fn read_dir(&mut self, path: &str) -> FsResult<Vec<FsEntry>>;
+
+    /// Read all files and directories of the volume.
+    ///
+    /// # Errors
+    ///
+    /// See [`tree_with_progress`](Self::tree_with_progress).
+    fn tree(&mut self) -> FsResult<FsTree> {
+        self.tree_with_progress(&mut NoProgress)
+    }
+
+    /// Read all files and directories of the volume, and report the progress.
+    ///
+    /// `progress` gets the amount that is done and the total, or 0 if the total
+    /// is not known. The unit depends on the filesystem. It returns `false` to
+    /// cancel.
+    ///
+    /// The default lists each directory. It leaves out the names that
+    /// [`filter_entries`](crate::filter_entries) hides, and it does not know
+    /// the [allocated size](crate::TreeMetadata::allocated). A backend whose
+    /// format has a table of all files should override this, because one scan
+    /// of the table is much faster. NTFS does, and its tree also has the
+    /// system files and the orphans.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::Cancelled`] if `progress` cancels, and another error
+    /// if the root cannot be read. Damage in another place counts in
+    /// [`FsTree::unreadable`].
+    fn tree_with_progress(&mut self, progress: &mut dyn Progress) -> FsResult<FsTree> {
+        read_directories(self, progress)
+    }
 
     /// Read a file as a UTF-8 string.
     ///

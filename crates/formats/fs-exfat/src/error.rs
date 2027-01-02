@@ -2,9 +2,6 @@ use thiserror::Error;
 
 use crate::io;
 use fsmnt_parser_core::error::{self as fse, ParserError};
-// Only referenced by the std-gated `From<IoError>` impl below.
-#[cfg(feature = "std")]
-use fsmnt_parser_core::error::IoError;
 
 /// Central result type of fs-exfat.
 pub type Result<T, E = ExFatError> = core::result::Result<T, E>;
@@ -183,10 +180,9 @@ pub enum ExFatError {
     Io(io::Error),
 }
 
-#[cfg(feature = "std")]
-impl From<IoError> for ExFatError {
-    fn from(error: IoError) -> Self {
-        Self::Io(error.into())
+impl From<fse::ErrorKind> for ExFatError {
+    fn from(kind: fse::ErrorKind) -> Self {
+        Self::Io(kind.into())
     }
 }
 
@@ -239,7 +235,7 @@ mod tests {
         let exfat_err: ExFatError = io_err.into();
         match exfat_err {
             ExFatError::Io(e) => {
-                assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+                assert_eq!(fse::io_error_kind(&e), io::ErrorKind::InvalidInput);
             }
             _ => panic!("Expected ExFatError::Io variant"),
         }
@@ -250,28 +246,32 @@ mod tests {
         let original: io::Error = io::ErrorKind::InvalidData.into();
         let exfat_err = ExFatError::Io(original);
         let converted: io::Error = exfat_err.into();
-        assert_eq!(converted.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fse::io_error_kind(&converted), io::ErrorKind::InvalidData);
     }
 
     #[test]
     fn into_io_error_wraps_non_io_variant() {
         let exfat_err = ExFatError::InvalidNumberOfFats { actual: 3 };
         let converted: io::Error = exfat_err.into();
-        assert_eq!(converted.kind(), io::ErrorKind::Other);
+        // The `no_std` I/O error has no variant for other errors.
+        let expected = if cfg!(feature = "std") {
+            io::ErrorKind::Other
+        } else {
+            io::ErrorKind::InvalidData
+        };
+        assert_eq!(fse::io_error_kind(&converted), expected);
     }
 
     #[test]
     fn fs_error_impl() {
-        use fsmnt_parser_core::error::{ErrorKind, IoError, ParserError};
+        use fsmnt_parser_core::error::{ErrorKind, ParserError};
 
-        // From<IoError> conversion
-        let io_err = IoError::new(ErrorKind::UnexpectedEof);
-        let exfat_err: ExFatError = io_err.into();
+        // From<ErrorKind> conversion
+        let exfat_err: ExFatError = ErrorKind::UnexpectedEof.into();
         assert!(matches!(exfat_err, ExFatError::Io(_)));
 
         // io_kind returns Some for Io variant
-        let io_err = IoError::new(ErrorKind::InvalidData);
-        let exfat_err: ExFatError = io_err.into();
+        let exfat_err: ExFatError = ErrorKind::InvalidData.into();
         assert_eq!(exfat_err.io_kind(), Some(ErrorKind::InvalidData));
 
         // io_kind returns None for non-Io variant

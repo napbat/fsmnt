@@ -9,6 +9,8 @@
 
 use alloc::vec::Vec;
 
+use fsmnt_parser_core::io_error_kind;
+
 use crate::container::{NX_MAGIC, NX_MINIMUM_BLOCK_SIZE};
 use crate::error::{ApfsError, Result};
 use crate::io::{ErrorKind, Read, Seek, SeekFrom};
@@ -55,7 +57,7 @@ pub fn is_apfs_container<T: Read + Seek>(reader: &mut T) -> Result<bool> {
     if let Err(error) = reader.read_exact(&mut probe) {
         // An image too small to hold a superblock is simply not APFS; any
         // other read failure is a real I/O fault and must be propagated.
-        if error.kind() == ErrorKind::UnexpectedEof {
+        if io_error_kind(&error) == ErrorKind::UnexpectedEof {
             return Ok(false);
         }
         return Err(error.into());

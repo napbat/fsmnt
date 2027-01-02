@@ -1,18 +1,25 @@
-//! [`std::io`]-like types that work in both `std` and `no_std` environments.
+//! The I/O traits of the parsers.
 //!
-//! If the `std` features is enabled, this module simply reexports the corresponding types from `std`.
-//! Otherwise, it implements simplified `no_std`-compatible versions with just enough features for this crate.
+//! [`Read`], [`Seek`], [`SeekFrom`], [`Error`], [`Cursor`] and [`Progress`] come
+//! from the crate `nostdio`. With the `std` feature, the ones that `std::io` also
+//! has are the types of `std::io`.
+//!
+//! The `std` feature of this crate also turns on `nostdio/std`. If another
+//! crate of the same build turns on `nostdio/std`, turn on `std` here too.
 
+pub use nostdio::{IoError as Error, NoProgress, Progress, Read, Seek, SeekFrom};
+
+#[cfg(not(feature = "std"))]
+pub use nostdio::Cursor;
+// With `std`, each read of `nostdio::Cursor` 0.2 allocates an error that it
+// does not use.
 #[cfg(feature = "std")]
-pub use std::io::{Error, ErrorKind, Read, Result, Seek, SeekFrom};
+pub use std::io::Cursor;
 
-#[cfg(not(feature = "std"))]
-mod no_std;
-#[cfg(not(feature = "std"))]
-pub use no_std::{Error, ErrorKind, Read, Result, Seek, SeekFrom};
+pub use crate::error::ErrorKind;
 
-#[cfg(all(not(feature = "std"), test))]
-mod std_compat;
+/// The result of an I/O operation.
+pub type Result<T> = core::result::Result<T, Error>;
 
 mod attached;
 pub use attached::Attached;

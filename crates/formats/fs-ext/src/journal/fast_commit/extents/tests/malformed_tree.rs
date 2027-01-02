@@ -1,7 +1,5 @@
 //! Rejection of extent trees that are corrupt.
 
-use std::io::Write as _;
-
 use super::*;
 
 fn write_disk_block(
@@ -11,10 +9,8 @@ fn write_disk_block(
     content: &[u8],
 ) {
     assert_eq!(content.len(), ext.block_size() as usize);
-    cursor
-        .seek(SeekFrom::Start(block * u64::from(ext.block_size())))
-        .expect("seek disk block");
-    cursor.write_all(content).expect("write disk block");
+    let start = usize::try_from(block).expect("test block fits usize") * content.len();
+    cursor.get_mut()[start..start + content.len()].copy_from_slice(content);
 }
 
 #[test]

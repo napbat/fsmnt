@@ -115,13 +115,13 @@ fn raw_selection_delivers_every_partition_to_multi_device_driver() {
     let mut drivers = fsmnt::device::DriverRegistry::new();
     drivers.register(Box::new(MultiDeviceDriver));
 
-    let opened = fsmnt::open_device_partition_with_selection::<TwoDriveHost>(
+    let opened = fsmnt::open_device_partition_with_options::<TwoDriveHost>(
         &HostDriveId::new("primary"),
         0,
         &drivers,
-        SourceSelection::Raw {
+        fsmnt::PartitionOpenOptions::new().with_source(SourceSelection::Raw {
             additional_partitions: vec![PartitionAddress::new(HostDriveId::new("second"), 0)],
-        },
+        }),
     )
     .expect("open two-member raw filesystem");
 

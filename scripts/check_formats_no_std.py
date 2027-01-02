@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Verify that the parser foundation and every format stay no_std by default.
 
-The script also runs Clippy over the no_std feature sets of each package.
+The script also runs Clippy over the no_std feature sets of each package, and
+checks these sets for a target that has no std. A build for the host accepts a
+dependency that links std.
 """
 
 from __future__ import annotations
@@ -14,7 +16,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 FORMATS = ROOT / "crates" / "formats"
-STD_ONLY_FORMATS = {"nt-bitlocker"}
+# Targets without std. rust-toolchain.toml and the `ci` task install them. The
+# second one has soft floats, so its x86_64 code cannot enable SSE or AVX.
+BARE_TARGETS = ("thumbv7em-none-eabi", "x86_64-unknown-none")
+# A feature for fuzz targets, which run on a host. Its crate links std.
+HOST_ONLY_FEATURES = {"arbitrary"}
 
 
 def run_cargo(*arguments: str) -> str:
@@ -68,6 +74,12 @@ def lint_crate(package: str, *features: str) -> None:
     )
 
 
+def check_bare_targets(package: str, *features: str) -> None:
+    """Check one package with one feature set for each target without std."""
+    targets = [f"--target={target}" for target in BARE_TARGETS]
+    run_cargo("check", "-p", package, *targets, *features)
+
+
 def check_crate(
     package: str,
     manifest_path: str,
@@ -82,6 +94,7 @@ def check_crate(
             )
 
     run_cargo("check", "-p", package)
+    check_bare_targets(package)
     lint_crate(package)
     default_tree = run_cargo("tree", "-p", package, "-e", "normal,features")
     if 'feature "std"' in default_tree:
@@ -105,6 +118,12 @@ def check_crate(
         tree_arguments.extend(("--features", feature_list))
 
     run_cargo(*check_arguments)
+    bare_features = [
+        feature for feature in non_std_features if feature not in HOST_ONLY_FEATURES
+    ]
+    check_bare_targets(
+        package, "--no-default-features", "--features", ",".join(bare_features)
+    )
     lint_crate(package, *check_arguments[3:])
     feature_tree = run_cargo(*tree_arguments)
     if 'feature "std"' in feature_tree:
@@ -134,13 +153,7 @@ def main() -> None:
         for package in metadata["packages"]
         if is_format_package(package)
     }
-    missing_exceptions = STD_ONLY_FORMATS - format_packages
-    if missing_exceptions:
-        missing = ", ".join(sorted(missing_exceptions))
-        raise SystemExit(f"documented std-only format packages are missing: {missing}")
-
-    no_std_packages = (format_packages - STD_ONLY_FORMATS) | {"fsmnt-parser-core"}
-    for package in sorted(no_std_packages):
+    for package in sorted(format_packages | {"fsmnt-parser-core"}):
         package_metadata = packages.get(package)
         if package_metadata is None:
             raise SystemExit(f"required no_std package is missing: {package}")

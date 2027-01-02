@@ -6,7 +6,6 @@ use zerocopy::{FromBytes, Immutable, KnownLayout, LittleEndian, U16, U32, Unalig
 use crate::attribute::NtfsAttributeType;
 use crate::attribute::value::{NtfsAttributeValue, NtfsResidentAttributeValue};
 use crate::error::{NtfsError, Result};
-use crate::helpers::ReadOnlyCursor;
 use crate::io::{Read, Seek};
 use crate::structured_values::{
     NtfsStructuredValue, NtfsStructuredValueFromResidentAttributeValue,
@@ -262,7 +261,7 @@ impl<'f> NtfsStructuredValueFromResidentAttributeValue<'_, 'f> for NtfsEa {
         let position = value.data_position();
         let value_length = value.len();
 
-        let mut cursor = ReadOnlyCursor::new(value.data());
+        let mut cursor: &[u8] = value.data();
         Self::new(&mut cursor, position, value_length)
     }
 }
@@ -297,7 +296,6 @@ impl<'a> arbitrary::Arbitrary<'a> for NtfsEa {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::helpers::ReadOnlyCursor;
 
     /// Build a single EA entry in a byte buffer.
     ///
@@ -335,7 +333,7 @@ mod tests {
     #[test]
     fn test_ea_single_entry() {
         let data = build_ea_entry(b"MYEA", b"hello", 0x00, 0);
-        let mut cursor = ReadOnlyCursor::new(&data);
+        let mut cursor: &[u8] = &data;
         let ea = NtfsEa::new(
             &mut cursor,
             NtfsPosition::none(),
@@ -371,7 +369,7 @@ mod tests {
         let mut data = entry1;
         data.extend_from_slice(&entry2);
 
-        let mut cursor = ReadOnlyCursor::new(&data);
+        let mut cursor: &[u8] = &data;
         let ea = NtfsEa::new(
             &mut cursor,
             NtfsPosition::none(),
@@ -391,7 +389,7 @@ mod tests {
     #[test]
     fn test_ea_file_need_ea_flag() {
         let data = build_ea_entry(b"CRITICAL", b"data", FILE_NEED_EA, 0);
-        let mut cursor = ReadOnlyCursor::new(&data);
+        let mut cursor: &[u8] = &data;
         let ea = NtfsEa::new(
             &mut cursor,
             NtfsPosition::none(),
@@ -412,7 +410,7 @@ mod tests {
     #[test]
     fn test_ea_empty_value() {
         let data = build_ea_entry(b"NOVALUE", b"", 0x00, 0);
-        let mut cursor = ReadOnlyCursor::new(&data);
+        let mut cursor: &[u8] = &data;
         let ea = NtfsEa::new(
             &mut cursor,
             NtfsPosition::none(),
@@ -432,7 +430,7 @@ mod tests {
     #[test]
     fn test_ea_empty_data() {
         let data: [u8; 0] = [];
-        let mut cursor = ReadOnlyCursor::new(&data);
+        let mut cursor: &[u8] = &data;
         let ea =
             NtfsEa::new(&mut cursor, NtfsPosition::none(), 0).expect("should parse empty EA data");
 
@@ -467,7 +465,7 @@ mod tests {
         let offset_at_entry2 = u32::try_from(data.len()).expect("test value fits u32");
         data.extend_from_slice(&entry2);
 
-        let mut cursor = ReadOnlyCursor::new(&data);
+        let mut cursor: &[u8] = &data;
         let ea = NtfsEa::new(
             &mut cursor,
             NtfsPosition::new(0x100),
@@ -502,7 +500,7 @@ mod tests {
         let exact_len = u32::try_from(data.len()).expect("test value fits u32");
         data[..4].copy_from_slice(&exact_len.to_le_bytes());
 
-        let mut cursor = ReadOnlyCursor::new(&data);
+        let mut cursor: &[u8] = &data;
         let ea = NtfsEa::new(
             &mut cursor,
             NtfsPosition::none(),
@@ -531,7 +529,7 @@ mod tests {
         // Append 5 trailing bytes: fewer than the 8-byte header.
         data.extend_from_slice(&[0xAB; 5]);
 
-        let mut cursor = ReadOnlyCursor::new(&data);
+        let mut cursor: &[u8] = &data;
         let ea = NtfsEa::new(
             &mut cursor,
             NtfsPosition::none(),
@@ -567,7 +565,7 @@ mod tests {
         assert_eq!(tail.len(), 8);
         data.extend_from_slice(&tail);
 
-        let mut cursor = ReadOnlyCursor::new(&data);
+        let mut cursor: &[u8] = &data;
         let ea = NtfsEa::new(
             &mut cursor,
             NtfsPosition::none(),
@@ -585,7 +583,7 @@ mod tests {
 
     #[test]
     fn an_oversized_ea_attribute_is_rejected() {
-        let mut cursor = ReadOnlyCursor::new(&[]);
+        let mut cursor: &[u8] = &[];
         assert!(matches!(
             NtfsEa::new(&mut cursor, NtfsPosition::none(), 1 << 60),
             Err(NtfsError::InvalidStructuredValueSize { .. })
@@ -595,7 +593,7 @@ mod tests {
     #[test]
     fn test_ea_entries_iterator_is_fused() {
         let data = build_ea_entry(b"X", b"Y", 0x00, 0);
-        let mut cursor = ReadOnlyCursor::new(&data);
+        let mut cursor: &[u8] = &data;
         let ea = NtfsEa::new(
             &mut cursor,
             NtfsPosition::none(),

@@ -3,7 +3,7 @@
 use alloc::boxed::Box;
 #[cfg(feature = "compression")]
 use alloc::vec::Vec;
-use fsmnt_parser_core::error::IoError;
+use fsmnt_parser_core::error::ErrorKind;
 
 #[cfg(feature = "compression")]
 use super::compressed::CompressionRecoveryMode;
@@ -71,7 +71,7 @@ impl OwnedCompressedValue {
 
         let unit_offset = unit_index
             .checked_mul(self.compression_unit_size)
-            .ok_or(NtfsError::from(IoError::invalid_input()))?;
+            .ok_or(ErrorKind::InvalidInput)?;
         let allocated =
             match self
                 .map
@@ -129,7 +129,7 @@ impl OwnedCompressedValue {
         while copied < destination.len() {
             let position = offset
                 .checked_add(u64::try_from(copied).expect("a slice length fits u64"))
-                .ok_or(NtfsError::from(IoError::invalid_input()))?;
+                .ok_or(ErrorKind::InvalidInput)?;
             self.ensure_unit_buffered(fs, position, initialized_size)?;
 
             let offset_in_unit = usize::try_from(position % self.compression_unit_size)
@@ -229,7 +229,7 @@ impl NtfsAttributeValueOwned {
 
         match &mut self.data {
             OwnedValueData::Resident(data) => {
-                let start = usize::try_from(offset).map_err(|_| IoError::invalid_input())?;
+                let start = usize::try_from(offset).map_err(|_| ErrorKind::InvalidInput)?;
                 destination.copy_from_slice(&data[start..start + to_read]);
             }
             OwnedValueData::NonResident(map) => {

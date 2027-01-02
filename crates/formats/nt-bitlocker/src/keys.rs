@@ -38,6 +38,9 @@ pub enum UnlockMethod {
 
 #[cfg(test)]
 mod tests {
+    use alloc::boxed::Box;
+    use alloc::vec;
+
     use super::*;
 
     #[test]

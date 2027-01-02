@@ -2,7 +2,7 @@ use crate::attribute::NtfsAttributeType;
 use crate::attribute::value::{NtfsAttributeValue, NtfsResidentAttributeValue};
 use crate::error::{NtfsError, Result};
 use crate::guid::{GUID_SIZE, NtfsGuid};
-use crate::helpers::{ReadOnlyCursor, read_pod};
+use crate::helpers::read_pod;
 use crate::io::{Read, Seek};
 use crate::structured_values::{
     NtfsStructuredValue, NtfsStructuredValueFromResidentAttributeValue,
@@ -98,7 +98,7 @@ impl<'f> NtfsStructuredValueFromResidentAttributeValue<'_, 'f> for NtfsObjectId 
         let position = value.data_position();
         let value_length = value.len();
 
-        let mut cursor = ReadOnlyCursor::new(value.data());
+        let mut cursor: &[u8] = value.data();
         Self::new(&mut cursor, position, value_length)
     }
 }
@@ -133,7 +133,6 @@ impl<'a> arbitrary::Arbitrary<'a> for NtfsObjectId {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::helpers::ReadOnlyCursor;
 
     #[test]
     fn test_object_id_minimum_16_bytes() {
@@ -145,7 +144,7 @@ mod tests {
             0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, // data4
         ];
 
-        let mut cursor = ReadOnlyCursor::new(&data);
+        let mut cursor: &[u8] = &data;
         let obj_id = NtfsObjectId::new(&mut cursor, NtfsPosition::new(100), 16).unwrap();
 
         assert_eq!(obj_id.object_id().data1(), 0x0403_0201);
@@ -159,7 +158,7 @@ mod tests {
         // 32 bytes: object_id + birth_volume_id.
         let data = [0xAAu8; 32];
 
-        let mut cursor = ReadOnlyCursor::new(&data);
+        let mut cursor: &[u8] = &data;
         let obj_id = NtfsObjectId::new(&mut cursor, NtfsPosition::new(100), 32).unwrap();
 
         assert!(obj_id.birth_volume_id().is_some());
@@ -172,7 +171,7 @@ mod tests {
         // 48 bytes: object_id + birth_volume_id + birth_object_id.
         let data = [0xBBu8; 48];
 
-        let mut cursor = ReadOnlyCursor::new(&data);
+        let mut cursor: &[u8] = &data;
         let obj_id = NtfsObjectId::new(&mut cursor, NtfsPosition::new(100), 48).unwrap();
 
         assert!(obj_id.birth_volume_id().is_some());
@@ -185,7 +184,7 @@ mod tests {
         // 64 bytes: all four GUIDs present.
         let data = [0xCCu8; 64];
 
-        let mut cursor = ReadOnlyCursor::new(&data);
+        let mut cursor: &[u8] = &data;
         let obj_id = NtfsObjectId::new(&mut cursor, NtfsPosition::new(100), 64).unwrap();
 
         assert!(obj_id.birth_volume_id().is_some());
@@ -198,7 +197,7 @@ mod tests {
         // Less than 16 bytes should fail.
         let data = [0u8; 8];
 
-        let mut cursor = ReadOnlyCursor::new(&data);
+        let mut cursor: &[u8] = &data;
         let result = NtfsObjectId::new(&mut cursor, NtfsPosition::new(100), 8);
         assert!(result.is_err());
     }

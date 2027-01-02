@@ -1,15 +1,8 @@
+use fsmnt_parser_core::bytes::le_u32;
+
 /// Elephant diffuser rotation constants (verified against dislocker `diffuser.c`).
 const RA: [u32; 4] = [9, 0, 13, 0];
 const RB: [u32; 4] = [0, 10, 0, 25];
-
-fn read_u32_le(data: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes([
-        data[offset],
-        data[offset + 1],
-        data[offset + 2],
-        data[offset + 3],
-    ])
-}
 
 fn write_u32_le(data: &mut [u8], offset: usize, value: u32) {
     let b = value.to_le_bytes();
@@ -26,9 +19,9 @@ pub fn diffuser_a_decrypt(data: &mut [u8]) {
     let n = data.len() / 4;
     for _ in 0..5 {
         for i in 0..n {
-            let a = read_u32_le(data, ((i + n - 2) % n) * 4);
-            let b = read_u32_le(data, ((i + n - 5) % n) * 4);
-            let cur = read_u32_le(data, i * 4);
+            let a = le_u32(data, ((i + n - 2) % n) * 4);
+            let b = le_u32(data, ((i + n - 5) % n) * 4);
+            let cur = le_u32(data, i * 4);
             write_u32_le(data, i * 4, cur.wrapping_add(a ^ b.rotate_left(RA[i % 4])));
         }
     }
@@ -39,9 +32,9 @@ pub fn diffuser_a_encrypt(data: &mut [u8]) {
     let n = data.len() / 4;
     for _ in 0..5 {
         for i in (0..n).rev() {
-            let a = read_u32_le(data, ((i + n - 2) % n) * 4);
-            let b = read_u32_le(data, ((i + n - 5) % n) * 4);
-            let cur = read_u32_le(data, i * 4);
+            let a = le_u32(data, ((i + n - 2) % n) * 4);
+            let b = le_u32(data, ((i + n - 5) % n) * 4);
+            let cur = le_u32(data, i * 4);
             write_u32_le(data, i * 4, cur.wrapping_sub(a ^ b.rotate_left(RA[i % 4])));
         }
     }
@@ -54,9 +47,9 @@ pub fn diffuser_b_decrypt(data: &mut [u8]) {
     let n = data.len() / 4;
     for _ in 0..3 {
         for i in 0..n {
-            let a = read_u32_le(data, ((i + 2) % n) * 4);
-            let b = read_u32_le(data, ((i + 5) % n) * 4);
-            let cur = read_u32_le(data, i * 4);
+            let a = le_u32(data, ((i + 2) % n) * 4);
+            let b = le_u32(data, ((i + 5) % n) * 4);
+            let cur = le_u32(data, i * 4);
             write_u32_le(data, i * 4, cur.wrapping_add(a ^ b.rotate_left(RB[i % 4])));
         }
     }
@@ -67,9 +60,9 @@ pub fn diffuser_b_encrypt(data: &mut [u8]) {
     let n = data.len() / 4;
     for _ in 0..3 {
         for i in (0..n).rev() {
-            let a = read_u32_le(data, ((i + 2) % n) * 4);
-            let b = read_u32_le(data, ((i + 5) % n) * 4);
-            let cur = read_u32_le(data, i * 4);
+            let a = le_u32(data, ((i + 2) % n) * 4);
+            let b = le_u32(data, ((i + 5) % n) * 4);
+            let cur = le_u32(data, i * 4);
             write_u32_le(data, i * 4, cur.wrapping_sub(a ^ b.rotate_left(RB[i % 4])));
         }
     }
@@ -77,6 +70,8 @@ pub fn diffuser_b_encrypt(data: &mut [u8]) {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+
     use super::*;
 
     #[test]

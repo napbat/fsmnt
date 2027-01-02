@@ -1,3 +1,5 @@
+use alloc::vec::Vec;
+
 use crate::{BitLockerError, Result};
 
 /// Parse a 48-digit `BitLocker` recovery password into 8 decoded `u16` values.

@@ -1,6 +1,5 @@
-#[cfg(not(feature = "std"))]
 use crate::error::ParserError;
-use crate::io::{FsReadSeek, Read, Seek, SeekFrom};
+use crate::io::{self, FsReadSeek, Read, Seek, SeekFrom};
 
 /// Adapter that bundles a value reader with its device reader.
 ///
@@ -88,59 +87,27 @@ where
     }
 }
 
-#[cfg(not(feature = "std"))]
 impl<V, R> Read for Attached<'_, V, R>
 where
     V: FsReadSeek<R>,
     R: Read + Seek,
 {
-    #[cfg_attr(test, mutants::skip)] // cfg(not(feature="std")) — mirrors the std impl below, only built in no_std.
-    fn read(&mut self, buf: &mut [u8]) -> crate::io::Result<usize> {
-        self.value.read(self.reader, buf).map_err(|e| {
-            crate::error::IoError::new(e.io_kind().unwrap_or(crate::error::ErrorKind::Other))
-        })
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.value
+            .read(self.reader, buf)
+            .map_err(ParserError::into_io_error)
     }
 }
 
-#[cfg(not(feature = "std"))]
 impl<V, R> Seek for Attached<'_, V, R>
 where
     V: FsReadSeek<R>,
     R: Read + Seek,
 {
-    #[cfg_attr(test, mutants::skip)] // cfg(not(feature="std")) — mirrors the std impl below, only built in no_std.
-    fn seek(&mut self, pos: SeekFrom) -> crate::io::Result<u64> {
-        self.value.seek(self.reader, pos).map_err(|e| {
-            crate::error::IoError::new(e.io_kind().unwrap_or(crate::error::ErrorKind::Other))
-        })
-    }
-}
-
-#[cfg(feature = "std")]
-impl<V, R> std::io::Read for Attached<'_, V, R>
-where
-    V: FsReadSeek<R>,
-    V::Error: crate::error::IntoStdIoError,
-    R: std::io::Read + std::io::Seek,
-{
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.value
-            .read(self.reader, buf)
-            .map_err(crate::error::IntoStdIoError::into_std_io_error)
-    }
-}
-
-#[cfg(feature = "std")]
-impl<V, R> std::io::Seek for Attached<'_, V, R>
-where
-    V: FsReadSeek<R>,
-    V::Error: crate::error::IntoStdIoError,
-    R: std::io::Read + std::io::Seek,
-{
-    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         self.value
             .seek(self.reader, pos)
-            .map_err(crate::error::IntoStdIoError::into_std_io_error)
+            .map_err(ParserError::into_io_error)
     }
 }
 
@@ -156,7 +123,7 @@ mod tests {
             data: b"test",
             pos: 0,
         };
-        let mut cursor = std::io::Cursor::new(std::vec::Vec::<u8>::new());
+        let mut cursor = io::Cursor::new(std::vec::Vec::<u8>::new());
         let attached = Attached::new(reader, &mut cursor);
         let (value, _reader) = attached.into_parts();
         assert_eq!(value.data, b"test");
@@ -168,7 +135,7 @@ mod tests {
             data: b"hello",
             pos: 0,
         };
-        let mut cursor = std::io::Cursor::new(vec![]);
+        let mut cursor = io::Cursor::new(vec![]);
         let mut attached = Attached::new(reader, &mut cursor);
         let mut buf = [0u8; 5];
         let n = attached.read(&mut buf).unwrap();
@@ -182,7 +149,7 @@ mod tests {
             data: b"hello",
             pos: 0,
         };
-        let mut cursor = std::io::Cursor::new(vec![]);
+        let mut cursor = io::Cursor::new(vec![]);
         let mut attached = Attached::new(reader, &mut cursor);
         let pos = attached.seek(SeekFrom::Start(3)).unwrap();
         assert_eq!(pos, 3);
@@ -195,7 +162,7 @@ mod tests {
             data: b"hello",
             pos: 0,
         };
-        let mut cursor = std::io::Cursor::new(vec![]);
+        let mut cursor = io::Cursor::new(vec![]);
         let attached = Attached::new(reader, &mut cursor);
         assert_eq!(attached.len(), 5);
         assert!(!attached.is_empty());
@@ -205,7 +172,7 @@ mod tests {
     fn is_empty_true_on_empty_value() {
         // is_empty -> false would survive without an empty-data case.
         let reader = SliceReader { data: b"", pos: 0 };
-        let mut cursor = std::io::Cursor::new(vec![]);
+        let mut cursor = io::Cursor::new(vec![]);
         let attached = Attached::new(reader, &mut cursor);
         assert_eq!(attached.len(), 0);
         assert!(attached.is_empty());
@@ -219,7 +186,7 @@ mod tests {
             data: b"forensic",
             pos: 0,
         };
-        let mut cursor = std::io::Cursor::new(vec![]);
+        let mut cursor = io::Cursor::new(vec![]);
         let mut attached = Attached::new(reader, &mut cursor);
         let mut buf = [0u8; 8];
         attached.read_exact(&mut buf).unwrap();
@@ -227,30 +194,28 @@ mod tests {
         assert_eq!(attached.stream_position(), 8);
     }
 
-    #[cfg(feature = "std")]
     #[test]
-    fn attached_std_read() {
+    fn attached_implements_read() {
         let reader = SliceReader {
             data: b"world",
             pos: 0,
         };
-        let mut cursor = std::io::Cursor::new(vec![]);
+        let mut cursor = io::Cursor::new(vec![]);
         let mut attached = Attached::new(reader, &mut cursor);
         let mut buf = [0u8; 5];
-        std::io::Read::read(&mut attached, &mut buf).unwrap();
+        Read::read(&mut attached, &mut buf).unwrap();
         assert_eq!(&buf, b"world");
     }
 
-    #[cfg(feature = "std")]
     #[test]
-    fn attached_std_seek() {
+    fn attached_implements_seek() {
         let reader = SliceReader {
             data: b"world",
             pos: 0,
         };
-        let mut cursor = std::io::Cursor::new(vec![]);
+        let mut cursor = io::Cursor::new(vec![]);
         let mut attached = Attached::new(reader, &mut cursor);
-        let pos = std::io::Seek::seek(&mut attached, std::io::SeekFrom::Start(2)).unwrap();
+        let pos = Seek::seek(&mut attached, SeekFrom::Start(2)).unwrap();
         assert_eq!(pos, 2);
     }
 }

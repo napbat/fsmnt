@@ -316,9 +316,9 @@ pub(super) fn refresh_dir_tail_checksum(
         return;
     };
 
-    let crc = crate::checksum::ext4_crc32c(seed, &parent_inum.to_le_bytes());
-    let crc = crate::checksum::ext4_crc32c(crc, &parent_generation.to_le_bytes());
-    let crc = crate::checksum::ext4_crc32c(crc, &block[..tail_offset]);
+    let crc = crate::checksum::crc32c_update(seed, &parent_inum.to_le_bytes());
+    let crc = crate::checksum::crc32c_update(crc, &parent_generation.to_le_bytes());
+    let crc = crate::checksum::crc32c_update(crc, &block[..tail_offset]);
     block[tail_offset + 8..tail_offset + 12].copy_from_slice(&crc.to_le_bytes());
 }
 

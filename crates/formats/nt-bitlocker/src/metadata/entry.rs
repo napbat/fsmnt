@@ -1,6 +1,9 @@
+use core::fmt;
+
 use zerocopy::FromBytes;
 
 use super::layout::DatumHeaderRaw;
+use crate::redacted::Redacted;
 use crate::{BitLockerError, MetadataFailure, Result};
 
 /// Minimum size of a datum header (8 bytes).
@@ -20,7 +23,7 @@ pub const VALUE_TYPE_EXTERNAL_KEY: u16 = 0x0009;
 #[derive(Debug, Clone, Copy)]
 pub struct DatumHeader<'a> {
     header: DatumHeaderRaw,
-    data: &'a [u8],
+    data: Redacted<&'a [u8]>,
 }
 
 impl<'a> DatumHeader<'a> {
@@ -56,7 +59,7 @@ impl<'a> DatumHeader<'a> {
 
         Ok(Self {
             header,
-            data: &buf[..size],
+            data: Redacted(&buf[..size]),
         })
     }
 
@@ -81,13 +84,13 @@ impl<'a> DatumHeader<'a> {
     #[must_use]
     /// Returns the bytes following the fixed datum header.
     pub fn payload(&self) -> &'a [u8] {
-        &self.data[DATUM_HEADER_SIZE..]
+        &self.data.0[DATUM_HEADER_SIZE..]
     }
 
     #[must_use]
     /// Returns the complete encoded datum, including its header.
     pub fn raw_data(&self) -> &'a [u8] {
-        self.data
+        self.data.0
     }
 }
 
@@ -97,8 +100,8 @@ pub struct DatumIter<'a> {
     offset: usize,
 }
 
-impl std::fmt::Debug for DatumIter<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for DatumIter<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DatumIter")
             .field("offset", &self.offset)
             .finish_non_exhaustive()
@@ -130,7 +133,7 @@ impl<'a> Iterator for DatumIter<'a> {
 
         let header = DatumHeader {
             header: raw,
-            data: &remaining[..size],
+            data: Redacted(&remaining[..size]),
         };
         self.offset += size;
         Some(header)
@@ -139,6 +142,9 @@ impl<'a> Iterator for DatumIter<'a> {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+    use alloc::vec::Vec;
+
     use super::*;
 
     fn make_datum(entry_type: u16, value_type: u16, size: u16) -> Vec<u8> {

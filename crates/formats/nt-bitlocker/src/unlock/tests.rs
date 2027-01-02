@@ -1,4 +1,7 @@
+use alloc::vec;
+
 use super::*;
+use crate::io::Cursor;
 
 #[test]
 fn build_decryptor_aes128_xts() {
@@ -72,7 +75,7 @@ fn fvek_algo_prefix_known_ids() {
     assert!(!make(0x1234));
 }
 
-fn make_test_volume(plaintext_sectors: &[&[u8; 512]]) -> UnlockedVolume<std::io::Cursor<Vec<u8>>> {
+fn make_test_volume(plaintext_sectors: &[&[u8; 512]]) -> UnlockedVolume<Cursor<Vec<u8>>> {
     use aes::cipher::KeyInit;
     let key = [0x42u8; 32];
 
@@ -99,7 +102,7 @@ fn make_test_volume(plaintext_sectors: &[&[u8; 512]]) -> UnlockedVolume<std::io:
     );
 
     UnlockedVolume {
-        reader: std::io::Cursor::new(disk),
+        reader: Cursor::new(disk),
         metadata,
         decryptor: Decryptor::Xts(AesXtsDecryptor::new(key.to_vec()).unwrap()),
         sector_size: 512,
@@ -219,7 +222,7 @@ fn seek_negative_errors() {
 fn make_partial_volume(
     plaintext_sectors: &[&[u8; 512]],
     encrypted_sectors: usize,
-) -> UnlockedVolume<std::io::Cursor<Vec<u8>>> {
+) -> UnlockedVolume<Cursor<Vec<u8>>> {
     use aes::cipher::KeyInit;
     let key = [0x42u8; 32];
 
@@ -254,7 +257,7 @@ fn make_partial_volume(
     );
 
     UnlockedVolume {
-        reader: std::io::Cursor::new(disk),
+        reader: Cursor::new(disk),
         metadata,
         decryptor: Decryptor::Xts(AesXtsDecryptor::new(key.to_vec()).unwrap()),
         sector_size: 512,

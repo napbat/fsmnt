@@ -141,15 +141,6 @@ impl From<io::Error> for FatError {
     }
 }
 
-// In no_std mode, io::Error = IoError, so From<io::Error> already covers this.
-// In std mode, we need an explicit conversion via From<IoError> for std::io::Error.
-#[cfg(feature = "std")]
-impl From<fse::IoError> for FatError {
-    fn from(e: fse::IoError) -> Self {
-        Self::Io(e.into())
-    }
-}
-
 impl ParserError for FatError {
     fn io_kind(&self) -> Option<fse::ErrorKind> {
         let Self::Io(e) = self else {
@@ -187,7 +178,7 @@ mod tests {
         let io_err: io::Error = io::ErrorKind::InvalidInput.into();
         let fat_err: FatError = io_err.into();
         match fat_err {
-            FatError::Io(e) => assert_eq!(e.kind(), io::ErrorKind::InvalidInput),
+            FatError::Io(e) => assert_eq!(fse::io_error_kind(&e), io::ErrorKind::InvalidInput),
             _ => panic!("Expected FatError::Io variant"),
         }
     }
@@ -197,14 +188,20 @@ mod tests {
         let original: io::Error = io::ErrorKind::InvalidData.into();
         let fat_err = FatError::Io(original);
         let converted: io::Error = fat_err.into();
-        assert_eq!(converted.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fse::io_error_kind(&converted), io::ErrorKind::InvalidData);
     }
 
     #[test]
     fn into_io_error_wraps_non_io_variant() {
         let fat_err = FatError::NotFound;
         let converted: io::Error = fat_err.into();
-        assert_eq!(converted.kind(), io::ErrorKind::Other);
+        // The `no_std` I/O error has no variant for other errors.
+        let expected = if cfg!(feature = "std") {
+            io::ErrorKind::Other
+        } else {
+            io::ErrorKind::InvalidData
+        };
+        assert_eq!(fse::io_error_kind(&converted), expected);
     }
 
     #[test]
@@ -243,17 +240,5 @@ mod tests {
             byte_offset: 0x2400,
         };
         assert_eq!(ParserError::byte_offset(&err), Some(0x2400));
-    }
-
-    #[test]
-    fn from_fsmnt_parser_core_io_error() {
-        let io_err = fse::IoError::new(fse::ErrorKind::UnexpectedEof);
-        let fat_err: FatError = io_err.into();
-        match fat_err {
-            FatError::Io(e) => {
-                assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof);
-            }
-            _ => panic!("Expected FatError::Io"),
-        }
     }
 }

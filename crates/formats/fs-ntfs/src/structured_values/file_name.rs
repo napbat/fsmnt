@@ -8,7 +8,7 @@ use crate::attribute::NtfsAttributeType;
 use crate::attribute::value::NtfsAttributeValue;
 use crate::error::{NtfsError, Result};
 use crate::file::reference::NtfsFileReference;
-use crate::helpers::{ReadOnlyCursor, read_pod};
+use crate::helpers::read_pod;
 use crate::indexes::NtfsIndexEntryKey;
 use crate::io::{Read, Seek};
 use crate::structured_values::{NtfsFileAttributeFlags, NtfsStructuredValue};
@@ -375,7 +375,7 @@ impl NtfsFileName {
     /// Test-only constructor that reads from a byte slice.
     pub(crate) fn from_bytes_for_test(data: &[u8]) -> Self {
         let position = NtfsPosition::none();
-        let mut cursor = ReadOnlyCursor::new(data);
+        let mut cursor: &[u8] = data;
         Self::new(
             &mut cursor,
             position,
@@ -506,7 +506,7 @@ impl NtfsIndexEntryKey for NtfsFileName {
     fn key_from_slice(slice: &[u8], position: NtfsPosition) -> Result<Self> {
         let value_length = u64::try_from(slice.len()).unwrap_or(u64::MAX);
 
-        let mut cursor = ReadOnlyCursor::new(slice);
+        let mut cursor: &[u8] = slice;
         Self::new(&mut cursor, position, value_length)
     }
 

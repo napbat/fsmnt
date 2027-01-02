@@ -29,6 +29,12 @@ use crate::{
     image_layout_with_options, open_device_partition_with_options, open_image_with_options,
 };
 
+/// Why a filesystem with the child mounts of its fstab could not be opened. The
+/// [source](std::error::Error::source) is the error of the step that failed.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct FstabError(#[source] Box<dyn std::error::Error + Send + Sync>);
+
 /// Open a device partition and compose child filesystems declared by fstab.
 ///
 /// `fstab_path` is read through the already-selected root filesystem. Sources
@@ -51,7 +57,17 @@ pub fn open_device_partition_with_fstab<E: HostVolumeResolver>(
     drivers: &DriverRegistry,
     options: PartitionOpenOptions,
     fstab_path: &str,
-) -> Result<OpenedPartition, Box<dyn std::error::Error>> {
+) -> Result<OpenedPartition, FstabError> {
+    compose_device::<E>(drive, partition, drivers, options, fstab_path).map_err(FstabError)
+}
+
+fn compose_device<E: HostVolumeResolver>(
+    drive: &HostDriveId,
+    partition: usize,
+    drivers: &DriverRegistry,
+    options: PartitionOpenOptions,
+    fstab_path: &str,
+) -> Result<OpenedPartition, Box<dyn std::error::Error + Send + Sync>> {
     let selection = options.source().clone();
     let sector_size = options.sector_size();
     let root = open_device_partition_with_options::<E>(drive, partition, drivers, options)?;
@@ -102,8 +118,16 @@ pub fn open_image_with_fstab(
     drivers: &DriverRegistry,
     options: ImageOpenOptions,
     fstab_path: &str,
-) -> Result<OpenedImage, Box<dyn std::error::Error>> {
-    let path = path.as_ref();
+) -> Result<OpenedImage, FstabError> {
+    compose_image(path.as_ref(), drivers, options, fstab_path).map_err(FstabError)
+}
+
+fn compose_image(
+    path: &Path,
+    drivers: &DriverRegistry,
+    options: ImageOpenOptions,
+    fstab_path: &str,
+) -> Result<OpenedImage, Box<dyn std::error::Error + Send + Sync>> {
     let root = open_image_with_options(path, drivers, options.clone())?;
     let mut siblings = ImageSiblings {
         path: path.to_path_buf(),
@@ -140,7 +164,9 @@ trait FstabSiblings {
     /// composition skips any candidate equal to [`root`](Self::root),
     /// because the root's UUID comes from the filesystem already open
     /// rather than from opening it a second time.
-    fn candidates(&mut self) -> Result<Vec<Self::Address>, Box<dyn std::error::Error>>;
+    fn candidates(
+        &mut self,
+    ) -> Result<Vec<Self::Address>, Box<dyn std::error::Error + Send + Sync>>;
 
     /// Open the filesystem at `address`, exposing `root` of it.
     ///
@@ -151,7 +177,7 @@ trait FstabSiblings {
         &mut self,
         address: &Self::Address,
         root: FilesystemRoot,
-    ) -> Result<Box<dyn TargetFilesystem>, Box<dyn std::error::Error>>;
+    ) -> Result<Box<dyn TargetFilesystem>, Box<dyn std::error::Error + Send + Sync>>;
 }
 
 /// Largest fstab that is read into memory.
@@ -166,7 +192,7 @@ fn compose_fstab_namespace(
     mut root_fs: Box<dyn TargetFilesystem>,
     fstab_path: &str,
     siblings: &mut impl FstabSiblings,
-) -> Result<MountNamespace, Box<dyn std::error::Error>> {
+) -> Result<MountNamespace, Box<dyn std::error::Error + Send + Sync>> {
     let size = root_fs.metadata(fstab_path)?.size;
     if size > MAX_FSTAB_BYTES {
         return Err(format!("{fstab_path} is too large for an fstab ({size} bytes)").into());
@@ -258,7 +284,7 @@ fn mount_entries(fstab: &Fstab) -> Vec<&FstabEntry> {
 fn validate_root_entry(
     fstab: &Fstab,
     filesystem: &dyn TargetFilesystem,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let Some(root) = fstab
         .entries()
         .iter()
@@ -291,7 +317,7 @@ fn discover_uuid_addresses<S: FstabSiblings>(
     root_filesystem: &dyn TargetFilesystem,
     requested: &BTreeSet<String>,
     siblings: &mut S,
-) -> Result<BTreeMap<String, S::Address>, Box<dyn std::error::Error>> {
+) -> Result<BTreeMap<String, S::Address>, Box<dyn std::error::Error + Send + Sync>> {
     let root = siblings.root();
     let mut resolved = BTreeMap::new();
     if let Some(uuid) = root_filesystem.volume_uuid() {
@@ -333,7 +359,7 @@ fn open_fstab_entry<S: FstabSiblings>(
     entry: &FstabEntry,
     siblings: &mut S,
     resolved: &BTreeMap<String, S::Address>,
-) -> Result<Box<dyn TargetFilesystem>, Box<dyn std::error::Error>> {
+) -> Result<Box<dyn TargetFilesystem>, Box<dyn std::error::Error + Send + Sync>> {
     let uuid = source_uuid(entry.source()).ok_or_else(|| {
         format!(
             "source {:?} is not yet resolvable on this host",
@@ -372,7 +398,9 @@ impl<E: HostVolumeResolver> FstabSiblings for DeviceSiblings<'_, E> {
         self.root.clone()
     }
 
-    fn candidates(&mut self) -> Result<Vec<Self::Address>, Box<dyn std::error::Error>> {
+    fn candidates(
+        &mut self,
+    ) -> Result<Vec<Self::Address>, Box<dyn std::error::Error + Send + Sync>> {
         // The root drive is searched first: a machine's fstab overwhelmingly
         // names volumes on the drive its root lives on, so the other drives
         // are usually never touched.
@@ -399,7 +427,7 @@ impl<E: HostVolumeResolver> FstabSiblings for DeviceSiblings<'_, E> {
         &mut self,
         address: &Self::Address,
         root: FilesystemRoot,
-    ) -> Result<Box<dyn TargetFilesystem>, Box<dyn std::error::Error>> {
+    ) -> Result<Box<dyn TargetFilesystem>, Box<dyn std::error::Error + Send + Sync>> {
         let source = if *address == self.root {
             self.selection.clone()
         } else {
@@ -472,7 +500,9 @@ impl FstabSiblings for ImageSiblings<'_> {
         self.root.clone()
     }
 
-    fn candidates(&mut self) -> Result<Vec<Self::Address>, Box<dyn std::error::Error>> {
+    fn candidates(
+        &mut self,
+    ) -> Result<Vec<Self::Address>, Box<dyn std::error::Error + Send + Sync>> {
         // Enumerated the way the root was located, or the ordinals would
         // mean something else: a scanned synthetic table numbers the
         // filesystems a scan found, and a 4Kn table read in 512-byte
@@ -504,7 +534,7 @@ impl FstabSiblings for ImageSiblings<'_> {
         &mut self,
         address: &Self::Address,
         root: FilesystemRoot,
-    ) -> Result<Box<dyn TargetFilesystem>, Box<dyn std::error::Error>> {
+    ) -> Result<Box<dyn TargetFilesystem>, Box<dyn std::error::Error + Send + Sync>> {
         let located = self.options.clone();
         // An ordinal supersedes the offset the options carry; without one
         // this is the root's own extent, which those options already name.
@@ -522,7 +552,9 @@ impl FstabSiblings for ImageSiblings<'_> {
 }
 
 /// Translate an fstab entry's subvolume options into a root selector.
-fn filesystem_root(entry: &FstabEntry) -> Result<FilesystemRoot, Box<dyn std::error::Error>> {
+fn filesystem_root(
+    entry: &FstabEntry,
+) -> Result<FilesystemRoot, Box<dyn std::error::Error + Send + Sync>> {
     if let Some(path) = entry.option("subvol") {
         return Ok(FilesystemRoot::Path(
             path.trim_start_matches('/').to_string(),

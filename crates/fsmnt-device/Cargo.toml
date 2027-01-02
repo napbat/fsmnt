@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-crc32c = { workspace = true }
 # GPT header checksums (CRC-32/IEEE), used to validate a backup header
 # before trusting it over a damaged primary.
 crc32fast = { workspace = true, features = ["std"] }

@@ -1,9 +1,7 @@
 //! Read/Seek adapter that routes reads through an `OverlaySource`.
 
-use fsmnt_parser_core::error::IoError;
-
 use crate::io;
-use crate::io::{Read, Seek, SeekFrom};
+use crate::io::{ErrorKind, Read, Seek, SeekFrom};
 
 /// Internal contract for any artifact that can back an `OverlayReader`.
 ///
@@ -53,17 +51,6 @@ impl<'r, 'p, R: Read + Seek, S: OverlaySource> OverlayReader<'r, 'p, R, S> {
     }
 }
 
-fn make_invalid_input() -> io::Error {
-    #[cfg(feature = "std")]
-    {
-        IoError::invalid_input().into()
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        IoError::invalid_input()
-    }
-}
-
 impl<R: Read + Seek, S: OverlaySource> Seek for OverlayReader<'_, '_, R, S> {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         let new_cursor = match pos {
@@ -72,14 +59,14 @@ impl<R: Read + Seek, S: OverlaySource> Seek for OverlayReader<'_, '_, R, S> {
                 .ok()
                 .and_then(|c| c.checked_add(n))
                 .and_then(|c| u64::try_from(c).ok())
-                .ok_or_else(make_invalid_input)?,
+                .ok_or(ErrorKind::InvalidInput)?,
             SeekFrom::End(n) => {
                 let end = self.inner.seek(SeekFrom::End(0))?;
                 i64::try_from(end)
                     .ok()
                     .and_then(|c| c.checked_add(n))
                     .and_then(|c| u64::try_from(c).ok())
-                    .ok_or_else(make_invalid_input)?
+                    .ok_or(ErrorKind::InvalidInput)?
             }
         };
         self.cursor = new_cursor;
@@ -94,13 +81,13 @@ impl<R: Read + Seek, S: OverlaySource> Read for OverlayReader<'_, '_, R, S> {
         }
         let block_size = u64::from(self.source.block_size());
         if block_size == 0 {
-            return Err(make_invalid_input());
+            return Err(ErrorKind::InvalidInput.into());
         }
         let cursor = self.cursor;
         let current_block = cursor / block_size;
-        let bs_off = usize::try_from(cursor % block_size).map_err(|_| make_invalid_input())?;
+        let bs_off = usize::try_from(cursor % block_size).map_err(|_| ErrorKind::InvalidInput)?;
         let to_block_end = usize::try_from(block_size)
-            .map_err(|_| make_invalid_input())?
+            .map_err(|_| ErrorKind::InvalidInput)?
             .saturating_sub(bs_off);
         let n = buf.len().min(to_block_end);
 
@@ -123,7 +110,7 @@ impl<R: Read + Seek, S: OverlaySource> Read for OverlayReader<'_, '_, R, S> {
 
         self.cursor = self
             .cursor
-            .saturating_add(u64::try_from(wrote).map_err(|_| make_invalid_input())?);
+            .saturating_add(u64::try_from(wrote).map_err(|_| ErrorKind::InvalidInput)?);
         Ok(wrote)
     }
 }

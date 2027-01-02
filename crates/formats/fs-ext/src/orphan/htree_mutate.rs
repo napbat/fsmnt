@@ -889,9 +889,9 @@ fn finish_dir_block(seed: Option<u32>, inode: u32, generation: u32, block: &mut 
     let Some(seed) = seed else {
         return;
     };
-    let mut crc = crate::checksum::ext4_crc32c(seed, &inode.to_le_bytes());
-    crc = crate::checksum::ext4_crc32c(crc, &generation.to_le_bytes());
-    crc = crate::checksum::ext4_crc32c(crc, &block[..tail_off]);
+    let mut crc = crate::checksum::crc32c_update(seed, &inode.to_le_bytes());
+    crc = crate::checksum::crc32c_update(crc, &generation.to_le_bytes());
+    crc = crate::checksum::crc32c_update(crc, &block[..tail_off]);
     block[tail_off + 8..tail_off + 12].copy_from_slice(&crc.to_le_bytes());
 }
 

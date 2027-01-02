@@ -3,7 +3,7 @@
 // Connected attributes are stored in a way that the first attribute reports the entire data size and all further attributes report a zero value length.
 // We have to go down to the Data Run level to get trustable lengths again, and this is what `NtfsAttributeListNonResidentAttributeValue` does here.
 
-use fsmnt_parser_core::error::IoError;
+use fsmnt_parser_core::error::ErrorKind;
 use fsmnt_parser_core::iter::FsTryIterator;
 
 use super::{DataRunsState, NtfsDataRun, NtfsDataRuns, StreamState};
@@ -216,7 +216,7 @@ impl<'n, 'f> NtfsAttributeListNonResidentAttributeValue<'n, 'f> {
             }
         }
 
-        map.ok_or_else(|| IoError::invalid_data().into())
+        map.ok_or_else(|| ErrorKind::InvalidData.into())
     }
 
     /// Returns the [`Ntfs`] object reference associated to this value.

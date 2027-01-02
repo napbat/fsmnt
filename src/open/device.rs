@@ -76,6 +76,12 @@ impl std::fmt::Debug for OpenedPartition {
     }
 }
 
+/// Why a filesystem on a drive could not be opened. The
+/// [source](std::error::Error::source) is the error of the layer that failed.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct OpenDeviceError(#[source] pub(crate) Box<dyn std::error::Error + Send + Sync>);
+
 /// Independent source-layer, geometry and filesystem-root choices for
 /// opening a partition.
 #[derive(Clone, Debug)]
@@ -272,7 +278,7 @@ impl Default for PartitionOpenOptions {
 ///
 /// A unique operating-system logical volume is required by default. On
 /// Windows, this means an OS-unlocked encrypted volume can be read without
-/// supplying its key again. Use [`open_device_partition_with_selection`]
+/// supplying its key again. Use [`PartitionOpenOptions::with_source`]
 /// with [`SourceSelection::Raw`] to bypass the logical view.
 ///
 /// The enumerator type parameter selects the platform: on Windows, Linux,
@@ -288,37 +294,8 @@ pub fn open_device_partition<E: HostVolumeResolver>(
     drive: &HostDriveId,
     partition: usize,
     drivers: &DriverRegistry,
-) -> Result<OpenedPartition, Box<dyn std::error::Error>> {
+) -> Result<OpenedPartition, OpenDeviceError> {
     open_device_partition_with_options::<E>(drive, partition, drivers, PartitionOpenOptions::new())
-}
-
-/// Open a device partition using the requested source selection.
-///
-/// [`SourceSelection::Auto`] requires a unique operating-system logical
-/// volume and never falls back to raw access. [`SourceSelection::Logical`]
-/// chooses one logical volume explicitly. [`SourceSelection::Raw`] bypasses
-/// logical-volume lookup, discovers filesystem-referenced physical members
-/// across host drives, and accepts explicit additional members for devices
-/// outside platform enumeration.
-///
-/// # Errors
-///
-/// Returns an error if the drive cannot be opened, the partition does not
-/// exist, logical-volume selection is impossible or ambiguous, the disk
-/// layout is unrecognized, or no registered driver can open the detected
-/// filesystem.
-pub fn open_device_partition_with_selection<E: HostVolumeResolver>(
-    drive: &HostDriveId,
-    partition: usize,
-    drivers: &DriverRegistry,
-    selection: SourceSelection,
-) -> Result<OpenedPartition, Box<dyn std::error::Error>> {
-    open_device_partition_with_options::<E>(
-        drive,
-        partition,
-        drivers,
-        PartitionOpenOptions::new().with_source(selection),
-    )
 }
 
 /// Open a device partition with independent block-source, geometry and
@@ -339,7 +316,16 @@ pub fn open_device_partition_with_options<E: HostVolumeResolver>(
     partition: usize,
     drivers: &DriverRegistry,
     options: PartitionOpenOptions,
-) -> Result<OpenedPartition, Box<dyn std::error::Error>> {
+) -> Result<OpenedPartition, OpenDeviceError> {
+    open_partition::<E>(drive, partition, drivers, options).map_err(OpenDeviceError)
+}
+
+fn open_partition<E: HostVolumeResolver>(
+    drive: &HostDriveId,
+    partition: usize,
+    drivers: &DriverRegistry,
+    options: PartitionOpenOptions,
+) -> Result<OpenedPartition, Box<dyn std::error::Error + Send + Sync>> {
     if options.head_absent > 0 {
         return Err(head_absent_conflict(
             options.head_absent,
@@ -376,7 +362,16 @@ pub fn open_device_at_offset<E: HostVolumeResolver>(
     offset: u64,
     drivers: &DriverRegistry,
     options: PartitionOpenOptions,
-) -> Result<OpenedPartition, Box<dyn std::error::Error>> {
+) -> Result<OpenedPartition, OpenDeviceError> {
+    open_at_offset::<E>(drive, offset, drivers, options).map_err(OpenDeviceError)
+}
+
+fn open_at_offset<E: HostVolumeResolver>(
+    drive: &HostDriveId,
+    offset: u64,
+    drivers: &DriverRegistry,
+    options: PartitionOpenOptions,
+) -> Result<OpenedPartition, Box<dyn std::error::Error + Send + Sync>> {
     let policy = options.read_policy();
     let PartitionOpenOptions {
         source,
@@ -456,7 +451,7 @@ fn open_located<E: HostVolumeResolver>(
     located: &LocatedPartition,
     drivers: &DriverRegistry,
     options: PartitionOpenOptions,
-) -> Result<OpenedPartition, Box<dyn std::error::Error>> {
+) -> Result<OpenedPartition, Box<dyn std::error::Error + Send + Sync>> {
     let policy = options.read_policy();
     let PartitionOpenOptions {
         source,
@@ -501,7 +496,7 @@ fn open_scanned_partition<E: HostVolumeResolver>(
     stride: u64,
     drivers: &DriverRegistry,
     options: PartitionOpenOptions,
-) -> Result<OpenedPartition, Box<dyn std::error::Error>> {
+) -> Result<OpenedPartition, Box<dyn std::error::Error + Send + Sync>> {
     let policy = options.read_policy();
     let PartitionOpenOptions {
         source,
@@ -565,7 +560,10 @@ fn open_scanned_partition<E: HostVolumeResolver>(
 /// A filesystem that begins before the device cannot also begin at one of
 /// its extents, and picking one of the two claims for the caller would put
 /// every structure at the wrong offset.
-fn head_absent_conflict(head_absent: u64, location: &str) -> Box<dyn std::error::Error> {
+fn head_absent_conflict(
+    head_absent: u64,
+    location: &str,
+) -> Box<dyn std::error::Error + Send + Sync> {
     format!(
         "the drive was declared to begin {head_absent} bytes into its filesystem, which puts the \
          filesystem's start before the device; {location} names a location on the drive instead, \
@@ -668,7 +666,7 @@ pub(crate) fn locate_partition<E: HostDriveEnumerator>(
     drive: &HostDriveId,
     partition: usize,
     sector_size: Option<u32>,
-) -> Result<LocatedPartition, Box<dyn std::error::Error>> {
+) -> Result<LocatedPartition, Box<dyn std::error::Error + Send + Sync>> {
     locate_partitions::<E>(drive, sector_size)?
         .get(partition)
         .cloned()
@@ -682,7 +680,7 @@ pub(crate) fn locate_partition<E: HostDriveEnumerator>(
 pub(crate) fn locate_partitions<E: HostDriveEnumerator>(
     drive: &HostDriveId,
     sector_size: Option<u32>,
-) -> Result<Vec<LocatedPartition>, Box<dyn std::error::Error>> {
+) -> Result<Vec<LocatedPartition>, Box<dyn std::error::Error + Send + Sync>> {
     let mut options = DriveLayoutOptions::new();
     if let Some(sector_size) = sector_size {
         options = options.with_sector_size(sector_size);

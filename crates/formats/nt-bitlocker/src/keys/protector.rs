@@ -1,3 +1,5 @@
+use alloc::vec::Vec;
+
 use crate::{BitLockerError, Result};
 use zeroize::Zeroizing;
 

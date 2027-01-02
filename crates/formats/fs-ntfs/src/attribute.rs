@@ -607,6 +607,41 @@ impl<'n, 'f> NtfsAttribute<'n, 'f> {
         }
     }
 
+    /// Returns the length of the clusters of the whole value, in bytes.
+    ///
+    /// Returns zero for a resident attribute, because its value is in the file
+    /// record. If the value has more than one attribute, the first one has the
+    /// length, and the others return zero.
+    #[must_use]
+    pub fn allocated_size(&self) -> u64 {
+        if self.is_resident() || !self.is_first_extent() {
+            return 0;
+        }
+        // For a compressed or sparse value, the field after the header has the
+        // length without the holes.
+        let end = size_of::<NtfsNonResidentAttributeHeader>();
+        let has_holes = self
+            .flags()
+            .intersects(NtfsAttributeFlags::COMPRESSED | NtfsAttributeFlags::SPARSE);
+        let field = if has_holes
+            && usize::from(self.non_resident_value_data_runs_offset()) >= end + size_of::<u64>()
+        {
+            end
+        } else {
+            offset_of!(NtfsNonResidentAttributeHeader, allocated_size)
+        };
+        u64::from_le_bytes(validated_bytes(
+            self.file.record_data(),
+            self.offset + field,
+        ))
+    }
+
+    /// Returns whether the value starts in this attribute.
+    pub(crate) fn is_first_extent(&self) -> bool {
+        let start = self.offset + offset_of!(NtfsNonResidentAttributeHeader, lowest_vcn);
+        self.is_resident() || validated_bytes::<8>(self.file.record_data(), start) == [0; 8]
+    }
+
     /// Returns `true` if this attribute's value is compressed.
     #[must_use]
     pub fn is_compressed(&self) -> bool {

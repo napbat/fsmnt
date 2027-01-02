@@ -7,13 +7,13 @@
 
 #![cfg_attr(all(not(feature = "std"), not(test)), no_std)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
-#![forbid(unsafe_code)]
 
 extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
 pub mod bytes;
+mod checksum;
 /// Error types shared by filesystem parsers.
 pub mod error;
 pub mod io;
@@ -31,12 +31,10 @@ pub use boot_sector::{
     ExtBackupSuperblock, ExtRootInodeLocation, ExtStartCheck, ExtSuperblockInfo,
     FS_DETECT_PROBE_SIZE, diagnose_boot_sector, ext_backup_superblock_group,
     ext_backup_superblock_info, ext_root_inode_location, ext_root_inode_plausible, ext_start_check,
-    ext_superblock_info, ext4_crc16, ext4_crc32c, is_btrfs_primary_superblock,
+    ext_superblock_info, ext4_crc16, is_btrfs_primary_superblock,
 };
-#[cfg(feature = "std")]
-#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
-pub use error::IntoStdIoError;
-pub use error::{ErrorKind, IoError, ParserError, io_error_kind};
+pub use checksum::{crc32c, crc32c_update};
+pub use error::{ErrorKind, ParserError, io_error_kind};
 pub use io::{Attached, FsReadSeek};
 pub use iter::{FsTryIterator, FsTryIteratorExt, FsTryIteratorType};
 pub use simd::SimdLevel;

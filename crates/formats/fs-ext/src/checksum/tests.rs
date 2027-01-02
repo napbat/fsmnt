@@ -1,10 +1,10 @@
 use super::*;
 
 #[test]
-fn ext4_crc32c_known_value() {
+fn crc32c_update_known_value() {
     // Standard CRC32C of "123456789" = 0xE3069283
     // Raw (kernel-style) = 0xE3069283 ^ 0xFFFFFFFF = 0x1CF96D7C
-    let raw = ext4_crc32c(!0, b"123456789");
+    let raw = crc32c_update(!0, b"123456789");
     assert_eq!(raw, 0x1CF9_6D7C);
 }
 
@@ -22,9 +22,9 @@ fn ea_inode_hash_deterministic() {
 }
 
 #[test]
-fn ext4_crc32c_custom_seed() {
+fn crc32c_update_custom_seed() {
     let seed = 0x36F1_3DEDu32;
-    let ours = ext4_crc32c(seed, b"test");
+    let ours = crc32c_update(seed, b"test");
     let reference = !crc32c::crc32c_append(!seed, b"test");
     assert_eq!(ours, reference);
 }
@@ -43,7 +43,7 @@ fn verify_superblock_round_trip() {
     let mut sb = [0u8; 1024];
     assert_eq!(verify_superblock(&sb), ChecksumState::Invalid);
 
-    let correct = ext4_crc32c(!0, &sb[..0x3FC]);
+    let correct = crc32c_update(!0, &sb[..0x3FC]);
     sb[0x3FC..0x400].copy_from_slice(&correct.to_le_bytes());
     assert_eq!(verify_superblock(&sb), ChecksumState::Valid);
 }
@@ -54,10 +54,10 @@ fn verify_group_descriptor_round_trip() {
     let mut desc = [0u8; 32];
     desc[0..4].copy_from_slice(&100u32.to_le_bytes());
 
-    let mut crc = ext4_crc32c(seed, &0u32.to_le_bytes());
-    crc = ext4_crc32c(crc, &desc[..0x1E]);
-    crc = ext4_crc32c(crc, &[0u8; 2]);
-    crc = ext4_crc32c(crc, &desc[0x20..]);
+    let mut crc = crc32c_update(seed, &0u32.to_le_bytes());
+    crc = crc32c_update(crc, &desc[..0x1E]);
+    crc = crc32c_update(crc, &[0u8; 2]);
+    crc = crc32c_update(crc, &desc[0x20..]);
     let csum = (crc & 0xFFFF) as u16;
     desc[0x1E..0x20].copy_from_slice(&csum.to_le_bytes());
 
@@ -132,10 +132,10 @@ fn verify_xattr_block_round_trip() {
     block[4..8].copy_from_slice(&1u32.to_le_bytes());
     block[8..12].copy_from_slice(&1u32.to_le_bytes());
 
-    let mut crc = ext4_crc32c(seed, &block_num.to_le_bytes());
-    crc = ext4_crc32c(crc, &block[..0x10]);
-    crc = ext4_crc32c(crc, &[0u8; 4]);
-    crc = ext4_crc32c(crc, &block[0x14..]);
+    let mut crc = crc32c_update(seed, &block_num.to_le_bytes());
+    crc = crc32c_update(crc, &block[..0x10]);
+    crc = crc32c_update(crc, &[0u8; 4]);
+    crc = crc32c_update(crc, &block[0x14..]);
     block[0x10..0x14].copy_from_slice(&crc.to_le_bytes());
 
     assert_eq!(
@@ -170,10 +170,10 @@ fn verify_extent_block_round_trip() {
     let tail_off = 12 + 340 * 12;
     assert_eq!(tail_off, 4092);
 
-    let mut crc = ext4_crc32c(seed, &ino.to_le_bytes());
-    crc = ext4_crc32c(crc, &generation.to_le_bytes());
-    crc = ext4_crc32c(crc, &block[..tail_off]);
-    crc = ext4_crc32c(crc, &[0u8; 4]);
+    let mut crc = crc32c_update(seed, &ino.to_le_bytes());
+    crc = crc32c_update(crc, &generation.to_le_bytes());
+    crc = crc32c_update(crc, &block[..tail_off]);
+    crc = crc32c_update(crc, &[0u8; 4]);
     block[tail_off..tail_off + 4].copy_from_slice(&crc.to_le_bytes());
 
     assert_eq!(
@@ -209,9 +209,9 @@ fn verify_dir_block_round_trip() {
 
     // Kernel CRCs only the dirent data before the tail
     let csum_off = tail_off + 8;
-    let mut crc = ext4_crc32c(seed, &ino.to_le_bytes());
-    crc = ext4_crc32c(crc, &generation.to_le_bytes());
-    crc = ext4_crc32c(crc, &block[..tail_off]);
+    let mut crc = crc32c_update(seed, &ino.to_le_bytes());
+    crc = crc32c_update(crc, &generation.to_le_bytes());
+    crc = crc32c_update(crc, &block[..tail_off]);
     block[csum_off..csum_off + 4].copy_from_slice(&crc.to_le_bytes());
 
     assert_eq!(
@@ -246,11 +246,11 @@ fn verify_dx_root_round_trip() {
     let data_end = 0x20 + 5 * 8;
     let tail_off = 0x20 + 507 * 8;
     let csum_off = tail_off + 4;
-    let mut crc = ext4_crc32c(seed, &ino.to_le_bytes());
-    crc = ext4_crc32c(crc, &generation.to_le_bytes());
-    crc = ext4_crc32c(crc, &block[..data_end]);
-    crc = ext4_crc32c(crc, &block[tail_off..tail_off + 4]);
-    crc = ext4_crc32c(crc, &[0u8; 4]);
+    let mut crc = crc32c_update(seed, &ino.to_le_bytes());
+    crc = crc32c_update(crc, &generation.to_le_bytes());
+    crc = crc32c_update(crc, &block[..data_end]);
+    crc = crc32c_update(crc, &block[tail_off..tail_off + 4]);
+    crc = crc32c_update(crc, &[0u8; 4]);
     block[csum_off..csum_off + 4].copy_from_slice(&crc.to_le_bytes());
 
     assert_eq!(
@@ -277,11 +277,11 @@ fn verify_dx_node_round_trip() {
     let data_end = 8 + 5 * 8;
     let tail_off = 8 + 507 * 8;
     let csum_off = tail_off + 4;
-    let mut crc = ext4_crc32c(seed, &ino.to_le_bytes());
-    crc = ext4_crc32c(crc, &generation.to_le_bytes());
-    crc = ext4_crc32c(crc, &block[..data_end]);
-    crc = ext4_crc32c(crc, &block[tail_off..tail_off + 4]);
-    crc = ext4_crc32c(crc, &[0u8; 4]);
+    let mut crc = crc32c_update(seed, &ino.to_le_bytes());
+    crc = crc32c_update(crc, &generation.to_le_bytes());
+    crc = crc32c_update(crc, &block[..data_end]);
+    crc = crc32c_update(crc, &block[tail_off..tail_off + 4]);
+    crc = crc32c_update(crc, &[0u8; 4]);
     block[csum_off..csum_off + 4].copy_from_slice(&crc.to_le_bytes());
 
     assert_eq!(

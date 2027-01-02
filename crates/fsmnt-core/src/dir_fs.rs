@@ -226,6 +226,11 @@ fn read_host_directory(resolved: &Path, path: &str) -> FsResult<Vec<FsEntry>> {
             name: entry.file_name().to_string_lossy().into_owned(),
             path: entry.path(),
             flags: FsEntryFlags::empty(),
+            // The hard links of a file share its number. Other systems tell it
+            // only for an open file.
+            #[cfg(unix)]
+            file_id: Some(std::os::unix::fs::MetadataExt::ino(&meta)),
+            #[cfg(not(unix))]
             file_id: None,
             metadata: metadata_from_std(&meta),
         });

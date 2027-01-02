@@ -91,14 +91,20 @@ fn into_io_error_unwraps_io_variant() {
     // re-wrap it via `io::Error::other`, downgrading the kind to `Other`.
     let original = NtfsError::Io(io::ErrorKind::InvalidInput.into());
     let converted: io::Error = original.into();
-    assert_eq!(converted.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(fse::io_error_kind(&converted), io::ErrorKind::InvalidInput);
 }
 
 #[test]
 fn into_io_error_wraps_non_io_variant() {
     // A non-Io error has no inherent io kind, so the conversion wraps it.
     let converted: io::Error = NtfsError::InvalidTime.into();
-    assert_eq!(converted.kind(), io::ErrorKind::Other);
+    // The `no_std` I/O error has no variant for other errors.
+    let expected = if cfg!(feature = "std") {
+        io::ErrorKind::Other
+    } else {
+        io::ErrorKind::InvalidData
+    };
+    assert_eq!(fse::io_error_kind(&converted), expected);
 }
 
 #[test]
@@ -129,12 +135,11 @@ fn fs_error_byte_offset_no_position_variant() {
 }
 
 #[test]
-fn from_fsmnt_parser_core_io_error() {
-    let io_err = fse::IoError::new(fse::ErrorKind::Interrupted);
-    let ntfs_err: NtfsError = io_err.into();
+fn from_error_kind() {
+    let ntfs_err: NtfsError = fse::ErrorKind::Interrupted.into();
     match ntfs_err {
         NtfsError::Io(e) => {
-            assert_eq!(e.kind(), io::ErrorKind::Interrupted);
+            assert_eq!(fse::io_error_kind(&e), io::ErrorKind::Interrupted);
         }
         _ => panic!("Expected NtfsError::Io"),
     }

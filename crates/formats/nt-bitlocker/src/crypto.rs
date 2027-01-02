@@ -61,3 +61,27 @@ impl Decryptor {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::format;
+    use alloc::vec;
+
+    use super::*;
+
+    #[test]
+    fn debug_output_holds_no_key() {
+        let key = vec![0xA5_u8; 32];
+        let decryptors = [
+            Decryptor::Cbc(cbc::AesCbcDecryptor::new(key.clone()).unwrap()),
+            Decryptor::CbcDiffuser(
+                cbc::AesCbcDiffuserDecryptor::new(key.clone(), key.clone()).unwrap(),
+            ),
+            Decryptor::Xts(xts::AesXtsDecryptor::new(key).unwrap()),
+        ];
+        for decryptor in decryptors {
+            let output = format!("{decryptor:?}");
+            assert!(!output.contains("165"), "{output}");
+        }
+    }
+}

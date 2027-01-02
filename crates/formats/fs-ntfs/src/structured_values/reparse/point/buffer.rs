@@ -3,7 +3,7 @@ use super::{
     NtfsAttributeValue, NtfsError, NtfsGuid, NtfsLxSymlink, NtfsMountPoint, NtfsNfsReparsePoint,
     NtfsPosition, NtfsReparseTag, NtfsResidentAttributeValue, NtfsStructuredValue,
     NtfsStructuredValueFromResidentAttributeValue, NtfsSymbolicLink, REPARSE_POINT_HEADER_SIZE,
-    Read, ReadOnlyCursor, ReparsePointHeader, Result, Seek, read_pod,
+    Read, ReparsePointHeader, Result, Seek, read_pod,
 };
 
 /// Parsed NTFS reparse point data.
@@ -38,7 +38,7 @@ impl NtfsReparsePoint {
     /// is invalid.
     pub fn from_bytes(data: &[u8], position: NtfsPosition) -> Result<Self> {
         let value_length = u64::try_from(data.len()).unwrap_or(u64::MAX);
-        let mut cursor = ReadOnlyCursor::new(data);
+        let mut cursor: &[u8] = data;
         Self::new(&mut cursor, position, value_length)
     }
 
@@ -192,7 +192,7 @@ impl<'f> NtfsStructuredValueFromResidentAttributeValue<'_, 'f> for NtfsReparsePo
         let position = value.data_position();
         let value_length = value.len();
 
-        let mut cursor = ReadOnlyCursor::new(value.data());
+        let mut cursor: &[u8] = value.data();
         Self::new(&mut cursor, position, value_length)
     }
 }

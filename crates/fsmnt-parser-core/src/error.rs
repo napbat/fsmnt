@@ -1,40 +1,114 @@
-mod io;
+#[cfg(feature = "std")]
+use alloc::format;
+use core::fmt;
 
-pub use io::{ErrorKind, IoError};
+use crate::io;
 
-#[cfg(any(feature = "std", test))]
-mod std_bridge;
-#[cfg(any(feature = "std", test))]
-#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
-pub use std_bridge::IntoStdIoError;
+/// The category of an I/O error, the same in `std` and `no_std` mode.
+///
+/// [`io_error_kind`] gives the category of an [`io::Error`]. The conversion
+/// into [`io::Error`] makes an error of a category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ErrorKind {
+    /// Read was interrupted (retry-safe).
+    Interrupted,
+    /// Reached end-of-file before the expected amount of data was read.
+    UnexpectedEof,
+    /// Data was syntactically or semantically invalid.
+    InvalidData,
+    /// A parameter was incorrect.
+    InvalidInput,
+    /// Any I/O error not covered by the other variants.
+    Other,
+}
+
+impl fmt::Display for ErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self, f)
+    }
+}
+
+/// Makes an I/O error that has only a category.
+///
+/// The `no_std` error of `nostdio` has no variant for [`ErrorKind::Other`].
+/// In `no_std` mode, that category becomes [`ErrorKind::InvalidData`].
+impl From<ErrorKind> for io::Error {
+    fn from(kind: ErrorKind) -> Self {
+        #[cfg(feature = "std")]
+        {
+            std_kind(kind).into()
+        }
+        #[cfg(not(feature = "std"))]
+        match kind {
+            ErrorKind::Interrupted => Self::Interrupted,
+            ErrorKind::UnexpectedEof => Self::UnexpectedEof,
+            ErrorKind::InvalidInput => Self::InvalidSeek,
+            ErrorKind::InvalidData | ErrorKind::Other => Self::InvalidData,
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+const fn std_kind(kind: ErrorKind) -> std::io::ErrorKind {
+    match kind {
+        ErrorKind::Interrupted => std::io::ErrorKind::Interrupted,
+        ErrorKind::UnexpectedEof => std::io::ErrorKind::UnexpectedEof,
+        ErrorKind::InvalidData => std::io::ErrorKind::InvalidData,
+        ErrorKind::InvalidInput => std::io::ErrorKind::InvalidInput,
+        ErrorKind::Other => std::io::ErrorKind::Other,
+    }
+}
+
+/// Returns the [`ErrorKind`] of a stream error.
+#[must_use]
+pub fn io_error_kind(error: &io::Error) -> ErrorKind {
+    #[cfg(feature = "std")]
+    match error.kind() {
+        std::io::ErrorKind::Interrupted => ErrorKind::Interrupted,
+        std::io::ErrorKind::UnexpectedEof => ErrorKind::UnexpectedEof,
+        std::io::ErrorKind::InvalidData => ErrorKind::InvalidData,
+        std::io::ErrorKind::InvalidInput => ErrorKind::InvalidInput,
+        _ => ErrorKind::Other,
+    }
+    #[cfg(not(feature = "std"))]
+    match error {
+        io::Error::Interrupted => ErrorKind::Interrupted,
+        io::Error::UnexpectedEof => ErrorKind::UnexpectedEof,
+        io::Error::InvalidData => ErrorKind::InvalidData,
+        io::Error::InvalidSeek => ErrorKind::InvalidInput,
+        io::Error::WriteZero => ErrorKind::Other,
+    }
+}
 
 /// Common interface for filesystem error types.
 ///
 /// Every fs crate's error enum implements this trait, enabling generic code
 /// to inspect I/O category and byte-level provenance without knowing the
 /// concrete error type.
-pub trait ParserError: From<IoError> + core::fmt::Debug {
+pub trait ParserError: From<io::Error> + fmt::Debug {
     /// Returns the [`ErrorKind`] if this error originated from an I/O operation.
     fn io_kind(&self) -> Option<ErrorKind>;
 
     /// Returns the absolute byte offset (relative to the disk image) where the
     /// error occurred, if known.
     fn byte_offset(&self) -> Option<u64>;
-}
 
-/// Returns the [`ErrorKind`] of a stream error.
-///
-/// The error is [`IoError`] in `no_std` mode and [`std::io::Error`] in `std`
-/// mode.
-#[must_use]
-pub fn io_error_kind(error: &crate::io::Error) -> ErrorKind {
-    #[cfg(feature = "std")]
-    {
-        error.kind().into()
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        error.kind()
+    /// Converts this error into an [`io::Error`] of the same category.
+    ///
+    /// An error that has no I/O category becomes [`ErrorKind::Other`]. The
+    /// structured context is lost. In `std` mode, the message is the `Debug`
+    /// output of this error.
+    fn into_io_error(self) -> io::Error {
+        let kind = self.io_kind().unwrap_or(ErrorKind::Other);
+        #[cfg(feature = "std")]
+        {
+            io::Error::new(std_kind(kind), format!("{self:?}"))
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            kind.into()
+        }
     }
 }
 
@@ -45,12 +119,12 @@ mod tests {
     // Minimal test error that implements ParserError
     #[derive(Debug)]
     enum TestError {
-        Io(IoError),
+        Io(io::Error),
         Parse { offset: u64 },
     }
 
-    impl From<IoError> for TestError {
-        fn from(e: IoError) -> Self {
+    impl From<io::Error> for TestError {
+        fn from(e: io::Error) -> Self {
             Self::Io(e)
         }
     }
@@ -58,7 +132,7 @@ mod tests {
     impl ParserError for TestError {
         fn io_kind(&self) -> Option<ErrorKind> {
             match self {
-                Self::Io(e) => Some(e.kind()),
+                Self::Io(e) => Some(io_error_kind(e)),
                 Self::Parse { .. } => None,
             }
         }
@@ -71,9 +145,16 @@ mod tests {
         }
     }
 
+    /// The category that remains of [`ErrorKind::Other`] in an [`io::Error`].
+    const OTHER: ErrorKind = if cfg!(feature = "std") {
+        ErrorKind::Other
+    } else {
+        ErrorKind::InvalidData
+    };
+
     #[test]
     fn fs_error_io_kind() {
-        let err = TestError::Io(IoError::new(ErrorKind::Interrupted));
+        let err = TestError::from(io::Error::from(ErrorKind::Interrupted));
         assert_eq!(err.io_kind(), Some(ErrorKind::Interrupted));
     }
 
@@ -90,9 +171,46 @@ mod tests {
     }
 
     #[test]
-    fn fs_error_from_io_error() {
-        let io_err = IoError::new(ErrorKind::UnexpectedEof);
-        let err: TestError = io_err.into();
-        assert_eq!(err.io_kind(), Some(ErrorKind::UnexpectedEof));
+    fn error_kind_survives_the_io_error() {
+        for (kind, expected) in [
+            (ErrorKind::Interrupted, ErrorKind::Interrupted),
+            (ErrorKind::UnexpectedEof, ErrorKind::UnexpectedEof),
+            (ErrorKind::InvalidData, ErrorKind::InvalidData),
+            (ErrorKind::InvalidInput, ErrorKind::InvalidInput),
+            (ErrorKind::Other, OTHER),
+        ] {
+            assert_eq!(io_error_kind(&kind.into()), expected);
+        }
+    }
+
+    #[test]
+    fn into_io_error_keeps_the_category() {
+        let io = TestError::Io(ErrorKind::Interrupted.into()).into_io_error();
+        assert_eq!(io_error_kind(&io), ErrorKind::Interrupted);
+
+        let parse = TestError::Parse { offset: 7 }.into_io_error();
+        assert_eq!(io_error_kind(&parse), OTHER);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn unlisted_std_error_kind_maps_to_other() {
+        let error = std::io::ErrorKind::NotFound.into();
+        assert_eq!(io_error_kind(&error), ErrorKind::Other);
+    }
+
+    #[test]
+    fn error_kind_display_writes_variant_name() {
+        // The Display impl forwards to Debug, so each variant renders as
+        // its identifier. A short-circuit `Ok(())` body would produce "".
+        for (kind, name) in [
+            (ErrorKind::Interrupted, "Interrupted"),
+            (ErrorKind::UnexpectedEof, "UnexpectedEof"),
+            (ErrorKind::InvalidData, "InvalidData"),
+            (ErrorKind::InvalidInput, "InvalidInput"),
+            (ErrorKind::Other, "Other"),
+        ] {
+            assert_eq!(std::string::ToString::to_string(&kind), name);
+        }
     }
 }
