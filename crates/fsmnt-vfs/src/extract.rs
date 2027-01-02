@@ -384,8 +384,8 @@ impl Extraction<'_> {
             };
             let target = parent.join(&candidate);
             match create(&target) {
-                Err(error)
-                    if error.kind() == io::ErrorKind::AlreadyExists && number < MAX_SAME_NAME =>
+                // Windows denies the access to a file if a directory has its name.
+                Err(_) if number < MAX_SAME_NAME && target.symlink_metadata().is_ok() =>
                 {
                     number += 1;
                 }
