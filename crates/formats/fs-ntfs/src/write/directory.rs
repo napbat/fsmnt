@@ -42,7 +42,11 @@ pub(super) struct Found {
 /// Checks a name, and returns it in UTF-16LE.
 pub(super) fn encode_name(name: &str) -> Result<Vec<u8>> {
     let is_invalid = |character: char| {
-        character < ' ' || matches!(character, '"' | '*' | '/' | ':' | '<' | '>' | '?' | '\\' | '|')
+        character < ' '
+            || matches!(
+                character,
+                '"' | '*' | '/' | ':' | '<' | '>' | '?' | '\\' | '|'
+            )
     };
     // Windows removes a space or a dot at the end, so it cannot open such a name.
     if name.is_empty() || name.ends_with([' ', '.']) || name.contains(is_invalid) {
@@ -104,7 +108,9 @@ fn short_name(name: &[u8], attempt: u32) -> Result<Vec<u8>> {
 
     let units = || utf16le_units(name);
     let count = name.len() / 2;
-    let dot = units().enumerate().filter(|(_, unit)| *unit == u16::from(b'.'));
+    let dot = units()
+        .enumerate()
+        .filter(|(_, unit)| *unit == u16::from(b'.'));
     let dot = dot.last().map(|(at, _)| at).filter(|at| *at > 0);
     let character = |unit: u16| match u8::try_from(unit) {
         Ok(b' ' | b'.') => None,
@@ -201,8 +207,12 @@ impl Volume {
         }
         put(&mut result, 48, &flags.to_le_bytes());
         // The tag of a reparse point, or the size of the extended attributes.
-        let tag = inode.value(kind::REPARSE_POINT).and_then(|value| value.get(..4));
-        let ea = inode.value(kind::EA_INFORMATION).and_then(|value| value.get(..2));
+        let tag = inode
+            .value(kind::REPARSE_POINT)
+            .and_then(|value| value.get(..4));
+        let ea = inode
+            .value(kind::EA_INFORMATION)
+            .and_then(|value| value.get(..2));
         if let Some(extra) = tag.or(ea) {
             put(&mut result, 52, extra);
         }
@@ -249,11 +259,7 @@ impl Volume {
     /// Windows keeps this setting in its registry or in a place without a
     /// description. So the names in the root directory decide: if one of them has
     /// a short form, new names get one too.
-    pub(super) fn has_short_names<T: Read + Seek>(
-        &self,
-        fs: &mut T,
-        root: &Index,
-    ) -> Result<bool> {
+    pub(super) fn has_short_names<T: Read + Seek>(&self, fs: &mut T, root: &Index) -> Result<bool> {
         const MAX_NODES: usize = 64;
         root.any(self, fs, MAX_NODES, |entry| {
             entry_key(entry).get(65) == Some(&namespace::SHORT)
@@ -327,7 +333,9 @@ impl Volume {
         let mut removed = 0;
         let mut at = 0;
         while let Some(attribute) = inode.attributes.get(at) {
-            let old = attribute.value().filter(|_| attribute.kind == kind::FILE_NAME);
+            let old = attribute
+                .value()
+                .filter(|_| attribute.kind == kind::FILE_NAME);
             let is_removed = old.is_some_and(|old| {
                 let is_same = key_name(old) == key_name(key) && old.get(65) == key.get(65);
                 let is_partner = partner.is_some() && old.get(65) == partner.as_ref();

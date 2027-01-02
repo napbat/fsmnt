@@ -202,6 +202,7 @@ where
 ///     parent_record,
 /// );
 /// for entry in scanner {
+///     let entry = entry.unwrap();
 ///     println!("Recovered: {} (score {})", entry.file_name().name(), entry.validation().score());
 /// }
 /// ```

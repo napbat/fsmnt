@@ -5,6 +5,10 @@
 //! of the index allocation. An insertion splits a full node, and a removal joins
 //! a node that is almost empty with its neighbor. So all leaves have the same
 //! depth.
+//!
+//! A node that gets other entries goes to a free block, and so does each node
+//! above it. The old tree stays whole until the file record has the new root, so
+//! one write changes the whole tree.
 
 use alloc::vec::Vec;
 use core::cmp::Ordering;
@@ -13,7 +17,7 @@ use core::ops::Range;
 use fsmnt_parser_core::memory::{try_push, try_to_vec, try_zeroed};
 
 use super::attribute::{Attribute, Body, Mapped, kind};
-use super::bytes::{append, long, narrow, offset16, offset32, put, short, splice, u16_at, u32_at, u64_at, wide};
+use super::bytes::{append, long, narrow, offset32, put, short, splice, u32_at, u64_at, wide};
 use super::inode::Inode;
 use super::runs::Runs;
 use super::stage::Rank;
@@ -22,12 +26,18 @@ use crate::error::{NtfsError, Result};
 use crate::helpers::utf16le_units;
 use crate::io::{Read, Seek};
 
+mod entry;
+
+pub(super) use entry::{NAME_OFFSET, data_entry, entry_data, entry_key, key_name, name_entry};
+
+use entry::{
+    ENTRY_HEADER, before, check_entries, child, entry_range, is_last, last_entry, last_with,
+    middle, root_count, set_child, with_child,
+};
+
 /// The name of the index of a directory, in UTF-16LE.
 pub(super) const FILE_NAMES: &[u8] = b"$\0I\x003\x000\0";
 
-const ENTRY_HEADER: usize = 16;
-const HAS_CHILD: u16 = 1;
-const IS_LAST: u16 = 2;
 const ROOT_HEADER: usize = 32;
 const BLOCK_HEADER: usize = 24;
 const MAX_DEPTH: usize = 32;
@@ -36,9 +46,6 @@ const MAX_DEPTH: usize = 32;
 const MIN_BLOCK: usize = 2048;
 const MAX_BLOCK: usize = 64 * 1024;
 const MAX_BITMAP: u64 = 1024 * 1024;
-/// The offset of the name in the key of a directory entry.
-pub(super) const NAME_OFFSET: usize = 66;
-
 /// How an index sorts its keys.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Collation {
@@ -64,8 +71,9 @@ pub(super) struct Index {
 struct Node {
     block: Option<u64>,
     entries: Vec<u8>,
-    /// The bytes that the entries had on the volume.
-    old_size: usize,
+    /// Whether this operation took the block, so that the volume does not use it
+    /// yet.
+    is_new: bool,
 }
 
 /// A node on the way to a key, and the offset of the entry there.
@@ -81,152 +89,6 @@ struct Step {
 struct Path {
     steps: Vec<Step>,
     is_found: bool,
-}
-
-fn entry_length(entries: &[u8], at: usize) -> usize {
-    offset16(entries, at + 8).unwrap_or(0)
-}
-
-fn entry_range(entries: &[u8], at: usize) -> Range<usize> {
-    at..at + entry_length(entries, at)
-}
-
-fn flags(entries: &[u8], at: usize) -> u16 {
-    u16_at(entries, at + 12).unwrap_or(IS_LAST)
-}
-
-fn is_last(entries: &[u8], at: usize) -> bool {
-    flags(entries, at) & IS_LAST != 0
-}
-
-/// The key of an entry without its header.
-pub(super) fn entry_key(entry: &[u8]) -> &[u8] {
-    let length = offset16(entry, 10).unwrap_or(0);
-    entry.get(ENTRY_HEADER..ENTRY_HEADER + length).unwrap_or(&[])
-}
-
-/// The data of an entry that has no file reference.
-pub(super) fn entry_data(entry: &[u8]) -> Option<&[u8]> {
-    let start = offset16(entry, 0)?;
-    entry.get(start..start + offset16(entry, 2)?)
-}
-
-fn child(entries: &[u8], at: usize) -> Option<u64> {
-    if flags(entries, at) & HAS_CHILD == 0 {
-        return None;
-    }
-    u64_at(entries, entry_range(entries, at).end.checked_sub(8)?)
-}
-
-/// The offset of the last entry, which has no key.
-fn last_entry(entries: &[u8]) -> usize {
-    let mut at = 0;
-    while !is_last(entries, at) {
-        at = entry_range(entries, at).end;
-    }
-    at
-}
-
-/// Copies an entry with another child.
-fn with_child(entry: &[u8], new: Option<u64>) -> Result<Vec<u8>> {
-    let old = if child(entry, 0).is_some() { 8 } else { 0 };
-    let mut result = Vec::new();
-    result.try_reserve_exact(entry.len() + 8)?;
-    result.extend_from_slice(&entry[..entry.len() - old]);
-    let mut flags = flags(entry, 0) & !HAS_CHILD;
-    if let Some(new) = new {
-        result.extend_from_slice(&new.to_le_bytes());
-        flags |= HAS_CHILD;
-    }
-    let length = short(result.len());
-    put(&mut result, 8, &length.to_le_bytes());
-    put(&mut result, 12, &flags.to_le_bytes());
-    Ok(result)
-}
-
-fn last_with(new: Option<u64>) -> Result<Vec<u8>> {
-    let mut entry = [0; ENTRY_HEADER];
-    put(&mut entry, 8, &short(ENTRY_HEADER).to_le_bytes());
-    put(&mut entry, 12, &IS_LAST.to_le_bytes());
-    with_child(&entry, new)
-}
-
-/// Makes an entry for a file name.
-pub(super) fn name_entry(reference: u64, key: &[u8]) -> Result<Vec<u8>> {
-    let mut entry = try_zeroed((ENTRY_HEADER + key.len()).next_multiple_of(8))?;
-    let length = short(entry.len());
-    put(&mut entry, 0, &reference.to_le_bytes());
-    put(&mut entry, 8, &length.to_le_bytes());
-    put(&mut entry, 10, &short(key.len()).to_le_bytes());
-    put(&mut entry, ENTRY_HEADER, key);
-    Ok(entry)
-}
-
-/// Makes an entry of a system file. `tail` is the padding after the data.
-pub(super) fn data_entry(key: &[u8], data: &[u8], tail: &[u8]) -> Result<Vec<u8>> {
-    let start = ENTRY_HEADER + key.len();
-    let length = (start + data.len() + tail.len()).next_multiple_of(8);
-    let mut entry = try_zeroed(length)?;
-    put(&mut entry, 0, &short(start).to_le_bytes());
-    put(&mut entry, 2, &short(data.len()).to_le_bytes());
-    put(&mut entry, 8, &short(length).to_le_bytes());
-    put(&mut entry, 10, &short(key.len()).to_le_bytes());
-    put(&mut entry, ENTRY_HEADER, key);
-    put(&mut entry, start, data);
-    put(&mut entry, start + data.len(), tail);
-    Ok(entry)
-}
-
-/// The name in the key of a directory entry, in UTF-16LE.
-pub(super) fn key_name(key: &[u8]) -> &[u8] {
-    let length = key.get(64).map_or(0, |length| 2 * usize::from(*length));
-    key.get(NAME_OFFSET..NAME_OFFSET + length).unwrap_or(&[])
-}
-
-/// Checks that the entries fill a node and that only the last one has no key.
-fn check_entries(entries: &[u8], has_children: bool) -> bool {
-    let mut at = 0;
-    loop {
-        let length = entry_length(entries, at);
-        let Some(entry) = entries.get(at..at + length) else {
-            return false;
-        };
-        let (entry_flags, tail) = (flags(entries, at), if has_children { 8 } else { 0 });
-        if length < ENTRY_HEADER + tail
-            || !length.is_multiple_of(8)
-            || (entry_flags & HAS_CHILD != 0) != has_children
-        {
-            return false;
-        }
-        at += length;
-        if entry_flags & IS_LAST != 0 {
-            return at == entries.len();
-        }
-        let key = offset16(entry, 10).unwrap_or(usize::MAX);
-        if key > length - ENTRY_HEADER - tail {
-            return false;
-        }
-    }
-}
-
-/// Returns the offset of the entry in the middle, with at least one entry on
-/// each side of it.
-fn middle(entries: &[u8]) -> Option<usize> {
-    let last = last_entry(entries);
-    let mut at = entry_range(entries, 0).end;
-    let mut best = None;
-    while at < last {
-        let end = entry_range(entries, at).end;
-        if end >= last && best.is_some() {
-            break;
-        }
-        best = Some(at);
-        if at >= last / 2 {
-            break;
-        }
-        at = end;
-    }
-    best
 }
 
 impl Volume {
@@ -250,7 +112,9 @@ impl Volume {
         const SECURITY_HASH: u32 = 0x12;
         const NUMBERS: u32 = 0x13;
 
-        let root = inode.find(kind::INDEX_ROOT, name).and_then(Attribute::value);
+        let root = inode
+            .find(kind::INDEX_ROOT, name)
+            .and_then(Attribute::value);
         let root = root.ok_or_else(|| inode.damaged("it has no index"))?;
         let collation = match u32_at(root, 4) {
             Some(FILE_NAME_ORDER) => Collation::FileName,
@@ -347,7 +211,9 @@ impl Index {
         let node = match block {
             None => {
                 let root = self.inode.find(kind::INDEX_ROOT, self.name);
-                let root = root.and_then(Attribute::value).ok_or_else(|| self.damaged())?;
+                let root = root
+                    .and_then(Attribute::value)
+                    .ok_or_else(|| self.damaged())?;
                 root.get(16..)
             }
             Some(number) => {
@@ -368,14 +234,36 @@ impl Index {
             check_entries(entries, has_children).then_some(entries)
         });
         let entries = try_to_vec(entries.ok_or_else(|| self.damaged())?)?;
+        let is_new = match block {
+            Some(number) => volume.is_new_block(self.allocation()?, number * self.block_unit),
+            None => false,
+        };
         Ok(Node {
             block,
-            old_size: entries.len(),
             entries,
+            is_new,
         })
     }
 
-    fn store(&mut self, volume: &mut Volume, node: &Node) -> Result<()> {
+    /// Stores a node with other entries. A block of the old tree does not change:
+    /// the node gets a new one, and the caller changes the node above it.
+    fn store<T: Disk>(&mut self, volume: &mut Volume, fs: &mut T, node: &mut Node) -> Result<()> {
+        if node.block.is_some() && !node.is_new {
+            match self.new_node(volume, fs) {
+                Ok(new) => {
+                    self.free_block(volume, fs, node.block)?;
+                    (node.block, node.is_new) = (new.block, true);
+                }
+                // A user must be able to remove a file from a full volume. So the
+                // node stays, and a cut can leave an index that needs a repair.
+                Err(NtfsError::DiskFull) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.write(volume, node)
+    }
+
+    fn write(&mut self, volume: &mut Volume, node: &Node) -> Result<()> {
         let Some(number) = node.block else {
             let Some(root) = self.inode.value_mut(kind::INDEX_ROOT, self.name) else {
                 return Err(self.damaged());
@@ -386,20 +274,30 @@ impl Index {
         let mut block = try_zeroed(self.block_size)?;
         put(&mut block, 0, b"INDX");
         put(&mut block, 4, &short(BLOCK_HEADER + 16).to_le_bytes());
-        put(&mut block, 6, &short(1 + self.block_size / 512).to_le_bytes());
+        put(
+            &mut block,
+            6,
+            &short(1 + self.block_size / 512).to_le_bytes(),
+        );
         put(&mut block, 16, &number.to_le_bytes());
         put(&mut block, 24, &long(start - BLOCK_HEADER).to_le_bytes());
         let end = start + node.entries.len();
         put(&mut block, 28, &long(end - BLOCK_HEADER).to_le_bytes());
-        put(&mut block, 32, &long(self.block_size - BLOCK_HEADER).to_le_bytes());
+        put(
+            &mut block,
+            32,
+            &long(self.block_size - BLOCK_HEADER).to_le_bytes(),
+        );
         block[36] = u8::from(child(&node.entries, 0).is_some());
         put(&mut block, start, &node.entries);
-        let rank = match node.old_size {
-            0 => Rank::New,
-            old if old < node.entries.len() => Rank::Grown,
-            _ => Rank::Shrunk,
-        };
-        volume.put_block(self.allocation()?, number * self.block_unit, block, true, rank)
+        let rank = if node.is_new { Rank::New } else { Rank::Record };
+        volume.put_block(
+            self.allocation()?,
+            number * self.block_unit,
+            block,
+            true,
+            rank,
+        )
     }
 
     /// Searches for a key. `compare` tells how it compares with each key.
@@ -447,7 +345,9 @@ impl Index {
         fs: &mut T,
         key: &[u8],
     ) -> Result<(Path, Node)> {
-        self.search(volume, fs, |other| volume.compare_keys(self.collation, key, other))
+        self.search(volume, fs, |other| {
+            volume.compare_keys(self.collation, key, other)
+        })
     }
 
     /// Returns the first entry for which `compare` finds the same key.
@@ -471,7 +371,9 @@ impl Index {
         fs: &mut T,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>> {
-        self.find(volume, fs, |other| volume.compare_keys(self.collation, key, other))
+        self.find(volume, fs, |other| {
+            volume.compare_keys(self.collation, key, other)
+        })
     }
 
     /// Returns the first entry whose key is not smaller than `key`.
@@ -569,7 +471,7 @@ impl Index {
         let step = step.ok_or_else(|| self.damaged())?;
         let range = entry_range(&node.entries, step.at);
         change(&mut node.entries[range]);
-        self.store(volume, &node)?;
+        self.write(volume, &node)?;
         Ok(node.block.is_none())
     }
 
@@ -589,7 +491,7 @@ impl Index {
         self.settle(volume, fs, path.steps, node)
     }
 
-    /// Stores a node, and splits it and the nodes above it if they are full.
+    /// Stores a node and the nodes above it, and splits the ones that are full.
     fn settle<T: Disk>(
         &mut self,
         volume: &mut Volume,
@@ -601,13 +503,19 @@ impl Index {
             if node.block.is_none() {
                 return self.settle_root(volume, fs, node);
             }
-            if node.entries.len() <= self.capacity() {
-                return self.store(volume, &node);
-            }
             let step = steps.pop().ok_or_else(|| self.damaged())?;
             let mut parent = self.load(volume, fs, step.block)?;
-            let right = self.new_node(volume, fs)?;
-            self.split(volume, node, right, (&mut parent, step.at..step.at))?;
+            if node.entries.len() <= self.capacity() {
+                let old = node.block;
+                self.store(volume, fs, &mut node)?;
+                if node.block == old {
+                    return Ok(());
+                }
+                set_child(&mut parent.entries, step.at, node.block);
+            } else {
+                let right = self.new_node(volume, fs)?;
+                self.split(volume, fs, (node, right), (&mut parent, step.at..step.at))?;
+            }
             node = parent;
         }
     }
@@ -615,31 +523,30 @@ impl Index {
     /// Divides the entries of `left` between it and the empty node `right`. The
     /// entry in the middle goes to the parent, in the place of `range`. The
     /// entry after that gets the child `right`.
-    fn split(
+    fn split<T: Disk>(
         &mut self,
         volume: &mut Volume,
-        mut left: Node,
-        mut right: Node,
+        fs: &mut T,
+        (mut left, mut right): (Node, Node),
         (parent, range): (&mut Node, Range<usize>),
     ) -> Result<()> {
         let at = middle(&left.entries).ok_or_else(|| self.damaged())?;
         let entry = entry_range(&left.entries, at);
         right.entries = try_to_vec(&left.entries[entry.end..])?;
-        let middle = with_child(&left.entries[entry], left.block)?;
+        let middle = try_to_vec(&left.entries[entry])?;
         let last = last_with(child(&left.entries, at))?;
         splice(&mut left.entries, at.., &last)?;
         if left.entries.len().max(right.entries.len()) > self.capacity() {
             return Err(self.damaged());
         }
-
-        let next = parent.entries.get(range.end..).filter(|rest| !rest.is_empty());
-        let next = next.ok_or_else(|| self.damaged())?;
-        let next = with_child(&next[entry_range(next, 0)], right.block)?;
-        let next_range = entry_range(&parent.entries, range.end);
-        parent.entries[next_range].copy_from_slice(&next);
-        splice(&mut parent.entries, range, &middle)?;
-        self.store(volume, &right)?;
-        self.store(volume, &left)
+        self.store(volume, fs, &mut right)?;
+        self.store(volume, fs, &mut left)?;
+        set_child(&mut parent.entries, range.end, right.block);
+        splice(
+            &mut parent.entries,
+            range,
+            &with_child(&middle, left.block)?,
+        )
     }
 
     /// Stores the root. If it is too large for the file record, its entries go to
@@ -651,7 +558,7 @@ impl Index {
         mut root: Node,
     ) -> Result<()> {
         loop {
-            self.store(volume, &root)?;
+            self.write(volume, &root)?;
             if volume.fits(&self.inode) {
                 return Ok(());
             }
@@ -666,7 +573,7 @@ impl Index {
             if below.entries.len() > self.capacity() {
                 return Err(self.damaged());
             }
-            self.store(volume, &below)?;
+            self.write(volume, &below)?;
         }
     }
 
@@ -729,39 +636,43 @@ impl Index {
             let mut parent = self.load(volume, fs, step.block)?;
             let (left_at, right_at) = match before(&parent.entries, step.at) {
                 Some(left) => (left, step.at),
-                None if is_last(&parent.entries, step.at) => break,
+                None if is_last(&parent.entries, step.at) => {
+                    try_push(&mut steps, step)?;
+                    break;
+                }
                 None => (step.at, entry_range(&parent.entries, step.at).end),
             };
             let is_left = left_at == step.at;
             let sibling = child(&parent.entries, if is_left { right_at } else { left_at });
             let sibling = self.load(volume, fs, Some(sibling.ok_or_else(|| self.damaged())?))?;
-            let is_empty = is_last(&node.entries, 0);
-            let (mut left, right) = if is_left { (node, sibling) } else { (sibling, node) };
-
-            let end = last_entry(&left.entries);
             let separator = &parent.entries[left_at..right_at];
-            let separator = with_child(separator, child(&left.entries, end))?;
-            let joined = end + separator.len() + right.entries.len();
-            if joined > self.capacity() && !is_empty {
-                let node = if is_left { left } else { right };
-                return self.store(volume, &node);
+            // The last entry of the left node becomes the separator.
+            let joined = node.entries.len() + sibling.entries.len() + separator.len();
+            if joined - ENTRY_HEADER > self.capacity() && !is_last(&node.entries, 0) {
+                try_push(&mut steps, step)?;
+                break;
             }
+            let (mut left, right) = if is_left {
+                (node, sibling)
+            } else {
+                (sibling, node)
+            };
+            let end = last_entry(&left.entries);
+            let separator = with_child(separator, child(&left.entries, end))?;
             splice(&mut left.entries, end.., &separator)?;
             append(&mut left.entries, &right.entries)?;
-            if joined > self.capacity() {
+            if left.entries.len() > self.capacity() {
                 // The neighbor gives some of its entries.
-                self.split(volume, left, right, (&mut parent, left_at..right_at))?;
+                self.split(volume, fs, (left, right), (&mut parent, left_at..right_at))?;
                 return self.settle(volume, fs, steps, parent);
             }
-            self.store(volume, &left)?;
+            self.store(volume, fs, &mut left)?;
             self.free_block(volume, fs, right.block)?;
-            let next = entry_range(&parent.entries, right_at);
-            let entry = with_child(&parent.entries[next.clone()], left.block)?;
-            splice(&mut parent.entries, next, &entry)?;
+            set_child(&mut parent.entries, right_at, left.block);
             parent.entries.drain(left_at..right_at);
             node = parent;
         }
-        self.store(volume, &node)?;
+        self.settle(volume, fs, steps, node)?;
         let root = self.load(volume, fs, None)?;
         self.collapse_root(volume, fs, root)
     }
@@ -783,10 +694,10 @@ impl Index {
                 return Ok(());
             }
             let old = core::mem::replace(&mut root.entries, node.entries);
-            self.store(volume, &root)?;
+            self.write(volume, &root)?;
             if !volume.fits(&self.inode) && !is_last(&root.entries, 0) {
                 root.entries = old;
-                return self.store(volume, &root);
+                return self.write(volume, &root);
             }
             self.free_block(volume, fs, Some(below))?;
         }
@@ -833,8 +744,7 @@ impl Index {
                 let start = byte / wide(PART) * wide(PART);
                 let mut block = volume.read_block(fs, &mapped.runs, start, PART, None)?;
                 change(&mut block[narrow(byte - start)?]);
-                let rank = if is_used { Rank::Grown } else { Rank::Shrunk };
-                volume.put_block(&mapped.runs, start, block, false, rank)
+                volume.put_block(&mapped.runs, start, block, false, Rank::Record)
             }
         }
     }
@@ -846,7 +756,8 @@ impl Index {
         block: Option<u64>,
     ) -> Result<()> {
         let offset = block.ok_or_else(|| self.damaged())? * self.block_unit;
-        volume.drop_block(self.allocation()?, offset);
+        // The old tree on the volume can use the block until the end.
+        volume.retire_block(self.allocation()?, offset)?;
         self.set_block(volume, fs, offset / wide(self.block_size), false)
     }
 
@@ -873,11 +784,20 @@ impl Index {
         }
         let block_size = wide(self.block_size);
         let bitmap = self.load_bitmap(volume, fs)?;
-        let free = bitmap.iter().position(|byte| *byte != 0xFF);
-        let free = free.map_or(8 * wide(bitmap.len()), |at| {
-            8 * wide(at) + u64::from(bitmap[at].trailing_ones())
-        });
-        if free >= 8 * wide(bitmap.len()) {
+        let count = 8 * wide(bitmap.len());
+        let mut free = 0;
+        while free < count {
+            let byte = bitmap[narrow(free / 8)?];
+            let is_used = byte >> (free % 8) & 1 == 1;
+            if byte == 0xFF {
+                free = free / 8 * 8 + 8;
+            } else if is_used || volume.is_retired(self.allocation()?, free * block_size) {
+                free += 1;
+            } else {
+                break;
+            }
+        }
+        if free >= count {
             self.grow_bitmap(volume, fs)?;
         }
 
@@ -897,7 +817,7 @@ impl Index {
         Ok(Node {
             block: Some(free * block_size / self.block_unit),
             entries: Vec::new(),
-            old_size: 0,
+            is_new: true,
         })
     }
 
@@ -949,24 +869,4 @@ impl Index {
             }
         }
     }
-}
-
-/// The number of entries with a key, up to two.
-fn root_count(entries: &[u8]) -> usize {
-    if is_last(entries, 0) {
-        return 0;
-    }
-    let second = entry_range(entries, 0).end;
-    if is_last(entries, second) { 1 } else { 2 }
-}
-
-/// The offset of the entry before the one at `at`.
-fn before(entries: &[u8], at: usize) -> Option<usize> {
-    let mut previous = None;
-    let mut next = 0;
-    while next < at {
-        previous = Some(next);
-        next = entry_range(entries, next).end;
-    }
-    previous
 }

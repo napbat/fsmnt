@@ -1,16 +1,18 @@
 //! The structures of a volume that all operations share.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use fsmnt_parser_core::memory::{Shared, try_push, try_zeroed};
+use fsmnt_parser_core::memory::{Shared, try_box_with, try_push, try_zeroed};
 
 use super::attribute::{Attribute, Body, kind};
 use super::bitmap::Bitmap;
 use super::bytes::{fill_at, narrow, put, short, u16_at, wide};
+use super::cache::Cache;
 use super::inode::{FLAG_IN_USE, Inode};
 use super::runs::{Run, Runs};
-use super::stage::{Rank, Stage, protect, unprotect};
+use super::stage::{Rank, Stage, protect};
 use crate::error::{NtfsError, Result};
 use crate::io::{Read, Seek, Write};
 use crate::ntfs::Ntfs;
@@ -59,6 +61,7 @@ pub(super) struct Volume {
     pub(super) mirror: Runs,
     pub(super) mirrored: u64,
     pub(super) stage: Stage,
+    pub(super) cache: Cache,
     pub(super) services: Services,
     /// Whether the headers of the file records have the form of version 3.1.
     pub(super) has_record_numbers: bool,
@@ -89,7 +92,7 @@ fn mapped_data(inode: &Inode, kind: u32) -> Result<(Runs, u64)> {
 
 impl Volume {
     /// Reads the tables of the volume. `ntfs` must have its `$UpCase` table.
-    pub(super) fn open<T: Read + Seek>(fs: &mut T, ntfs: Shared<Ntfs>) -> Result<Self> {
+    pub(super) fn open<T: Read + Seek>(fs: &mut T, ntfs: Shared<Ntfs>) -> Result<Box<Self>> {
         const MIRROR_RECORD: u64 = 1;
         const BITMAP_RECORD: u64 = 6;
 
@@ -98,7 +101,10 @@ impl Volume {
         let clusters = ntfs.size() / cluster_size;
         // The first record tells where all the others are.
         let mut mft = Runs::default();
-        let first = ntfs.mft_position().value().ok_or(NtfsError::InvalidMftLcn)?;
+        let first = ntfs
+            .mft_position()
+            .value()
+            .ok_or(NtfsError::InvalidMftLcn)?;
         mft.push(Run {
             lcn: Some(first.get() / cluster_size),
             length: wide(record_size).div_ceil(cluster_size),
@@ -106,17 +112,20 @@ impl Volume {
         let empty = |fs: &mut T, bits| {
             Bitmap::open(fs, Runs::default(), cluster_size, bits, FIRST_USER_RECORD)
         };
-        let mut volume = Self {
+        // The structure is too large for a small stack.
+        let (clusters_bitmap, records) = (empty(fs, 0)?, empty(fs, 0)?);
+        let mut volume = try_box_with(|| Self {
             cluster_size,
             record_size,
             cluster_count: clusters,
-            clusters: empty(fs, 0)?,
-            records: empty(fs, 0)?,
+            clusters: clusters_bitmap,
+            records,
             mft,
             mft_before: None,
             mirror: Runs::default(),
             mirrored: 0,
             stage: Stage::default(),
+            cache: Cache::default(),
             services: Services::default(),
             has_record_numbers: true,
             security_cache: None,
@@ -126,7 +135,7 @@ impl Volume {
             next_cluster: 0,
             next_record: FIRST_USER_RECORD,
             ntfs,
-        };
+        })?;
         volume.has_record_numbers = volume.load_table(fs)?;
 
         let (runs, size) = mapped_data(&volume.load_inode(fs, MIRROR_RECORD)?, kind::DATA)?;
@@ -186,6 +195,7 @@ impl Volume {
     /// Reads the tables again after a write failed.
     pub(super) fn reload<T: Read + Seek>(&mut self, fs: &mut T) -> Result<()> {
         self.security_cache = None;
+        self.cache.clear();
         self.load_table(fs)?;
         self.clusters.count_free(fs)
     }
@@ -195,15 +205,13 @@ impl Volume {
         if let Some(data) = self.stage.record(number) {
             return Ok(fsmnt_parser_core::memory::try_to_vec(data)?);
         }
-        let mut data = try_zeroed(self.record_size)?;
         let offset = number
             .checked_mul(wide(self.record_size))
             .filter(|offset| offset / self.cluster_size < self.mft.length())
             .ok_or(NtfsError::InvalidFileRecordNumber {
                 file_record_number: number,
             })?;
-        self.mft.read(fs, self.cluster_size, offset, &mut data)?;
-        unprotect(data, offset, b"FILE")
+        self.read_stored(fs, &self.mft, offset, self.record_size, Some(b"FILE"))
     }
 
     /// The clusters that hold no `$MFT`, so that it can grow in one piece.
@@ -219,17 +227,22 @@ impl Volume {
         runs: &mut Runs,
         count: u64,
     ) -> Result<()> {
-        let hint = runs.next_lcn();
-        self.allocate_at(fs, runs, count, hint)
+        let (last, size) = (runs.next_lcn().map(|next| next - 1), runs.length());
+        self.allocate_after(fs, runs, count, (last, size))
     }
 
-    /// Adds `count` clusters to `runs`, close to `hint`.
-    pub(super) fn allocate_at<T: Read + Seek>(
+    /// Adds `count` clusters to `runs`, which is a part of a stream with `size`
+    /// clusters. They come after the cluster `last`, if the next one is free.
+    ///
+    /// A stream that cannot go on there gets a new place, with as much space
+    /// after it as it has clusters. So streams that grow at the same time have few
+    /// data runs.
+    pub(super) fn allocate_after<T: Read + Seek>(
         &mut self,
         fs: &mut T,
         runs: &mut Runs,
         mut count: u64,
-        hint: Option<u64>,
+        (last, size): (Option<u64>, u64),
     ) -> Result<()> {
         if count > self.clusters.available() {
             return Err(NtfsError::DiskFull);
@@ -238,25 +251,44 @@ impl Volume {
         if count == 0 {
             return Ok(());
         }
-        let mut hint = hint.unwrap_or(self.next_cluster);
+        let (mut hint, goes_on) = match last {
+            Some(last) if self.clusters.is_free(fs, last + 1)? => (last + 1, true),
+            _ => (self.next_cluster, false),
+        };
+        let space = if goes_on {
+            0
+        } else {
+            size.min(self.cluster_count / 64)
+        };
         while count > 0 {
             let found = self.clusters.take(fs, hint, count, 1, &zone)?;
             let length = found.end - found.start;
+            self.forget(found.start, length);
             runs.push(Run {
                 lcn: Some(found.start),
                 length,
             })?;
             count -= length;
             hint = found.end;
+            if !goes_on || found.contains(&self.next_cluster) {
+                self.next_cluster = hint + space;
+            }
         }
-        self.next_cluster = hint;
         Ok(())
+    }
+
+    /// Removes clusters that get another use from the cache.
+    fn forget(&mut self, lcn: u64, length: u64) {
+        let start = lcn * self.cluster_size;
+        self.cache
+            .forget(&(start..start + length * self.cluster_size));
     }
 
     /// Frees clusters at the end of the operation.
     pub(super) fn release(&mut self, runs: &Runs) -> Result<()> {
         for run in runs.list() {
             if let Some(lcn) = run.lcn {
+                self.forget(lcn, run.length);
                 self.clusters.release(lcn..lcn + run.length)?;
             }
         }
@@ -311,7 +343,11 @@ impl Volume {
         put(&mut header, 6, &short(sequence_count).to_le_bytes());
         put(&mut header, 16, &1_u16.to_le_bytes());
         put(&mut header, 20, &short(length).to_le_bytes());
-        put(&mut header, 28, &super::bytes::long(self.record_size).to_le_bytes());
+        put(
+            &mut header,
+            28,
+            &super::bytes::long(self.record_size).to_le_bytes(),
+        );
         if self.has_record_numbers {
             let number = u32::try_from(number).map_err(|_| NtfsError::DiskFull)?;
             put(&mut header, 44, &number.to_le_bytes());
@@ -329,6 +365,7 @@ impl Volume {
         let hint = self.mft.next_lcn().unwrap_or(0);
         let found = self.clusters.take(fs, hint, step, unit, &(0..0))?;
 
+        self.forget(found.start, found.end - found.start);
         let mut mft = self.mft.try_clone()?;
         let first = mft.length() * self.cluster_size / record_size;
         mft.push(Run {
@@ -339,7 +376,9 @@ impl Volume {
         let count = size / record_size;
         self.write_empty_records(fs, &mft, first..count)?;
 
-        let bitmap = inode.find_mut(kind::BITMAP, &[]).map(|attribute| &mut attribute.body);
+        let bitmap = inode
+            .find_mut(kind::BITMAP, &[])
+            .map(|attribute| &mut attribute.body);
         let Some(Body::Mapped(bitmap)) = bitmap else {
             return Err(NtfsError::NotWritable {
                 reason: "the bitmap of its $MFT has no clusters",
@@ -360,8 +399,9 @@ impl Volume {
             bitmap.initialized = bitmap_size;
         }
         let new_bitmap = bitmap.runs.try_clone()?;
-        if let Some(Body::Mapped(data)) =
-            inode.find_mut(kind::DATA, &[]).map(|attribute| &mut attribute.body)
+        if let Some(Body::Mapped(data)) = inode
+            .find_mut(kind::DATA, &[])
+            .map(|attribute| &mut attribute.body)
         {
             data.runs = mft.try_clone()?;
             data.size = size;
@@ -396,7 +436,11 @@ impl Volume {
             super::bytes::append(&mut block, &u32::MAX.to_le_bytes())?;
             fsmnt_parser_core::memory::try_resize(&mut block, start + self.record_size)?;
             let record = &mut block[start..];
-            put(record, 24, &super::bytes::long(header.len() + 8).to_le_bytes());
+            put(
+                record,
+                24,
+                &super::bytes::long(header.len() + 8).to_le_bytes(),
+            );
             protect(record)?;
             if wide(block.len()) >= TABLE_STEP || number + 1 == numbers.end {
                 let offset = first * wide(self.record_size);
@@ -457,9 +501,16 @@ impl Volume {
                 Ok(())
             }
             Body::Mapped(mapped) => {
-                let valid = narrow(mapped.initialized.saturating_sub(offset).min(wide(data.len())))?;
+                let valid = narrow(
+                    mapped
+                        .initialized
+                        .saturating_sub(offset)
+                        .min(wide(data.len())),
+                )?;
                 data[valid..].fill(0);
-                mapped.runs.read(fs, self.cluster_size, offset, &mut data[..valid])
+                mapped
+                    .runs
+                    .read(fs, self.cluster_size, offset, &mut data[..valid])
             }
         }
     }

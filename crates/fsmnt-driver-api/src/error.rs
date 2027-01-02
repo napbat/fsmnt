@@ -56,6 +56,13 @@ pub enum OpenError {
         /// The name of the driver.
         driver: &'static str,
     },
+
+    /// The driver cannot repair a volume.
+    #[error("filesystem driver {driver:?} cannot repair a volume before it changes it")]
+    UnsupportedRepair {
+        /// The name of the driver.
+        driver: &'static str,
+    },
 }
 
 impl From<OpenError> for FsError {

@@ -39,9 +39,9 @@ impl Ext {
     ///
     /// # Errors
     ///
-    /// Returns [`ExtError::InvalidFscryptPolicy`] when the key is too short
+    /// Returns [`ExtError::InvalidFscryptPolicy`](crate::ExtError::InvalidFscryptPolicy) when the key is too short
     /// for every v1 algorithm supported by this crate, and
-    /// [`ExtError::OutOfMemory`] when there is no memory for it.
+    /// [`ExtError::OutOfMemory`](crate::ExtError::OutOfMemory) when there is no memory for it.
     #[cfg(feature = "fscrypt")]
     pub fn add_fscrypt_v1_key(
         &mut self,
@@ -62,7 +62,7 @@ impl Ext {
     ///
     /// # Errors
     ///
-    /// Returns [`ExtError::OutOfMemory`] when there is no memory for the key.
+    /// Returns [`ExtError::OutOfMemory`](crate::ExtError::OutOfMemory) when there is no memory for the key.
     #[cfg(feature = "fscrypt")]
     pub fn add_fscrypt_v2_key(
         &mut self,
@@ -93,7 +93,7 @@ impl Ext {
     ///
     /// # Errors
     ///
-    /// Returns [`ExtError::OutOfMemory`] when there is no memory for the key.
+    /// Returns [`ExtError::OutOfMemory`](crate::ExtError::OutOfMemory) when there is no memory for the key.
     #[cfg(feature = "fscrypt")]
     pub fn add_fscrypt_v2_wrapped_key(
         &mut self,

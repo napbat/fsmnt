@@ -8,14 +8,20 @@ use fs_ntfs::NtfsError;
 use fsmnt_parser_core::io::{ErrorKind, ReadAt, Result, WriteAt};
 use fsmnt_testkit::{SharedImage, fail_each_allocation};
 
-use crate::check::Checker;
 use crate::support::{Open, bytes, contents, empty, pattern, time};
+use fsmnt_testkit::ntfs::Checker;
+
+/// Writes, each with its offset.
+type Writes = Vec<(u64, Vec<u8>)>;
+/// The content of each stream, by the reference to its file and by its name.
+type Streams = BTreeMap<(u64, String), Vec<u8>>;
+type Operation = fn(&Open<Faulty>) -> fs_ntfs::Result<()>;
 
 /// A source that records each write, and can fail one of them.
 #[derive(Clone)]
 struct Faulty {
     inner: SharedImage,
-    writes: Arc<Mutex<Vec<(u64, Vec<u8>)>>>,
+    writes: Arc<Mutex<Writes>>,
     fails_at: Option<usize>,
 }
 
@@ -59,42 +65,64 @@ impl WriteAt for Faulty {
 }
 
 /// Each operation of this list changes other structures.
-fn operations() -> Vec<fn(&Open<Faulty>) -> fs_ntfs::Result<()>> {
+fn operations() -> Vec<Operation> {
     vec![
         |open| {
             let fs = &mut open.fs();
             let file = open.writer.create_file(fs, "d/new", time(5))?;
-            open.writer.write(fs, &file, 0, &pattern(8, 30_000), time(5)).map(drop)
+            open.writer
+                .write(fs, &file, 0, &pattern(8, 30_000), time(5))
+                .map(drop)
         },
-        |open| open.writer.create_directory(&mut open.fs(), "d/directory", time(5)),
-        |open| open.writer.rename(&mut open.fs(), "d/n3", "e/moved", false, time(6)),
-        |open| open.writer.rename(&mut open.fs(), "d/n4", "d/n5", true, time(6)),
-        |open| open.writer.create_hard_link(&mut open.fs(), "d/n6", "e/link", time(6)),
+        |open| {
+            open.writer
+                .create_directory(&mut open.fs(), "d/directory", time(5))
+        },
+        |open| {
+            open.writer
+                .rename(&mut open.fs(), "d/n3", "e/moved", false, time(6))
+        },
+        |open| {
+            open.writer
+                .rename(&mut open.fs(), "d/n4", "d/n5", true, time(6))
+        },
+        |open| {
+            open.writer
+                .create_hard_link(&mut open.fs(), "d/n6", "e/link", time(6))
+        },
         |open| open.writer.remove_file(&mut open.fs(), "d/n7", time(6)),
         |open| {
             (20..50).try_for_each(|index| {
-                open.writer.remove_file(&mut open.fs(), &format!("d/n{index}"), time(6))
+                open.writer
+                    .remove_file(&mut open.fs(), &format!("d/n{index}"), time(6))
             })
         },
         |open| {
             (100..140).try_for_each(|index| {
-                open.writer.create_file(&mut open.fs(), &format!("d/n{index}"), time(6)).map(drop)
+                open.writer
+                    .create_file(&mut open.fs(), &format!("d/n{index}"), time(6))
+                    .map(drop)
             })
         },
         |open| {
             let fs = &mut open.fs();
-            open.writer.create_symbolic_link(fs, "e/symbolic", "../d/n1", false, time(7))
+            open.writer
+                .create_symbolic_link(fs, "e/symbolic", "../d/n1", false, time(7))
         },
         |open| {
             let fs = &mut open.fs();
             let file = open.writer.open(fs, "big")?;
             open.writer.set_size(fs, &file, 5000, time(7))?;
-            open.writer.write(fs, &file, 60_000, b"end", time(7)).map(drop)
+            open.writer
+                .write(fs, &file, 60_000, b"end", time(7))
+                .map(drop)
         },
         |open| {
             let fs = &mut open.fs();
             let file = open.writer.create_stream(fs, "d/n1", "stream", time(7))?;
-            open.writer.write(fs, &file, 0, &[1; 2000], time(7)).map(drop)
+            open.writer
+                .write(fs, &file, 0, &[1; 2000], time(7))
+                .map(drop)
         },
     ]
 }
@@ -102,10 +130,15 @@ fn operations() -> Vec<fn(&Open<Faulty>) -> fs_ntfs::Result<()>> {
 fn start(cluster_size: usize) -> Vec<u8> {
     let open = Open::empty(cluster_size);
     for directory in ["d", "e"] {
-        open.writer.create_directory(&mut open.fs(), directory, time(1)).expect("create");
+        open.writer
+            .create_directory(&mut open.fs(), directory, time(1))
+            .expect("create");
     }
     for index in 0..60 {
-        drop(open.create(&format!("d/n{index}"), &pattern(index, usize::from(index) * 50)));
+        drop(open.create(
+            &format!("d/n{index}"),
+            &pattern(index, usize::from(index) * 50),
+        ));
     }
     drop(open.create("big", &pattern(7, 100_000)));
     open.close()
@@ -114,7 +147,16 @@ fn start(cluster_size: usize) -> Vec<u8> {
 /// The problems that a checker cannot repair without a loss.
 fn severe(image: &[u8]) -> Vec<String> {
     let problems = Checker::run(image).problems.into_iter();
-    let words = ["shares", "has a user", "outside", "is torn", "lists", "gap", "sizes"];
+    let words = [
+        "shares",
+        "has a user",
+        "outside",
+        "is torn",
+        "lists",
+        "gap",
+        "sizes",
+        "the index",
+    ];
     let is_severe = |problem: &String| {
         words.iter().any(|word| problem.contains(word)) && !problem.contains("$Reparse")
     };
@@ -122,7 +164,7 @@ fn severe(image: &[u8]) -> Vec<String> {
 }
 
 /// Checks that a cut volume still has each file that the operation did not touch.
-fn check_cut(image: &[u8], before: &BTreeMap<(u64, String), Vec<u8>>, after: &BTreeMap<(u64, String), Vec<u8>>, what: &str) {
+fn check_cut(image: &[u8], before: &Streams, after: &Streams, what: &str) {
     let problems = severe(image);
     assert!(problems.is_empty(), "{what}: {problems:#?}");
     let found = Checker::run(image).streams();
@@ -142,8 +184,11 @@ fn a_cut_after_each_write_loses_no_other_file() {
             operation(&open).expect("the operation");
             open.writer.finish(&mut open.fs()).expect("finish");
             let after = bytes(&open.source);
-            crate::check::check(&after);
-            let (before, after) = (Checker::run(&first).streams(), Checker::run(&after).streams());
+            fsmnt_testkit::ntfs::check(&after);
+            let (before, after) = (
+                Checker::run(&first).streams(),
+                Checker::run(&after).streams(),
+            );
             let mut image = first.clone();
             let writes = open.source.writes.lock().unwrap().clone();
             // The list of the log is long, and it changes no structure.
@@ -156,6 +201,41 @@ fn a_cut_after_each_write_loses_no_other_file() {
                     check_cut(&image, &before, &after, &what);
                 }
             }
+        }
+    }
+}
+
+/// Writes volumes that are cut in the middle of an operation into the directory
+/// `FSMNT_NTFS_IMAGES`, and next to each one the files that it must keep.
+#[test]
+#[ignore = "makes images for other programs to repair"]
+fn cut_images() {
+    let directory = std::env::var_os("FSMNT_NTFS_IMAGES").expect("the directory");
+    let directory = std::path::Path::new(&directory);
+    let first = start(4096);
+    for (number, operation) in operations().iter().enumerate() {
+        let open = Open::new(Faulty::new(first.clone(), None));
+        operation(&open).expect("the operation");
+        open.writer.finish(&mut open.fs()).expect("finish");
+        let (before, after) = (contents(&first), contents(&bytes(&open.source)));
+        let mut kept = contents(&first);
+        kept.files
+            .retain(|path, content| after.files.get(path) == Some(content));
+        assert!(kept.files.len() < before.files.len() + after.files.len());
+        let writes = open.source.writes.lock().unwrap().clone();
+        // The dirty flag comes first, in the record and in its copy.
+        let begin = 2;
+        let mut image = first.clone();
+        for (index, (offset, data)) in writes.iter().enumerate() {
+            let step = 1 + (writes.len() - begin) / 12;
+            if index > begin && (index - begin) % step == 0 {
+                let name = directory.join(format!("cut-{number}-{index}"));
+                std::fs::write(name.with_extension("img"), &image).expect("write");
+                let text = crate::torture::manifest(&kept);
+                std::fs::write(name.with_extension("txt"), text).expect("write");
+            }
+            let at = usize::try_from(*offset).unwrap();
+            image[at..at + data.len()].copy_from_slice(data);
         }
     }
 }
@@ -176,7 +256,9 @@ fn an_error_of_each_write_leaves_a_volume_that_goes_on() {
             // The next changes must not use what the failed one left.
             let fs = &mut open.fs();
             if let Ok(file) = open.writer.create_file(fs, "later", time(9)) {
-                let _ = open.writer.write(fs, &file, 0, &pattern(1, 50_000), time(9));
+                let _ = open
+                    .writer
+                    .write(fs, &file, 0, &pattern(1, 50_000), time(9));
             }
             let _ = open.writer.finish(fs);
             let what = format!("operation {number}, failed write {fails_at}");
@@ -187,13 +269,25 @@ fn an_error_of_each_write_leaves_a_volume_that_goes_on() {
 
 #[test]
 fn a_failed_allocation_changes_nothing() {
+    /// An operation must not allocate for itself.
+    static DATA: [u8; 30_000] = [1; 30_000];
+
     let first = start(4096);
     let before = contents(&first);
     let source = RefCell::new(SharedImage::new(Vec::new()));
-    let operations: [fn(&Open) -> fs_ntfs::Result<()>; 6] = [
-        |open| open.writer.create_directory(&mut open.fs(), "d/directory", time(5)),
-        |open| open.writer.rename(&mut open.fs(), "d/n3", "e/moved", false, time(6)),
-        |open| open.writer.rename(&mut open.fs(), "d/n4", "d/n5", true, time(6)),
+    let operations: [fn(&Open) -> fs_ntfs::Result<()>; 7] = [
+        |open| {
+            open.writer
+                .create_directory(&mut open.fs(), "d/directory", time(5))
+        },
+        |open| {
+            open.writer
+                .rename(&mut open.fs(), "d/n3", "e/moved", false, time(6))
+        },
+        |open| {
+            open.writer
+                .rename(&mut open.fs(), "d/n4", "d/n5", true, time(6))
+        },
         |open| open.writer.remove_file(&mut open.fs(), "d/n7", time(6)),
         |open| {
             let fs = &mut open.fs();
@@ -202,8 +296,18 @@ fn a_failed_allocation_changes_nothing() {
         },
         |open| {
             let fs = &mut open.fs();
+            let file = open.writer.open(fs, "big")?;
+            // The write starts in old data.
+            open.writer
+                .write(fs, &file, 95_000, &DATA, time(7))
+                .map(drop)
+        },
+        |open| {
+            let fs = &mut open.fs();
             let file = open.writer.open(fs, "d/n9")?;
-            open.writer.write(fs, &file, 100_000, &[1; 9000], time(7)).map(drop)
+            open.writer
+                .write(fs, &file, 100_000, &[1; 9000], time(7))
+                .map(drop)
         },
     ];
     for operation in operations {
@@ -218,7 +322,10 @@ fn a_failed_allocation_changes_nothing() {
                 let image = bytes(&*source.borrow());
                 let checker = Checker::run(&image);
                 assert!(checker.problems.is_empty(), "{:#?}", checker.problems);
-                assert!(contents(&image) == before, "the failed operation changed a file");
+                assert!(
+                    contents(&image) == before,
+                    "the failed operation changed a file"
+                );
                 matches!(error, NtfsError::OutOfMemory)
             },
         );

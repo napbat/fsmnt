@@ -131,11 +131,11 @@ pub use crate::structured_values::NtfsFileNamespace;
 pub use crate::time::{NTFS_TIMESTAMP_1997, NTFS_TIMESTAMP_2030, NtfsTime, TimestampBounds};
 pub use crate::traverse::{NtfsDirectory, NtfsDirectoryIter, NtfsTraversalEntry};
 pub use crate::upcase_table::{CaseSensitiveOrd, UpcaseOrd};
-pub use crate::write::{NtfsAttributeChange, NtfsHandle, NtfsStream, NtfsWriter};
 pub use crate::usn_journal::{
     NtfsUsnJournal, NtfsUsnRecords, UsnJournalMetadata, UsnReason, UsnRecord, UsnRecordV3,
     UsnRecordVersion, UsnSourceInfo,
 };
+pub use crate::write::{NtfsAttributeChange, NtfsHandle, NtfsStream, NtfsWriter};
 
 pub use crate::analysis::{
     NtfsMftMirrRecordStatus, NtfsMftMirrValidation, NtfsTimestampAnomaly,

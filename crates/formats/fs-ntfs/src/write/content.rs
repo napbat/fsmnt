@@ -13,7 +13,7 @@ use super::inode::Inode;
 use super::runs::Runs;
 use super::volume::Volume;
 use crate::error::{NtfsError, Result};
-use crate::io::{Read, Seek};
+use crate::io::{Read, Seek, Write};
 use crate::structured_values::NtfsFileAttributeFlags;
 #[cfg(feature = "compression")]
 use crate::{NtfsAttributeValueOwned, NtfsWofAttributeValue};
@@ -62,7 +62,9 @@ impl Content {
         name: &[u8],
     ) -> Result<Self> {
         let attributes = file_attributes(inode);
-        let tag = inode.value(kind::REPARSE_POINT).and_then(|value| u32_at(value, 0));
+        let tag = inode
+            .value(kind::REPARSE_POINT)
+            .and_then(|value| u32_at(value, 0));
         let is_wof = name.is_empty() && tag == Some(WOF_TAG);
         let mut content = Self {
             storage: Storage::Directory,
@@ -147,6 +149,47 @@ impl Content {
             Storage::Directory => return Err(NtfsError::IsADirectory),
         }
         Ok(buffer.len())
+    }
+
+    /// Writes the part of `data` whose clusters have valid data, or the other part.
+    /// `runs` are all clusters after the write.
+    pub(super) fn write_part<T: Write + Seek>(
+        &self,
+        fs: &mut T,
+        cluster_size: u64,
+        runs: &Runs,
+        (offset, data): (u64, &[u8]),
+        is_stored: bool,
+    ) -> Result<()> {
+        let end = offset + wide(data.len());
+        let mut write = |start: u64, stop: u64| {
+            let part = &data[narrow(start - offset)?..narrow(stop - offset)?];
+            runs.write(fs, cluster_size, start, part)
+        };
+        let Storage::Clusters {
+            runs: old, valid, ..
+        } = &self.storage
+        else {
+            return if is_stored {
+                Ok(())
+            } else {
+                write(offset, end)
+            };
+        };
+        let valid_end = end.min(*valid).max(offset);
+        let (first, last) = (offset / cluster_size, valid_end.div_ceil(cluster_size));
+        old.for_range(first, last, |vcn, run| {
+            let start = offset.max(vcn * cluster_size);
+            let stop = valid_end.min((vcn + run.length) * cluster_size);
+            if run.lcn.is_some() == is_stored && start < stop {
+                write(start, stop)?;
+            }
+            Ok(())
+        })?;
+        if !is_stored && valid_end < end {
+            write(valid_end, end)?;
+        }
+        Ok(())
     }
 
     /// Whether the clusters of `offset..end` exist and have valid data, so that

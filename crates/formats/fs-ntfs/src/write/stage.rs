@@ -10,10 +10,8 @@
 //! 1. the bits of the new clusters and records,
 //! 2. new records and index blocks, which nothing uses yet,
 //! 3. the record of `$MFT`, if the table is longer now,
-//! 4. index blocks with more entries,
-//! 5. file records,
-//! 6. index blocks with fewer entries,
-//! 7. records that are free now, and then the bits of all that is free.
+//! 4. file records, and index blocks that stay in their place,
+//! 5. records that are free now, and then the bits of all that is free.
 
 use alloc::vec::Vec;
 
@@ -32,20 +30,11 @@ use crate::types::NtfsPosition;
 pub(super) enum Rank {
     New,
     Table,
-    Grown,
     Record,
-    Shrunk,
     Free,
 }
 
-const ORDER: [Rank; 6] = [
-    Rank::New,
-    Rank::Table,
-    Rank::Grown,
-    Rank::Record,
-    Rank::Shrunk,
-    Rank::Free,
-];
+const ORDER: [Rank; 4] = [Rank::New, Rank::Table, Rank::Record, Rank::Free];
 
 #[derive(Debug)]
 struct StagedRecord {
@@ -70,12 +59,16 @@ struct StagedBlock {
 pub(super) struct Stage {
     records: Vec<StagedRecord>,
     blocks: Vec<StagedBlock>,
+    /// The places of blocks that the operation made free, and that the volume
+    /// still uses.
+    retired: Vec<u64>,
 }
 
 impl Stage {
     pub(super) fn clear(&mut self) {
         self.records.clear();
         self.blocks.clear();
+        self.retired.clear();
     }
 
     pub(super) fn record(&self, number: u64) -> Option<&[u8]> {
@@ -93,7 +86,10 @@ impl Stage {
             }
             return Ok(());
         }
-        Ok(try_push(&mut self.records, StagedRecord { number, data, rank })?)
+        Ok(try_push(
+            &mut self.records,
+            StagedRecord { number, data, rank },
+        )?)
     }
 
     fn block(&self, place: u64) -> Option<&StagedBlock> {
@@ -130,10 +126,10 @@ pub(super) fn protect(record: &mut [u8]) -> Result<()> {
 }
 
 /// Checks the signature of a record and takes its update sequence out.
-pub(super) fn unprotect(data: Vec<u8>, place: u64, signature: &'static [u8; 4]) -> Result<Vec<u8>> {
+pub(super) fn unprotect(data: Vec<u8>, place: u64, signature: &'static [u8]) -> Result<Vec<u8>> {
     let mut record = Record::new(data, NtfsPosition::new(place));
     let actual = record.signature()?;
-    if actual != *signature {
+    if actual != signature {
         return Err(NtfsError::InvalidFileSignature {
             position: record.position(),
             expected: signature,
@@ -153,18 +149,39 @@ impl Volume {
         runs: &Runs,
         offset: u64,
         length: usize,
-        signature: Option<&'static [u8; 4]>,
+        signature: Option<&'static [u8]>,
     ) -> Result<Vec<u8>> {
         let place = self.place(runs, offset)?;
-        if let Some(block) = self.stage.block(place).filter(|block| block.data.len() == length) {
+        if let Some(block) = self
+            .stage
+            .block(place)
+            .filter(|block| block.data.len() == length)
+        {
             return Ok(try_to_vec(&block.data)?);
+        }
+        self.read_stored(fs, runs, offset, length, signature)
+    }
+
+    /// Reads a block as it is on the volume or in the cache.
+    pub(super) fn read_stored<T: Read + Seek>(
+        &self,
+        fs: &mut T,
+        runs: &Runs,
+        offset: u64,
+        length: usize,
+        signature: Option<&'static [u8]>,
+    ) -> Result<Vec<u8>> {
+        let place = self.place(runs, offset)?;
+        if let Some(data) = self.cache.get(place, length)? {
+            return Ok(data);
         }
         let mut data = fsmnt_parser_core::memory::try_zeroed(length)?;
         runs.read(fs, self.cluster_size, offset, &mut data)?;
-        match signature {
-            Some(signature) => unprotect(data, place, signature),
-            None => Ok(data),
+        if let Some(signature) = signature {
+            data = unprotect(data, place, signature)?;
         }
+        self.cache.put(place, try_to_vec(&data)?);
+        Ok(data)
     }
 
     fn place(&self, runs: &Runs, offset: u64) -> Result<u64> {
@@ -193,12 +210,17 @@ impl Volume {
             return Ok(());
         }
         let mut parts = Vec::new();
-        runs.for_bytes(self.cluster_size, offset, wide(data.len()), |place, length| {
-            let place = place.ok_or(NtfsError::NotWritable {
-                reason: "a structure of it has a hole",
-            })?;
-            Ok(try_push(&mut parts, (place, narrow(length)?))?)
-        })?;
+        runs.for_bytes(
+            self.cluster_size,
+            offset,
+            wide(data.len()),
+            |place, length| {
+                let place = place.ok_or(NtfsError::NotWritable {
+                    reason: "a structure of it has a hole",
+                })?;
+                Ok(try_push(&mut parts, (place, narrow(length)?))?)
+            },
+        )?;
         let block = StagedBlock {
             place,
             parts,
@@ -209,11 +231,27 @@ impl Volume {
         Ok(try_push(&mut self.stage.blocks, block)?)
     }
 
-    /// Forgets a block whose clusters are free now.
-    pub(super) fn drop_block(&mut self, runs: &Runs, offset: u64) {
-        if let Ok(place) = self.place(runs, offset) {
-            self.stage.blocks.retain(|block| block.place != place);
+    /// Whether the operation itself took a block.
+    pub(super) fn is_new_block(&self, runs: &Runs, offset: u64) -> bool {
+        let block = self.place(runs, offset).ok();
+        let block = block.and_then(|place| self.stage.block(place));
+        block.is_some_and(|block| block.rank == Rank::New)
+    }
+
+    /// Forgets a block that is free at the end of the operation.
+    pub(super) fn retire_block(&mut self, runs: &Runs, offset: u64) -> Result<()> {
+        let place = self.place(runs, offset)?;
+        if !self.is_new_block(runs, offset) {
+            try_push(&mut self.stage.retired, place)?;
         }
+        self.stage.blocks.retain(|block| block.place != place);
+        Ok(())
+    }
+
+    /// Whether the volume uses a free block until the end of the operation.
+    pub(super) fn is_retired(&self, runs: &Runs, offset: u64) -> bool {
+        let place = self.place(runs, offset);
+        place.is_ok_and(|place| self.stage.retired.contains(&place))
     }
 
     /// Writes all changes of the operation.
@@ -221,6 +259,9 @@ impl Volume {
     /// This needs no memory, so only the source can make it fail.
     pub(super) fn commit<T: Disk>(&mut self, fs: &mut T) -> Result<()> {
         let result = self.write_changes(fs);
+        if result.is_ok() {
+            self.keep_changes();
+        }
         self.stage.clear();
         self.mft_before = None;
         if let Err(error) = result {
@@ -229,6 +270,29 @@ impl Volume {
             return Err(error);
         }
         Ok(())
+    }
+
+    /// Puts the structures that are on the volume now into the cache.
+    fn keep_changes(&mut self) {
+        let mut stage = core::mem::take(&mut self.stage);
+        for record in stage.records.drain(..) {
+            let offset = record.number * wide(record.data.len());
+            if let Ok(place) = self.place(&self.mft, offset) {
+                self.keep(place, record.data, true);
+            }
+        }
+        for block in stage.blocks.drain(..) {
+            self.keep(block.place, block.data, block.is_record);
+        }
+        // The lists keep their memory for the next operation.
+        self.stage = stage;
+    }
+
+    fn keep(&self, place: u64, data: Vec<u8>, is_record: bool) {
+        let mut record = Record::new(data, NtfsPosition::new(place));
+        if !is_record || record.fixup().is_ok() {
+            self.cache.put(place, record.into_data());
+        }
     }
 
     fn write_changes<T: Disk>(&mut self, fs: &mut T) -> Result<()> {
@@ -243,7 +307,11 @@ impl Volume {
                 cluster_size,
                 ..
             } = &mut *self;
-            for record in stage.records.iter_mut().filter(|record| record.rank == rank) {
+            for record in stage
+                .records
+                .iter_mut()
+                .filter(|record| record.rank == rank)
+            {
                 protect(&mut record.data)?;
                 let length = wide(record.data.len());
                 mft.write(fs, *cluster_size, record.number * length, &record.data)?;

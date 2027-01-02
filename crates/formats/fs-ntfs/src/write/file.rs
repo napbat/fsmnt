@@ -12,7 +12,7 @@ use super::inode::Inode;
 use super::open::{Node, NtfsHandle, Place};
 use super::runs::{Run, Runs};
 use super::volume::{Disk, Volume};
-use super::{Metadata, MAX_SIZE, NtfsWriter, end_of};
+use super::{MAX_SIZE, Metadata, NtfsWriter, end_of};
 use crate::error::{NtfsError, Result};
 use crate::io::{Read, Seek, Write};
 use crate::structured_values::NtfsFileAttributeFlags;
@@ -37,7 +37,8 @@ struct Recorded<'c> {
 }
 
 impl NtfsWriter {
-    /// Returns the size of an open stream. A directory has the size 0.
+    /// Returns the size of an open stream. A directory has the size 0. A file of
+    /// the filesystem itself has the size of the last read.
     ///
     /// # Errors
     ///
@@ -65,7 +66,30 @@ impl NtfsWriter {
         let node = self.files.get(handle)?;
         let _data = node.data.share();
         let cluster_size = u64::from(self.ntfs.cluster_size());
+        if node.is_system {
+            return self.read_system(fs, node, offset, buffer);
+        }
         node.content()?.read(fs, cluster_size, offset, buffer)
+    }
+
+    /// Reads from a file of the filesystem itself. Each change of the metadata can
+    /// give it other clusters, so its content comes from the volume again.
+    fn read_system<T: Read + Seek>(
+        &self,
+        fs: &mut T,
+        node: &Node,
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> Result<usize> {
+        let metadata = self.metadata.share();
+        let volume = &metadata.volume;
+        let Place::Linked(reference) = node.place() else {
+            return Err(NtfsError::UnknownHandle);
+        };
+        let inode = volume.load_reference(fs, reference)?;
+        let content = Shared::try_new(Content::of(volume, fs, &inode, &node.name)?)?;
+        node.set_content(content.clone());
+        content.read(fs, volume.cluster_size, offset, buffer)
     }
 
     /// Writes `data` to an open stream at `offset`, and returns the number of
@@ -211,6 +235,7 @@ impl NtfsWriter {
             reservation: Some(reservation),
             ..recorded
         };
+        let cluster_size = u64::from(self.ntfs.cluster_size());
         let result = written.and_then(|()| {
             let (valid, unit) = match &content.storage {
                 Storage::Clusters { valid, unit, .. } => (*valid, Some(*unit)),
@@ -232,8 +257,14 @@ impl NtfsWriter {
         if result.is_err() {
             // The clusters are free again, if the record does not have them.
             self.metadata.lock().volume.clusters.give_back(reservation);
+            return result;
         }
-        result
+        match &content.storage {
+            Storage::Clusters { runs, .. } => {
+                content.write_part(fs, cluster_size, runs, (offset, data), true)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// The largest value that stays in a file record.
@@ -296,7 +327,7 @@ impl NtfsWriter {
             for (vcn, length) in missing {
                 let before = vcn.checked_sub(1).and_then(|vcn| runs.at(vcn)?.lcn);
                 let mut place = Runs::default();
-                volume.allocate_at(fs, &mut place, length, before.map(|lcn| lcn + 1))?;
+                volume.allocate_after(fs, &mut place, length, (before, runs.length()))?;
                 runs = runs.with(vcn, &place)?;
                 try_push(&mut parts, (vcn, length))?;
             }
@@ -345,7 +376,8 @@ impl NtfsWriter {
         if let Storage::Record(old) = &content.storage {
             growth.runs.write(fs, cluster_size, 0, old)?;
         }
-        growth.runs.write(fs, cluster_size, offset, data)
+        // A write that fails must not change the old data, so it waits.
+        content.write_part(fs, cluster_size, &growth.runs, (offset, data), false)
     }
 
     /// Changes the body of an open stream, and stores the file. `change` returns the
@@ -554,7 +586,9 @@ fn resize_mapped<T: Disk>(
     let length = mapped.runs.length();
     if count < length {
         let mut rest = Runs::default();
-        mapped.runs.for_range(count, length, |_, run| rest.push(run))?;
+        mapped
+            .runs
+            .for_range(count, length, |_, run| rest.push(run))?;
         volume.release(&rest)?;
         mapped.runs = mapped.runs.first(count)?;
     } else if is_sparse {

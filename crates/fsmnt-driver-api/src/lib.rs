@@ -26,7 +26,8 @@ mod registry;
 pub use clock::Clock;
 pub use driver::{
     FilesystemDriver, FilesystemMemberDiscovery, FilesystemMemberId, ResolvedFilesystem,
-    ResolvedMemberDiscovery, reject_unsupported_recovery, reject_unsupported_root,
+    ResolvedMemberDiscovery, reject_unsupported_recovery, reject_unsupported_repair,
+    reject_unsupported_root,
 };
 pub use error::OpenError;
 pub use fscrypt::{FscryptKeyRef, FscryptKeySpec, FscryptKeySpecParseError, MissingFscryptKey};

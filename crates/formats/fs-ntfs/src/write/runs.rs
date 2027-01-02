@@ -81,11 +81,10 @@ impl Runs {
 
     /// The cluster after the last one of the stream.
     pub(super) fn next_lcn(&self) -> Option<u64> {
-        let last = self.list.iter().rev().find_map(|run| {
+        self.list.iter().rev().find_map(|run| {
             let lcn = run.lcn?;
             Some(lcn + run.length)
-        });
-        last
+        })
     }
 
     pub(super) fn push(&mut self, run: Run) -> Result<()> {
@@ -216,12 +215,19 @@ impl Runs {
         if end.div_ceil(cluster_size) > self.length {
             return Err(crate::io::ErrorKind::UnexpectedEof.into());
         }
-        self.for_range(offset / cluster_size, end.div_ceil(cluster_size), |vcn, run| {
-            let start = vcn * cluster_size;
-            let from = offset.max(start);
-            let to = end.min(start + run.length * cluster_size);
-            visit(run.lcn.map(|lcn| lcn * cluster_size + (from - start)), to - from)
-        })
+        self.for_range(
+            offset / cluster_size,
+            end.div_ceil(cluster_size),
+            |vcn, run| {
+                let start = vcn * cluster_size;
+                let from = offset.max(start);
+                let to = end.min(start + run.length * cluster_size);
+                visit(
+                    run.lcn.map(|lcn| lcn * cluster_size + (from - start)),
+                    to - from,
+                )
+            },
+        )
     }
 
     /// Reads from the clusters. A hole gives zeros.
@@ -236,13 +242,12 @@ impl Runs {
         self.for_bytes(cluster_size, offset, wide(data.len()), |place, length| {
             let part = &mut data[done..done + narrow(length)?];
             done += part.len();
-            match place {
-                Some(place) => read_at(fs, place, part),
-                None => {
-                    part.fill(0);
-                    Ok(())
-                }
+            if let Some(place) = place {
+                read_at(fs, place, part)?;
+            } else {
+                part.fill(0);
             }
+            Ok(())
         })
     }
 
@@ -273,9 +278,11 @@ impl Runs {
         offset: u64,
         length: u64,
     ) -> Result<()> {
-        self.for_bytes(cluster_size, offset, length, |place, length| match place {
-            Some(place) => fill_at(fs, place, length, ZEROS),
-            None => Ok(()),
+        self.for_bytes(cluster_size, offset, length, |place, length| {
+            if let Some(place) = place {
+                fill_at(fs, place, length, ZEROS)?;
+            }
+            Ok(())
         })
     }
 

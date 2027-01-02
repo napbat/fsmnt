@@ -127,7 +127,9 @@ impl Inode {
     }
 
     pub(super) fn find(&self, kind: u32, name: &[u8]) -> Option<&Attribute> {
-        self.attributes.iter().find(|attribute| attribute.is(kind, name))
+        self.attributes
+            .iter()
+            .find(|attribute| attribute.is(kind, name))
     }
 
     pub(super) fn find_mut(&mut self, kind: u32, name: &[u8]) -> Option<&mut Attribute> {
@@ -302,17 +304,17 @@ impl Volume {
                 try_push(&mut inode.attributes, attribute)?;
                 continue;
             }
-            let last = inode.attributes.last_mut();
-            let last = last.filter(|last| last.is(kind, raw.name));
-            let (Some(Body::Mapped(mapped)), RawBody::Mapped { lowest, pairs, .. }) =
-                (last.map(|last| &mut last.body), raw.body)
+            let previous = inode.attributes.last_mut();
+            let previous = previous.filter(|previous| previous.is(kind, raw.name));
+            let (Some(Body::Mapped(stream)), RawBody::Mapped { lowest, pairs, .. }) =
+                (previous.map(|previous| &mut previous.body), raw.body)
             else {
                 return Err(invalid());
             };
-            if mapped.runs.length() != lowest {
+            if stream.runs.length() != lowest {
                 return Err(invalid());
             }
-            mapped.runs.decode(pairs, clusters).ok_or_else(invalid)??;
+            stream.runs.decode(pairs, clusters).ok_or_else(invalid)??;
         }
         Ok(())
     }
@@ -460,12 +462,7 @@ impl Volume {
     }
 
     /// Stores a file in its base record and in others.
-    fn store_in_many<T: Disk>(
-        &mut self,
-        fs: &mut T,
-        inode: &mut Inode,
-        rank: Rank,
-    ) -> Result<()> {
+    fn store_in_many<T: Disk>(&mut self, fs: &mut T, inode: &mut Inode, rank: Rank) -> Result<()> {
         if inode.number < FIRST_USER_RECORD && rank == Rank::Table {
             // The reader finds all records through the first one.
             return Err(NtfsError::DiskFull);
@@ -478,7 +475,9 @@ impl Volume {
         let mut extensions = Vec::new();
         extensions.try_reserve_exact(plan.bodies.len())?;
         for (body, count) in &plan.bodies {
-            let same = unused.iter().position(|extension| extension.body() == Some(body));
+            let same = unused
+                .iter()
+                .position(|extension| extension.body() == Some(body));
             let extension = if let Some(index) = same {
                 unused.swap_remove(index)
             } else {
@@ -493,7 +492,7 @@ impl Volume {
         }
         let mut list = Attribute::resident(kind::ATTRIBUTE_LIST, Vec::new(), list);
         let space = self.record_size - inode.header.len() - END_MARKER - plan.base_size;
-        if list.record_size() > space {
+        if list.record_size() > space && !self.has_same_list(fs, inode, &mut list)? {
             self.make_mapped(fs, &mut list, false)?;
         }
 
@@ -504,9 +503,11 @@ impl Volume {
                 list.encode(&list.whole(), 0, self.cluster_size, &mut body)?;
                 is_listed = true;
             }
-            let Some(piece) = plan.pieces.iter().find(|piece| {
-                piece.attribute == index && piece.extension.is_none()
-            }) else {
+            let Some(piece) = plan
+                .pieces
+                .iter()
+                .find(|piece| piece.attribute == index && piece.extension.is_none())
+            else {
                 continue;
             };
             attribute.encode(&piece.part, piece.instance, self.cluster_size, &mut body)?;
@@ -525,6 +526,35 @@ impl Volume {
         self.release(&core::mem::replace(&mut inode.list, new_list))
     }
 
+    /// Uses the clusters of the old attribute list again, if they have the same
+    /// content. So a new time of a file needs no space.
+    fn has_same_list<T: Read + Seek>(
+        &self,
+        fs: &mut T,
+        inode: &mut Inode,
+        list: &mut Attribute,
+    ) -> Result<bool> {
+        let Body::Resident(value) = &list.body else {
+            return Ok(false);
+        };
+        let size = wide(value.len());
+        if size.div_ceil(self.cluster_size) != inode.list.length() {
+            return Ok(false);
+        }
+        let mut old = fsmnt_parser_core::memory::try_zeroed(value.len())?;
+        inode.list.read(fs, self.cluster_size, 0, &mut old)?;
+        if old != *value {
+            return Ok(false);
+        }
+        list.body = Body::Mapped(Mapped {
+            runs: core::mem::take(&mut inode.list),
+            size,
+            initialized: size,
+            unit: 0,
+        });
+        Ok(true)
+    }
+
     fn write_extension<T: Disk>(
         &mut self,
         fs: &mut T,
@@ -535,20 +565,28 @@ impl Volume {
         let (number, mut header) = self.allocate_record(fs)?;
         put(&mut header, 32, &base.to_le_bytes());
         let data = self.build_record(&header, body, usize::from(count))?;
-        self.stage.put_record(number, try_to_vec(&data)?, Rank::New)?;
+        self.stage
+            .put_record(number, try_to_vec(&data)?, Rank::New)?;
         Ok(Extension { number, data })
     }
 
     /// Frees the records of `inode` that it does not use now.
     fn release_old(&mut self, inode: &mut Inode, unused: Vec<Extension>) -> Result<()> {
-        for extension in unused.into_iter().chain(core::mem::take(&mut inode.extensions)) {
+        for extension in unused
+            .into_iter()
+            .chain(core::mem::take(&mut inode.extensions))
+        {
             self.free_record(extension.number, extension.data)?;
         }
         Ok(())
     }
 
     /// Frees the records of a file. The clusters of its attributes stay.
-    pub(super) fn free_inode<T: Read + Seek>(&mut self, fs: &mut T, inode: &mut Inode) -> Result<()> {
+    pub(super) fn free_inode<T: Read + Seek>(
+        &mut self,
+        fs: &mut T,
+        inode: &mut Inode,
+    ) -> Result<()> {
         let data = self.read_record(fs, inode.number)?;
         self.free_record(inode.number, data)?;
         self.release_old(inode, Vec::new())?;
@@ -617,7 +655,11 @@ impl Plan {
             base_size: 0,
         };
         // The base record needs the first kind. The other two are useful there.
-        for kind in [kind::STANDARD_INFORMATION, kind::INDEX_ROOT, kind::FILE_NAME] {
+        for kind in [
+            kind::STANDARD_INFORMATION,
+            kind::INDEX_ROOT,
+            kind::FILE_NAME,
+        ] {
             for (index, attribute) in inode.attributes.iter().enumerate() {
                 let size = attribute.record_size();
                 let end = plan.base_size + size + LIST_RESERVE;
@@ -656,9 +698,15 @@ impl Plan {
     ) -> Result<()> {
         let whole = attribute.whole();
         let size = attribute.record_size();
-        let mut next = Part { runs: 0..0, lowest: 0 };
+        let mut next = Part {
+            runs: 0..0,
+            lowest: 0,
+        };
         loop {
-            let space = self.bodies.last().map_or(0, |(body, _)| capacity - body.len());
+            let space = self
+                .bodies
+                .last()
+                .map_or(0, |(body, _)| capacity - body.len());
             let is_rest = next.runs.start == 0;
             let part = if is_rest && size <= space {
                 Some(whole.clone())
@@ -709,12 +757,13 @@ impl Plan {
             let length = (LIST_ENTRY + attribute.name.len()).next_multiple_of(8);
             try_resize(&mut list, start + length)?;
             let entry = &mut list[start..];
-            let reference = piece.extension.map_or(inode.reference(), |index| {
-                extensions[index].reference()
-            });
+            let reference = piece
+                .extension
+                .map_or(inode.reference(), |index| extensions[index].reference());
             put(entry, 0, &attribute.kind.to_le_bytes());
             put(entry, 4, &short(length).to_le_bytes());
-            entry[6] = u8::try_from(attribute.name.len() / 2).map_err(|_| NtfsError::InvalidName)?;
+            entry[6] =
+                u8::try_from(attribute.name.len() / 2).map_err(|_| NtfsError::InvalidName)?;
             entry[7] = 26;
             put(entry, 8, &piece.part.lowest.to_le_bytes());
             put(entry, 16, &reference.to_le_bytes());

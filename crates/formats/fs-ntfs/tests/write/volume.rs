@@ -2,7 +2,7 @@
 
 use fs_ntfs::io::ReadCursor;
 use fs_ntfs::{NtfsError, NtfsWriter};
-use fsmnt_testkit::{SharedImage, checked_locks};
+use fsmnt_testkit::{SharedImage, checked_locks, stack_depth};
 
 use crate::support::{Open, bytes, empty, time, with_file};
 
@@ -40,7 +40,10 @@ fn a_volume_with_open_changes_is_refused() {
         image[at - 2] = 1;
     }
     let error = refusal(&image);
-    assert!(matches!(error, NtfsError::UnsupportedVersion { major: 1, .. }), "{error:?}");
+    assert!(
+        matches!(error, NtfsError::UnsupportedVersion { major: 1, .. }),
+        "{error:?}"
+    );
 }
 
 #[test]
@@ -87,7 +90,9 @@ fn the_volume_is_dirty_between_the_first_change_and_the_end() {
     let fs = &mut open.fs();
     open.writer.finish(fs).expect("finish");
     assert_eq!(open.image()[at], 0);
-    open.writer.write(fs, &file, 0, &[1; 9000], time(4)).expect("write");
+    open.writer
+        .write(fs, &file, 0, &[1; 9000], time(4))
+        .expect("write");
     assert_eq!(open.image()[at], 1);
     drop(file);
     let image = open.close();
@@ -103,9 +108,80 @@ fn system_files_do_not_change() {
         assert!(matches!(result, Err(NtfsError::SystemFile)), "{result:?}");
     };
     system(open.writer.remove_file(fs, "$Bitmap", time(1)));
-    system(open.writer.rename(fs, "$Extend/$Quota", "q", false, time(1)));
+    system(
+        open.writer
+            .rename(fs, "$Extend/$Quota", "q", false, time(1)),
+    );
     system(open.writer.create_directory(fs, "$Extend/d", time(1)));
     let file = open.writer.open(fs, "$Bitmap").expect("open");
     system(open.writer.write(fs, &file, 0, b"1", time(1)).map(drop));
     system(open.writer.set_size(fs, &file, 0, time(1)));
+}
+
+/// A stack of a kernel has 12 to 24 KiB for all callers together.
+#[test]
+fn a_driver_needs_a_small_stack() {
+    // A build without optimization keeps each temporary value.
+    let limit = if cfg!(debug_assertions) {
+        64 * 1024
+    } else {
+        10 * 1024
+    };
+    let open = Open::empty(4096);
+    let image = SharedImage::new(empty(4096));
+    let (_, mount) = stack_depth(|| {
+        NtfsWriter::new(&mut ReadCursor::new(&image), checked_locks()).expect("open")
+    });
+    let measure = |name: &str, operation: &(dyn Fn() + Sync)| {
+        let ((), depth) = stack_depth(operation);
+        println!("{name}: {depth}");
+        assert!(depth <= limit, "{name}: {depth}");
+    };
+    println!("open the volume: {mount}");
+    assert!(mount <= limit, "open the volume: {mount}");
+    let writer = &open.writer;
+    let data = vec![1; 100_000];
+    measure("create", &|| {
+        writer
+            .create_directory(&mut open.fs(), "d", time(1))
+            .expect("create");
+        for index in 0..100 {
+            let name = format!("d/{index}{}", "n".repeat(100));
+            writer
+                .create_file(&mut open.fs(), &name, time(1))
+                .expect("create");
+        }
+    });
+    let file = writer
+        .create_file(&mut open.fs(), "f", time(1))
+        .expect("create");
+    measure("write", &|| {
+        writer
+            .write(&mut open.fs(), &file, 0, &data, time(1))
+            .expect("write");
+    });
+    measure("overwrite", &|| {
+        writer
+            .write(&mut open.fs(), &file, 0, &data, time(1))
+            .expect("write");
+    });
+    measure("read", &|| {
+        writer
+            .read(&mut open.fs(), &file, 0, &mut vec![0; 9000])
+            .expect("read");
+    });
+    measure("rename", &|| {
+        writer
+            .rename(&mut open.fs(), "f", "d/f", false, time(1))
+            .expect("rename");
+    });
+    measure("remove", &|| {
+        for index in 0..100 {
+            let name = format!("d/{index}{}", "n".repeat(100));
+            writer
+                .remove_file(&mut open.fs(), &name, time(1))
+                .expect("remove");
+        }
+    });
+    measure("finish", &|| writer.finish(&mut open.fs()).expect("finish"));
 }

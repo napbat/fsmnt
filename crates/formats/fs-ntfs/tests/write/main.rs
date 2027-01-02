@@ -1,6 +1,5 @@
 //! Checks of the write side on volumes in memory.
 
-mod check;
 mod faults;
 mod files;
 mod model;
