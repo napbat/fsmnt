@@ -1,5 +1,7 @@
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
+
+use fsmnt_parser_core::memory::try_push;
 
 use crate::error::Result;
 use crate::io::{NoProgress, Read, Seek};
@@ -11,6 +13,8 @@ use crate::structured_values::NtfsFileNamespace;
 /// a particular directory as its parent (via a `$FILE_NAME` attribute).
 #[derive(Clone, Debug)]
 pub struct NtfsChildEntry {
+    /// The record number of the parent, and the place of the name in the scan.
+    order: (u64, usize),
     record_number: u64,
     sequence_number: u16,
     parent_sequence: u16,
@@ -58,7 +62,8 @@ impl NtfsChildEntry {
 /// as their parent but do not appear in that directory's index.
 #[derive(Clone, Debug)]
 pub struct NtfsParentMap {
-    map: BTreeMap<u64, Vec<NtfsChildEntry>>,
+    /// The children of all parents, in the order of `order`.
+    children: Vec<NtfsChildEntry>,
 }
 
 impl NtfsParentMap {
@@ -72,28 +77,40 @@ impl NtfsParentMap {
     ///
     /// Returns an error if the MFT iterator cannot be initialized.
     pub fn build<T: Read + Seek>(ntfs: &Ntfs, fs: &mut T) -> Result<Self> {
-        let mut map: BTreeMap<u64, Vec<NtfsChildEntry>> = BTreeMap::new();
+        let mut children = Vec::new();
+        let mut result = Ok(());
         scan(ntfs, fs, Names::All, &mut NoProgress, |link| {
+            if result.is_err() {
+                return;
+            }
             let parent = link.name().parent_directory_reference();
-            map.entry(parent.file_record_number())
-                .or_default()
-                .push(NtfsChildEntry {
+            let order = (parent.file_record_number(), children.len());
+            result = try_push(
+                &mut children,
+                NtfsChildEntry {
+                    order,
                     record_number: link.reference().file_record_number(),
                     sequence_number: link.reference().sequence_number(),
                     parent_sequence: parent.sequence_number(),
                     is_directory: link.is_directory(),
                     namespace: link.name().namespace(),
-                });
+                },
+            );
         })?;
-        Ok(Self { map })
+        result?;
+        children.sort_unstable_by_key(|child| child.order);
+        Ok(Self { children })
     }
 
     /// Returns all children whose `$FILE_NAME` attributes name `parent_record_number`
     /// as their parent directory.
+    #[must_use]
     pub fn children(&self, parent_record_number: u64) -> &[NtfsChildEntry] {
-        self.map
-            .get(&parent_record_number)
-            .map_or(&[], Vec::as_slice)
+        let start = self
+            .children
+            .partition_point(|child| child.order.0 < parent_record_number);
+        let rest = &self.children[start..];
+        &rest[..rest.partition_point(|child| child.order.0 == parent_record_number)]
     }
 
     /// Returns children that claim `dir_record_number` as their parent (with a
@@ -102,31 +119,30 @@ impl NtfsParentMap {
     ///
     /// These are potential orphan files — allocated entries that the directory
     /// index no longer references.
-    #[must_use]
-    pub fn orphans_for(
-        &self,
+    pub fn orphans_for<'a>(
+        &'a self,
         dir_record_number: u64,
         dir_sequence: u16,
-        indexed_records: &BTreeSet<u64>,
-    ) -> Vec<&NtfsChildEntry> {
+        indexed_records: &'a BTreeSet<u64>,
+    ) -> impl Iterator<Item = &'a NtfsChildEntry> {
         self.children(dir_record_number)
             .iter()
-            .filter(|child| {
+            .filter(move |child| {
                 child.parent_sequence == dir_sequence
                     && !indexed_records.contains(&child.record_number)
             })
-            .collect()
     }
 
     /// Returns the total number of child entries across all parents.
+    #[must_use]
     pub fn len(&self) -> usize {
-        self.map.values().map(Vec::len).sum()
+        self.children.len()
     }
 
     /// Returns `true` if the map contains no entries.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.children.is_empty()
     }
 }
 
@@ -143,6 +159,7 @@ mod tests {
         is_directory: bool,
     ) -> NtfsChildEntry {
         NtfsChildEntry {
+            order: (0, 0),
             record_number,
             sequence_number,
             parent_sequence,
@@ -154,9 +171,16 @@ mod tests {
     /// Builds a parent map directly from (`parent_record`, children) pairs,
     /// bypassing the MFT scan in `build`.
     fn map_from(entries: Vec<(u64, Vec<NtfsChildEntry>)>) -> NtfsParentMap {
-        NtfsParentMap {
-            map: entries.into_iter().collect(),
-        }
+        let children = entries
+            .into_iter()
+            .flat_map(|(parent, children)| children.into_iter().map(move |child| (parent, child)))
+            .enumerate()
+            .map(|(place, (parent, child))| NtfsChildEntry {
+                order: (parent, place),
+                ..child
+            })
+            .collect();
+        NtfsParentMap { children }
     }
 
     #[test]
@@ -328,18 +352,18 @@ mod tests {
         let mut indexed: BTreeSet<u64> = BTreeSet::new();
         indexed.insert(11);
 
-        let orphans = pmap.orphans_for(5, 4, &indexed);
+        let orphans = pmap.orphans_for(5, 4, &indexed).collect::<Vec<_>>();
         assert_eq!(orphans.len(), 1);
         assert_eq!(orphans[0].record_number(), 10);
 
         // A different sequence (3) matches none of the children.
-        assert!(pmap.orphans_for(5, 3, &indexed).is_empty());
+        assert_eq!(pmap.orphans_for(5, 3, &indexed).count(), 0);
 
         // If rec 10 is also indexed, no orphans remain (distinguishes `&&`
         // from `||` and the `==`/`!=` and `!` mutations on the filter).
         let mut all_indexed = indexed.clone();
         all_indexed.insert(10);
-        assert!(pmap.orphans_for(5, 4, &all_indexed).is_empty());
+        assert_eq!(pmap.orphans_for(5, 4, &all_indexed).count(), 0);
     }
 
     #[test]
@@ -406,7 +430,7 @@ mod tests {
             indexed.insert(file_ref.file_record_number());
         }
 
-        let orphans = pmap.orphans_for(5, root_seq, &indexed);
+        let orphans = pmap.orphans_for(5, root_seq, &indexed).collect::<Vec<_>>();
         // On a well-formed test filesystem, no indexed entries should appear as orphans.
         for orphan in &orphans {
             assert!(
@@ -429,7 +453,11 @@ mod tests {
         assert!(!pmap.is_empty());
 
         // len() should equal the sum of all children vectors.
-        let manual_count: usize = pmap.map.values().map(Vec::len).sum();
+        let parents: BTreeSet<u64> = pmap.children.iter().map(|child| child.order.0).collect();
+        let manual_count: usize = parents
+            .iter()
+            .map(|parent| pmap.children(*parent).len())
+            .sum();
         assert_eq!(pmap.len(), manual_count);
     }
 

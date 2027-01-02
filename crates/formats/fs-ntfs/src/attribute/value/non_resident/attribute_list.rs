@@ -3,6 +3,8 @@
 // Connected attributes are stored in a way that the first attribute reports the entire data size and all further attributes report a zero value length.
 // We have to go down to the Data Run level to get trustable lengths again, and this is what `NtfsAttributeListNonResidentAttributeValue` does here.
 
+use core::mem;
+
 use fsmnt_parser_core::error::ErrorKind;
 use fsmnt_parser_core::iter::FsTryIterator;
 
@@ -46,7 +48,6 @@ impl<'n, 'f> NtfsAttributeListNonResidentAttributeValue<'n, 'f> {
         ntfs: &'n Ntfs,
         fs: &mut T,
         attribute_list_entries: NtfsAttributeListEntries<'n, 'f>,
-        instance: u16,
         ty: NtfsAttributeType,
         data_size: u64,
         initialized_size: u64,
@@ -55,7 +56,7 @@ impl<'n, 'f> NtfsAttributeListNonResidentAttributeValue<'n, 'f> {
         T: Read + Seek,
     {
         let mut connected_entries =
-            AttributeListConnectedEntries::new(attribute_list_entries.clone(), instance, ty);
+            AttributeListConnectedEntries::new(attribute_list_entries.clone(), ty);
         let stream_state = StreamState::new(data_size, initialized_size);
 
         let mut attribute_state = None;
@@ -76,6 +77,27 @@ impl<'n, 'f> NtfsAttributeListNonResidentAttributeValue<'n, 'f> {
         }
 
         Ok(value)
+    }
+
+    /// Copies this reader, with its position, to new memory.
+    pub(in crate::attribute::value) fn try_clone(&self) -> Result<Self> {
+        let attribute_state = match &self.attribute_state {
+            Some(state) => Some(AttributeState {
+                file: state.file.try_clone()?,
+                attribute_offset: state.attribute_offset,
+                data_runs_state: state.data_runs_state.clone(),
+            }),
+            None => None,
+        };
+        Ok(Self {
+            ntfs: self.ntfs,
+            initial_attribute_list_entries: self.initial_attribute_list_entries.clone(),
+            connected_entries: self.connected_entries.clone(),
+            data_size: self.data_size,
+            initialized_size: self.initialized_size,
+            attribute_state,
+            stream_state: self.stream_state.clone(),
+        })
     }
 
     /// Returns the absolute current data seek position within the filesystem, in bytes.
@@ -190,7 +212,6 @@ impl<'n, 'f> NtfsAttributeListNonResidentAttributeValue<'n, 'f> {
     pub(crate) fn data_run_map<T: Read + Seek>(&self, fs: &mut T) -> Result<DataRunMap> {
         let mut connected = AttributeListConnectedEntries::new(
             self.initial_attribute_list_entries.clone(),
-            self.connected_entries.instance,
             self.connected_entries.ty,
         );
 
@@ -230,8 +251,10 @@ impl<'n, 'f> NtfsAttributeListNonResidentAttributeValue<'n, 'f> {
     where
         T: Read + Seek,
     {
-        self.connected_entries.attribute_list_entries =
-            Some(self.initial_attribute_list_entries.clone());
+        self.connected_entries = AttributeListConnectedEntries::new(
+            self.initial_attribute_list_entries.clone(),
+            self.connected_entries.ty,
+        );
         self.stream_state = StreamState::new(self.len(), self.initialized_size);
         if let Some(data_run) = Self::next_attribute(
             self.ntfs,
@@ -297,20 +320,20 @@ impl<R: Read + Seek> FsReadSeek<R> for NtfsAttributeListNonResidentAttributeValu
 #[derive(Clone, Debug)]
 struct AttributeListConnectedEntries<'n, 'f> {
     attribute_list_entries: Option<NtfsAttributeListEntries<'n, 'f>>,
-    instance: u16,
     ty: NtfsAttributeType,
+    /// Whether the next entry is the one of the first extent.
+    is_first: bool,
 }
 
 impl<'n, 'f> AttributeListConnectedEntries<'n, 'f> {
     fn new(
         attribute_list_entries: NtfsAttributeListEntries<'n, 'f>,
-        instance: u16,
         ty: NtfsAttributeType,
     ) -> Self {
         Self {
             attribute_list_entries: Some(attribute_list_entries),
-            instance,
             ty,
+            is_first: true,
         }
     }
 
@@ -321,7 +344,7 @@ impl<'n, 'f> AttributeListConnectedEntries<'n, 'f> {
         let attribute_list_entries = self.attribute_list_entries.as_mut()?;
 
         let entry = iter_try!(attribute_list_entries.try_next(fs))?;
-        if entry.instance() == self.instance && iter_try!(entry.ty()) == self.ty {
+        if mem::take(&mut self.is_first) || iter_try!(entry.is_later_extent_of(self.ty)) {
             Some(Ok(entry))
         } else {
             self.attribute_list_entries = None;

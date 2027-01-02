@@ -1,6 +1,8 @@
+use alloc::string::String;
+use alloc::vec::Vec;
 use core::mem;
 
-use arrayvec::ArrayVec;
+use fsmnt_parser_core::memory::try_to_vec;
 use nt_string::u16strle::U16StrLe;
 use zerocopy::{FromBytes, Immutable, KnownLayout, LittleEndian, U32, U64, Unaligned};
 
@@ -8,7 +10,7 @@ use crate::attribute::NtfsAttributeType;
 use crate::attribute::value::NtfsAttributeValue;
 use crate::error::{NtfsError, Result};
 use crate::file::reference::NtfsFileReference;
-use crate::helpers::read_pod;
+use crate::helpers::{read_bytes, read_pod, utf16_to_string, utf16le_units};
 use crate::indexes::NtfsIndexEntryKey;
 use crate::io::{Read, Seek};
 use crate::structured_values::{NtfsFileAttributeFlags, NtfsStructuredValue};
@@ -25,6 +27,7 @@ const FILE_NAME_MIN_SIZE_U64: u64 = 68;
 
 /// The "name" stored in the `FileName` attribute has an `u8` length field specifying the number of UTF-16 code points.
 /// Hence, the name occupies up to 510 bytes.
+#[cfg(feature = "arbitrary")]
 const NAME_MAX_SIZE: usize = 255 * mem::size_of::<u16>();
 
 #[derive(Clone, Debug, FromBytes, Immutable, KnownLayout, Unaligned)]
@@ -161,7 +164,7 @@ impl<'a> arbitrary::Arbitrary<'a> for NtfsFileNamespace {
 #[derive(Clone, Debug)]
 pub struct NtfsFileName {
     header: FileNameHeader,
-    name: ArrayVec<u8, NAME_MAX_SIZE>,
+    name: Vec<u8>,
 }
 
 impl NtfsFileName {
@@ -182,11 +185,11 @@ impl NtfsFileName {
 
         let mut file_name = Self {
             header,
-            name: ArrayVec::from([0u8; NAME_MAX_SIZE]),
+            name: Vec::new(),
         };
         file_name.validate_name_length(value_length, position)?;
         file_name.validate_namespace(position)?;
-        file_name.read_name(r)?;
+        file_name.name = read_bytes(r, file_name.name_length())?;
 
         Ok(file_name)
     }
@@ -332,12 +335,21 @@ impl NtfsFileName {
         self.header.reparse_point_tag.get()
     }
 
-    fn read_name<T>(&mut self, r: &mut T) -> Result<()>
-    where
-        T: Read,
-    {
-        let len = self.name_length();
-        crate::helpers::read_name_into(r, &mut self.name, len)
+    /// Copies the file name to new memory.
+    pub(crate) fn try_clone(&self) -> Result<Self> {
+        Ok(Self {
+            header: self.header.clone(),
+            name: try_to_vec(&self.name)?,
+        })
+    }
+
+    /// Converts the name to a string. U+FFFD replaces each damaged code unit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the allocation fails.
+    pub fn try_name(&self) -> Result<String> {
+        utf16_to_string(utf16le_units(&self.name))
     }
 
     fn validate_name_length(&self, data_size: u64, position: NtfsPosition) -> Result<()> {
@@ -490,6 +502,60 @@ impl<'a> NtfsFileNameRef<'a> {
     #[must_use]
     pub fn parent_directory_reference(&self) -> NtfsFileReference {
         self.header.parent_directory_reference
+    }
+
+    /// Converts the name to a string. U+FFFD replaces each damaged code unit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the allocation fails.
+    pub fn try_name(&self) -> Result<String> {
+        utf16_to_string(utf16le_units(self.name))
+    }
+
+    /// Returns the last access time.
+    #[must_use]
+    pub fn access_time(&self) -> NtfsTime {
+        self.header.access_time
+    }
+
+    /// Returns the allocated size of the file data, in bytes, as the last
+    /// update of the index has it.
+    #[must_use]
+    pub fn allocated_size(&self) -> u64 {
+        self.header.allocated_size.get()
+    }
+
+    /// Returns the creation time.
+    #[must_use]
+    pub fn creation_time(&self) -> NtfsTime {
+        self.header.creation_time
+    }
+
+    /// Returns the size of the file data, in bytes, as the last update of the
+    /// index has it.
+    #[must_use]
+    pub fn data_size(&self) -> u64 {
+        self.header.data_size.get()
+    }
+
+    /// Returns the last time of a change to the file record.
+    #[must_use]
+    pub fn mft_record_modification_time(&self) -> NtfsTime {
+        self.header.mft_record_modification_time
+    }
+
+    /// Returns the last time of a change to the file data.
+    #[must_use]
+    pub fn modification_time(&self) -> NtfsTime {
+        self.header.modification_time
+    }
+
+    /// Returns the reparse point tag, which has a meaning only with
+    /// [`NtfsFileAttributeFlags::REPARSE_POINT`].
+    #[must_use]
+    pub fn reparse_point_tag(&self) -> u32 {
+        self.header.reparse_point_tag.get()
     }
 
     /// Returns the raw UTF-16LE name bytes.

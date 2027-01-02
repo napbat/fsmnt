@@ -45,7 +45,9 @@ fn test_ntfs_log_record_field_accessors_distinct() {
         .copy_from_slice(&0x0Du16.to_le_bytes());
     client[NR_OFF_TARGET_VCN..NR_OFF_TARGET_VCN + 8].copy_from_slice(&0xEEu64.to_le_bytes());
 
-    let rec = parse_single_log_record(&lfs, &client, &ri).unwrap();
+    let rec = parse_single_log_record(&lfs, &client, &ri)
+        .unwrap()
+        .unwrap();
     assert_eq!(rec.lsn(), 0x55);
     assert_eq!(rec.client_previous_lsn(), 0x66);
     assert_eq!(rec.client_undo_next_lsn(), 0x77);
@@ -81,7 +83,9 @@ fn test_ntfs_log_record_is_multi_page_mask() {
     // flags = 0x0002 only (not the 0x0001 multi-page bit).
     lfs[LR_OFF_FLAGS..LR_OFF_FLAGS + 2].copy_from_slice(&0x0002u16.to_le_bytes());
     let client = vec![0u8; NR_FIXED_HEADER_SIZE];
-    let rec = parse_single_log_record(&lfs, &client, &ri).unwrap();
+    let rec = parse_single_log_record(&lfs, &client, &ri)
+        .unwrap()
+        .unwrap();
     assert!(!rec.is_multi_page());
 }
 
@@ -103,7 +107,9 @@ fn test_undo_operation_none_for_unknown() {
     let mut client = vec![0u8; NR_FIXED_HEADER_SIZE];
     // undo op = 0x1A (CommitTransaction) -> Some(...).
     client[NR_OFF_UNDO_OP..NR_OFF_UNDO_OP + 2].copy_from_slice(&0x1Au16.to_le_bytes());
-    let rec = parse_single_log_record(&lfs, &client, &ri).unwrap();
+    let rec = parse_single_log_record(&lfs, &client, &ri)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         rec.undo_operation(),
         Some(NtfsLogOperation::CommitTransaction)

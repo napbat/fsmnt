@@ -1,6 +1,6 @@
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 
+use fsmnt_parser_core::memory::try_box;
 use fsmnt_parser_core::{ErrorKind, io_error_kind};
 
 use crate::attribute::NtfsAttributeType;
@@ -113,15 +113,27 @@ impl NtfsMftEntries {
         ntfs: &'n Ntfs,
         fs: &mut T,
     ) -> Option<Result<NtfsFile<'n>>> {
-        self.next_with_buffer(ntfs, fs, Vec::new())
+        let record_number = self.current_record;
+        let result = self.next_with_buffer(ntfs, fs, &mut Vec::new())?;
+        Some(result.map_err(|error| match error {
+            NtfsError::OutOfMemory | NtfsError::InvalidFileRecordNumber { .. } => error,
+            error => match try_box(error) {
+                Ok(source) => NtfsError::MftRecordParseFailed {
+                    record_number,
+                    source,
+                },
+                Err(error) => error.into(),
+            },
+        }))
     }
 
-    /// See [`Self::next`]. The record gets the allocation of `buffer`.
+    /// See [`Self::next`]. The record gets the allocation of `buffer`. An error
+    /// is the one of the record itself.
     fn next_with_buffer<'n, T: Read + Seek>(
         &mut self,
         ntfs: &'n Ntfs,
         fs: &mut T,
-        buffer: Vec<u8>,
+        buffer: &mut Vec<u8>,
     ) -> Option<Result<NtfsFile<'n>>> {
         if self.current_record >= self.total_records {
             return None;
@@ -155,17 +167,14 @@ impl NtfsMftEntries {
             }));
         };
 
-        let file = NtfsFile::with_buffer(ntfs, fs, disk_position, record_number, buffer);
+        let file = NtfsFile::read(ntfs, fs, disk_position, record_number, buffer);
         if let Err(NtfsError::Io(e)) = &file
             && io_error_kind(e) == ErrorKind::UnexpectedEof
         {
             self.skip_rest_of_segment(seg_size);
         }
 
-        Some(file.map_err(|e| NtfsError::MftRecordParseFailed {
-            record_number,
-            source: Box::new(e),
-        }))
+        Some(file)
     }
 
     /// Calls `visit` with each record in use, from the current one to the last
@@ -178,20 +187,21 @@ impl NtfsMftEntries {
     ///
     /// # Errors
     ///
-    /// Returns [`NtfsError::Cancelled`] if `progress` cancels.
+    /// Returns [`NtfsError::Cancelled`] if `progress` cancels,
+    /// [`NtfsError::OutOfMemory`] if an allocation fails, or the error of `visit`.
     pub(crate) fn for_each_in_use<T: Read + Seek>(
         mut self,
         ntfs: &Ntfs,
         fs: &mut T,
         progress: &mut dyn Progress,
-        mut visit: impl FnMut(&NtfsFile<'_>),
+        mut visit: impl FnMut(&NtfsFile<'_>) -> Result<()>,
     ) -> Result<u64> {
         /// A call for each record would cost more than the record.
         const RECORDS_PER_REPORT: u64 = 1024;
         let mut unreadable = 0;
         let mut buffer = Vec::new();
         let mut next_report = 0;
-        while let Some(result) = self.next_with_buffer(ntfs, fs, core::mem::take(&mut buffer)) {
+        while let Some(result) = self.next_with_buffer(ntfs, fs, &mut buffer) {
             // A damaged segment can skip many records at one time.
             if self.current_record >= next_report {
                 if !progress.report(self.current_record, self.total_records) {
@@ -202,18 +212,15 @@ impl NtfsMftEntries {
             match result {
                 Ok(file) => {
                     if file.flags().contains(NtfsFileFlags::IN_USE) {
-                        visit(&file);
+                        visit(&file)?;
                     }
                     buffer = file.into_buffer();
                 }
-                Err(NtfsError::MftRecordParseFailed { source, .. })
-                    if matches!(
-                        *source,
-                        NtfsError::InvalidFileSignature {
-                            actual: [0, 0, 0, 0],
-                            ..
-                        }
-                    ) => {}
+                Err(NtfsError::InvalidFileSignature {
+                    actual: [0, 0, 0, 0],
+                    ..
+                }) => {}
+                Err(NtfsError::OutOfMemory) => return Err(NtfsError::OutOfMemory),
                 Err(_) => unreadable += 1,
             }
         }

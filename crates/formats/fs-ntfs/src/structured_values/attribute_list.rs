@@ -1,6 +1,6 @@
+use alloc::vec::Vec;
 use core::mem;
 
-use arrayvec::ArrayVec;
 use nt_string::u16strle::U16StrLe;
 use zerocopy::{FromBytes, Immutable, KnownLayout, LittleEndian, U16, U32, Unaligned};
 
@@ -9,7 +9,7 @@ use crate::attribute::{NtfsAttribute, NtfsAttributeType};
 use crate::error::{NtfsError, Result};
 use crate::file::NtfsFile;
 use crate::file::reference::NtfsFileReference;
-use crate::helpers::read_pod;
+use crate::helpers::{read_bytes, read_pod};
 use crate::io::{Read, Seek, SeekFrom};
 use crate::ntfs::Ntfs;
 use crate::structured_values::NtfsStructuredValue;
@@ -19,9 +19,8 @@ use fsmnt_parser_core::io::FsReadSeek;
 /// Size of all [`AttributeListEntryHeader`] fields.
 const ATTRIBUTE_LIST_ENTRY_HEADER_SIZE: usize = 26;
 
-/// [`AttributeListEntryHeader::name_length`] is an `u8` length field specifying the number of UTF-16 code points.
-/// Hence, the name occupies up to 510 bytes.
-const NAME_MAX_SIZE: usize = 255 * mem::size_of::<u16>();
+/// The largest attribute list that Windows makes, in bytes.
+const MAX_ATTRIBUTE_LIST_SIZE: u64 = 256 * 1024;
 
 #[derive(Clone, Debug, FromBytes, Immutable, KnownLayout, Unaligned)]
 #[repr(C, packed)]
@@ -95,7 +94,17 @@ impl<'n, 'f> NtfsStructuredValue<'n, 'f> for NtfsAttributeList<'n, 'f> {
                 let position = value.data_position();
                 Ok(Self::Resident(slice, position))
             }
-            NtfsAttributeValue::NonResident(value) => Ok(Self::NonResident(value)),
+            NtfsAttributeValue::NonResident(value) => {
+                if value.len() > MAX_ATTRIBUTE_LIST_SIZE {
+                    return Err(NtfsError::InvalidStructuredValueSize {
+                        position: value.data_position(),
+                        ty: NtfsAttributeType::AttributeList,
+                        expected: MAX_ATTRIBUTE_LIST_SIZE,
+                        actual: value.len(),
+                    });
+                }
+                Ok(Self::NonResident(value))
+            }
             NtfsAttributeValue::AttributeListNonResident(value) => {
                 // Attribute Lists are never nested.
                 // Hence, we must not create this attribute from an attribute that is already part of Attribute List.
@@ -209,7 +218,7 @@ impl<R: Read + Seek> fsmnt_parser_core::iter::FsTryIterator<R>
 #[derive(Clone, Debug)]
 pub struct NtfsAttributeListEntry {
     header: AttributeListEntryHeader,
-    name: ArrayVec<u8, NAME_MAX_SIZE>,
+    name: Vec<u8>,
     position: NtfsPosition,
 }
 
@@ -222,11 +231,11 @@ impl NtfsAttributeListEntry {
 
         let mut entry = Self {
             header,
-            name: ArrayVec::from([0u8; NAME_MAX_SIZE]),
+            name: Vec::new(),
             position,
         };
         entry.validate_entry_and_name_length()?;
-        entry.read_name(r)?;
+        entry.name = read_bytes(r, entry.name_length())?;
 
         Ok(entry)
     }
@@ -285,14 +294,6 @@ impl NtfsAttributeListEntry {
         self.position
     }
 
-    fn read_name<T>(&mut self, r: &mut T) -> Result<()>
-    where
-        T: Read,
-    {
-        let len = self.name_length();
-        crate::helpers::read_name_into(r, &mut self.name, len)
-    }
-
     /// Returns an [`NtfsAttribute`] for the attribute described by this list entry.
     ///
     /// Use [`NtfsAttributeListEntry::to_file`] first to get the required File Record.
@@ -346,6 +347,16 @@ impl NtfsAttributeListEntry {
             position: self.position(),
             actual: self.header.ty.get(),
         })
+    }
+
+    /// Returns whether this is the entry of a later extent, if the entry before it
+    /// is an extent of an attribute with the type `ty`.
+    ///
+    /// The list has the order of the type, the name and the lowest VCN. So an
+    /// attribute with another name begins with the VCN zero. The instance does not
+    /// help, because it only identifies an attribute in its record.
+    pub(crate) fn is_later_extent_of(&self, ty: NtfsAttributeType) -> Result<bool> {
+        Ok(self.lowest_vcn().value() != 0 && self.ty()? == ty)
     }
 
     fn validate_entry_and_name_length(&self) -> Result<()> {

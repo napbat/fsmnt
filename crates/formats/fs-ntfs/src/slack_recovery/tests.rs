@@ -87,7 +87,9 @@ fn valid_entry_bytes(parent_record: u64, file_record: u64) -> Vec<u8> {
 
 fn scan(data: &[u8], parent_record: u64) -> Vec<NtfsRecoveredEntry> {
     let config = SlackRecoveryConfig::default();
-    NtfsSlackEntryScanner::new(data, NtfsPosition::new(0x1000), config, parent_record).collect()
+    NtfsSlackEntryScanner::new(data, NtfsPosition::new(0x1000), config, parent_record)
+        .collect::<Result<_>>()
+        .unwrap()
 }
 
 #[test]
@@ -441,7 +443,7 @@ fn test_try_parse_at_boundary_direct() {
     // offset 8: remaining = 92 - 8 = 84 == MIN -> parses the entry.
     let parsed = scanner.try_parse_at(8);
     assert!(parsed.is_some(), "entry at offset 8 should parse");
-    let (entry, advance) = parsed.unwrap();
+    let (entry, advance) = parsed.unwrap().unwrap();
     assert_eq!(entry.file_reference().file_record_number(), 42);
     assert_eq!(advance, 84);
 
@@ -686,7 +688,7 @@ fn test_zeroed_key_estimated_below_remaining_parses() {
     let scanner = make_scanner(&data);
     let parsed = scanner.try_parse_zeroed_key(&data, 0);
     assert!(parsed.is_some());
-    let (entry, advance) = parsed.unwrap();
+    let (entry, advance) = parsed.unwrap().unwrap();
     assert_eq!(entry.file_name().name().to_string_lossy(), "AA");
     assert_eq!(advance, 88);
 }
@@ -804,7 +806,7 @@ fn test_scanner_on_real_index() {
     );
     // Even if no deleted entries exist, the scanner should complete without panic
     for entry in scanner {
-        assert!(entry.file_name().name_length() > 0);
+        assert!(entry.unwrap().file_name().name_length() > 0);
     }
 
     // Also scan INDX allocation records if present
@@ -823,7 +825,7 @@ fn test_scanner_on_real_index() {
                 KnownNtfsFileRecordNumber::RootDirectory.as_u64(),
             );
             for entry in scanner {
-                assert!(entry.file_name().name_length() > 0);
+                assert!(entry.unwrap().file_name().name_length() > 0);
             }
         }
     }
@@ -885,7 +887,7 @@ fn test_recovered_entry_accessors() {
         config,
         many_subdirs_record,
     );
-    all_entries.extend(scanner);
+    all_entries.extend(scanner.map(Result::unwrap));
 
     if let Some(alloc_item) = index_alloc_item {
         let alloc_attr = alloc_item.to_attribute().unwrap();
@@ -901,7 +903,7 @@ fn test_recovered_entry_accessors() {
                 config,
                 many_subdirs_record,
             );
-            all_entries.extend(scanner);
+            all_entries.extend(scanner.map(Result::unwrap));
         }
     }
 

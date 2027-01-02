@@ -17,9 +17,10 @@
 //! were reallocated, yields a truncated [`CarvedFile`] with
 //! [`CarvedFile::footer_found`] reporting `false`.
 
-use alloc::vec;
+use alloc::borrow::Cow;
 use alloc::vec::Vec;
 use fsmnt_parser_core::error::ErrorKind;
+use fsmnt_parser_core::memory::try_zeroed;
 
 use crate::cluster::bitmap::NtfsClusterBitmap;
 use crate::error::Result;
@@ -34,11 +35,11 @@ const MIB: u64 = 1024 * 1024;
 /// `header` is matched against the first bytes of a free cluster.
 /// `footer`, when present, marks the end of the file and is searched for
 /// across the contiguous free clusters that follow the header.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FileSignature {
     name: &'static str,
-    header: Vec<u8>,
-    footer: Option<Vec<u8>>,
+    header: &'static [u8],
+    footer: Option<&'static [u8]>,
     max_size: u64,
 }
 
@@ -48,11 +49,17 @@ impl FileSignature {
     /// `header` should be non-empty (an empty header is ignored by the
     /// carver). `max_size` caps how far carving scans for the footer, or
     /// the contiguous-free extent when no footer is defined.
-    pub fn new(name: &'static str, header: &[u8], footer: Option<&[u8]>, max_size: u64) -> Self {
+    #[must_use]
+    pub const fn new(
+        name: &'static str,
+        header: &'static [u8],
+        footer: Option<&'static [u8]>,
+        max_size: u64,
+    ) -> Self {
         Self {
             name,
-            header: header.to_vec(),
-            footer: footer.map(<[u8]>::to_vec),
+            header,
+            footer,
             max_size,
         }
     }
@@ -66,13 +73,13 @@ impl FileSignature {
     /// The magic bytes expected at the start of the file.
     #[must_use]
     pub fn header(&self) -> &[u8] {
-        &self.header
+        self.header
     }
 
     /// The trailer bytes that mark the end of the file, if any.
     #[must_use]
     pub fn footer(&self) -> Option<&[u8]> {
-        self.footer.as_deref()
+        self.footer
     }
 
     /// The maximum number of bytes attributed to a single carved file.
@@ -87,36 +94,38 @@ impl FileSignature {
     /// format; the ZIP signature also recognizes DOCX/XLSX/PPTX/JAR/APK,
     /// which are ZIP containers.
     #[must_use]
-    pub fn builtins() -> Vec<FileSignature> {
-        vec![
-            // JPEG: SOI marker FF D8 FF .. EOI marker FF D9.
-            FileSignature::new("jpeg", &[0xFF, 0xD8, 0xFF], Some(&[0xFF, 0xD9]), 64 * MIB),
-            // PNG: 8-byte signature .. IEND chunk type + its fixed CRC.
-            FileSignature::new(
-                "png",
-                &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A],
-                Some(&[0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82]),
-                64 * MIB,
-            ),
-            // GIF: "GIF8" (covers both GIF87a and GIF89a); no firm footer.
-            FileSignature::new("gif", b"GIF8", None, 16 * MIB),
-            // PDF: "%PDF-" .. last "%%EOF".
-            FileSignature::new("pdf", b"%PDF-", Some(b"%%EOF"), 128 * MIB),
-            // ZIP local file header; the End-Of-Central-Directory record
-            // is not a reliable contiguous trailer, so no footer.
-            FileSignature::new("zip", &[0x50, 0x4B, 0x03, 0x04], None, 128 * MIB),
-            FileSignature::new("bmp", b"BM", None, 64 * MIB),
-            FileSignature::new("gzip", &[0x1F, 0x8B, 0x08], None, 64 * MIB),
-            FileSignature::new(
-                "rar",
-                &[0x52, 0x61, 0x72, 0x21, 0x1A, 0x07],
-                None,
-                128 * MIB,
-            ),
-            FileSignature::new("7z", &[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C], None, 128 * MIB),
-        ]
+    pub const fn builtins() -> &'static [FileSignature] {
+        BUILTIN_SIGNATURES
     }
 }
+
+const BUILTIN_SIGNATURES: &[FileSignature] = &[
+    // JPEG: SOI marker FF D8 FF .. EOI marker FF D9.
+    FileSignature::new("jpeg", &[0xFF, 0xD8, 0xFF], Some(&[0xFF, 0xD9]), 64 * MIB),
+    // PNG: 8-byte signature .. IEND chunk type + its fixed CRC.
+    FileSignature::new(
+        "png",
+        &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A],
+        Some(&[0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82]),
+        64 * MIB,
+    ),
+    // GIF: "GIF8" (covers both GIF87a and GIF89a); no firm footer.
+    FileSignature::new("gif", b"GIF8", None, 16 * MIB),
+    // PDF: "%PDF-" .. last "%%EOF".
+    FileSignature::new("pdf", b"%PDF-", Some(b"%%EOF"), 128 * MIB),
+    // ZIP local file header; the End-Of-Central-Directory record
+    // is not a reliable contiguous trailer, so no footer.
+    FileSignature::new("zip", &[0x50, 0x4B, 0x03, 0x04], None, 128 * MIB),
+    FileSignature::new("bmp", b"BM", None, 64 * MIB),
+    FileSignature::new("gzip", &[0x1F, 0x8B, 0x08], None, 64 * MIB),
+    FileSignature::new(
+        "rar",
+        &[0x52, 0x61, 0x72, 0x21, 0x1A, 0x07],
+        None,
+        128 * MIB,
+    ),
+    FileSignature::new("7z", &[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C], None, 128 * MIB),
+];
 
 /// Configuration for [`NtfsClusterCarver`]: the signature registry.
 ///
@@ -124,14 +133,16 @@ impl FileSignature {
 /// adds custom [`FileSignature`]s without changing the carver itself.
 #[derive(Clone, Debug)]
 pub struct CarvingConfig {
-    signatures: Vec<FileSignature>,
+    signatures: Cow<'static, [FileSignature]>,
 }
 
 impl CarvingConfig {
     /// Creates a config from an explicit signature list.
     #[must_use]
     pub fn new(signatures: Vec<FileSignature>) -> Self {
-        Self { signatures }
+        Self {
+            signatures: Cow::Owned(signatures),
+        }
     }
 
     /// The signatures the carver will match against.
@@ -144,7 +155,7 @@ impl CarvingConfig {
 impl Default for CarvingConfig {
     fn default() -> Self {
         Self {
-            signatures: FileSignature::builtins(),
+            signatures: Cow::Borrowed(FileSignature::builtins()),
         }
     }
 }
@@ -181,7 +192,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 fn match_header<'s>(data: &[u8], signatures: &'s [FileSignature]) -> Option<&'s FileSignature> {
     signatures
         .iter()
-        .find(|sig| !sig.header.is_empty() && data.starts_with(&sig.header))
+        .find(|sig| !sig.header.is_empty() && data.starts_with(sig.header))
 }
 
 /// Advances a streaming footer search by one cluster.
@@ -196,24 +207,24 @@ fn footer_search_step(
     consumed: &mut u64,
     cluster: &[u8],
     footer: &[u8],
-) -> Option<u64> {
+) -> Result<Option<u64>> {
     let window_start = *consumed;
-    let mut window = core::mem::take(carry);
-    window.extend_from_slice(cluster);
+    carry.try_reserve(cluster.len())?;
+    carry.extend_from_slice(cluster);
 
-    if let Some(i) = find_subslice(&window, footer) {
+    if let Some(i) = find_subslice(carry, footer) {
         let match_end =
             u64::try_from(i + footer.len()).expect("an in-memory footer offset fits in u64");
-        return Some(window_start + match_end);
+        return Ok(Some(window_start + match_end));
     }
 
     // Retain the last footer.len()-1 bytes so a split footer is caught.
-    let keep = footer.len().saturating_sub(1).min(window.len());
-    let newly_consumed =
-        u64::try_from(window.len() - keep).expect("an in-memory window length fits in u64");
-    *consumed += newly_consumed;
-    *carry = window[window.len() - keep..].to_vec();
-    None
+    let keep = footer.len().saturating_sub(1).min(carry.len());
+    let done = carry.len() - keep;
+    *consumed += u64::try_from(done).expect("an in-memory window length fits in u64");
+    carry.copy_within(done.., 0);
+    carry.truncate(keep);
+    Ok(None)
 }
 
 /// Scans unallocated clusters for known file signatures.
@@ -273,7 +284,7 @@ impl NtfsClusterCarver {
             cluster_size,
             total_clusters,
             next_cluster: 0,
-            buf: vec![0u8; buffer_size],
+            buf: try_zeroed(buffer_size)?,
         })
     }
 
@@ -295,9 +306,9 @@ impl NtfsClusterCarver {
                 return Some(Err(e));
             }
 
-            // Clone the matched signature out so the `&mut self` carve
+            // Copy the matched signature out so the `&mut self` carve
             // below is unencumbered by the borrow on `self.config`.
-            let Some(sig) = match_header(&self.buf, &self.config.signatures).cloned() else {
+            let Some(sig) = match_header(&self.buf, &self.config.signatures).copied() else {
                 continue;
             };
 
@@ -352,7 +363,7 @@ impl NtfsClusterCarver {
         let mut scanned = 0u64;
 
         loop {
-            if let Some(end) = footer_search_step(&mut carry, &mut consumed, &self.buf, footer) {
+            if let Some(end) = footer_search_step(&mut carry, &mut consumed, &self.buf, footer)? {
                 return Ok(CarvedFile {
                     signature: sig.name,
                     start_cluster,
@@ -582,18 +593,18 @@ mod tests {
         let sigs = FileSignature::builtins();
         let jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
         assert_eq!(
-            match_header(&jpeg, &sigs).map(FileSignature::name),
+            match_header(&jpeg, sigs).map(FileSignature::name),
             Some("jpeg")
         );
 
         let pdf = b"%PDF-1.7\n";
         assert_eq!(
-            match_header(pdf, &sigs).map(FileSignature::name),
+            match_header(pdf, sigs).map(FileSignature::name),
             Some("pdf")
         );
 
         let noise = [0x00, 0x11, 0x22, 0x33];
-        assert!(match_header(&noise, &sigs).is_none());
+        assert!(match_header(&noise, sigs).is_none());
     }
 
     #[test]
@@ -608,7 +619,7 @@ mod tests {
         let mut consumed = 0u64;
         // "....FFD9...." — footer at offset 4, ends at 6.
         let cluster = [0x00, 0x11, 0x22, 0x33, 0xFF, 0xD9, 0x44, 0x55];
-        let end = footer_search_step(&mut carry, &mut consumed, &cluster, &[0xFF, 0xD9]);
+        let end = footer_search_step(&mut carry, &mut consumed, &cluster, &[0xFF, 0xD9]).unwrap();
         assert_eq!(end, Some(6));
     }
 
@@ -621,12 +632,12 @@ mod tests {
         // First cluster ends with the first two footer bytes.
         let c0 = [0x01, 0x02, 0x03, 0xAA, 0xBB];
         assert_eq!(
-            footer_search_step(&mut carry, &mut consumed, &c0, &footer),
+            footer_search_step(&mut carry, &mut consumed, &c0, &footer).unwrap(),
             None,
         );
         // Second cluster begins with the final footer byte.
         let c1 = [0xCC, 0x09, 0x09];
-        let end = footer_search_step(&mut carry, &mut consumed, &c1, &footer);
+        let end = footer_search_step(&mut carry, &mut consumed, &c1, &footer).unwrap();
         // Footer occupies region bytes 3..6, so it ends at 6.
         assert_eq!(end, Some(6));
     }
@@ -639,17 +650,17 @@ mod tests {
 
         let empty = [0u8; 8];
         assert_eq!(
-            footer_search_step(&mut carry, &mut consumed, &empty, &footer),
+            footer_search_step(&mut carry, &mut consumed, &empty, &footer).unwrap(),
             None,
         );
         assert_eq!(
-            footer_search_step(&mut carry, &mut consumed, &empty, &footer),
+            footer_search_step(&mut carry, &mut consumed, &empty, &footer).unwrap(),
             None,
         );
         // Third cluster (region offset 16) carries the footer at its
         // offset 2, so the footer ends at region offset 20.
         let last = [0x00, 0x00, 0xEE, 0xFF, 0x00, 0x00, 0x00, 0x00];
-        let end = footer_search_step(&mut carry, &mut consumed, &last, &footer);
+        let end = footer_search_step(&mut carry, &mut consumed, &last, &footer).unwrap();
         assert_eq!(end, Some(20));
     }
 

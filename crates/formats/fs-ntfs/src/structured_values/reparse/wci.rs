@@ -17,10 +17,12 @@
 //!
 //! Reference: `docs/ms-fscc/wci-data-buffer-structures.md`
 
-use arrayvec::ArrayVec;
+use alloc::vec::Vec;
+
+use fsmnt_parser_core::memory::try_to_vec;
 use zerocopy::{FromBytes, Immutable, KnownLayout, LittleEndian, U32, Unaligned};
 
-use super::point::{MAX_PATH_BUFFER_SIZE, NtfsReparsePoint, decode_utf16le, reparse_tags};
+use super::point::{NtfsReparsePoint, decode_utf16le, reparse_tags};
 use crate::error::{NtfsError, Result};
 use crate::guid::{GUID_SIZE, NtfsGuid};
 use crate::types::NtfsPosition;
@@ -93,7 +95,7 @@ pub struct NtfsWciReparsePoint {
     version: u32,
     reserved: u32,
     lookup_guid: NtfsGuid,
-    path: ArrayVec<u8, MAX_PATH_BUFFER_SIZE>,
+    path: Vec<u8>,
 }
 
 impl NtfsWciReparsePoint {
@@ -148,12 +150,7 @@ impl NtfsWciReparsePoint {
             });
         }
 
-        let mut path = ArrayVec::new();
-        path.try_extend_from_slice(&data[path_start..path_start + path_len])
-            .map_err(|_| NtfsError::InvalidReparsePointData {
-                position: NtfsPosition::none(),
-                reason: "WCI path too large for buffer",
-            })?;
+        let path = try_to_vec(&data[path_start..path_start + path_len])?;
 
         Ok(Self {
             tag,

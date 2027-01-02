@@ -1,4 +1,5 @@
 use fsmnt_parser_core::bytes::{le_u16, le_u32, le_u64};
+use fsmnt_parser_core::memory::{try_push, try_to_vec};
 
 use super::{
     ATTR_END_MARKER, ATTR_MIN_HEADER_SIZE, ATTR_OFF_INSTANCE, ATTR_OFF_LENGTH,
@@ -13,6 +14,7 @@ use super::{
     String, USA_STRIDE, Vec, parse_attribute_names_dump, parse_open_attribute_table_dump,
     parse_open_nonresident_attribute, parse_transaction_table_dump,
 };
+use crate::helpers::{utf16_to_string, utf16le_units};
 
 /// Apply Update Sequence Array fixup to a page buffer.
 pub(super) fn apply_usa_fixup(
@@ -132,7 +134,7 @@ fn parse_resident_data_value(
         name_offset,
         name_length,
         value_offset_in_record,
-        data: buf[value_start..offset + value_end].to_vec(),
+        data: try_to_vec(&buf[value_start..offset + value_end])?,
     })
 }
 
@@ -208,14 +210,15 @@ pub(super) fn walk_resident_data_attrs(
 
         // Only collect resident $DATA attributes.
         if attr_type == ATTR_TYPE_DATA && non_resident == 0 {
-            values.push(parse_resident_data_value(
+            let value = parse_resident_data_value(
                 buf,
                 offset,
                 attr_len,
                 name_length,
                 name_offset,
                 instance,
-            )?);
+            )?;
+            try_push(&mut values, value)?;
         }
 
         let next_offset = offset + attr_len;
@@ -241,12 +244,14 @@ pub(super) fn parse_restart_page(data: &[u8], position: NtfsPosition) -> Result<
 
     let page_size = usize_from_u32(page0.system_page_size);
     let page1 = if data.len() >= page_size * 2 {
-        parse_single_restart_page(
+        match parse_single_restart_page(
             data,
             page_size,
             NtfsPosition::new(u64_from_usize(page_size)),
-        )
-        .ok()
+        ) {
+            Err(NtfsError::OutOfMemory) => return Err(NtfsError::OutOfMemory),
+            page => page.ok(),
+        }
     } else {
         None
     };
@@ -294,7 +299,7 @@ pub(super) fn parse_single_restart_page(
     }
 
     let page_end = offset + usize_from_u32(system_page_size).min(data.len() - offset);
-    let mut page_buf = data[offset..page_end].to_vec();
+    let mut page_buf = try_to_vec(&data[offset..page_end])?;
 
     let usa_offset = usize::from(le_u16(&page_buf, RSTR_OFF_USA_OFFSET));
     let usa_count = le_u16(&page_buf, RSTR_OFF_USA_COUNT);
@@ -324,13 +329,7 @@ pub(super) fn parse_single_restart_page(
         let name_end = name_start + name_len.min(128);
         if name_end <= cr.len() {
             let name_bytes = &cr[name_start..name_end];
-            let u16s: Vec<u16> = name_bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| u16::from_le_bytes(*c))
-                .collect();
-            String::from_utf16_lossy(&u16s)
+            utf16_to_string(utf16le_units(name_bytes))?
         } else {
             String::new()
         }
@@ -373,29 +372,29 @@ pub(super) fn parse_operation_data(
     op_code: u16,
     data: &[u8],
     restart_info: &LfsRestartInfo,
-) -> NtfsLogOperationData {
+) -> Result<NtfsLogOperationData> {
     let op = NtfsLogOperation::from_u16(op_code);
 
     // Empty-data fast path.
     if data.is_empty() {
-        return match op {
+        return Ok(match op {
             Some(o) if operation_is_unit(o) => NtfsLogOperationData::Unit,
             Some(_) => NtfsLogOperationData::Empty,
             None => NtfsLogOperationData::Raw { data: Vec::new() },
-        };
+        });
     }
 
     // Non-empty data: classify by operation.
-    match op {
+    Ok(match op {
         // Unit ops with unexpected bytes -> preserve as Raw.
         Some(o) if operation_is_unit(o) => NtfsLogOperationData::Raw {
-            data: data.to_vec(),
+            data: try_to_vec(data)?,
         },
 
         // MFT record initialization.
         Some(NtfsLogOperation::InitializeFileRecordSegment) => {
             NtfsLogOperationData::FileRecordSegment {
-                data: data.to_vec(),
+                data: try_to_vec(data)?,
             }
         }
 
@@ -428,7 +427,7 @@ pub(super) fn parse_operation_data(
         // Existing typed: OpenNonresidentAttribute.
         Some(NtfsLogOperation::OpenNonresidentAttribute) if data.len() >= 24 => {
             let (file_reference, attribute_type, name) =
-                parse_open_nonresident_attribute(data, restart_info);
+                parse_open_nonresident_attribute(data, restart_info)?;
             NtfsLogOperationData::OpenNonresidentAttribute {
                 file_reference,
                 attribute_type,
@@ -438,13 +437,13 @@ pub(super) fn parse_operation_data(
 
         // Existing typed: OpenAttributeTableDump.
         Some(NtfsLogOperation::OpenAttributeTableDump) => {
-            let entries = parse_open_attribute_table_dump(data, restart_info);
+            let entries = parse_open_attribute_table_dump(data, restart_info)?;
             NtfsLogOperationData::OpenAttributeTableDump { entries }
         }
 
         // Existing typed: AttributeNamesDump.
         Some(NtfsLogOperation::AttributeNamesDump) => {
-            let entries = parse_attribute_names_dump(data);
+            let entries = parse_attribute_names_dump(data)?;
             NtfsLogOperationData::AttributeNamesDump { entries }
         }
 
@@ -467,7 +466,7 @@ pub(super) fn parse_operation_data(
             | NtfsLogOperation::UpdateFileNameRoot
             | NtfsLogOperation::UpdateFileNameAllocation,
         ) => NtfsLogOperationData::Bytes {
-            data: data.to_vec(),
+            data: try_to_vec(data)?,
         },
 
         // SetIndexEntryVcn: parse 8-byte VCN.
@@ -479,16 +478,16 @@ pub(super) fn parse_operation_data(
 
         // TransactionTableDump.
         Some(NtfsLogOperation::TransactionTableDump) => {
-            let entries = parse_transaction_table_dump(data);
+            let entries = parse_transaction_table_dump(data)?;
             NtfsLogOperationData::TransactionTableDump { entries }
         }
 
         // Dump tables (future), record data ops,
         // typed ops with too-small data, unknown -> Raw.
         _ => NtfsLogOperationData::Raw {
-            data: data.to_vec(),
+            data: try_to_vec(data)?,
         },
-    }
+    })
 }
 
 #[cfg(test)]

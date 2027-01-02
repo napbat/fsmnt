@@ -29,7 +29,7 @@ fn test_parse_attribute_names_dump() {
     data.extend_from_slice(&name2);
     data.extend_from_slice(&[0, 0]); // null term
 
-    let entries = parse_attribute_names_dump(&data);
+    let entries = parse_attribute_names_dump(&data).unwrap();
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].index(), 5);
     assert_eq!(entries[0].name(), "$I30");
@@ -45,19 +45,19 @@ fn test_parse_utf16le_name() {
         .chain(core::iter::once(0u16))
         .flat_map(u16::to_le_bytes)
         .collect();
-    let name = parse_utf16le_name(&data);
+    let name = parse_utf16le_name(&data).unwrap();
     assert_eq!(name.as_deref(), Some("Test"));
 }
 
 #[test]
 fn test_parse_utf16le_name_empty() {
-    let name = parse_utf16le_name(&[]);
+    let name = parse_utf16le_name(&[]).unwrap();
     assert!(name.is_none());
 }
 
 #[test]
 fn test_parse_utf16le_name_null_only() {
-    let name = parse_utf16le_name(&[0, 0]);
+    let name = parse_utf16le_name(&[0, 0]).unwrap();
     assert!(name.is_none());
 }
 
@@ -78,7 +78,7 @@ fn test_parse_open_nonresident_attribute_v0() {
         .collect();
     data.extend_from_slice(&name);
 
-    let (file_ref, attr_type, name) = parse_open_nonresident_attribute(&data, &ri);
+    let (file_ref, attr_type, name) = parse_open_nonresident_attribute(&data, &ri).unwrap();
     assert_eq!(file_ref, 0x0003_0000_0000_0042);
     assert_eq!(attr_type, 0x80);
     assert_eq!(name.as_deref(), Some("ab"));
@@ -92,7 +92,7 @@ fn test_parse_open_nonresident_attribute_v1_and_too_short() {
     data[OAE1_OFF_FILE_REFERENCE..OAE1_OFF_FILE_REFERENCE + 8]
         .copy_from_slice(&0x0009_0000_0000_0011u64.to_le_bytes());
     data[OAE1_OFF_ATTR_TYPE..OAE1_OFF_ATTR_TYPE + 4].copy_from_slice(&0x30u32.to_le_bytes());
-    let (file_ref, attr_type, name) = parse_open_nonresident_attribute(&data, &ri);
+    let (file_ref, attr_type, name) = parse_open_nonresident_attribute(&data, &ri).unwrap();
     assert_eq!(file_ref, 0x0009_0000_0000_0011);
     assert_eq!(attr_type, 0x30);
     assert_eq!(name, None);
@@ -101,14 +101,17 @@ fn test_parse_open_nonresident_attribute_v1_and_too_short() {
     // the early return tuple replacements: a genuine short buffer
     // must give exactly (0,0,None) with a valid v0 buffer giving real.
     let short = vec![0u8; OAE1_SIZE - 1];
-    assert_eq!(parse_open_nonresident_attribute(&short, &ri), (0, 0, None));
+    assert_eq!(
+        parse_open_nonresident_attribute(&short, &ri).unwrap(),
+        (0, 0, None)
+    );
 
     // v0 too short.
     let mut ri0 = build_dummy_restart_info();
     ri0.major_version = 1;
     let short0 = vec![0u8; OAE0_SIZE - 1];
     assert_eq!(
-        parse_open_nonresident_attribute(&short0, &ri0),
+        parse_open_nonresident_attribute(&short0, &ri0).unwrap(),
         (0, 0, None)
     );
 }
@@ -125,7 +128,7 @@ fn test_parse_open_nonresident_attribute_major_version_select() {
     // 0x08 so reading via the wrong layout would yield 0.
     data[OAE0_OFF_FILE_REFERENCE..OAE0_OFF_FILE_REFERENCE + 8]
         .copy_from_slice(&0xDEAD_BEEFu64.to_le_bytes());
-    let (file_ref, _, _) = parse_open_nonresident_attribute(&data, &ri);
+    let (file_ref, _, _) = parse_open_nonresident_attribute(&data, &ri).unwrap();
     assert_eq!(file_ref, 0xDEAD_BEEF);
 }
 
@@ -141,7 +144,7 @@ fn test_parse_open_attribute_table_dump_two_entries_v1() {
     let o = OAE1_SIZE;
     data[o + OAE1_OFF_FILE_REFERENCE..o + OAE1_OFF_FILE_REFERENCE + 8]
         .copy_from_slice(&0x22u64.to_le_bytes());
-    let entries = parse_open_attribute_table_dump(&data, &ri);
+    let entries = parse_open_attribute_table_dump(&data, &ri).unwrap();
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].file_reference(), 0x11);
     assert_eq!(entries[1].file_reference(), 0x22);
@@ -149,11 +152,15 @@ fn test_parse_open_attribute_table_dump_two_entries_v1() {
     // A buffer of exactly one entry yields one entry (kills the
     // `<= -> >` loop guard and `+ -> -/*` offset arithmetic).
     let one = vec![0u8; OAE1_SIZE];
-    assert_eq!(parse_open_attribute_table_dump(&one, &ri).len(), 1);
+    assert_eq!(parse_open_attribute_table_dump(&one, &ri).unwrap().len(), 1);
 
     // One byte short of an entry yields none.
     let short = vec![0u8; OAE1_SIZE - 1];
-    assert!(parse_open_attribute_table_dump(&short, &ri).is_empty());
+    assert!(
+        parse_open_attribute_table_dump(&short, &ri)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -164,7 +171,10 @@ fn test_parse_open_attribute_table_dump_v0_layout() {
     ri.major_version = 1;
     // Exactly 2 v0 entries.
     let data = vec![0u8; OAE0_SIZE * 2];
-    assert_eq!(parse_open_attribute_table_dump(&data, &ri).len(), 2);
+    assert_eq!(
+        parse_open_attribute_table_dump(&data, &ri).unwrap().len(),
+        2
+    );
     // With v1 size (0x28 > 0x2C? no) — ensure count differs from v1.
     // OAE0_SIZE=0x2C, OAE1_SIZE=0x28; 2*0x2C=0x58 fits 2 v1 (0x50) but
     // we assert v0 count is exactly 2 to pin the layout selection.
@@ -186,7 +196,7 @@ fn test_parse_attribute_names_dump_offset_advance() {
     data.extend_from_slice(&n2);
     data.extend_from_slice(&[0, 0]);
 
-    let entries = parse_attribute_names_dump(&data);
+    let entries = parse_attribute_names_dump(&data).unwrap();
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].index(), 3);
     assert_eq!(entries[0].name(), "Hi");
@@ -204,7 +214,7 @@ fn test_parse_attribute_names_dump_name_end_boundary() {
     data.extend_from_slice(&2u16.to_le_bytes());
     let n: Vec<u8> = "Ok".encode_utf16().flat_map(u16::to_le_bytes).collect();
     data.extend_from_slice(&n); // name_end == data.len() now
-    let entries = parse_attribute_names_dump(&data);
+    let entries = parse_attribute_names_dump(&data).unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].name(), "Ok");
 
@@ -213,7 +223,7 @@ fn test_parse_attribute_names_dump_name_end_boundary() {
     data2.extend_from_slice(&5u16.to_le_bytes());
     data2.extend_from_slice(&2u16.to_le_bytes());
     data2.extend_from_slice(&n[..n.len() - 1]);
-    assert!(parse_attribute_names_dump(&data2).is_empty());
+    assert!(parse_attribute_names_dump(&data2).unwrap().is_empty());
 }
 
 #[test]
@@ -222,9 +232,9 @@ fn test_parse_utf16le_name_len_boundary() {
     // would reject the minimal valid 2-byte name.
     let data: Vec<u8> = "X".encode_utf16().flat_map(u16::to_le_bytes).collect();
     assert_eq!(data.len(), 2);
-    assert_eq!(parse_utf16le_name(&data).as_deref(), Some("X"));
+    assert_eq!(parse_utf16le_name(&data).unwrap().as_deref(), Some("X"));
     // 1 byte -> None.
-    assert!(parse_utf16le_name(&[0x41]).is_none());
+    assert!(parse_utf16le_name(&[0x41]).unwrap().is_none());
 }
 
 #[test]
@@ -253,7 +263,7 @@ fn test_parse_attribute_names_dump_name_start_offset() {
             .collect::<Vec<_>>(),
     );
     data.extend_from_slice(&[0, 0]);
-    let entries = parse_attribute_names_dump(&data);
+    let entries = parse_attribute_names_dump(&data).unwrap();
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].name(), "P");
     assert_eq!(entries[1].name(), "QR");

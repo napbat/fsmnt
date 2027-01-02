@@ -1,8 +1,8 @@
 //! The accessors of the restart, table and patch records.
 
-use crate::logfile::recovery::{build_transaction_states, parse_open_attribute_table_dump};
+use crate::logfile::recovery::parse_open_attribute_table_dump;
 use crate::logfile::tests::support::{
-    build_dummy_restart_info, build_ncr_bytes, build_txn_record, parse_ncr,
+    build_dummy_restart_info, build_ncr_bytes, build_txn_record, parse_ncr, states_by_id,
 };
 use crate::logfile::{
     NtfsLogOperation, NtfsLogOperationData, OAE1_OFF_ATTR_TYPE, OAE1_OFF_BYTES_PER_INDEX,
@@ -117,7 +117,7 @@ fn test_open_attribute_entry_accessors_distinct() {
     let ri = build_dummy_restart_info(); // major_version == 1 -> v1.0 entries
     let mut ri = ri;
     ri.major_version = 2; // selects OAE1 layout
-    let entries = parse_open_attribute_table_dump(&buf, &ri);
+    let entries = parse_open_attribute_table_dump(&buf, &ri).unwrap();
     assert_eq!(entries.len(), 1);
     let e = &entries[0];
     assert_eq!(e.file_reference(), 0x0007_0000_0000_002A);
@@ -136,7 +136,7 @@ fn test_transaction_entry_bool_accessors() {
         NtfsLogOperation::UpdateResidentValue,
         NtfsLogOperationData::Bytes { data: vec![1] },
     )];
-    let states = build_transaction_states(&[], &records, 0);
+    let states = states_by_id(&[], &records, 0);
     let e = &states[&0];
     assert_eq!(e.transaction_id(), 0);
     assert!(!e.saw_commit());
@@ -150,6 +150,6 @@ fn test_transaction_entry_bool_accessors() {
         NtfsLogOperation::UpdateResidentValue,
         NtfsLogOperationData::Bytes { data: vec![1] },
     )];
-    let states = build_transaction_states(&[], &records, 0);
+    let states = states_by_id(&[], &records, 0);
     assert_eq!(states[&7].transaction_id(), 7);
 }

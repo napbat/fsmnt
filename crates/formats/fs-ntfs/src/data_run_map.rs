@@ -1,5 +1,6 @@
 use alloc::vec::Vec;
 use fsmnt_parser_core::error::ErrorKind;
+use fsmnt_parser_core::memory::try_push;
 
 use crate::attribute::value::NtfsDataRuns;
 use crate::error::Result;
@@ -43,11 +44,12 @@ impl DataRunMap {
         for run in data_runs {
             let run = run?;
             let size = run.allocated_size();
-            segments.push(DataRunSegment {
+            let segment = DataRunSegment {
                 virtual_offset,
                 position: run.data_position(),
                 size,
-            });
+            };
+            try_push(&mut segments, segment)?;
             virtual_offset = end_offset(virtual_offset, size)?;
         }
 
@@ -63,11 +65,12 @@ impl DataRunMap {
             let size = run.allocated_size();
             // Check the end first, so that `total_size` cannot overflow.
             let end = end_offset(virtual_offset, size)?;
-            self.segments.push(DataRunSegment {
+            let segment = DataRunSegment {
                 virtual_offset,
                 position: run.data_position(),
                 size,
-            });
+            };
+            try_push(&mut self.segments, segment)?;
             virtual_offset = end;
         }
         Ok(())

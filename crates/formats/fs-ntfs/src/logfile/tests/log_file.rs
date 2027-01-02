@@ -39,7 +39,8 @@ fn build_synthetic_logfile_struct() -> NtfsLogFile {
         10,
         20,
         0,
-    ));
+    ))
+    .unwrap();
 
     // Two records: one client record (txn 4) and one that is forgotten
     // (txn 0). Use distinct LSNs so record_by_lsn / records work.
@@ -58,7 +59,8 @@ fn build_synthetic_logfile_struct() -> NtfsLogFile {
         ),
     ];
 
-    let transaction_states = build_transaction_states(&transaction_table_dump, &records, 0);
+    let transaction_states =
+        build_transaction_states(&transaction_table_dump, &records, 0).unwrap();
 
     NtfsLogFile {
         restart_info,
@@ -156,15 +158,14 @@ fn test_logfile_transactions_groups_client_records() {
         open_attribute_table: Vec::new(),
         attribute_names: Vec::new(),
         transaction_table_dump: Vec::new(),
-        transaction_states: alloc::collections::BTreeMap::new(),
+        transaction_states: Vec::new(),
         records,
         skipped_pages: 0,
     };
 
-    let txns = lf.transactions();
+    let txns = lf.transactions().unwrap();
     // Only txn 1 (two client records); the ClientRestart (txn 2) is
     // excluded. `!=` flip would invert this.
     assert_eq!(txns.len(), 1);
-    assert_eq!(txns[&1].len(), 2);
-    assert!(!txns.contains_key(&2));
+    assert_eq!((txns[0].0, txns[0].1.len()), (1, 2));
 }

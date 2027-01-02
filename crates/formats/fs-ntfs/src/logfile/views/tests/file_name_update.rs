@@ -22,7 +22,7 @@ fn test_filename_update_view_ok() {
         NtfsLogOperationData::Bytes { data: blob },
     );
     let fields = record.filename_update_view().unwrap().unwrap();
-    assert_eq!(fields.name_string(), "updated.txt");
+    assert_eq!(fields.name_string().unwrap(), "updated.txt");
     assert_eq!(fields.parent_mft_record_number(), 5);
 }
 
@@ -37,7 +37,7 @@ fn test_filename_update_view_ok_alloc() {
         NtfsLogOperationData::Bytes { data: blob },
     );
     let fields = record.filename_update_view().unwrap().unwrap();
-    assert_eq!(fields.name_string(), "alloc.txt");
+    assert_eq!(fields.name_string().unwrap(), "alloc.txt");
 }
 
 #[test]

@@ -6,9 +6,11 @@
 //! chunks. This is separate from NTFS native compression (LZNT1) which
 //! uses inline compression units within data runs.
 
-use alloc::vec;
 use alloc::vec::Vec;
 
+use fsmnt_parser_core::memory::{Spare, try_zeroed};
+
+use super::compressed::slice_length;
 use super::seek_contiguous;
 use crate::attribute::value::CompressionRecoveryMode;
 use crate::error::{NtfsError, Result};
@@ -20,6 +22,9 @@ use crate::structured_values::wof::WofAlgorithm;
 /// Created from the raw `:WofCompressedData` ADS bytes plus the
 /// uncompressed file size and algorithm from the WOF reparse point.
 /// Implements [`Read`] and [`Seek`] over the decompressed stream.
+///
+/// [`read_at`](Self::read_at) has no position, so many threads can read one
+/// value at the same time.
 #[derive(Debug)]
 pub struct NtfsWofAttributeValue {
     compressed_data: Vec<u8>,
@@ -29,9 +34,18 @@ pub struct NtfsWofAttributeValue {
     chunk_offsets: Vec<u64>,
     table_end: usize,
     stream_position: u64,
-    decompressed_buffer: Vec<u8>,
-    buffered_chunk_index: Option<usize>,
     recovery_mode: CompressionRecoveryMode,
+    /// Each read takes its buffer from here, and puts it back.
+    buffers: Spare<ChunkBuffer>,
+}
+
+/// The memory that the reads of a WOF value use again.
+#[derive(Debug, Default)]
+struct ChunkBuffer {
+    /// The content of `chunk`.
+    data: Vec<u8>,
+    /// The index of the chunk in `data`.
+    chunk: Option<usize>,
 }
 
 impl NtfsWofAttributeValue {
@@ -44,7 +58,8 @@ impl NtfsWofAttributeValue {
     ///
     /// # Errors
     ///
-    /// Returns an error if the WOF chunk table or compressed payload is inconsistent with the declared size.
+    /// Returns an error if the WOF chunk table or compressed payload is inconsistent with the declared size,
+    /// or if there is no memory for the table.
     pub fn new(
         compressed_data: Vec<u8>,
         uncompressed_size: u64,
@@ -65,9 +80,8 @@ impl NtfsWofAttributeValue {
                 chunk_offsets: Vec::new(),
                 table_end: 0,
                 stream_position: 0,
-                decompressed_buffer: Vec::new(),
-                buffered_chunk_index: None,
                 recovery_mode,
+                buffers: Spare::new(),
             });
         }
 
@@ -104,16 +118,8 @@ impl NtfsWofAttributeValue {
             chunk_offsets,
             table_end,
             stream_position: 0,
-            decompressed_buffer: vec![
-                0u8;
-                usize::try_from(chunk_size).map_err(|_| {
-                    NtfsError::InvalidWofData {
-                        reason: "chunk size exceeds addressable memory",
-                    }
-                })?
-            ],
-            buffered_chunk_index: None,
             recovery_mode,
+            buffers: Spare::new(),
         })
     }
 
@@ -155,44 +161,94 @@ impl NtfsWofAttributeValue {
         }
     }
 
-    fn ensure_chunk_buffered(&mut self, chunk_index: usize) -> Result<()> {
-        if self.buffered_chunk_index == Some(chunk_index) {
+    /// Writes the content of a chunk to `output`, which has its size.
+    fn decode_chunk(&self, chunk_index: usize, output: &mut [u8]) -> Result<()> {
+        let input = &self.compressed_data[self.chunk_compressed_range(chunk_index)];
+        if let Some(stored) = input.get(..output.len()) {
+            // A chunk of the full size is not compressed.
+            output.copy_from_slice(stored);
             return Ok(());
         }
-
-        let decompressed_size = self.decompressed_chunk_size(chunk_index);
-        let compressed_range = self.chunk_compressed_range(chunk_index);
-        let compressed_size = compressed_range.len();
-
-        self.decompressed_buffer.resize(decompressed_size, 0);
-
-        if compressed_size >= decompressed_size {
-            self.decompressed_buffer[..decompressed_size].copy_from_slice(
-                &self.compressed_data
-                    [compressed_range.start..compressed_range.start + decompressed_size],
-            );
-        } else {
-            self.decompressed_buffer[..decompressed_size].fill(0);
-            let algo = self.algorithm;
-            let mode = self.recovery_mode;
-            let out = &mut self.decompressed_buffer[..decompressed_size];
-            let input = &self.compressed_data[compressed_range];
-            match mode {
-                CompressionRecoveryMode::Strict => {
-                    nt_compression::decompress(algo, input, out)
-                        .map(|_| ())
-                        .map_err(|e| NtfsError::DecompressionError {
-                            message: alloc::format!("{e}"),
-                        })?;
-                }
-                CompressionRecoveryMode::BestEffort => {
-                    nt_compression::decompress_lenient(algo, input, out);
-                }
+        output.fill(0);
+        match self.recovery_mode {
+            CompressionRecoveryMode::Strict => {
+                nt_compression::decompress(self.algorithm, input, output)?;
+            }
+            CompressionRecoveryMode::BestEffort => {
+                nt_compression::decompress_lenient(self.algorithm, input, output)?;
             }
         }
-
-        self.buffered_chunk_index = Some(chunk_index);
         Ok(())
+    }
+
+    /// Copies a part of a chunk, from `start`, to `output`.
+    fn copy_from_chunk(&self, chunk_index: usize, start: usize, output: &mut [u8]) -> Result<()> {
+        let mut buffer = self.buffers.take().unwrap_or_default();
+        let result = self.fill_buffer(&mut buffer, chunk_index);
+        if result.is_ok() {
+            output.copy_from_slice(&buffer.data[start..start + output.len()]);
+        }
+        self.buffers.put(buffer);
+        result
+    }
+
+    fn fill_buffer(&self, buffer: &mut ChunkBuffer, chunk_index: usize) -> Result<()> {
+        if buffer.chunk == Some(chunk_index) {
+            return Ok(());
+        }
+        // An error leaves a part of the new chunk in the buffer.
+        buffer.chunk = None;
+        if buffer.data.is_empty() {
+            buffer.data = try_zeroed(self.decompressed_chunk_size(0))?;
+        }
+        let size = self.decompressed_chunk_size(chunk_index);
+        self.decode_chunk(chunk_index, &mut buffer.data[..size])?;
+        buffer.chunk = Some(chunk_index);
+        Ok(())
+    }
+
+    /// Returns the chunk with the byte at `position`, and the place in it.
+    fn locate(&self, position: u64) -> Result<(usize, usize)> {
+        let chunk_size = u64::from(self.chunk_size);
+        let chunk_index =
+            usize::try_from(position / chunk_size).map_err(|_| NtfsError::InvalidWofData {
+                reason: "chunk index exceeds addressable memory",
+            })?;
+        let start = usize::try_from(position % chunk_size)
+            .expect("a chunk-relative offset is bounded by its u32 chunk size");
+        Ok((chunk_index, start))
+    }
+
+    /// Reads the decompressed bytes at `offset` into `buffer`, and returns
+    /// their number. Zero means the end of the file, or an empty buffer.
+    ///
+    /// A whole chunk goes directly into `buffer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a chunk is damaged, or if there is no memory for a
+    /// chunk. The content of `buffer` is then unspecified.
+    pub fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<usize> {
+        let available = self.uncompressed_size.saturating_sub(offset);
+        let count = buffer
+            .len()
+            .min(usize::try_from(available).unwrap_or(usize::MAX));
+        let mut position = offset;
+        let mut rest = &mut buffer[..count];
+        while !rest.is_empty() {
+            let (chunk_index, start) = self.locate(position)?;
+            let size = self.decompressed_chunk_size(chunk_index);
+            let length = rest.len().min(size - start);
+            let (part, next) = rest.split_at_mut(length);
+            if length == size {
+                self.decode_chunk(chunk_index, part)?;
+            } else {
+                self.copy_from_chunk(chunk_index, start, part)?;
+            }
+            position += slice_length(length);
+            rest = next;
+        }
+        Ok(count)
     }
 
     fn chunk_compressed_range(&self, chunk_index: usize) -> core::ops::Range<usize> {
@@ -213,45 +269,9 @@ impl NtfsWofAttributeValue {
 
 impl Read for NtfsWofAttributeValue {
     fn read(&mut self, buf: &mut [u8]) -> crate::io::Result<usize> {
-        if self.stream_position >= self.uncompressed_size {
-            return Ok(0);
-        }
-
-        let mut bytes_read = 0;
-
-        while bytes_read < buf.len() && self.stream_position < self.uncompressed_size {
-            let chunk_index = usize::try_from(self.stream_position / u64::from(self.chunk_size))
-                .map_err(|_| {
-                    crate::io::Error::from(NtfsError::InvalidWofData {
-                        reason: "chunk index exceeds addressable memory",
-                    })
-                })?;
-
-            self.ensure_chunk_buffered(chunk_index)
-                .map_err(crate::io::Error::from)?;
-
-            let offset_in_chunk =
-                usize::try_from(self.stream_position % u64::from(self.chunk_size))
-                    .expect("a chunk-relative offset is bounded by its u32 chunk size");
-            let chunk_decompressed = self.decompressed_chunk_size(chunk_index);
-            let remaining_in_chunk = chunk_decompressed - offset_in_chunk;
-            let remaining_in_file = usize::try_from(self.uncompressed_size - self.stream_position)
-                .unwrap_or(usize::MAX);
-            let remaining_in_buf = buf.len() - bytes_read;
-
-            let to_copy = remaining_in_chunk
-                .min(remaining_in_file)
-                .min(remaining_in_buf);
-
-            buf[bytes_read..bytes_read + to_copy].copy_from_slice(
-                &self.decompressed_buffer[offset_in_chunk..offset_in_chunk + to_copy],
-            );
-
-            bytes_read += to_copy;
-            self.stream_position += u64::try_from(to_copy).expect("a copied slice length fits u64");
-        }
-
-        Ok(bytes_read)
+        let count = self.read_at(self.stream_position, buf)?;
+        self.stream_position += u64::try_from(count).expect("a slice length fits u64");
+        Ok(count)
     }
 }
 
@@ -263,7 +283,8 @@ impl Seek for NtfsWofAttributeValue {
 }
 
 fn parse_chunk_offsets(data: &[u8], table_entries: usize, entry_size: usize) -> Result<Vec<u64>> {
-    let mut offsets = Vec::with_capacity(table_entries + 1);
+    let mut offsets = Vec::new();
+    offsets.try_reserve_exact(table_entries + 1)?;
     offsets.push(0u64);
 
     for i in 0..table_entries {

@@ -1,9 +1,12 @@
+use fsmnt_parser_core::memory::try_collect;
+
 use super::{
     FN_FIXED_SIZE, FN_OFF_ACCESS_TIME, FN_OFF_ALLOCATED_SIZE, FN_OFF_CREATION_TIME,
     FN_OFF_DATA_SIZE, FN_OFF_FILE_ATTRIBUTES, FN_OFF_MFT_MODIFIED, FN_OFF_MODIFICATION,
     FN_OFF_NAME_LENGTH, FN_OFF_NAMESPACE, FN_OFF_PARENT_REF, LogFileRecordView, NtfsError,
-    NtfsPosition, RESTART_CLEAN_DISMOUNT, Result, String, Vec, fmt, le_u16, le_u32, le_u64,
+    NtfsPosition, RESTART_CLEAN_DISMOUNT, Result, String, Vec, fmt, le_u32, le_u64,
 };
+use crate::helpers::{utf16_to_string, utf16le_units};
 
 /// NTFS `$LogFile` operation codes.
 ///
@@ -903,9 +906,12 @@ impl LogFileNameFields {
     }
 
     /// Filename decoded as a lossy UTF-16 string.
-    #[must_use]
-    pub fn name_string(&self) -> String {
-        String::from_utf16_lossy(&self.name)
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the allocation fails.
+    pub fn name_string(&self) -> Result<String> {
+        utf16_to_string(self.name.iter().copied())
     }
 }
 
@@ -940,11 +946,8 @@ pub(super) fn parse_file_name_fields(
         });
     }
 
-    let mut name = Vec::with_capacity(name_length);
-    for i in 0..name_length {
-        let off = FN_FIXED_SIZE + i * 2;
-        name.push(le_u16(data, off));
-    }
+    let name = &data[FN_FIXED_SIZE..FN_FIXED_SIZE + name_byte_len];
+    let name = try_collect(utf16le_units(name))?;
 
     Ok(LogFileNameFields {
         parent_directory_reference: le_u64(data, FN_OFF_PARENT_REF),

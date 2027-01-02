@@ -16,11 +16,12 @@ use core::fmt;
 use crate::attribute::NtfsAttributeType;
 use crate::error::{NtfsError, Result};
 use crate::file::KnownNtfsFileRecordNumber;
-use crate::io::{Read, Seek};
+use crate::io::{Read, Seek, read_growing};
 use crate::ntfs::Ntfs;
 use crate::types::NtfsPosition;
 use fsmnt_parser_core::bytes::{le_u16, le_u32, le_u64};
 use fsmnt_parser_core::io::FsReadSeek;
+use fsmnt_parser_core::memory::{try_collect, try_push, try_to_string, try_to_vec};
 
 // ---- Page signatures ----
 mod operation;
@@ -237,7 +238,8 @@ pub struct NtfsLogFile {
     open_attribute_table: Vec<OpenAttributeEntry>,
     attribute_names: Vec<AttributeNameEntry>,
     transaction_table_dump: Vec<TransactionTableDumpEntry>,
-    transaction_states: alloc::collections::BTreeMap<u32, TransactionEntry>,
+    /// The states in the order of the transaction IDs.
+    transaction_states: Vec<TransactionEntry>,
     records: Vec<NtfsLogRecord>,
     skipped_pages: u32,
 }
@@ -255,48 +257,18 @@ impl NtfsLogFile {
     where
         T: Read + Seek,
     {
-        let logfile_file = ntfs.file(fs, KnownNtfsFileRecordNumber::LogFile.as_u64())?;
-
-        let data_attr = logfile_file
-            .attributes_raw()
-            .find_map(|attr| {
-                let attr = attr.ok()?;
-                if attr.ty().ok()? == NtfsAttributeType::Data {
-                    Some(attr)
-                } else {
-                    None
-                }
-            })
-            .ok_or(NtfsError::InvalidLogFileRecord {
-                position: NtfsPosition::none(),
-                reason: "$LogFile has no $DATA attribute",
-            })?;
-
-        let mut value = data_attr.value(fs)?;
-        let raw_len = value.len();
-        if raw_len > MAX_LOGFILE_SIZE {
-            return Err(NtfsError::InvalidLogFileRecord {
-                position: NtfsPosition::none(),
-                reason: "$LogFile data exceeds 256 MB limit",
-            });
-        }
-        let len = usize::try_from(raw_len).map_err(|_| NtfsError::InvalidLogFileRecord {
-            position: NtfsPosition::none(),
-            reason: "$LogFile data does not fit in the address space",
-        })?;
-        let mut data = vec![0u8; len];
-        value.read_exact(fs, &mut data)?;
-
+        let data = read_log(ntfs, fs)?;
         let position = NtfsPosition::none();
 
         let restart_info = parse_restart_page(&data, position)?;
 
-        let (records, skipped_pages) = parse_record_pages(&data, &restart_info, position);
+        let (records, skipped_pages) = parse_record_pages(&data, &restart_info, position)?;
+        drop(data);
 
         let mut client_restart = None;
-        let mut open_attribute_table = Vec::new();
-        let mut attribute_names = Vec::new();
-        let mut txn_dump_candidates: Vec<(u64, Vec<TransactionTableDumpEntry>)> = Vec::new();
+        let mut open_attribute_table: &[OpenAttributeEntry] = &[];
+        let mut names: &[AttributeNameEntry] = &[];
+        let mut txn_dump_candidates: Vec<(u64, &[TransactionTableDumpEntry])> = Vec::new();
 
         for record in &records {
             if record.record_type() == LogRecordType::ClientRestart
@@ -318,21 +290,21 @@ impl NtfsLogFile {
                 entries: ref dump_entries,
             } = record.redo_data
             {
-                open_attribute_table.clone_from(dump_entries);
+                open_attribute_table = dump_entries;
             }
 
             if let NtfsLogOperationData::AttributeNamesDump {
                 entries: ref dump_entries,
             } = record.redo_data
             {
-                attribute_names.clone_from(dump_entries);
+                names = dump_entries;
             }
 
             if let NtfsLogOperationData::TransactionTableDump {
                 entries: ref dump_entries,
             } = record.redo_data
             {
-                txn_dump_candidates.push((record.lsn(), dump_entries.clone()));
+                try_push(&mut txn_dump_candidates, (record.lsn(), dump_entries))?;
             }
         }
 
@@ -342,6 +314,19 @@ impl NtfsLogFile {
         // client restart is available.
         let transaction_table_dump =
             select_transaction_table_dump(&txn_dump_candidates, client_restart.as_ref());
+        let transaction_table_dump = try_collect(transaction_table_dump.iter().cloned())?;
+        let open_attribute_table = try_collect(open_attribute_table.iter().cloned())?;
+        let mut attribute_names = Vec::new();
+        for entry in names {
+            let name = try_to_string(&entry.name)?;
+            try_push(
+                &mut attribute_names,
+                AttributeNameEntry {
+                    index: entry.index,
+                    name,
+                },
+            )?;
+        }
 
         let baseline_lsn = if transaction_table_dump.is_empty() {
             0
@@ -352,7 +337,7 @@ impl NtfsLogFile {
         };
 
         let transaction_states =
-            build_transaction_states(&transaction_table_dump, &records, baseline_lsn);
+            build_transaction_states(&transaction_table_dump, &records, baseline_lsn)?;
 
         Ok(Self {
             restart_info,
@@ -393,17 +378,26 @@ impl NtfsLogFile {
             .map(|idx| &self.records[idx])
     }
 
-    /// Group records by transaction ID.
-    #[must_use]
-    pub fn transactions(&self) -> alloc::collections::BTreeMap<u32, Vec<&NtfsLogRecord>> {
-        let mut map: alloc::collections::BTreeMap<u32, Vec<&NtfsLogRecord>> =
-            alloc::collections::BTreeMap::new();
-        for record in &self.records {
-            if record.record_type() == LogRecordType::ClientRecord {
-                map.entry(record.transaction_id()).or_default().push(record);
-            }
+    /// Returns the client records of each transaction, in the order of the
+    /// transaction IDs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an allocation fails.
+    pub fn transactions(&self) -> Result<Vec<(u32, Vec<&NtfsLogRecord>)>> {
+        // The records are in the order of their LSN, and no LSN comes twice.
+        let mut records = try_collect(
+            self.records
+                .iter()
+                .filter(|record| record.record_type() == LogRecordType::ClientRecord),
+        )?;
+        records.sort_unstable_by_key(|record| (record.transaction_id(), record.lsn));
+        let mut transactions = Vec::new();
+        for group in records.chunk_by(|a, b| a.transaction_id() == b.transaction_id()) {
+            let transaction = (group[0].transaction_id(), try_to_vec(group)?);
+            try_push(&mut transactions, transaction)?;
         }
-        map
+        Ok(transactions)
     }
 
     /// The open attribute table.
@@ -427,22 +421,23 @@ impl NtfsLogFile {
     /// Transaction lifecycle states, keyed by transaction
     /// table slot index.
     #[must_use]
-    pub fn transaction_states(&self) -> &alloc::collections::BTreeMap<u32, TransactionEntry> {
+    pub fn transaction_states(&self) -> &[TransactionEntry] {
         &self.transaction_states
     }
 
     /// Look up a single transaction by its table slot index.
     #[must_use]
     pub fn transaction_state(&self, id: u32) -> Option<&TransactionEntry> {
-        self.transaction_states.get(&id)
+        self.transaction_states
+            .binary_search_by_key(&id, |entry| entry.transaction_id)
+            .ok()
+            .map(|place| &self.transaction_states[place])
     }
 
     /// Transactions that never reached end-of-life
     /// (`ForgetTransaction` not observed).
     pub fn incomplete_transactions(&self) -> impl Iterator<Item = &TransactionEntry> + '_ {
-        self.transaction_states
-            .values()
-            .filter(|e| e.is_incomplete())
+        self.transaction_states.iter().filter(|e| e.is_incomplete())
     }
 
     /// Number of corrupt record pages skipped during parsing.
@@ -450,6 +445,51 @@ impl NtfsLogFile {
     pub fn skipped_pages(&self) -> u32 {
         self.skipped_pages
     }
+}
+
+/// Reads the whole `$DATA` attribute of the `$LogFile`.
+fn read_log<T>(ntfs: &Ntfs, fs: &mut T) -> Result<Vec<u8>>
+where
+    T: Read + Seek,
+{
+    let logfile_file = ntfs.file(fs, KnownNtfsFileRecordNumber::LogFile.as_u64())?;
+
+    let data_attr = logfile_file
+        .attributes_raw()
+        .find_map(|attr| {
+            let attr = attr.ok()?;
+            if attr.ty().ok()? == NtfsAttributeType::Data {
+                Some(attr)
+            } else {
+                None
+            }
+        })
+        .ok_or(NtfsError::InvalidLogFileRecord {
+            position: NtfsPosition::none(),
+            reason: "$LogFile has no $DATA attribute",
+        })?;
+
+    let mut value = data_attr.value(fs)?;
+    let raw_len = value.len();
+    if raw_len > MAX_LOGFILE_SIZE {
+        return Err(NtfsError::InvalidLogFileRecord {
+            position: NtfsPosition::none(),
+            reason: "$LogFile data exceeds 256 MB limit",
+        });
+    }
+    let len = usize::try_from(raw_len).map_err(|_| NtfsError::InvalidLogFileRecord {
+        position: NtfsPosition::none(),
+        reason: "$LogFile data does not fit in the address space",
+    })?;
+    let mut data = Vec::new();
+    read_growing(
+        &mut data,
+        len,
+        || NtfsError::OutOfMemory,
+        |_, chunk| value.read_exact(fs, chunk).map(|()| chunk.len()),
+    )?;
+
+    Ok(data)
 }
 
 #[cfg(test)]

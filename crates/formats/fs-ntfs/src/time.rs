@@ -3,7 +3,7 @@ use core::ops::RangeInclusive;
 use zerocopy::{FromBytes, Immutable, KnownLayout, LittleEndian, U64, Unaligned};
 
 /// Difference in 100-nanosecond intervals between the Windows/NTFS epoch (1601-01-01) and the Unix epoch (1970-01-01).
-#[cfg(any(feature = "chrono", feature = "time", feature = "std"))]
+#[cfg(any(feature = "chrono", feature = "time"))]
 const EPOCH_DIFFERENCE_IN_INTERVALS: i64 = 116_444_736_000_000_000;
 
 /// Unsigned form of the NTFS-to-Unix epoch delta for `SystemTime` arithmetic.

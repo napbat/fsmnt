@@ -6,7 +6,9 @@
 //!
 //! Reference: [MS-FSCC] Section 2.1.2
 
-use arrayvec::ArrayVec;
+use alloc::vec::Vec;
+
+use fsmnt_parser_core::memory::try_to_vec;
 use zerocopy::{FromBytes, Immutable, KnownLayout, LittleEndian, U16, U32, U64, Unaligned};
 
 use crate::attribute::NtfsAttributeType;
@@ -34,7 +36,7 @@ use nfs::split_utf16le_null_terminated;
 const REPARSE_POINT_HEADER_SIZE: usize = 8;
 
 /// Maximum path buffer size for `no_std` compatibility (4KB should be sufficient for paths).
-pub(super) const MAX_PATH_BUFFER_SIZE: usize = 4096;
+const MAX_PATH_BUFFER_SIZE: usize = 4096;
 
 /// Size of the symbolic link reparse data header (12 bytes, after common header).
 const SYMLINK_REPARSE_DATA_HEADER_SIZE: usize = 12;

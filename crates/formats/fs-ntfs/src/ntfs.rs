@@ -1,3 +1,5 @@
+use alloc::vec::Vec;
+
 use crate::attribute::NtfsAttributeType;
 use crate::boot_sector::{BootSector, BootSectorExt};
 use crate::cluster::bitmap::NtfsClusterBitmap;
@@ -15,6 +17,10 @@ use fsmnt_parser_core::io::FsReadSeek;
 use zerocopy::FromBytes;
 
 /// Root structure describing an NTFS filesystem.
+///
+/// Many threads can use one [`Ntfs`] at the same time. Each call gets a reader of
+/// its own, for example a [`ReadCursor`](crate::io::ReadCursor) over a shared
+/// source.
 #[derive(Debug)]
 pub struct Ntfs {
     /// The size of a single cluster, in bytes. This is usually 4096.
@@ -115,18 +121,21 @@ impl Ntfs {
         // However, this code assumes that the MFT does not have an Attribute List!
         //
         let mft_position = self.mft_position.value().ok_or(NtfsError::InvalidMftLcn)?;
-        let mft = NtfsFile::new(self, fs, mft_position, 0)?;
-        let mft_data_attribute =
-            mft.find_resident_attribute(NtfsAttributeType::Data, None, None)?;
-        let mut mft_data_value = mft_data_attribute.value(fs)?;
-
-        mft_data_value.seek(fs, SeekFrom::Start(offset))?;
-        let position = mft_data_value
-            .data_position()
+        let mut buffer = Vec::new();
+        let mft = NtfsFile::read(self, fs, mft_position, 0, &mut buffer)?;
+        let position = {
+            let mft_data_attribute =
+                mft.find_resident_attribute(NtfsAttributeType::Data, None, None)?;
+            let mut mft_data_value = mft_data_attribute.non_resident_value()?;
+            mft_data_value.seek(fs, SeekFrom::Start(offset))?;
+            mft_data_value.data_position()
+        };
+        let position = position
             .value()
             .ok_or(NtfsError::InvalidFileRecordNumber { file_record_number })?;
 
-        NtfsFile::new(self, fs, position, file_record_number)
+        buffer = mft.into_buffer();
+        NtfsFile::read(self, fs, position, file_record_number, &mut buffer)
     }
 
     /// Returns the size of a File Record of this NTFS filesystem, in bytes.
@@ -183,7 +192,6 @@ impl Ntfs {
     /// # Errors
     ///
     /// Returns an error if required NTFS metadata is malformed or cannot be read from the underlying stream.
-    #[cfg(feature = "std")]
     pub fn deleted_files<T: Read + Seek>(
         &self,
         fs: &mut T,
@@ -199,7 +207,6 @@ impl Ntfs {
     /// # Errors
     ///
     /// Returns an error if required NTFS metadata is malformed or cannot be read from the underlying stream.
-    #[cfg(feature = "std")]
     pub fn logfile<T: Read + Seek>(&self, fs: &mut T) -> Result<crate::logfile::NtfsLogFile> {
         crate::logfile::NtfsLogFile::load(self, fs)
     }
@@ -239,7 +246,6 @@ impl Ntfs {
     /// # Errors
     ///
     /// Returns an error if required NTFS metadata is malformed or cannot be read from the underlying stream.
-    #[cfg(feature = "std")]
     pub fn build_parent_map<T: Read + Seek>(
         &self,
         fs: &mut T,

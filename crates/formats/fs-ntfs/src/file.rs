@@ -2,12 +2,14 @@ pub(crate) mod reference;
 
 use core::cmp::Ordering;
 use core::fmt;
+use core::mem;
 use core::num::NonZeroU64;
 
 use alloc::vec::Vec;
 use bitflags::bitflags;
 use core::mem::offset_of;
 use fsmnt_parser_core::error::ErrorKind;
+use fsmnt_parser_core::memory::{try_push, try_to_vec, try_zeroed};
 use nt_string::u16strle::U16StrLe;
 
 use crate::attribute::{
@@ -195,38 +197,56 @@ impl<'n> NtfsFile<'n> {
     where
         T: Read + Seek,
     {
-        Self::with_buffer(ntfs, fs, position, file_record_number, Vec::new())
+        Self::read(ntfs, fs, position, file_record_number, &mut Vec::new())
     }
 
-    /// Reads the record into `data`, whose allocation it uses again.
-    pub(crate) fn with_buffer<T>(
+    /// Reads the record with the allocation of `buffer`, if it has the right
+    /// size. After an error, `buffer` has the allocation again.
+    pub(crate) fn read<T>(
         ntfs: &'n Ntfs,
         fs: &mut T,
         position: NonZeroU64,
         file_record_number: u64,
-        mut data: Vec<u8>,
+        buffer: &mut Vec<u8>,
     ) -> Result<Self>
     where
         T: Read + Seek,
     {
         let record_size =
             usize::try_from(ntfs.file_record_size()).map_err(|_| ErrorKind::InvalidInput)?;
-        data.resize(record_size, 0);
+        if buffer.len() != record_size {
+            *buffer = try_zeroed(record_size)?;
+        }
         fs.seek(SeekFrom::Start(position.get()))?;
-        fs.read_exact(&mut data)?;
+        fs.read_exact(buffer)?;
 
-        let mut record = Record::new(data, position.into());
-        Self::validate_signature(&record)?;
-        record.fixup()?;
-
-        let file = Self {
+        let mut file = Self {
             ntfs,
-            record,
+            record: Record::new(mem::take(buffer), position.into()),
             file_record_number,
         };
-        file.validate_sizes()?;
+        match file.fix_and_validate() {
+            Ok(()) => Ok(file),
+            Err(error) => {
+                *buffer = file.into_buffer();
+                Err(error)
+            }
+        }
+    }
 
-        Ok(file)
+    fn fix_and_validate(&mut self) -> Result<()> {
+        Self::validate_signature(&self.record)?;
+        self.record.fixup()?;
+        self.validate_sizes()
+    }
+
+    /// Copies the file record to new memory.
+    pub(crate) fn try_clone(&self) -> Result<Self> {
+        Ok(Self {
+            ntfs: self.ntfs,
+            record: Record::new(try_to_vec(self.record.data())?, self.record.position()),
+            file_record_number: self.file_record_number,
+        })
     }
 
     /// Returns the allocated size of this NTFS File Record, in bytes.
@@ -487,7 +507,7 @@ impl<'n> NtfsFile<'n> {
             config,
             parent_record_number,
         );
-        recovered.extend(scanner);
+        add_recovered(&mut recovered, scanner)?;
 
         // If this is a large index, also scan all INDX allocation records.
         if index_root.is_large_index() {
@@ -513,9 +533,10 @@ impl<'n> NtfsFile<'n> {
                             config,
                             parent_record_number,
                         );
-                        recovered.extend(scanner);
+                        add_recovered(&mut recovered, scanner)?;
                     }
                     Ok(None) => break,
+                    Err(NtfsError::OutOfMemory) => return Err(NtfsError::OutOfMemory),
                     Err(_) => {}
                 }
             }
@@ -952,6 +973,16 @@ impl<'n> NtfsFile<'n> {
 
         Ok(())
     }
+}
+
+fn add_recovered(
+    recovered: &mut Vec<NtfsRecoveredEntry>,
+    scanner: NtfsSlackEntryScanner<'_>,
+) -> Result<()> {
+    for entry in scanner {
+        try_push(recovered, entry?)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -29,6 +29,7 @@ use super::point::{NtfsReparsePoint, reparse_tags};
 use crate::error::{NtfsError, Result};
 use crate::guid::{GUID_SIZE, NtfsGuid};
 use crate::types::NtfsPosition;
+use fsmnt_parser_core::memory::try_to_vec;
 
 use zerocopy::FromBytes;
 
@@ -100,7 +101,7 @@ impl NtfsProjFsReparsePoint {
         Ok(Self {
             tag,
             provider_id,
-            provider_data: data[GUID_SIZE..].to_vec(),
+            provider_data: try_to_vec(&data[GUID_SIZE..])?,
         })
     }
 

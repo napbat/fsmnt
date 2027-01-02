@@ -1,6 +1,6 @@
-use alloc::vec;
 use alloc::vec::Vec;
 use fsmnt_parser_core::error::ErrorKind;
+use fsmnt_parser_core::memory::try_zeroed;
 
 use crate::attribute::NtfsAttributeType;
 use crate::data_run_map::DataRunMap;
@@ -65,7 +65,7 @@ impl NtfsClusterBitmap {
             map,
             total_clusters,
             cluster_size,
-            cache: vec![0u8; cache_size],
+            cache: try_zeroed(cache_size)?,
             cached_cluster: None,
         })
     }
@@ -86,7 +86,7 @@ impl NtfsClusterBitmap {
             map,
             total_clusters,
             cluster_size,
-            cache: vec![0u8; cache_size],
+            cache: alloc::vec![0u8; cache_size],
             cached_cluster: None,
         }
     }
@@ -207,6 +207,8 @@ impl NtfsClusterBitmap {
         }
 
         let byte_offset = bitmap_cluster * u64::from(self.cluster_size);
+        // An error leaves a part of the new cluster in the cache.
+        self.cached_cluster = None;
         let disk_position = self
             .map
             .resolve_position(byte_offset)

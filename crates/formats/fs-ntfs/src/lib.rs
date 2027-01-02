@@ -59,7 +59,6 @@ mod cluster;
 #[cfg(feature = "compression")]
 pub mod compression_recovery;
 mod data_run_map;
-#[cfg(feature = "std")]
 mod deleted_files;
 mod error;
 mod file;
@@ -67,17 +66,17 @@ mod guid;
 mod index;
 pub mod indexes;
 mod links;
-#[cfg(feature = "std")]
 mod logfile;
 pub mod metafiles;
 mod mft;
 mod ntfs;
-#[cfg(feature = "std")]
 mod parent_map;
 mod record;
 mod secure;
 mod slack_recovery;
 pub mod structured_values;
+#[cfg(test)]
+mod tests;
 mod time;
 mod traverse;
 /// Address, position, cluster, and record-size types used by the parser.
@@ -141,18 +140,15 @@ pub use crate::analysis::{
     detect_timestamp_anomalies, detect_timestamp_anomalies_with_threshold, validate_mft_mirror,
 };
 
-#[cfg(feature = "std")]
 pub use crate::deleted_files::{
     ClusterStatus, DeletedDataRun, DeletedFileScanConfig, NtfsDeletedFile, NtfsDeletedFileScanner,
     RecoveryAssessment,
 };
 pub use crate::links::NtfsLink;
-#[cfg(feature = "std")]
 pub use crate::logfile::{
     AttributeNameEntry, LfsRestartInfo, LogFileNameFields, LogFileRecordView, LogIndexEntryView,
     LogRecordType, NtfsClientRestartArea, NtfsLogFile, NtfsLogOperation, NtfsLogOperationData,
     NtfsLogRecord, OpenAttributeEntry, ResidentDataPatch, ResidentDataValue, TransactionEntry,
     TransactionState, TransactionTableDumpEntry, operation_is_unit,
 };
-#[cfg(feature = "std")]
 pub use crate::parent_map::{NtfsChildEntry, NtfsParentMap};

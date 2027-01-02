@@ -1,7 +1,9 @@
 use alloc::boxed::Box;
+use alloc::collections::TryReserveError;
 use core::ops::Range;
 
 use fsmnt_parser_core::error::{self as fse, ParserError};
+use fsmnt_parser_core::memory::OutOfMemory;
 use thiserror::Error;
 
 use crate::attribute::NtfsAttributeType;
@@ -581,12 +583,17 @@ pub enum NtfsError {
         #[doc = "Diagnostic reason value retained from the affected on-disk structure."]
         reason: &'static str,
     },
-    #[error("Decompression failed: {message}")]
-    #[doc = "Reports the decompression error condition encountered while reading NTFS data."]
-    DecompressionError {
-        #[doc = "Diagnostic `DecompressionError` value retained from the affected on-disk structure."]
-        message: alloc::string::String,
-    },
+    /// An allocation failed.
+    #[error("out of memory")]
+    OutOfMemory,
+    /// The size of the compression unit of a compressed attribute is zero or
+    /// too large.
+    #[error("The compression unit of a compressed attribute has an invalid size")]
+    InvalidCompressionUnit,
+    /// A compressed unit or chunk is damaged.
+    #[cfg(feature = "compression")]
+    #[error("Decompression failed: {0}")]
+    DecompressionError(#[source] nt_compression::Error),
     #[error("Invalid WOF compressed data: {reason}")]
     #[doc = "Reports malformed or inconsistent wof data metadata."]
     InvalidWofData {
@@ -769,6 +776,28 @@ impl From<io::Error> for NtfsError {
     }
 }
 
+impl From<OutOfMemory> for NtfsError {
+    fn from(_: OutOfMemory) -> Self {
+        Self::OutOfMemory
+    }
+}
+
+impl From<TryReserveError> for NtfsError {
+    fn from(_: TryReserveError) -> Self {
+        Self::OutOfMemory
+    }
+}
+
+#[cfg(feature = "compression")]
+impl From<nt_compression::Error> for NtfsError {
+    fn from(error: nt_compression::Error) -> Self {
+        match error {
+            nt_compression::Error::OutOfMemory => Self::OutOfMemory,
+            error => Self::DecompressionError(error),
+        }
+    }
+}
+
 impl From<fse::ErrorKind> for NtfsError {
     fn from(kind: fse::ErrorKind) -> Self {
         Self::Io(kind.into())
@@ -860,12 +889,15 @@ impl ParserError for NtfsError {
             | Self::UnsupportedClusterSize { .. }
             | Self::UnsupportedSectorSize { .. }
             | Self::ClusterOutOfRange { .. }
-            | Self::DecompressionError { .. }
+            | Self::OutOfMemory
+            | Self::InvalidCompressionUnit
             | Self::InvalidWofData { .. }
             | Self::UnsupportedFeature { .. }
             | Self::CompressedAttributeNotSupported
             | Self::MftRecordParseFailed { .. }
             | Self::VcnTooBig { .. } => None,
+            #[cfg(feature = "compression")]
+            Self::DecompressionError(..) => None,
         }
     }
 }
@@ -876,6 +908,8 @@ impl From<NtfsError> for io::Error {
     fn from(error: NtfsError) -> Self {
         match error {
             NtfsError::Io(e) => e,
+            // An error with a source would need memory again.
+            NtfsError::OutOfMemory => OutOfMemory.into(),
             #[cfg(feature = "std")]
             other => std::io::Error::other(other),
             #[cfg(not(feature = "std"))]

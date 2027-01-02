@@ -91,7 +91,7 @@ fn build_synthetic_logfile() -> (Vec<u8>, LfsRestartInfo, u64) {
 #[test]
 fn test_parse_record_pages_single_record() {
     let (blob, ri, expected_lsn) = build_synthetic_logfile();
-    let (records, skipped) = parse_record_pages(&blob, &ri, NtfsPosition::none());
+    let (records, skipped) = parse_record_pages(&blob, &ri, NtfsPosition::none()).unwrap();
     assert_eq!(records.len(), 1, "skipped={skipped}");
     assert_eq!(records[0].lsn(), expected_lsn);
     assert_eq!(records[0].redo_operation_code(), 0x1A);
@@ -114,7 +114,7 @@ fn test_parse_record_pages_skips_bad_signature_pages() {
     bad[0..4].copy_from_slice(b"JUNK");
     blob.extend_from_slice(&bad);
     blob.extend_from_slice(&good);
-    let (records, skipped) = parse_record_pages(&blob, &ri, NtfsPosition::none());
+    let (records, skipped) = parse_record_pages(&blob, &ri, NtfsPosition::none()).unwrap();
     assert_eq!(skipped, 1);
     assert_eq!(records.len(), 1);
 }
@@ -125,14 +125,14 @@ fn test_parse_record_pages_page_size_guard() {
     // restart_info with a tiny log_page_size.
     let mut ri = build_dummy_restart_info();
     ri.log_page_size = u32::try_from(RCRD_MIN_HEADER_SIZE - 1).expect("test value fits u32");
-    let (records, skipped) = parse_record_pages(&[0u8; 4096], &ri, NtfsPosition::none());
+    let (records, skipped) = parse_record_pages(&[0u8; 4096], &ri, NtfsPosition::none()).unwrap();
     assert!(records.is_empty());
     assert_eq!(skipped, 0);
 
     // system_page_size == 0 -> also empty.
     let mut ri = build_dummy_restart_info();
     ri.system_page_size = 0;
-    let (records, _) = parse_record_pages(&[0u8; 4096], &ri, NtfsPosition::none());
+    let (records, _) = parse_record_pages(&[0u8; 4096], &ri, NtfsPosition::none()).unwrap();
     assert!(records.is_empty());
 }
 
@@ -189,7 +189,7 @@ fn test_parse_record_pages_v2_log_area_offset() {
 
     let mut blob = vec![0u8; v2_log_area];
     blob.extend_from_slice(&page);
-    let (records, _) = parse_record_pages(&blob, &ri, NtfsPosition::none());
+    let (records, _) = parse_record_pages(&blob, &ri, NtfsPosition::none()).unwrap();
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].lsn(), 0x1234);
 }
@@ -219,7 +219,7 @@ fn test_parse_record_pages_stops_at_zero_lsn() {
         blob[slot..slot + 2].copy_from_slice(&original);
         blob[sector_end..sector_end + 2].copy_from_slice(&usn);
     }
-    let (records, _) = parse_record_pages(&blob, &ri, NtfsPosition::none());
+    let (records, _) = parse_record_pages(&blob, &ri, NtfsPosition::none()).unwrap();
     assert!(records.is_empty());
 }
 
@@ -283,7 +283,7 @@ fn test_parse_record_pages_two_records_advance() {
     blob.resize(log_area_start, 0);
     blob.extend_from_slice(&page);
 
-    let (records, _) = parse_record_pages(&blob, &ri, NtfsPosition::none());
+    let (records, _) = parse_record_pages(&blob, &ri, NtfsPosition::none()).unwrap();
     assert_eq!(records.len(), 2);
     assert_eq!(records[0].lsn(), 10);
     assert_eq!(records[1].lsn(), 20);
@@ -342,7 +342,7 @@ fn test_parse_record_pages_multi_page_record_skipped() {
     blob.resize(log_area_start, 0);
     blob.extend_from_slice(&page);
 
-    let (records, _) = parse_record_pages(&blob, &ri, NtfsPosition::none());
+    let (records, _) = parse_record_pages(&blob, &ri, NtfsPosition::none()).unwrap();
     // The oversized record is skipped; no records collected.
     assert!(records.is_empty());
 }
@@ -439,7 +439,7 @@ fn test_parse_record_pages_skip_then_valid_advances() {
     let p0 = build_rcrd_page(page_size, lpdo, &[(10, 0x1A)], true, false);
     let p1 = build_rcrd_page(page_size, lpdo, &[(20, 0x19)], false, false);
     let (blob, ri) = assemble_log_blob(&[p0, p1], page_size);
-    let (records, skipped) = parse_record_pages(&blob, &ri, NtfsPosition::none());
+    let (records, skipped) = parse_record_pages(&blob, &ri, NtfsPosition::none()).unwrap();
     assert_eq!(skipped, 1);
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].lsn(), 20);
@@ -454,7 +454,7 @@ fn test_parse_record_pages_bad_sig_then_valid_advances() {
     let p0 = build_rcrd_page(page_size, lpdo, &[(10, 0x1A)], false, true);
     let p1 = build_rcrd_page(page_size, lpdo, &[(30, 0x1A)], false, false);
     let (blob, ri) = assemble_log_blob(&[p0, p1], page_size);
-    let (records, skipped) = parse_record_pages(&blob, &ri, NtfsPosition::none());
+    let (records, skipped) = parse_record_pages(&blob, &ri, NtfsPosition::none()).unwrap();
     assert_eq!(skipped, 1);
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].lsn(), 30);
@@ -495,7 +495,7 @@ fn test_parse_record_pages_next_record_offset_limits_scan() {
         page[se..se + 2].copy_from_slice(&usn);
     }
     let (blob, ri) = assemble_log_blob(&[page], page_size);
-    let (records, _) = parse_record_pages(&blob, &ri, NtfsPosition::none());
+    let (records, _) = parse_record_pages(&blob, &ri, NtfsPosition::none()).unwrap();
     // Only the first record (lsn 10) is within next_record_offset.
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].lsn(), 10);
@@ -522,7 +522,7 @@ fn test_parse_record_pages_next_record_offset_zero_scans_full_page() {
         page[se..se + 2].copy_from_slice(&usn);
     }
     let (blob, ri) = assemble_log_blob(&[page], page_size);
-    let (records, _) = parse_record_pages(&blob, &ri, NtfsPosition::none());
+    let (records, _) = parse_record_pages(&blob, &ri, NtfsPosition::none()).unwrap();
     assert_eq!(records.len(), 2);
 }
 
@@ -570,7 +570,7 @@ fn test_parse_record_pages_multi_page_skip_then_record() {
 
     let page1 = build_rcrd_page(page_size, lpdo, &[(22, 0x1A)], false, false);
     let (blob, ri) = assemble_log_blob(&[page0, page1], page_size);
-    let (records, _) = parse_record_pages(&blob, &ri, NtfsPosition::none());
+    let (records, _) = parse_record_pages(&blob, &ri, NtfsPosition::none()).unwrap();
     // Oversized record on page0 skipped; record on page1 (lsn 22) found.
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].lsn(), 22);
@@ -593,7 +593,7 @@ fn test_parse_record_pages_page_size_boundary_skips_count() {
     bad[0..4].copy_from_slice(b"JUNK");
     let mut blob = vec![0u8; log_area_start];
     blob.extend_from_slice(&bad);
-    let (records, skipped) = parse_record_pages(&blob, &ri, NtfsPosition::none());
+    let (records, skipped) = parse_record_pages(&blob, &ri, NtfsPosition::none()).unwrap();
     assert!(records.is_empty());
     assert_eq!(skipped, 1);
 }
@@ -615,7 +615,7 @@ fn test_parse_record_pages_or_guard_system_page_zero() {
     let page = build_rcrd_page(page_size, 64, &[(42, 0x1A)], false, false);
     let mut blob = vec![0u8; mutant_log_area];
     blob.extend_from_slice(&page);
-    let (records, _) = parse_record_pages(&blob, &ri, NtfsPosition::none());
+    let (records, _) = parse_record_pages(&blob, &ri, NtfsPosition::none()).unwrap();
     // Genuine `||`: system_page_size==0 -> early return empty.
     assert!(records.is_empty());
 }
@@ -644,7 +644,7 @@ fn test_parse_record_pages_next_eq_lpdo_full_scan() {
         page[se..se + 2].copy_from_slice(&usn);
     }
     let (blob, ri) = assemble_log_blob(&[page], page_size);
-    let (records, _) = parse_record_pages(&blob, &ri, NtfsPosition::none());
+    let (records, _) = parse_record_pages(&blob, &ri, NtfsPosition::none()).unwrap();
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].lsn(), 55);
 }
@@ -696,7 +696,7 @@ fn test_parse_record_pages_available_boundary_skip() {
         page[se..se + 2].copy_from_slice(&usn);
     }
     let (blob, ri) = assemble_log_blob(&[page], page_size);
-    let (records, _) = parse_record_pages(&blob, &ri, NtfsPosition::none());
+    let (records, _) = parse_record_pages(&blob, &ri, NtfsPosition::none()).unwrap();
     // claimed (17) > available (16) -> skipped, no records.
     assert!(records.is_empty());
 
@@ -727,7 +727,7 @@ fn test_parse_record_pages_available_boundary_skip() {
         page[se..se + 2].copy_from_slice(&usn);
     }
     let (blob, ri) = assemble_log_blob(&[page], page_size);
-    let (records, _) = parse_record_pages(&blob, &ri, NtfsPosition::none());
+    let (records, _) = parse_record_pages(&blob, &ri, NtfsPosition::none()).unwrap();
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].lsn(), 88);
 }

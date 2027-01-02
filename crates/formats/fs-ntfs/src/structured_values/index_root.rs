@@ -1,13 +1,14 @@
+use alloc::vec::Vec;
+use core::mem::offset_of;
 use core::ops::Range;
 
-use core::mem::offset_of;
-
 use fsmnt_parser_core::bytes::le_u32;
+use fsmnt_parser_core::memory::try_to_vec;
 
 use crate::attribute::NtfsAttributeType;
 use crate::attribute::value::{NtfsAttributeValue, NtfsResidentAttributeValue};
 use crate::error::{NtfsError, Result};
-use crate::index::entry::{IndexNodeEntryRanges, NtfsIndexNodeEntries};
+use crate::index::entry::{IndexNodeCursor, NtfsIndexNodeEntries};
 use crate::index::record::{INDEX_NODE_HEADER_SIZE, IndexNodeHeader};
 use crate::indexes::NtfsIndexEntryType;
 use crate::io::{Read, Seek};
@@ -95,15 +96,15 @@ impl<'f> NtfsIndexRoot<'f> {
         (start..end, position)
     }
 
-    pub(crate) fn entry_ranges<E>(&self) -> IndexNodeEntryRanges<E>
+    pub(crate) fn to_parts<E>(&self) -> Result<(Vec<u8>, IndexNodeCursor<E>)>
     where
         E: NtfsIndexEntryType,
     {
         let (entries_range, position) = self.entries_range_and_position();
-        let entries_data = self.slice[entries_range].to_vec();
-        let range = 0..entries_data.len();
+        let data = try_to_vec(&self.slice[entries_range])?;
+        let cursor = IndexNodeCursor::new(0..data.len(), position);
 
-        IndexNodeEntryRanges::new(entries_data, range, position)
+        Ok((data, cursor))
     }
 
     /// Raw bytes of the slack space region (between used entries and allocated space).

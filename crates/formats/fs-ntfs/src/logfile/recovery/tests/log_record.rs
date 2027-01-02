@@ -16,14 +16,16 @@ fn test_parse_single_log_record_header_size_boundary() {
     // full client restart so it returns Some without client data).
     let ri = build_dummy_restart_info();
     let short = vec![0u8; LR_HEADER_SIZE - 1];
-    assert!(parse_single_log_record(&short, &[], &ri).is_none());
+    assert!(parse_single_log_record(&short, &[], &ri).unwrap().is_none());
 
     // Exactly LR_HEADER_SIZE + ClientRestart record_type -> Some.
     let mut lfs = vec![0u8; LR_HEADER_SIZE];
     lfs[LR_OFF_THIS_LSN..LR_OFF_THIS_LSN + 8].copy_from_slice(&42u64.to_le_bytes());
     lfs[LR_OFF_RECORD_TYPE..LR_OFF_RECORD_TYPE + 4]
         .copy_from_slice(&LFS_CLIENT_RESTART.to_le_bytes());
-    let rec = parse_single_log_record(&lfs, &[1, 2, 3], &ri).unwrap();
+    let rec = parse_single_log_record(&lfs, &[1, 2, 3], &ri)
+        .unwrap()
+        .unwrap();
     assert_eq!(rec.lsn(), 42);
     assert_eq!(rec.record_type(), LogRecordType::ClientRestart);
     // ClientRestart wraps client_data as Raw.
@@ -47,12 +49,18 @@ fn test_parse_single_log_record_type_arms() {
     lfs[LR_OFF_RECORD_TYPE..LR_OFF_RECORD_TYPE + 4]
         .copy_from_slice(&LFS_CLIENT_RECORD.to_le_bytes());
     let client = vec![0u8; NR_FIXED_HEADER_SIZE];
-    let rec = parse_single_log_record(&lfs, &client, &ri).unwrap();
+    let rec = parse_single_log_record(&lfs, &client, &ri)
+        .unwrap()
+        .unwrap();
     assert_eq!(rec.record_type(), LogRecordType::ClientRecord);
 
     // Unknown record type -> None.
     lfs[LR_OFF_RECORD_TYPE..LR_OFF_RECORD_TYPE + 4].copy_from_slice(&99u32.to_le_bytes());
-    assert!(parse_single_log_record(&lfs, &client, &ri).is_none());
+    assert!(
+        parse_single_log_record(&lfs, &client, &ri)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -65,9 +73,17 @@ fn test_parse_single_log_record_client_data_min() {
     lfs[LR_OFF_RECORD_TYPE..LR_OFF_RECORD_TYPE + 4]
         .copy_from_slice(&LFS_CLIENT_RECORD.to_le_bytes());
     let short = vec![0u8; NR_FIXED_HEADER_SIZE - 1];
-    assert!(parse_single_log_record(&lfs, &short, &ri).is_none());
+    assert!(
+        parse_single_log_record(&lfs, &short, &ri)
+            .unwrap()
+            .is_none()
+    );
     let exact = vec![0u8; NR_FIXED_HEADER_SIZE];
-    assert!(parse_single_log_record(&lfs, &exact, &ri).is_some());
+    assert!(
+        parse_single_log_record(&lfs, &exact, &ri)
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[test]
@@ -121,7 +137,9 @@ fn test_parse_single_log_record_redo_undo_payload_offsets() {
     client[data_start + redo_off..data_start + redo_off + redo.len()].copy_from_slice(redo);
     client[data_start + undo_off..data_start + undo_off + undo.len()].copy_from_slice(undo);
 
-    let rec = parse_single_log_record(&lfs, &client, &ri).unwrap();
+    let rec = parse_single_log_record(&lfs, &client, &ri)
+        .unwrap()
+        .unwrap();
     assert_eq!(rec.redo_data().bytes(), Some(&redo[..]));
     assert_eq!(rec.undo_data().bytes(), Some(&undo[..]));
 }
@@ -139,7 +157,9 @@ fn test_parse_single_log_record_payload_overrun_is_empty() {
     client[NR_OFF_REDO_OP..NR_OFF_REDO_OP + 2].copy_from_slice(&0x07u16.to_le_bytes());
     // redo_length huge but no payload bytes present.
     client[NR_OFF_REDO_LENGTH..NR_OFF_REDO_LENGTH + 2].copy_from_slice(&100u16.to_le_bytes());
-    let rec = parse_single_log_record(&lfs, &client, &ri).unwrap();
+    let rec = parse_single_log_record(&lfs, &client, &ri)
+        .unwrap()
+        .unwrap();
     assert!(matches!(rec.redo_data(), NtfsLogOperationData::Empty));
 }
 
@@ -173,7 +193,9 @@ fn test_parse_single_log_record_redo_offset_nonzero() {
     // undo_length stays 0 -> undo Empty.
     client[data_start + redo_off..data_start + redo_off + redo.len()].copy_from_slice(redo);
 
-    let rec = parse_single_log_record(&lfs, &client, &ri).unwrap();
+    let rec = parse_single_log_record(&lfs, &client, &ri)
+        .unwrap()
+        .unwrap();
     assert_eq!(rec.redo_data().bytes(), Some(&redo[..]));
     assert!(matches!(rec.undo_data(), NtfsLogOperationData::Empty));
 }
@@ -192,12 +214,16 @@ fn test_parse_single_log_record_redo_length_zero_is_empty() {
     let mut client = vec![0u8; NR_FIXED_HEADER_SIZE];
     client[NR_OFF_REDO_OP..NR_OFF_REDO_OP + 2].copy_from_slice(&0x1Au16.to_le_bytes());
     // redo_length = 0 (default).
-    let rec = parse_single_log_record(&lfs, &client, &ri).unwrap();
+    let rec = parse_single_log_record(&lfs, &client, &ri)
+        .unwrap()
+        .unwrap();
     assert!(matches!(rec.redo_data(), NtfsLogOperationData::Empty));
 
     // undo_length == 0 with unit undo op -> Empty (kills `>=`).
     let mut client = vec![0u8; NR_FIXED_HEADER_SIZE];
     client[NR_OFF_UNDO_OP..NR_OFF_UNDO_OP + 2].copy_from_slice(&0x1Au16.to_le_bytes());
-    let rec = parse_single_log_record(&lfs, &client, &ri).unwrap();
+    let rec = parse_single_log_record(&lfs, &client, &ri)
+        .unwrap()
+        .unwrap();
     assert!(matches!(rec.undo_data(), NtfsLogOperationData::Empty));
 }

@@ -56,7 +56,7 @@ impl<'n, 'f> NtfsIndexAllocation<'n, 'f> {
         T: Read + Seek,
     {
         // Seek to the byte offset of the given VCN.
-        let mut value = self.value.clone();
+        let mut value = self.value.try_clone()?;
         let offset = vcn.offset(self.ntfs)?;
         value.seek(fs, SeekFrom::Current(offset))?;
 
@@ -68,7 +68,7 @@ impl<'n, 'f> NtfsIndexAllocation<'n, 'f> {
         }
 
         // Get the record.
-        let record = NtfsIndexRecord::new(fs, value, index_record_size)?;
+        let record = NtfsIndexRecord::new(fs, &mut value, index_record_size)?;
 
         // Validate that the VCN in the record is the requested one.
         if record.vcn() != vcn {
@@ -86,8 +86,8 @@ impl<'n, 'f> NtfsIndexAllocation<'n, 'f> {
     ///
     /// Each Index Record is fully read, fixed up, and validated.
     #[must_use]
-    pub fn records(&self, index_record_size: u32) -> NtfsIndexRecords<'n, 'f> {
-        NtfsIndexRecords::new(self.clone(), index_record_size)
+    pub fn records(self, index_record_size: u32) -> NtfsIndexRecords<'n, 'f> {
+        NtfsIndexRecords::new(self, index_record_size)
     }
 }
 
@@ -106,7 +106,9 @@ impl<'n, 'f> NtfsStructuredValue<'n, 'f> for NtfsIndexAllocation<'n, 'f> {
                 return Err(NtfsError::UnexpectedResidentAttribute { position });
             }
             #[cfg(feature = "compression")]
-            NtfsAttributeValue::CompressedNonResident(value) => value.ntfs(),
+            NtfsAttributeValue::CompressedNonResident(_) => {
+                return Err(NtfsError::CompressedAttributeNotSupported);
+            }
         };
 
         Ok(Self { ntfs, value })
@@ -159,16 +161,16 @@ impl<'n, 'f> NtfsIndexRecords<'n, 'f> {
 
         // Get the current record.
         let position = self.index_allocation.value.data_position();
-        let record = NtfsIndexRecord::new(
-            fs,
-            self.index_allocation.value.clone(),
-            self.index_record_size,
-        );
+        let record = self
+            .index_allocation
+            .value
+            .try_clone()
+            .and_then(|mut value| NtfsIndexRecord::new(fs, &mut value, self.index_record_size));
 
         // The records end at the first one that has no data on the disk. The stated
         // length can go far beyond that point, and an index allocation has no holes.
         self.finished = position.value().is_none()
-            || matches!(record, Err(NtfsError::Io(_)))
+            || matches!(record, Err(NtfsError::Io(_) | NtfsError::OutOfMemory))
             || self.index_record_size == 0;
         if self.finished {
             return Some(record);

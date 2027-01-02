@@ -32,6 +32,7 @@ use zerocopy::FromBytes;
 
 use crate::error::{NtfsError, Result};
 use crate::guid::NtfsGuid;
+use crate::helpers::{utf16_to_string, utf16le_units};
 use crate::types::NtfsPosition;
 
 /// Maximum EFSRPC metadata size (256 KiB).
@@ -177,18 +178,8 @@ fn read_guid(data: &[u8], offset: usize, position: NtfsPosition) -> Result<NtfsG
 ///
 /// Used for the certificate container/provider/display name hints
 /// (MS-EFSR §2.2.2.1.4).
-fn decode_utf16le(data: &[u8]) -> alloc::string::String {
-    let mut units = alloc::vec::Vec::new();
-    let mut i = 0;
-    while i + 1 < data.len() {
-        let unit = u16::from_le_bytes([data[i], data[i + 1]]);
-        if unit == 0 {
-            break;
-        }
-        units.push(unit);
-        i += 2;
-    }
-    alloc::string::String::from_utf16_lossy(&units)
+fn decode_utf16le(data: &[u8]) -> Result<alloc::string::String> {
+    utf16_to_string(utf16le_units(data).take_while(|unit| *unit != 0))
 }
 
 #[cfg(test)]
@@ -261,13 +252,13 @@ mod tests {
     fn decode_utf16le_stops_at_nul() {
         // "Hi" followed by a NUL terminator and trailing garbage.
         let data = [b'H', 0, b'i', 0, 0, 0, b'X', 0];
-        assert_eq!(decode_utf16le(&data), "Hi");
+        assert_eq!(decode_utf16le(&data).unwrap(), "Hi");
     }
 
     #[test]
     fn decode_utf16le_handles_unterminated() {
         let data = [b'A', 0, b'B', 0];
-        assert_eq!(decode_utf16le(&data), "AB");
+        assert_eq!(decode_utf16le(&data).unwrap(), "AB");
     }
 
     #[test]
@@ -278,7 +269,7 @@ mod tests {
         // `<` -> `<=` change would either drop the third unit or read past
         // the end.
         let data = [b'A', 0, b'B', 0, b'C', 0, 0x7A];
-        assert_eq!(decode_utf16le(&data), "ABC");
+        assert_eq!(decode_utf16le(&data).unwrap(), "ABC");
     }
 
     #[test]

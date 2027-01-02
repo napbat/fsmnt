@@ -1,5 +1,6 @@
-use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+
+use fsmnt_parser_core::memory::try_push;
 
 use crate::attribute::NtfsAttributeType;
 use crate::error::Result;
@@ -82,7 +83,7 @@ struct Parts {
     /// The values of the `$FILE_NAME` attributes, and the end of each one.
     names: Vec<u8>,
     name_ends: Vec<usize>,
-    size: u64,
+    size: Option<u64>,
     allocated_size: u64,
     /// Whether the file has more records than the first one.
     has_attribute_list: bool,
@@ -103,7 +104,7 @@ impl Parts {
     }
 
     /// Adds the attributes of one record, and skips the damaged ones.
-    fn add(&mut self, record: &NtfsFile<'_>) {
+    fn add(&mut self, record: &NtfsFile<'_>) -> Result<()> {
         for attribute in record.attributes_raw().flatten() {
             // Damaged sizes must not overflow the sum.
             self.allocated_size = self
@@ -118,18 +119,37 @@ impl Parts {
                     if let Ok(value) = attribute.resident_value()
                         && NtfsFileNameRef::from_slice(value.data(), record.position()).is_ok()
                     {
+                        self.names.try_reserve(value.data().len())?;
                         self.names.extend_from_slice(value.data());
-                        self.name_ends.push(self.names.len());
+                        try_push(&mut self.name_ends, self.names.len())?;
                     }
                 }
                 Ok(NtfsAttributeType::Data)
                     if attribute.name_length() == 0 && attribute.is_first_extent() =>
                 {
-                    self.size = attribute.value_length();
+                    self.size = Some(attribute.value_length());
                 }
                 _ => {}
             }
         }
+        Ok(())
+    }
+
+    /// Adds the parts of a later record of the same file.
+    fn append(&mut self, other: &Self) -> Result<()> {
+        self.base = self.base.or(other.base);
+        if other.info.is_some() {
+            self.info.clone_from(&other.info);
+        }
+        let start = self.names.len();
+        self.names.try_reserve(other.names.len())?;
+        self.names.extend_from_slice(&other.names);
+        self.name_ends.try_reserve(other.name_ends.len())?;
+        self.name_ends
+            .extend(other.name_ends.iter().map(|end| start + end));
+        self.size = other.size.or(self.size);
+        self.allocated_size = self.allocated_size.saturating_add(other.allocated_size);
+        Ok(())
     }
 
     /// Calls `visit` with each name, if the first record is known.
@@ -157,7 +177,7 @@ impl Parts {
                 info: self.info.as_ref(),
                 is_directory,
                 is_first: index == 0,
-                size: self.size,
+                size: self.size.unwrap_or_default(),
                 allocated_size: if is_bad_clusters {
                     0
                 } else {
@@ -172,10 +192,17 @@ impl Parts {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Names {
     /// All names, also the short name of a file that has a long name.
-    #[cfg(feature = "std")]
     All,
     /// No short name of a file that also has a long name.
     WithoutShortDuplicates,
+}
+
+/// The record number and the sequence number of a file, and the place of a
+/// record in the scan.
+type SplitKey = (u64, u16, usize);
+
+fn key(file: NtfsFileReference, place: usize) -> SplitKey {
+    (file.file_record_number(), file.sequence_number(), place)
 }
 
 /// Scans the Master File Table for names, see [`Ntfs::for_each_link`].
@@ -191,17 +218,18 @@ pub(crate) fn scan<T: Read + Seek>(
     mut visit: impl FnMut(&NtfsLink<'_>),
 ) -> Result<u64> {
     let mut single = Parts::default();
-    // The files with more than one record. The key has the sequence number, so
-    // an old record does not become a part of a new file.
-    let mut split: BTreeMap<(u64, u16), Parts> = BTreeMap::new();
-    let key = |file: NtfsFileReference| (file.file_record_number(), file.sequence_number());
+    // The records of the files with more than one record. The key has the
+    // sequence number, so an old record does not become a part of a new file.
+    let mut split: Vec<(SplitKey, Parts)> = Vec::new();
 
     let unreadable = ntfs
         .mft_entries(fs)?
         .for_each_in_use(ntfs, fs, progress, |record| {
             if let Some(base) = record.base_record_reference() {
-                split.entry(key(base)).or_default().add(record);
-                return;
+                let mut parts = Parts::default();
+                parts.add(record)?;
+                let key = key(base, split.len());
+                return Ok(try_push(&mut split, (key, parts))?);
             }
             let reference = NtfsFileReference::from_parts(
                 record.file_record_number(),
@@ -209,16 +237,25 @@ pub(crate) fn scan<T: Read + Seek>(
             );
             single.clear();
             single.base = Some((reference, record.is_directory()));
-            single.add(record);
+            single.add(record)?;
             if single.has_attribute_list {
-                let parts = split.entry(key(reference)).or_default();
-                parts.base = single.base;
-                parts.add(record);
+                let parts = core::mem::take(&mut single);
+                let key = key(reference, split.len());
+                try_push(&mut split, (key, parts))?;
             } else {
                 single.visit(names, &mut visit);
             }
+            Ok(())
         })?;
-    for parts in split.values() {
+
+    split.sort_unstable_by_key(|(key, _)| *key);
+    let mut split = split.into_iter().peekable();
+    while let Some(((record, sequence, _), mut parts)) = split.next() {
+        while let Some((_, next)) =
+            split.next_if(|((other, number, _), _)| (*other, *number) == (record, sequence))
+        {
+            parts.append(&next)?;
+        }
         parts.visit(names, &mut visit);
     }
     Ok(unreadable)

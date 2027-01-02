@@ -8,6 +8,7 @@ use crate::io::{Read, Seek, SeekFrom};
 use crate::structured_values::NtfsSecurityDescriptor;
 use crate::types::NtfsPosition;
 use fsmnt_parser_core::io::FsReadSeek;
+use fsmnt_parser_core::memory::try_resize;
 
 /// Size of the $SDS entry header (hash + `security_id` + `file_offset`
 /// + `entry_size`).
@@ -316,7 +317,7 @@ impl<'n, 'f> NtfsSdsEntries<'n, 'f> {
             }
 
             // Read the full entry into the caller's buffer.
-            buf.resize(entry_size_usize, 0);
+            iter_try!(try_resize(buf, entry_size_usize));
             if let Err(e) = sds_read_at(&self.sds_item, fs, self.current_offset, buf) {
                 self.skip_to_next_primary_block();
                 return Some(Err(e));
@@ -326,7 +327,7 @@ impl<'n, 'f> NtfsSdsEntries<'n, 'f> {
             let slack_before = self.current_offset.saturating_sub(self.prev_entry_end);
 
             // Mirror comparison.
-            let mirror_status = self.compare_mirror(fs, buf, entry_size_u64);
+            let mirror_status = iter_try!(self.compare_mirror(fs, buf, entry_size_u64));
 
             // Advance position.
             let aligned_end = align_up(self.current_offset + entry_size_u64, SDS_ENTRY_ALIGNMENT);
@@ -408,25 +409,21 @@ impl<'n, 'f> NtfsSdsEntries<'n, 'f> {
         fs: &mut T,
         primary_buf: &[u8],
         entry_size_u64: u64,
-    ) -> NtfsSdsMirrorStatus
+    ) -> Result<NtfsSdsMirrorStatus>
     where
         T: Read + Seek,
     {
         let mirror_offset = self.current_offset + SDS_BLOCK_SIZE;
         if mirror_offset + entry_size_u64 > self.stream_len {
-            return NtfsSdsMirrorStatus::Unavailable;
+            return Ok(NtfsSdsMirrorStatus::Unavailable);
         }
 
-        self.mirror_buf.resize(primary_buf.len(), 0);
+        try_resize(&mut self.mirror_buf, primary_buf.len())?;
         match sds_read_at(&self.sds_item, fs, mirror_offset, &mut self.mirror_buf) {
-            Ok(()) => {
-                if self.mirror_buf[..] == primary_buf[..] {
-                    NtfsSdsMirrorStatus::Match
-                } else {
-                    NtfsSdsMirrorStatus::Mismatch
-                }
-            }
-            Err(_) => NtfsSdsMirrorStatus::Unavailable,
+            Ok(()) if self.mirror_buf[..] == primary_buf[..] => Ok(NtfsSdsMirrorStatus::Match),
+            Ok(()) => Ok(NtfsSdsMirrorStatus::Mismatch),
+            Err(NtfsError::OutOfMemory) => Err(NtfsError::OutOfMemory),
+            Err(_) => Ok(NtfsSdsMirrorStatus::Unavailable),
         }
     }
 }

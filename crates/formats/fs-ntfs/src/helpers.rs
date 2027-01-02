@@ -1,3 +1,7 @@
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use fsmnt_parser_core::memory::{try_string, try_zeroed};
 use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
 
 use crate::error::Result;
@@ -25,19 +29,27 @@ where
     Ok(Pod::read_from_bytes(&bytes).unwrap())
 }
 
-/// Reads a UTF-16LE name into an `ArrayVec` buffer, then truncates to the actual length.
-pub(crate) fn read_name_into<T, const N: usize>(
-    r: &mut T,
-    name: &mut arrayvec::ArrayVec<u8, N>,
-    name_length: usize,
-) -> Result<()>
-where
-    T: Read,
-{
-    debug_assert_eq!(name.len(), N);
-    r.read_exact(&mut name[..name_length])?;
-    name.truncate(name_length);
-    Ok(())
+/// Reads `length` bytes into new memory. The caller limits `length`.
+pub(crate) fn read_bytes<T: Read>(r: &mut T, length: usize) -> Result<Vec<u8>> {
+    let mut bytes = try_zeroed(length)?;
+    r.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Returns the code units of a UTF-16LE text.
+pub(crate) fn utf16le_units(bytes: &[u8]) -> impl Iterator<Item = u16> + '_ {
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|unit| u16::from_le_bytes(*unit))
+}
+
+/// Converts UTF-16 to a string. Each damaged code unit becomes U+FFFD.
+pub(crate) fn utf16_to_string(units: impl Iterator<Item = u16>) -> Result<String> {
+    let characters =
+        char::decode_utf16(units).map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER));
+    Ok(try_string(characters)?)
 }
 
 #[cfg(test)]

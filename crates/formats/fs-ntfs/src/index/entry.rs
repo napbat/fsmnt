@@ -3,7 +3,6 @@ use core::marker::PhantomData;
 use core::ops::Range;
 use core::{fmt, mem};
 
-use alloc::vec::Vec;
 use bitflags::bitflags;
 use core::mem::offset_of;
 
@@ -463,45 +462,33 @@ impl<'s, E: NtfsIndexEntryType> NtfsDirEntry<'s, E> {
     }
 }
 
+/// The place of a walk over the entries of one index node. The caller has the
+/// bytes of the node.
 #[derive(Clone, Debug)]
-pub(crate) struct IndexNodeEntryRanges<E>
+pub(crate) struct IndexNodeCursor<E>
 where
     E: NtfsIndexEntryType,
 {
-    data: Vec<u8>,
     range: Range<usize>,
     position: NtfsPosition,
     entry_type: PhantomData<E>,
 }
 
-impl<E> IndexNodeEntryRanges<E>
+impl<E> IndexNodeCursor<E>
 where
     E: NtfsIndexEntryType,
 {
-    pub(crate) fn new(data: Vec<u8>, range: Range<usize>, position: NtfsPosition) -> Self {
-        debug_assert!(range.end <= data.len());
-        let entry_type = PhantomData;
-
+    /// `range` has all entries of the node, and is in its bytes.
+    pub(crate) fn new(range: Range<usize>, position: NtfsPosition) -> Self {
         Self {
-            data,
             range,
             position,
-            entry_type,
+            entry_type: PhantomData,
         }
     }
 
-    pub(crate) fn data(&self) -> &[u8] {
-        &self.data
-    }
-}
-
-impl<E> Iterator for IndexNodeEntryRanges<E>
-where
-    E: NtfsIndexEntryType,
-{
-    type Item = Result<IndexEntryRange<E>>;
-
-    fn next(&mut self) -> Option<Self::Item> {
+    /// Returns the next entry of the node that has the bytes `data`.
+    pub(crate) fn next(&mut self, data: &[u8]) -> Option<Result<IndexEntryRange<E>>> {
         if self.range.is_empty() {
             return None;
         }
@@ -509,16 +496,16 @@ where
         // Get the current entry.
         let start = self.range.start;
         let position = self.position;
-        let entry = iter_try!(NtfsIndexEntry::<E>::new(&self.data[start..], position));
+        let entry = iter_try!(NtfsIndexEntry::<E>::new(&data[start..], position));
         let end = start + usize::from(entry.index_entry_length());
 
         if entry.flags().contains(NtfsIndexEntryFlags::LAST_ENTRY) {
             // This is the last entry.
-            // Ensure that we don't read any other entries by advancing `self.range.start` to the end.
-            self.range.start = self.data.len();
+            // Ensure that we don't read any other entries.
+            self.range.start = self.range.end;
         } else {
             // This is not the last entry.
-            // Advance our iterator to the next entry.
+            // Advance to the next entry.
             self.range.start = end;
             self.position += entry.index_entry_length();
         }
@@ -526,8 +513,6 @@ where
         Some(Ok(IndexEntryRange::new(start..end, position)))
     }
 }
-
-impl<E> FusedIterator for IndexNodeEntryRanges<E> where E: NtfsIndexEntryType {}
 
 /// Iterator over
 ///   all index entries of a single index node,

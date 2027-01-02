@@ -106,7 +106,7 @@ fn synthetic_compressed_attribute_decompresses_through_owned_value() {
         &value,
         NtfsAttributeValue::CompressedNonResident(_)
     ));
-    let mut value = value.into_owned(&mut fs).unwrap();
+    let value = value.into_owned(&mut fs).unwrap();
     let mut output = vec![0_u8; original.len()];
     assert_eq!(
         value.read_at(&mut fs, 0, &mut output).unwrap(),
@@ -127,7 +127,7 @@ fn a_huge_compression_unit_is_rejected() {
 
     assert!(matches!(
         attribute.value(&mut fs),
-        Err(NtfsError::DecompressionError { .. })
+        Err(NtfsError::InvalidCompressionUnit)
     ));
 }
 

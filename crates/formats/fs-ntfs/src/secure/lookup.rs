@@ -14,6 +14,7 @@ use crate::structured_values::NtfsSecurityDescriptor;
 use crate::types::NtfsPosition;
 use fsmnt_parser_core::io::FsReadSeek;
 use fsmnt_parser_core::iter::FsTryIterator;
+use fsmnt_parser_core::memory::{try_push, try_resize};
 
 use super::entry::{SDS_HEADER_SIZE, SDS_MAX_SIZE};
 
@@ -131,7 +132,7 @@ where
                     });
                 }
 
-                results.push(data);
+                try_push(&mut results, data)?;
             }
         }
     }
@@ -229,7 +230,7 @@ where
 
     sds_value.seek(fs, SeekFrom::Start(sds_offset))?;
 
-    buf.resize(sds_size_usize, 0);
+    try_resize(buf, sds_size_usize)?;
     sds_value.read_exact(fs, buf)?;
 
     let sds_header_id = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);

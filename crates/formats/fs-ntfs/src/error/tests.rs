@@ -98,13 +98,7 @@ fn into_io_error_unwraps_io_variant() {
 fn into_io_error_wraps_non_io_variant() {
     // A non-Io error has no inherent io kind, so the conversion wraps it.
     let converted: io::Error = NtfsError::InvalidTime.into();
-    // The `no_std` I/O error has no variant for other errors.
-    let expected = if cfg!(feature = "std") {
-        io::ErrorKind::Other
-    } else {
-        io::ErrorKind::InvalidData
-    };
-    assert_eq!(fse::io_error_kind(&converted), expected);
+    assert_eq!(fse::io_error_kind(&converted), io::ErrorKind::Other);
 }
 
 #[test]

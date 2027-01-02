@@ -6,13 +6,12 @@
 //! corruption or tampering — for example, an attacker modifying
 //! MFT entries without updating the mirror.
 
-use alloc::vec;
-
 use crate::error::{NtfsError, Result};
 use crate::io::{Read, Seek, SeekFrom};
 use crate::ntfs::Ntfs;
 use crate::record::Record;
 use crate::types::NtfsPosition;
+use fsmnt_parser_core::memory::try_zeroed;
 
 /// Number of MFT records mirrored by `$MFTMirr`.
 const MIRRORED_RECORD_COUNT: usize = 4;
@@ -99,50 +98,44 @@ fn read_raw_record<T>(
     fs: &mut T,
     position: NtfsPosition,
     record_size: u32,
-) -> core::result::Result<Record, NtfsMftMirrRecordStatus>
+) -> Result<core::result::Result<Record, NtfsMftMirrRecordStatus>>
 where
     T: Read + Seek,
 {
-    let pos_value = position
-        .value()
-        .ok_or(NtfsMftMirrRecordStatus::MirrorReadError {
-            message: "mirror position is None",
-        })?;
+    let error = |message| Ok(Err(NtfsMftMirrRecordStatus::MirrorReadError { message }));
 
-    fs.seek(SeekFrom::Start(pos_value.get())).map_err(|_| {
-        NtfsMftMirrRecordStatus::MirrorReadError {
-            message: "seek failed",
-        }
-    })?;
-
-    let record_size =
-        usize::try_from(record_size).map_err(|_| NtfsMftMirrRecordStatus::MirrorReadError {
-            message: "record size does not fit the address space",
-        })?;
-    let mut data = vec![0u8; record_size];
-    fs.read_exact(&mut data)
-        .map_err(|_| NtfsMftMirrRecordStatus::MirrorReadError {
-            message: "read failed",
-        })?;
+    let Some(pos_value) = position.value() else {
+        return error("mirror position is None");
+    };
+    if fs.seek(SeekFrom::Start(pos_value.get())).is_err() {
+        return error("seek failed");
+    }
+    let Ok(record_size) = usize::try_from(record_size) else {
+        return error("record size does not fit the address space");
+    };
+    let mut data = try_zeroed(record_size)?;
+    if fs.read_exact(&mut data).is_err() {
+        return error("read failed");
+    }
 
     let mut record = Record::new(data, position);
 
     // Validate FILE signature.
-    let signature = record
-        .signature()
-        .map_err(|_| NtfsMftMirrRecordStatus::MirrorReadError {
-            message: "record too small for header",
-        })?;
+    let Ok(signature) = record.signature() else {
+        return error("record too small for header");
+    };
     if &signature != FILE_SIGNATURE {
-        return Err(NtfsMftMirrRecordStatus::MirrorInvalidSignature { actual: signature });
+        return Ok(Err(NtfsMftMirrRecordStatus::MirrorInvalidSignature {
+            actual: signature,
+        }));
     }
 
     // Apply fixup.
-    record
-        .fixup()
-        .map_err(|_| NtfsMftMirrRecordStatus::MirrorFixupFailed)?;
+    if record.fixup().is_err() {
+        return Ok(Err(NtfsMftMirrRecordStatus::MirrorFixupFailed));
+    }
 
-    Ok(record)
+    Ok(Ok(record))
 }
 
 /// Compares records 0-3 from `$MFT` and `$MFTMirr` byte-for-byte.
@@ -179,11 +172,15 @@ where
         .enumerate()
     {
         // Read from primary MFT via the standard path.
-        let Ok(mft_file) = ntfs.file(fs, record_number) else {
-            *status = NtfsMftMirrRecordStatus::MftReadError {
-                message: MFT_READ_ERROR_MESSAGES[i],
-            };
-            continue;
+        let mft_file = match ntfs.file(fs, record_number) {
+            Ok(file) => file,
+            Err(NtfsError::OutOfMemory) => return Err(NtfsError::OutOfMemory),
+            Err(_) => {
+                *status = NtfsMftMirrRecordStatus::MftReadError {
+                    message: MFT_READ_ERROR_MESSAGES[i],
+                };
+                continue;
+            }
         };
 
         // Read the corresponding record from the mirror using checked
@@ -209,7 +206,7 @@ where
             continue;
         };
         let mirror_pos = NtfsPosition::new(mirror_abs);
-        let mirror_record = match read_raw_record(fs, mirror_pos, record_size) {
+        let mirror_record = match read_raw_record(fs, mirror_pos, record_size)? {
             Ok(r) => r,
             Err(s) => {
                 *status = s;
@@ -278,6 +275,7 @@ mod tests {
             pos,
             u32::try_from(synthetic::RECORD_SIZE).expect("test value fits u32"),
         )
+        .expect("memory")
         .expect("valid FILE record must parse");
         assert_eq!(&parsed.data()[0..4], b"FILE");
     }
@@ -295,6 +293,7 @@ mod tests {
             pos,
             u32::try_from(synthetic::RECORD_SIZE).expect("test value fits u32"),
         )
+        .unwrap()
         .unwrap_err();
         assert!(matches!(
             err,
@@ -471,6 +470,7 @@ mod tests {
 
             let mirror_pos = ntfs.mft_mirror_position() + (record_number * u64::from(record_size));
             let mirror_record = read_raw_record(&mut testfs1, mirror_pos, record_size)
+                .expect("memory")
                 .unwrap_or_else(|e| {
                     panic!("mirror record {i} read failed: {e:?}");
                 });

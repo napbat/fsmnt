@@ -1,9 +1,9 @@
-use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::attribute::NtfsAttributeType;
 use crate::attribute::value::{NtfsAttributeValue, NtfsResidentAttributeValue};
 use crate::error::{NtfsError, Result};
+use crate::helpers::read_bytes;
 use crate::io::{Read, Seek};
 use crate::structured_values::{
     NtfsStructuredValue, NtfsStructuredValueFromResidentAttributeValue,
@@ -51,8 +51,7 @@ impl NtfsLoggedUtilityStream {
 
         let len = usize::try_from(value_length)
             .expect("validated logged utility stream size fits in usize");
-        let mut data = vec![0u8; len];
-        r.read_exact(&mut data)?;
+        let data = read_bytes(r, len)?;
 
         Ok(Self { data, position })
     }

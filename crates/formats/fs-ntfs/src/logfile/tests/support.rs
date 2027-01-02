@@ -1,5 +1,8 @@
 //! The synthetic pages and records that several test modules use.
 
+use alloc::collections::BTreeMap;
+
+use crate::logfile::recovery::build_transaction_states;
 use crate::logfile::{
     ATTR_OFF_INSTANCE, ATTR_OFF_LENGTH, ATTR_OFF_NAME_LENGTH, ATTR_OFF_NAME_OFFSET,
     ATTR_OFF_NON_RESIDENT, ATTR_OFF_TYPE, CR_OFF_CLIENT_NAME, CR_OFF_CLIENT_NAME_LENGTH,
@@ -17,6 +20,7 @@ use crate::logfile::{
     RSTR_OFF_USA_OFFSET, TTE_OFF_ALLOCATED, TTE_OFF_FIRST_LSN, TTE_OFF_PREVIOUS_LSN, TTE_OFF_STATE,
     TTE_OFF_UNDO_BYTES, TTE_OFF_UNDO_NEXT_LSN, TTE_OFF_UNDO_RECORDS, TTE_SIZE, USA_STRIDE,
 };
+use crate::logfile::{TransactionEntry, TransactionTableDumpEntry};
 use alloc::string::String;
 use alloc::vec::Vec;
 use fsmnt_parser_core::bytes::{le_u32, le_u64};
@@ -312,4 +316,17 @@ pub(in crate::logfile) fn parse_ncr(buf: &[u8]) -> NtfsClientRestartArea {
         dirty_page_table_lsn: le_u64(buf, NCR_OFF_DIRTY_PAGE_TABLE_LSN),
         transaction_table_lsn: le_u64(buf, NCR_OFF_TRANSACTION_TABLE_LSN),
     }
+}
+
+/// The states of all transactions, by the ID of the transaction.
+pub(in crate::logfile) fn states_by_id(
+    dump: &[TransactionTableDumpEntry],
+    records: &[NtfsLogRecord],
+    baseline_lsn: u64,
+) -> BTreeMap<u32, TransactionEntry> {
+    build_transaction_states(dump, records, baseline_lsn)
+        .unwrap()
+        .into_iter()
+        .map(|entry| (entry.transaction_id(), entry))
+        .collect()
 }
