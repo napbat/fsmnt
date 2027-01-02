@@ -2,6 +2,7 @@
 
 mod name;
 
+use std::collections::HashMap;
 use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -11,7 +12,9 @@ use nostdio::Progress;
 use crate::filter::filter_entries;
 use crate::time::checked_system_time;
 use crate::tree::MAX_DEPTH;
-use crate::{FsError, FsMetadata, OpenedFile, OpenedTarget, TargetFilesystem, normalize_path};
+use crate::{
+    DeletedFile, FsError, FsMetadata, OpenedFile, OpenedTarget, TargetFilesystem, normalize_path,
+};
 
 /// The bytes of one read.
 const BLOCK: usize = 1024 * 1024;
@@ -163,6 +166,57 @@ pub fn extract(
     Ok(copy.report)
 }
 
+/// Copies the content of deleted files to the directory `target`.
+///
+/// The files come from
+/// [`TargetFilesystem::deleted_files`]. Each one gets its old path below
+/// `target`. A deleted directory has no content of its own, so only the
+/// directories of the files appear.
+///
+/// The names are as safe as in [`extract`], and `target` and `progress` work as
+/// they do there. [`ExtractReport::directories`] counts the directories that
+/// this makes.
+///
+/// # Errors
+///
+/// Returns an error if `target` has content or cannot be written, or if
+/// `progress` cancels.
+pub fn recover<'f>(
+    filesystem: &mut dyn TargetFilesystem,
+    files: impl IntoIterator<Item = &'f DeletedFile>,
+    target: &Path,
+    progress: &mut dyn Progress,
+) -> Result<ExtractReport, ExtractError> {
+    let target = empty_directory(target)?;
+    let mut copy = Extraction {
+        progress,
+        report: ExtractReport::default(),
+        waiting: Vec::new(),
+        buffer: vec![0; BLOCK],
+    };
+    let mut directories = HashMap::new();
+    for file in files.into_iter().filter(|file| !file.is_dir) {
+        let opened = match filesystem.open_deleted(file) {
+            Ok(opened) => opened,
+            Err(error) => {
+                copy.fail(&file.path, error);
+                continue;
+            }
+        };
+        let (directory, name) = file.path.rsplit_once('/').unwrap_or(("", &file.path));
+        let created = copy
+            .directory(directory, &target, &mut directories)
+            .and_then(|parent| copy.create_file(&file.path, name, &parent));
+        match created {
+            Ok((target, created)) => {
+                copy.copy_file(filesystem, opened, &file.metadata(), &target, created)?;
+            }
+            Err(error) => copy.fail(&file.path, error.into()),
+        }
+    }
+    Ok(copy.report)
+}
+
 /// Makes the directory if there is none, and returns its absolute path.
 fn empty_directory(path: &Path) -> Result<PathBuf, ExtractError> {
     let failed = |source| ExtractError::Write {
@@ -227,6 +281,14 @@ impl Extraction<'_> {
             );
             return Ok(());
         }
+        if metadata.is_symlink {
+            let target = filesystem.read_link(path).ok();
+            self.report.links.push(SkippedLink {
+                path: path.to_owned(),
+                target: target.map(|target| String::from_utf8_lossy(&target).into_owned()),
+            });
+            return Ok(());
+        }
         if metadata.is_dir {
             match self.create(path, name, parent, |target| fs::create_dir(target)) {
                 Ok((target, ())) => {
@@ -241,14 +303,6 @@ impl Extraction<'_> {
             }
             return Ok(());
         }
-        if metadata.is_symlink {
-            let target = filesystem.read_link(path).ok();
-            self.report.links.push(SkippedLink {
-                path: path.to_owned(),
-                target: target.map(|target| String::from_utf8_lossy(&target).into_owned()),
-            });
-            return Ok(());
-        }
         // An entry that does not open gets no empty file.
         let opened = match filesystem.open(path).and_then(OpenedTarget::into_file) {
             Ok(opened) => opened,
@@ -261,16 +315,56 @@ impl Extraction<'_> {
                 return Ok(());
             }
         };
-        let created = self.create(path, name, parent, |target| {
-            OpenOptions::new().write(true).create_new(true).open(target)
-        });
-        match created {
+        match self.create_file(path, name, parent) {
             Ok((target, file)) => self.copy_file(filesystem, opened, metadata, &target, file),
             Err(error) => {
                 self.fail(path, error.into());
                 Ok(())
             }
         }
+    }
+
+    /// Returns the directory of the host for `path`, and makes it if needed.
+    fn directory(
+        &mut self,
+        path: &str,
+        root: &Path,
+        made: &mut HashMap<String, PathBuf>,
+    ) -> io::Result<PathBuf> {
+        let mut target = root.to_owned();
+        let ends = path
+            .match_indices('/')
+            .map(|(end, _)| end)
+            .chain([path.len()]);
+        let mut start = 0;
+        for end in ends {
+            let (whole, name) = (&path[..end], &path[start..end]);
+            start = end + 1;
+            if name.is_empty() {
+                continue;
+            }
+            if let Some(known) = made.get(whole) {
+                target.clone_from(known);
+                continue;
+            }
+            let (created, ()) =
+                self.create(whole, name, &target, |target| fs::create_dir(target))?;
+            self.report.directories += 1;
+            made.insert(whole.to_owned(), created.clone());
+            target = created;
+        }
+        Ok(target)
+    }
+
+    fn create_file(
+        &mut self,
+        path: &str,
+        name: &str,
+        parent: &Path,
+    ) -> io::Result<(PathBuf, File)> {
+        self.create(path, name, parent, |target| {
+            OpenOptions::new().write(true).create_new(true).open(target)
+        })
     }
 
     /// Finds a name that the host accepts and that is free.

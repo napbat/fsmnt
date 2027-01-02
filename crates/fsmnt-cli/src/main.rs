@@ -91,6 +91,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Commands::Scan(args) => commands::handle_scan(&args, output),
         Commands::Image(args) => commands::handle_image(&args, output),
         Commands::Volumes(args) => commands::handle_volumes(&args, output),
+        Commands::Deleted(args) => commands::handle_deleted(&args, output),
         Commands::Extract(args) => commands::handle_extract(&args, output),
         Commands::List(args) => commands::handle_list(&args, output),
         Commands::Mount(args) => commands::handle_mount(&args, output),

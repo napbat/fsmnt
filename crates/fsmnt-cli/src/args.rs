@@ -158,6 +158,13 @@ pub(crate) enum Commands {
     #[command(visible_alias = "ls")]
     List(Box<ListArgs>),
 
+    /// List the deleted files that the filesystem still describes, and copy them
+    /// with `--to`. NTFS only.
+    ///
+    /// The list tells whether other files use the space now. The content can be
+    /// gone even if none does, for example on an SSD.
+    Deleted(Box<DeletedArgs>),
+
     /// Copy files and directories out of a drive or an image, without a mount.
     ///
     /// The names of an image cannot lead out of the target directory, and no
@@ -344,6 +351,41 @@ pub(crate) struct ListArgs {
     /// `<orphan>/`.
     #[arg(long)]
     pub(crate) all: bool,
+
+    #[command(flatten)]
+    pub(crate) media: MediaOptions,
+}
+
+/// Everything `fsmnt deleted` accepts.
+#[derive(Args, Clone, Debug)]
+#[command(group = ArgGroup::new("source_kind").multiple(false))]
+pub(crate) struct DeletedArgs {
+    /// Drive ID as shown by `fsmnt drives` or its device path, or the path
+    /// to a raw, EWF, VHD, or VHDX image.
+    pub(crate) source: String,
+
+    /// Show only the files whose path contains this text, in any case.
+    #[arg(long, value_name = "TEXT")]
+    pub(crate) find: Option<String>,
+
+    /// Copy the files to this directory instead of listing them. It must be
+    /// empty, or must not exist.
+    #[arg(long, value_name = "DIRECTORY")]
+    pub(crate) to: Option<PathBuf>,
+
+    /// Also the files whose space other files use now, in whole or in part. Their
+    /// copies have the bytes of those files.
+    #[arg(long)]
+    pub(crate) all: bool,
+
+    /// Read SOURCE as a disk image path without consulting the filesystem.
+    #[arg(long, group = "source_kind")]
+    pub(crate) image: bool,
+
+    /// Read SOURCE as a physical drive; a device path is normalised to the
+    /// ID `fsmnt drives` prints.
+    #[arg(long, group = "source_kind")]
+    pub(crate) drive: bool,
 
     #[command(flatten)]
     pub(crate) media: MediaOptions,
@@ -541,6 +583,13 @@ impl ListArgs {
     }
 }
 
+impl DeletedArgs {
+    /// Which kind of source the command line stated, if it stated one.
+    pub(crate) fn source_kind(&self) -> crate::source::SourceKind {
+        crate::source::SourceKind::from_flags(false, self.image, self.drive)
+    }
+}
+
 impl ExtractArgs {
     /// Which kind of source the command line stated, if it stated one.
     pub(crate) fn source_kind(&self) -> crate::source::SourceKind {
@@ -575,6 +624,7 @@ impl Commands {
             | Self::Image(_)
             | Self::List(_)
             | Self::Extract(_)
+            | Self::Deleted(_)
             | Self::Unmount { .. } => None,
         }
     }
