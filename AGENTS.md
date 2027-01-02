@@ -106,8 +106,8 @@ The root `Cargo.toml` holds the shared configuration. The layer policy checks ea
 
 ## Format crates
 
-Most format crates are vendored from tracium. `fs-qnx6` is first-party. All of them follow all
-rules of this file. In a vendored crate, prefer a change that also fits upstream.
+Most format crates are vendored from tracium. `fs-f2fs` and `fs-qnx6` are first-party. All of them
+follow all rules of this file. In a vendored crate, prefer a change that also fits upstream.
 
 ## Crates without std
 

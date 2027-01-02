@@ -1109,12 +1109,11 @@ program can take the library or only the layers that it needs:
 | `crates/formats/*` | the format parsers themselves ([details](crates/formats/README.md)) |
 
 The parsers (`fs-ntfs`, `fs-fat`, `fs-exfat`, `fs-ext`, `fs-apfs`, `fs-btrfs`,
-`fs-qnx6`, `linux-md`, `linux-lvm`, `nt-ldm`, `nt-bitlocker`, `nt-compression`,
-`linux-fscrypt`) are `no_std` by
-default with `std` behind a feature. `linux-fscrypt` is not a
+`fs-f2fs`, `fs-qnx6`, `linux-md`, `linux-lvm`, `nt-ldm`, `nt-bitlocker`,
+`nt-compression`, `linux-fscrypt`) are `no_std` by default with `std` behind a feature. `linux-fscrypt` is not a
 parser but the kernel's file-based-encryption layer, which sits above the
-filesystem drivers and is shared by all of them — `fs-ext` supplies only the
-ext4 glue. Platform crates self-gate and compile to empty libraries elsewhere,
+filesystem drivers and is shared by all of them — `fs-ext` and `fs-f2fs`
+supply only the glue of their formats. Platform crates self-gate and compile to empty libraries elsewhere,
 so a workspace-wide build succeeds on every OS.
 
 ## Development

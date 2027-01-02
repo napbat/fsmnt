@@ -1,0 +1,37 @@
+[package]
+name = "fs-f2fs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+crc32fast = { workspace = true }
+fsmnt-parser-core = { workspace = true, default-features = false }
+linux-fscrypt = { workspace = true }
+structured-zstd = { workspace = true, optional = true, features = ["caller-workspace", "hash", "kernel-scalar"] }
+thiserror = { workspace = true }
+unicode-normalization = { workspace = true, optional = true }
+
+[dev-dependencies]
+fsmnt-testkit = { workspace = true }
+lzokay = { workspace = true, features = ["compress"] }
+sha2 = { workspace = true }
+zstd = { workspace = true }
+
+[features]
+default = []
+std = [
+    "crc32fast/std",
+    "fsmnt-parser-core/std",
+    "linux-fscrypt/std",
+    "thiserror/std",
+]
+# Compares names with other letters than those of ASCII in casefolded directories.
+unicode-casefold = ["dep:unicode-normalization"]
+# Reads zstd clusters. The decoder has the license Apache-2.0 only.
+zstd = ["dep:structured-zstd"]
+
+[lints]
+workspace = true
