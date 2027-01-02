@@ -46,6 +46,19 @@ fn should_hide(entry: &FsEntry, long_ids: &FsIdSet) -> bool {
     false
 }
 
+/// Gives [`FsEntryFlags::SHORT_ALIAS`] to each short name whose file has a long one.
+pub(crate) fn mark_aliases(entries: &mut [FsEntry]) -> FsResult<()> {
+    let ids = long_name_ids(entries)?;
+    for entry in entries {
+        if entry.flags.contains(FsEntryFlags::SHORT_NAME)
+            && entry.file_id.is_some_and(|id| ids.contains(FsId(id)))
+        {
+            entry.flags |= FsEntryFlags::SHORT_ALIAS;
+        }
+    }
+    Ok(())
+}
+
 /// Iterates over the entries that should be displayed in a mounted volume.
 ///
 /// Hides DOS 8.3 short-name duplicates (when a long name exists for the

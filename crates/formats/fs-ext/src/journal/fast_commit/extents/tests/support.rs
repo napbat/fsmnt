@@ -15,7 +15,7 @@ pub(super) fn fixture_mutator() -> (
     let ext = Ext::new(&mut cursor).expect("open ext4.img");
     let sb_host_block = read_sb_block(&ext, &mut cursor);
     let ext = Box::leak(Box::new(ext));
-    let mutator = Mutator::new(ext, &sb_host_block);
+    let mutator = Mutator::new(ext, &sb_host_block).expect("the mutator");
     (ext, cursor, mutator)
 }
 
@@ -32,7 +32,7 @@ pub(super) fn fixture_mutator_with_first_data_block(
     ext.first_data_block = first_data_block;
     let sb_host_block = read_sb_block(&ext, &mut cursor);
     let ext = Box::leak(Box::new(ext));
-    let mutator = Mutator::new(ext, &sb_host_block);
+    let mutator = Mutator::new(ext, &sb_host_block).expect("the mutator");
     (ext, cursor, mutator)
 }
 
@@ -53,7 +53,7 @@ pub(super) fn fixture_bigalloc_mutator(
     ext.clusters_per_group = ext.blocks_per_group / blocks_per_cluster;
     let sb_host_block = read_sb_block(&ext, &mut cursor);
     let ext = Box::leak(Box::new(ext));
-    let mutator = Mutator::new(ext, &sb_host_block);
+    let mutator = Mutator::new(ext, &sb_host_block).expect("the mutator");
     (ext, cursor, mutator)
 }
 
@@ -215,7 +215,7 @@ pub(super) fn stage_extent_block<T: crate::io::Read + crate::io::Seek>(
 }
 
 pub(super) fn finalized_inode_extent_root<'a>(
-    blocks: &'a BTreeMap<u64, Box<[u8]>>,
+    blocks: &'a SortedMap<u64, Box<[u8]>>,
     ext: &Ext,
     inum: u32,
 ) -> &'a [u8] {
@@ -224,7 +224,7 @@ pub(super) fn finalized_inode_extent_root<'a>(
 }
 
 pub(super) fn finalized_inode_extent_records(
-    blocks: &BTreeMap<u64, Box<[u8]>>,
+    blocks: &SortedMap<u64, Box<[u8]>>,
     ext: &Ext,
     inum: u32,
 ) -> Vec<(u32, u16, u64, bool)> {
@@ -251,7 +251,7 @@ pub(super) fn finalized_inode_extent_records(
 }
 
 pub(super) fn finalized_inode_bytes<'a>(
-    blocks: &'a BTreeMap<u64, Box<[u8]>>,
+    blocks: &'a SortedMap<u64, Box<[u8]>>,
     ext: &Ext,
     inum: u32,
 ) -> &'a [u8] {
@@ -278,7 +278,7 @@ pub(super) fn inode_table_slot(ext: &Ext, inum: u32) -> (u64, usize, usize) {
 }
 
 pub(super) fn finalized_block_bitmap_bit(
-    blocks: &BTreeMap<u64, Box<[u8]>>,
+    blocks: &SortedMap<u64, Box<[u8]>>,
     ext: &Ext,
     pblk: u64,
 ) -> bool {
@@ -295,7 +295,7 @@ pub(super) fn finalized_block_bitmap_bit(
 }
 
 pub(super) fn finalized_extent_block_records(
-    blocks: &BTreeMap<u64, Box<[u8]>>,
+    blocks: &SortedMap<u64, Box<[u8]>>,
     block: u64,
 ) -> Vec<(u32, u16, u64, bool)> {
     let block_bytes = blocks.get(&block).expect("extent block finalized");

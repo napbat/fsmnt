@@ -10,15 +10,20 @@ mod write;
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::ops::ControlFlow;
+
 pub use write::{MetadataChange, WritableFilesystem};
 
 use nostdio::{NoProgress, Progress};
 
 use fsmnt_parser_core::memory::try_box;
 
+use crate::filter::mark_aliases;
 use crate::tree::{FsTree, read_directories};
 use crate::{
-    DeletedFile, FsEntry, FsError, FsMetadata, FsResult, OpenedDirectory, OpenedFile, OpenedTarget,
+    AttributeEntry, DeletedFile, Detail, DetailMask, FileKind, FileRef, FsDetails, FsEntry,
+    FsError, FsMetadata, FsResult, ListDetail, ListEntry, ListOutcome, ListPosition,
+    OpenedDirectory, OpenedFile, OpenedTarget, StreamEntry, VolumeInfo,
 };
 
 /// Unified filesystem interface.
@@ -114,13 +119,191 @@ pub trait TargetFilesystem: Send + Sync {
         if let Some(entries) = directory.entries.get() {
             return Ok(entries);
         }
-        let entries = try_box(self.load_open_directory(directory)?)?;
+        let mut entries = self.load_open_directory(directory)?;
+        mark_aliases(&mut entries)?;
+        let entries = try_box(entries)?;
         // Another request can have stored the same list in between.
         let _ = directory.entries.set(entries);
         Ok(directory
             .entries
             .get()
             .expect("a successful directory load populates the handle"))
+    }
+
+    /// Give the entries of an open directory to `visit`, from a position on.
+    ///
+    /// The visitor gets one entry after the other until it breaks. An entry for which it
+    /// breaks counts as not taken: to continue, call this again with the
+    /// [`next`](ListEntry::next) of the last entry that was taken. So a buffer that is full
+    /// is no problem. [`ListPosition`] states what happens if the directory changes in
+    /// between.
+    ///
+    /// The default loads the whole directory one time for each handle, and then gives that
+    /// state. [`START`](ListPosition::START) does not read it again.
+    ///
+    /// # Implementation
+    ///
+    /// Read the directory in parts of a fixed size, so that the memory does not depend on
+    /// the number of entries. Hold no lock during a call of `visit`: it can copy to the
+    /// memory of a program, and that can lead to a read of this volume. A position must
+    /// name a place that changes of the directory do not move: a hash or an index that the
+    /// format keeps for the entry, and not the offset in a block. If the format has only
+    /// the name as a key, keep the names of the last part in the handle.
+    /// Set [`FsEntryFlags::SHORT_ALIAS`](crate::FsEntryFlags::SHORT_ALIAS) for short names.
+    /// The numbers go up to [`ListPosition::MAX`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the handle is invalid or the directory cannot be read. The
+    /// visitor can have entries already, and the caller can use them.
+    fn list_open_directory(
+        &self,
+        directory: &OpenedDirectory,
+        from: ListPosition,
+        _detail: ListDetail,
+        visit: &mut dyn FnMut(&ListEntry<'_>) -> ControlFlow<()>,
+    ) -> FsResult<ListOutcome> {
+        let entries = self.opened_directory_entries(directory)?;
+        let start = usize::try_from(from.to_raw()).unwrap_or(usize::MAX);
+        for (entry, next) in entries.iter().zip(1_u64..).skip(start) {
+            let entry = ListEntry::from_entry(entry, ListPosition::from_raw(next));
+            if visit(&entry).is_break() {
+                return Ok(ListOutcome::Stopped);
+            }
+        }
+        Ok(ListOutcome::End)
+    }
+
+    /// Read the facts about a file that [`metadata`](Self::metadata) does not have.
+    ///
+    /// The result has at least the facts of `want` that this filesystem knows. It can have
+    /// more, if they cost nothing.
+    ///
+    /// The default knows only whether the file is a directory or a link.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file does not exist or cannot be read. A fact that this
+    /// cannot tell is no error, but [`Detail::Unknown`].
+    fn details(&self, file: FileRef<'_>, _want: DetailMask) -> FsResult<FsDetails> {
+        let kind = match file {
+            FileRef::Path(path) => FileKind::from_metadata(&self.metadata(path)?),
+            FileRef::File(file) => FileKind::from_metadata(file.metadata()),
+            FileRef::Directory(_) => Some(FileKind::Directory),
+        };
+        Ok(FsDetails {
+            kind: kind.map_or(Detail::Unknown, Detail::Known),
+            ..FsDetails::default()
+        })
+    }
+
+    /// Give the names of the extended attributes to `visit`, until it breaks.
+    ///
+    /// The access lists of POSIX are the attributes `system.posix_acl_access` and
+    /// `system.posix_acl_default`, in the format that the Linux kernel gives to programs.
+    /// Named streams are no attributes.
+    ///
+    /// A filesystem whose format has no attributes returns without a call of `visit`.
+    /// Hold no lock during a call of `visit`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::Unsupported`] if the format can have attributes, but this cannot
+    /// read them.
+    fn list_attributes(
+        &self,
+        _file: FileRef<'_>,
+        _visit: &mut dyn FnMut(&AttributeEntry<'_>) -> ControlFlow<()>,
+    ) -> FsResult<()> {
+        Err(FsError::Unsupported("read extended attributes"))
+    }
+
+    /// Return the length of an extended attribute, or `None` if the file does not have it.
+    ///
+    /// The default asks [`list_attributes`](Self::list_attributes).
+    ///
+    /// # Errors
+    ///
+    /// See [`list_attributes`](Self::list_attributes).
+    fn attribute_size(&self, file: FileRef<'_>, name: &[u8]) -> FsResult<Option<u64>> {
+        let mut size = None;
+        self.list_attributes(file, &mut |entry| {
+            if entry.name == name {
+                size = Some(entry.size);
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        })?;
+        Ok(size)
+    }
+
+    /// Read bytes of an extended attribute from `offset`, and return their number. Return
+    /// `None` if the file does not have the attribute.
+    ///
+    /// # Errors
+    ///
+    /// See [`list_attributes`](Self::list_attributes).
+    fn read_attribute(
+        &self,
+        _file: FileRef<'_>,
+        _name: &[u8],
+        _offset: u64,
+        _buffer: &mut [u8],
+    ) -> FsResult<Option<usize>> {
+        Err(FsError::Unsupported("read extended attributes"))
+    }
+
+    /// Give the named streams of a file or a directory to `visit`, until it breaks.
+    ///
+    /// A filesystem whose format has no named streams returns without a call of `visit`.
+    /// Hold no lock during a call of `visit`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::Unsupported`] if the format can have streams, but this cannot read
+    /// them.
+    fn list_streams(
+        &self,
+        _file: FileRef<'_>,
+        _visit: &mut dyn FnMut(&StreamEntry<'_>) -> ControlFlow<()>,
+    ) -> FsResult<()> {
+        Err(FsError::Unsupported("read named streams"))
+    }
+
+    /// Open a named stream for [`read_open_file`](Self::read_open_file). The path of the
+    /// handle is the one of the file, and the size in its metadata is that of the stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::NotFound`] if the file has no such stream, also if the format has no
+    /// streams. Returns [`FsError::InvalidPath`] for an empty name.
+    fn open_stream(&self, _file: FileRef<'_>, _name: &str) -> FsResult<OpenedFile> {
+        Err(FsError::Unsupported("read named streams"))
+    }
+
+    /// Read the security descriptor of Windows, in the self-relative form. It has the
+    /// owner, the group and the access lists. The caller removes the parts that the program
+    /// may not see.
+    ///
+    /// Returns `None` if the file has none, also if the format has no place for it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::Unsupported`] if the format can have descriptors, but this cannot
+    /// read them.
+    fn security_descriptor(&self, _file: FileRef<'_>) -> FsResult<Option<Vec<u8>>> {
+        Err(FsError::Unsupported("read security descriptors"))
+    }
+
+    /// Read the label and the limits of the volume.
+    ///
+    /// The default knows nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the volume cannot be read.
+    fn volume_info(&self) -> FsResult<VolumeInfo> {
+        Ok(VolumeInfo::default())
     }
 
     /// Read the entire contents of a file.
@@ -248,7 +431,7 @@ pub trait TargetFilesystem: Send + Sync {
     /// The default lists each directory. It leaves out the names that
     /// [`filter_entries`](crate::filter_entries) hides. A backend whose format
     /// has a table of all files should override this, because one scan of the
-    /// table is much faster. NTFS, ext and Btrfs do, and their trees also have
+    /// table is much faster. NTFS, ext, Btrfs and F2FS do, and their trees also have
     /// the orphans. Those of NTFS and ext have the system files too.
     ///
     /// # Errors

@@ -168,10 +168,8 @@ impl FilenameCipher {
                 out.extend_from_slice(on_disk);
                 // HCTR2's 32-byte tweak (`TWEAK_SIZE` in kernel
                 // `crypto/hctr2.c`) is the same `union fscrypt_iv` raw
-                // view used by Adiantum. For default policies bytes
-                // 8..32 are zero; IV_INO_LBLK_* / DIRECT_KEY are
-                // rejected by validate_supported for HCTR2, so the
-                // nonce-bearing variants cannot reach this arm.
+                // view used by Adiantum. Bytes 8..32 are always zero, because
+                // validate_supported rejects DIRECT_KEY for HCTR2.
                 let h_tweak: [u8; HCTR2_TWEAK_SIZE] = self.iv.full_iv(0);
                 cipher.decrypt_in_place(&h_tweak, out)?;
             }

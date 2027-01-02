@@ -246,40 +246,29 @@ impl<R: ReadAt> BitLockerVolume<R> {
         self,
         method: &UnlockMethod,
     ) -> core::result::Result<UnlockedVolume<R>, UnlockError<R>> {
-        let fvek_result = derive_fvek(self.metadata(), method);
-        match fvek_result {
-            Ok(fvek) => {
-                let enc_method = self.metadata().encryption_method();
-                match build_decryptor(enc_method, &fvek) {
-                    Ok(decryptor) => {
-                        let sector_size = self.metadata().bytes_per_sector();
-                        let (reader, metadata) = self.into_parts();
-                        Ok(UnlockedVolume {
-                            reader,
-                            metadata,
-                            decryptor,
-                            sector_size,
-                            blocks: Spare::new(),
-                        })
-                    }
-                    Err(source) => {
-                        let (reader, metadata) = self.into_parts();
-                        Err(UnlockError {
-                            volume: BitLockerVolume::from_parts(reader, metadata),
-                            source,
-                        })
-                    }
-                }
-            }
-            Err(source) => {
-                let (reader, metadata) = self.into_parts();
-                Err(UnlockError {
-                    volume: BitLockerVolume::from_parts(reader, metadata),
-                    source,
-                })
-            }
+        let decryptor = make_decryptor(self.metadata(), method);
+        let sector_size = self.metadata().bytes_per_sector();
+        let (reader, metadata) = self.into_parts();
+        match decryptor {
+            Ok(decryptor) => Ok(UnlockedVolume {
+                reader,
+                metadata,
+                decryptor,
+                sector_size,
+                blocks: Spare::new(),
+            }),
+            Err(source) => Err(UnlockError {
+                volume: BitLockerVolume::from_parts(reader, metadata),
+                source,
+            }),
         }
     }
+}
+
+/// Finds the key of the volume, and expands it.
+fn make_decryptor(metadata: &BitLockerMetadata, method: &UnlockMethod) -> Result<Decryptor> {
+    let fvek = derive_fvek(metadata, method)?;
+    build_decryptor(metadata.encryption_method(), &fvek)
 }
 
 /// Derive the FVEK from the unlock method and metadata.

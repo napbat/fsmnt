@@ -6,7 +6,7 @@
 //! - NTFS (Windows NT/2000/XP+)
 //! - exFAT (SDXC cards, large removable media)
 //! - HPFS (OS/2, shares DOS 4.0 EBPB structure)
-//! - ext2/3/4, APFS, Btrfs, and QNX6 through their superblocks
+//! - ext2/3/4, APFS, Btrfs, F2FS, and QNX6 through their superblocks
 //!
 //! References:
 //! - Microsoft FAT32 File System Specification (fatgen103.doc)
@@ -50,6 +50,7 @@ pub const FS_DETECT_PROBE_SIZE: usize = qnx6::VOLUME_PROBE_SIZE;
 pub const BOOT_SIGNATURE: u16 = 0xAA55;
 
 mod ext;
+pub mod f2fs;
 /// Minimal QNX6 identification and volume-geometry parsing.
 pub mod qnx6;
 

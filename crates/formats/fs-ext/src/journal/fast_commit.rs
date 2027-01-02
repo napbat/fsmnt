@@ -5,6 +5,8 @@
 
 use alloc::vec::Vec;
 
+use fsmnt_parser_core::memory::try_to_vec;
+
 use crate::error::{ExtError, Result};
 use crate::ext::Ext;
 use crate::io::{Read, Seek};
@@ -62,7 +64,11 @@ impl FastCommitReplay {
                 buf.try_reserve_exact(block_size_usize)
                     .map_err(|_| fc_region_too_large())?;
                 buf.resize(block_size_usize, 0);
-                journal_file.read_block(fs, u64::from(fc_first + i), &mut buf)?;
+                match journal_file.read_block(fs, u64::from(fc_first + i), &mut buf) {
+                    // The kernel reads one block more than the journal has.
+                    Err(ExtError::UnexpectedEof { .. }) if i + 1 == n => break,
+                    result => result?,
+                }
                 fc_block_bufs.push(buf);
             }
         }
@@ -89,8 +95,8 @@ impl FastCommitReplay {
         let modified_inodes = apply_state.modified_inodes;
 
         if !modified_inodes.is_empty() {
-            let sb_host_bytes = composed_overlay.sb_host_block_content.to_vec();
-            let mutator = Mutator::new(ext, &sb_host_bytes);
+            let sb_host_bytes = try_to_vec(&composed_overlay.sb_host_block_content)?;
+            let mutator = Mutator::new(ext, &sb_host_bytes)?;
             let delta = {
                 let mut overlay_reader = crate::OverlayReader::new(fs, &composed_overlay);
                 let mutator = apply::finalize_pass(
@@ -104,7 +110,7 @@ impl FastCommitReplay {
                     .finalize(&mut overlay_reader)
                     .map_err(apply::mutator_error_to_ext)?
             };
-            apply::merge_delta_into_overlay(&mut composed_overlay, delta);
+            apply::merge_delta_into_overlay(&mut composed_overlay, delta)?;
         }
 
         Ok((composed_overlay, plan))
@@ -150,7 +156,7 @@ fn fc_region_too_large() -> ExtError {
 
 #[cfg(test)]
 mod build_tests {
-    use alloc::collections::BTreeMap;
+    use crate::sorted_map::SortedMap;
 
     use super::*;
     use crate::journal::features::{
@@ -190,7 +196,7 @@ mod build_tests {
     fn classic_overlay() -> BlockOverlay {
         BlockOverlay {
             block_size: 4096,
-            blocks: BTreeMap::new(),
+            blocks: SortedMap::new(),
             sb_host_block: 1,
             sb_host_block_content: alloc::vec![0u8; 4096].into_boxed_slice(),
         }

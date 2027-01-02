@@ -56,6 +56,26 @@ impl DataRunMap {
         Ok(Self { segments })
     }
 
+    /// Makes a map from the position and the size of each run in bytes. A run
+    /// without a position is a hole.
+    #[cfg(feature = "compression")]
+    pub(crate) fn from_segments(
+        runs: impl IntoIterator<Item = (Option<u64>, u64)>,
+    ) -> Result<Self> {
+        let mut segments = Vec::new();
+        let mut virtual_offset = 0;
+        for (position, size) in runs {
+            let segment = DataRunSegment {
+                virtual_offset,
+                position: position.map_or(NtfsPosition::none(), NtfsPosition::new),
+                size,
+            };
+            try_push(&mut segments, segment)?;
+            virtual_offset = end_offset(virtual_offset, size)?;
+        }
+        Ok(Self { segments })
+    }
+
     /// Extends this map with additional data runs, appending them
     /// after the existing segments.
     pub(crate) fn extend_data_runs(&mut self, data_runs: NtfsDataRuns<'_, '_>) -> Result<()> {

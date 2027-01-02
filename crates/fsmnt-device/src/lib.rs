@@ -53,7 +53,7 @@ mod source;
 
 pub use detection::{
     detect_backup_boot_sector_at, detect_boot_sector_at, detect_boot_sector_within,
-    ext_backup_superblock_at, ext_backup_superblock_info_at,
+    ext_backup_superblock_at, ext_backup_superblock_info_at, f2fs_size_from_second_superblock,
 };
 pub use disk::{DiskLayout, DiskReader, PartitionError, ResolvedMbrPartition};
 pub use drive::{HostDriveBusType, HostDriveError, HostDriveId, HostDriveResult};
@@ -68,7 +68,7 @@ pub use fsmnt_parser_core::boot_sector::{
     ExtStartCheck, ExtSuperblockInfo, FS_DETECT_PROBE_SIZE, Fat16Ebpb, Fat32Ebpb, FilesystemType,
     NtfsEbpb, ParseError, ParsedBootSector, diagnose_boot_sector, ext_backup_superblock_group,
     ext_backup_superblock_info, ext_root_inode_location, ext_root_inode_plausible, ext_start_check,
-    ext_superblock_info, is_btrfs_primary_superblock, parse_boot_sector,
+    ext_superblock_info, f2fs, is_btrfs_primary_superblock, parse_boot_sector,
 };
 pub use fsmnt_parser_core::io::{ReadAt, ReadCursor, WriteAt};
 pub use fsmnt_parser_core::partition::{

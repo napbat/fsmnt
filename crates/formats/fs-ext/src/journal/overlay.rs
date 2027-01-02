@@ -117,7 +117,7 @@ impl<R: Read + Seek, S: OverlaySource> Read for OverlayReader<'_, '_, R, S> {
 
 #[cfg(test)]
 mod tests {
-    use alloc::collections::BTreeMap;
+    use crate::sorted_map::SortedMap;
 
     use super::*;
     use crate::journal::replay::{BlockOverlay, JournalReplay};
@@ -125,7 +125,7 @@ mod tests {
     const BLOCK_SIZE: u32 = 4096;
 
     fn make_replay(
-        overlay_blocks: BTreeMap<u64, alloc::boxed::Box<[u8]>>,
+        overlay_blocks: SortedMap<u64, alloc::boxed::Box<[u8]>>,
         sb_host_block: u64,
         sb_host_block_content: alloc::boxed::Box<[u8]>,
     ) -> JournalReplay {
@@ -147,7 +147,7 @@ mod tests {
         let img = load_image_bytes();
         // Block 10 has no overlay entry — reads must fall through to the image.
         let sb_content = alloc::vec![0u8; BLOCK_SIZE as usize].into_boxed_slice();
-        let replay = make_replay(BTreeMap::new(), u64::MAX, sb_content);
+        let replay = make_replay(SortedMap::new(), u64::MAX, sb_content);
         let probe_offset = u64::from(BLOCK_SIZE) * 10;
 
         // Read 16 bytes directly from the image at the probe offset.
@@ -173,7 +173,7 @@ mod tests {
 
         let img = load_image_bytes();
         let sb_content = alloc::vec![0u8; BLOCK_SIZE as usize].into_boxed_slice();
-        let replay = make_replay(alloc::collections::BTreeMap::new(), u64::MAX, sb_content);
+        let replay = make_replay(crate::sorted_map::SortedMap::new(), u64::MAX, sb_content);
         assert_overlay_source(&replay);
 
         let mut fs = fsmnt_testkit::Cursor::new(img);
@@ -197,7 +197,7 @@ mod tests {
         // 0, so the raw image bytes differ from our overlay content.
         assert_ne!(&img[0..4], &expected[..]);
 
-        let replay = make_replay(BTreeMap::new(), 0, sb_content);
+        let replay = make_replay(SortedMap::new(), 0, sb_content);
         let mut fs = fsmnt_testkit::Cursor::new(img);
         let mut overlay = OverlayReader::new(&mut fs, &replay);
         // Seek to byte 0 (start of sb-host block 0).

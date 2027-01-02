@@ -1,6 +1,6 @@
 //! The finalizer: it marks the blocks of modified inodes as allocated.
 
-use alloc::collections::BTreeSet;
+use crate::sorted_map::SortedSet;
 
 use super::*;
 
@@ -87,11 +87,11 @@ fn run_finalizer(
     ext: &crate::Ext,
     cursor: &mut fsmnt_testkit::Cursor<Vec<u8>>,
     mut overlay: BlockOverlay,
-    modified_inodes: &BTreeSet<u32>,
+    modified_inodes: &SortedSet<u32>,
     plan: &mut FastCommitPlan,
 ) -> BlockOverlay {
     let sb_host_bytes = overlay.sb_host_block_content.to_vec();
-    let mutator = Mutator::new(ext, &sb_host_bytes);
+    let mutator = Mutator::new(ext, &sb_host_bytes).expect("the mutator");
     let mutator = {
         let mut reader = compose_reader(cursor, &overlay);
         finalize_pass(ext, &mut reader, mutator, modified_inodes, plan).expect("pass-C finalizer")
@@ -100,7 +100,7 @@ fn run_finalizer(
         let mut reader = compose_reader(cursor, &overlay);
         mutator.finalize(&mut reader).expect("finalize pass-C")
     };
-    merge_delta_into_overlay(&mut overlay, delta);
+    merge_delta_into_overlay(&mut overlay, delta).expect("memory for the test");
     overlay
 }
 
@@ -125,8 +125,8 @@ fn finalizer_marks_data_blocks_allocated_for_modified_inodes() {
         pblk + 1
     ));
 
-    let mut modified_inodes = BTreeSet::new();
-    modified_inodes.insert(inum);
+    let mut modified_inodes = SortedSet::new();
+    modified_inodes.insert(inum).expect("memory for the test");
     let mut plan = FastCommitPlan {
         stop: Some(FastCommitStop {
             position: FastCommitPosition {
@@ -172,8 +172,8 @@ fn finalizer_marks_internal_index_blocks_allocated() {
     clear_block_bitmap_bit_in_image(&ext, &mut cursor, index_block);
     clear_block_bitmap_bit_in_image(&ext, &mut cursor, data_pblk);
 
-    let mut modified_inodes = BTreeSet::new();
-    modified_inodes.insert(inum);
+    let mut modified_inodes = SortedSet::new();
+    modified_inodes.insert(inum).expect("memory for the test");
     let mut plan = FastCommitPlan::default();
     let overlay = run_finalizer(&ext, &mut cursor, overlay, &modified_inodes, &mut plan);
 
@@ -207,8 +207,8 @@ fn finalizer_skips_inline_data_inodes() {
     write_raw_inode_to_image(&ext, &mut cursor, inum, &raw);
     clear_block_bitmap_bit_in_image(&ext, &mut cursor, pblk);
 
-    let mut modified_inodes = BTreeSet::new();
-    modified_inodes.insert(inum);
+    let mut modified_inodes = SortedSet::new();
+    modified_inodes.insert(inum).expect("memory for the test");
     let mut plan = FastCommitPlan::default();
     let overlay = run_finalizer(&ext, &mut cursor, overlay, &modified_inodes, &mut plan);
 
@@ -241,7 +241,13 @@ fn finalizer_emits_warning_on_corrupt_extent_tree_and_continues_other_inodes() {
     write_raw_inode_to_image(&ext, &mut cursor, valid_inum, &valid_raw);
     clear_block_bitmap_bit_in_image(&ext, &mut cursor, pblk);
 
-    let modified_inodes = BTreeSet::from([corrupt_inum, valid_inum]);
+    let modified_inodes = {
+        let mut inodes = SortedSet::new();
+        inodes
+            .extend([corrupt_inum, valid_inum])
+            .expect("memory for the test");
+        inodes
+    };
     let mut plan = FastCommitPlan::default();
     let overlay = run_finalizer(&ext, &mut cursor, overlay, &modified_inodes, &mut plan);
 
@@ -253,4 +259,33 @@ fn finalizer_emits_warning_on_corrupt_extent_tree_and_continues_other_inodes() {
     assert_eq!(plan.warnings[0].occurrences, 1);
     assert!(overlay_block_bitmap_bit(&ext, &mut cursor, &overlay, pblk));
     assert_eq!(plan.allocation_units_marked_allocated, 1);
+}
+
+#[test]
+fn finalizer_marks_a_created_inode_and_frees_a_removed_one() {
+    const INODE: u32 = 12;
+
+    for links in [1_u16, 0] {
+        let (ext, mut cursor) = fixture_ext();
+        let overlay = classic_overlay_for_fixture(&ext, &mut cursor);
+        let mut raw = raw_inode_from_overlay(&ext, &mut cursor, &overlay, INODE);
+        raw[0x1A..0x1C].copy_from_slice(&links.to_le_bytes());
+        write_raw_inode_to_image(&ext, &mut cursor, INODE, &raw);
+        let bitmap = usize::try_from(ext.group_descs[0].inode_bitmap).unwrap();
+        let size = ext.block_size() as usize;
+        let (byte, mask) = ((INODE as usize - 1) / 8, 1 << ((INODE - 1) % 8));
+        let place = bitmap * size + byte;
+        if links > 0 {
+            cursor.get_mut()[place] &= !mask;
+        }
+        assert_eq!(cursor.get_ref()[place] & mask != 0, links == 0);
+
+        let mut modified_inodes = SortedSet::new();
+        modified_inodes.insert(INODE).unwrap();
+        let mut plan = FastCommitPlan::default();
+        let overlay = run_finalizer(&ext, &mut cursor, overlay, &modified_inodes, &mut plan);
+        assert!(plan.warnings.is_empty());
+        let content = overlay.blocks.get(&(bitmap as u64)).unwrap();
+        assert_eq!(content[byte] & mask != 0, links > 0);
+    }
 }

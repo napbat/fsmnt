@@ -9,6 +9,7 @@ use fuser::FileType;
 use tempfile::TempDir;
 
 use super::{AttributeChange, ROOT_INO, Volume};
+use crate::paused::{Paused, Point};
 
 /// A writable volume over a new directory.
 fn writable() -> (TempDir, Volume) {
@@ -21,8 +22,8 @@ fn writable() -> (TempDir, Volume) {
 
 /// Create a file with `content`, close it, and return its number.
 fn create(volume: &Volume, parent: u64, name: &str, content: &[u8]) -> u64 {
-    let attr = volume
-        .create(parent, name, 0o644, true)
+    let (attr, _) = volume
+        .create(parent, name, 0o644, true, false)
         .expect("create a file");
     let ino = attr.ino.0;
     assert_eq!(
@@ -36,7 +37,7 @@ fn create(volume: &Volume, parent: u64, name: &str, content: &[u8]) -> u64 {
 /// Read a file the way that the kernel does.
 fn read(volume: &Volume, ino: u64) -> Vec<u8> {
     let mut buffer = vec![0; 64];
-    volume.open(ino, false).expect("open a file");
+    volume.open(ino, false, false).expect("open a file");
     let count = volume.read(ino, 0, &mut buffer).expect("read a file");
     volume.release(ino);
     buffer.truncate(count);
@@ -50,8 +51,8 @@ fn host(directory: &TempDir, path: impl AsRef<Path>) -> Vec<u8> {
 #[test]
 fn a_file_is_created_written_and_truncated() {
     let (directory, volume) = writable();
-    let created = volume
-        .create(ROOT_INO, "file", 0o644, true)
+    let (created, _) = volume
+        .create(ROOT_INO, "file", 0o644, true, false)
         .expect("create a file");
     let ino = created.ino.0;
     assert_eq!((created.size, created.perm, created.nlink), (0, 0o644, 1));
@@ -73,7 +74,7 @@ fn a_file_is_created_written_and_truncated() {
     assert_eq!(read(&volume, ino), b"he\0\0");
     volume.release(ino);
 
-    let error = volume.create(ROOT_INO, "file", 0o644, true);
+    let error = volume.create(ROOT_INO, "file", 0o644, true, false);
     assert!(matches!(error, Err(FsError::AlreadyExists(_))), "{error:?}");
 }
 
@@ -82,11 +83,11 @@ fn a_reader_sees_the_writes_of_another_program() {
     let (_directory, volume) = writable();
     let ino = create(&volume, ROOT_INO, "file", b"old");
 
-    volume.open(ino, false).expect("open for reads");
+    volume.open(ino, false, false).expect("open for reads");
     let error = volume.write(ino, 0, b"x");
     assert!(error.is_err(), "no program opened the file for writes");
 
-    volume.open(ino, true).expect("open for writes");
+    volume.open(ino, true, false).expect("open for writes");
     volume.write(ino, 0, b"newer").expect("write");
     volume.release(ino);
     assert_eq!(read(&volume, ino), b"newer");
@@ -99,7 +100,9 @@ fn a_rename_replaces_a_file_that_is_still_open() {
     let (directory, volume) = writable();
     let new = create(&volume, ROOT_INO, "new", b"new content");
     let old = create(&volume, ROOT_INO, "file", b"old");
-    volume.open(old, true).expect("keep the old file open");
+    volume
+        .open(old, true, false)
+        .expect("keep the old file open");
 
     let refused = volume.rename((ROOT_INO, "new"), (ROOT_INO, "file"), false);
     assert!(
@@ -124,6 +127,75 @@ fn a_rename_replaces_a_file_that_is_still_open() {
     volume.release(old);
 }
 
+/// The kernel looks a name up and opens the file after that. A program that replaces the
+/// file in between must not make the open fail.
+#[test]
+fn a_replaced_file_opens_until_the_kernel_forgets_it() {
+    let (_directory, volume) = writable();
+    create(&volume, ROOT_INO, "new", b"new");
+    let old = create(&volume, ROOT_INO, "file", b"old");
+    assert!(volume.state().open_files.is_empty());
+
+    let refused = volume.rename((ROOT_INO, "new"), (ROOT_INO, "file"), false);
+    assert!(refused.is_err());
+    assert!(volume.state().open_files.is_empty());
+    volume
+        .rename((ROOT_INO, "new"), (ROOT_INO, "file"), true)
+        .expect("replace the file");
+    for _ in 0..2 {
+        assert_eq!(read(&volume, old), b"old");
+    }
+    assert_eq!(volume.attributes(old).expect("attributes").nlink, 0);
+    volume.forget(old, 1);
+    assert!(volume.state().open_files.is_empty());
+    assert!(volume.open(old, false, false).is_err());
+}
+
+/// An open finds the path first. It must not open another file that gets this path.
+#[test]
+fn an_open_gets_the_file_that_the_kernel_found() {
+    let directory = tempfile::tempdir().expect("create temporary directory");
+    let (fs, gate) = Paused::new(directory.path());
+    let config = MountConfig::new("dir", "test").with_access(MountAccess::ReadWrite);
+    let volume = Volume::new(Box::new(fs), &config);
+    for write in [false, true] {
+        create(&volume, ROOT_INO, "new", b"new");
+        let old = create(&volume, ROOT_INO, "file", b"old");
+        let (opened, renamed) = gate.overlap(
+            Point::Opens,
+            || volume.open(old, write, false),
+            || volume.rename((ROOT_INO, "new"), (ROOT_INO, "file"), true),
+        );
+        opened.expect("open the old file");
+        renamed.expect("replace the file");
+        assert_eq!(read(&volume, old), b"old");
+        volume.release(old);
+        volume
+            .remove_file(ROOT_INO, "file")
+            .expect("remove the file");
+    }
+}
+
+/// The size of a file without a name comes only from what the volume stored.
+#[test]
+fn a_write_during_a_removal_counts() {
+    let directory = tempfile::tempdir().expect("create temporary directory");
+    let (fs, gate) = Paused::new(directory.path());
+    let config = MountConfig::new("dir", "test").with_access(MountAccess::ReadWrite);
+    let volume = Volume::new(Box::new(fs), &config);
+    let ino = create(&volume, ROOT_INO, "file", b"data");
+    volume.open(ino, true, false).expect("open the file");
+    let (removed, written) = gate.overlap(
+        Point::HasMetadata,
+        || volume.remove_file(ROOT_INO, "file"),
+        || volume.write(ino, 4, b" and more"),
+    );
+    removed.expect("remove the file");
+    assert_eq!(written.expect("write the file"), 9);
+    assert_eq!(volume.attributes(ino).expect("attributes").size, 13);
+    volume.release(ino);
+}
+
 #[test]
 fn a_renamed_directory_moves_the_open_files_in_it() {
     let (directory, volume) = writable();
@@ -132,7 +204,7 @@ fn a_renamed_directory_moves_the_open_files_in_it() {
         .expect("create a directory");
     assert_eq!((folder.kind, folder.perm), (FileType::Directory, 0o755));
     let file = create(&volume, folder.ino.0, "file", b"one");
-    volume.open(file, true).expect("open the file");
+    volume.open(file, true, false).expect("open the file");
 
     volume
         .rename((ROOT_INO, "folder"), (ROOT_INO, "moved"), true)
@@ -144,7 +216,9 @@ fn a_renamed_directory_moves_the_open_files_in_it() {
     assert_eq!(host(&directory, "moved/file"), b"one two");
     volume.release(file);
 
-    volume.open(file, false).expect("open at the new path");
+    volume
+        .open(file, false, false)
+        .expect("open at the new path");
     assert_eq!(read(&volume, file), b"one two");
     volume.release(file);
 }
@@ -153,7 +227,7 @@ fn a_renamed_directory_moves_the_open_files_in_it() {
 fn a_removed_file_works_until_it_is_closed() {
     let (directory, volume) = writable();
     let ino = create(&volume, ROOT_INO, "file", b"data");
-    volume.open(ino, true).expect("open the file");
+    volume.open(ino, true, false).expect("open the file");
     volume.remove_file(ROOT_INO, "file").expect("remove");
     assert!(!directory.path().join("file").exists());
 
@@ -242,8 +316,8 @@ fn attributes_change() {
     let attr = volume.set_attributes(ino, &change).expect("change");
     assert_eq!(attr.perm, 0o644);
 
-    let readonly = volume
-        .create(ROOT_INO, "readonly", 0o444, true)
+    let (readonly, _) = volume
+        .create(ROOT_INO, "readonly", 0o444, true, false)
         .expect("create a read-only file");
     assert_eq!(readonly.perm, 0o444);
     volume
@@ -263,7 +337,7 @@ fn a_read_only_volume_refuses_each_change() {
     let file = volume.lookup(ROOT_INO, "file").expect("find the file");
     assert_eq!(file.perm, 0o444);
     let ino = file.ino.0;
-    volume.open(ino, false).expect("open for reads");
+    volume.open(ino, false, false).expect("open for reads");
     assert_eq!(read(&volume, ino), b"data");
 
     let change = AttributeChange {
@@ -272,10 +346,13 @@ fn a_read_only_volume_refuses_each_change() {
     };
     let root = ROOT_INO;
     for (name, result) in [
-        ("open", volume.open(ino, true)),
+        ("open", volume.open(ino, true, false).map(drop)),
         ("write", volume.write(ino, 0, b"x").map(drop)),
         ("truncate", volume.set_attributes(ino, &change).map(drop)),
-        ("create", volume.create(root, "new", 0o644, true).map(drop)),
+        (
+            "create",
+            volume.create(root, "new", 0o644, true, false).map(drop),
+        ),
         ("mkdir", volume.create_directory(root, "new").map(drop)),
         ("unlink", volume.remove_file(root, "file")),
         ("rmdir", volume.remove_directory(root, "folder")),

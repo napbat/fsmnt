@@ -113,14 +113,17 @@ fn single_block_tree_verifies() {
     let block_size = 1024;
     let data = alloc::vec![0xABu8; 700];
     let (descriptor, tree) = build_tree(&data, block_size, &[]);
-    let mut verifier = VerityVerifier::new(7, descriptor, data.len() as u64).unwrap();
+    let verifier = VerityVerifier::new(7, descriptor, data.len() as u64).unwrap();
+    let mut cache = verifier.new_cache().unwrap();
     let mut reader = MemReader {
         tree_offset: verifier.tree_offset,
         tree,
         reads: 0,
     };
     let block = padded_block(&data, 0, block_size);
-    verifier.verify_data_block(&mut reader, 0, &block).unwrap();
+    verifier
+        .verify_data_block(&mut cache, &mut reader, 0, &block)
+        .unwrap();
 }
 
 #[test]
@@ -137,7 +140,8 @@ fn multi_level_tree_verifies_all_blocks() {
             .num_levels()
             >= 2
     );
-    let mut verifier = VerityVerifier::new(9, descriptor, data.len() as u64).unwrap();
+    let verifier = VerityVerifier::new(9, descriptor, data.len() as u64).unwrap();
+    let mut cache = verifier.new_cache().unwrap();
     let mut reader = MemReader {
         tree_offset: verifier.tree_offset,
         tree,
@@ -146,12 +150,12 @@ fn multi_level_tree_verifies_all_blocks() {
     for b in 0..40 {
         let block = padded_block(&data, b, block_size);
         verifier
-            .verify_data_block(&mut reader, (b * block_size) as u64, &block)
+            .verify_data_block(&mut cache, &mut reader, (b * block_size) as u64, &block)
             .unwrap();
     }
     assert_eq!(reader.reads, 3, "two leaf blocks plus one root block");
-    assert_eq!(verifier.cache.len(), 2, "one bounded slot per tree level");
-    assert!(verifier.cache.iter().all(Option::is_some));
+    assert_eq!(cache.0.len(), 2, "one bounded slot per tree level");
+    assert!(cache.0.iter().all(|block| block.index.is_some()));
 }
 
 #[test]
@@ -159,7 +163,8 @@ fn tampered_data_block_is_rejected() {
     let block_size = 1024;
     let data = alloc::vec![0x11u8; 3000];
     let (descriptor, tree) = build_tree(&data, block_size, &[]);
-    let mut verifier = VerityVerifier::new(3, descriptor, data.len() as u64).unwrap();
+    let verifier = VerityVerifier::new(3, descriptor, data.len() as u64).unwrap();
+    let mut cache = verifier.new_cache().unwrap();
     let mut reader = MemReader {
         tree_offset: verifier.tree_offset,
         tree,
@@ -168,7 +173,7 @@ fn tampered_data_block_is_rejected() {
     let mut block = padded_block(&data, 1, block_size);
     block[0] ^= 0xFF;
     let err = verifier
-        .verify_data_block(&mut reader, block_size as u64, &block)
+        .verify_data_block(&mut cache, &mut reader, block_size as u64, &block)
         .unwrap_err();
     match err {
         ExtError::VerityHashMismatch { inode: 3, offset } => {
@@ -188,7 +193,8 @@ fn tampered_tree_block_is_rejected() {
     // Flip a byte in a leaf-level tree block (last level in the file).
     let last = tree.len() - 1;
     tree[last] ^= 0x01;
-    let mut verifier = VerityVerifier::new(5, descriptor, data.len() as u64).unwrap();
+    let verifier = VerityVerifier::new(5, descriptor, data.len() as u64).unwrap();
+    let mut cache = verifier.new_cache().unwrap();
     let mut reader = MemReader {
         tree_offset: verifier.tree_offset,
         tree,
@@ -197,7 +203,7 @@ fn tampered_tree_block_is_rejected() {
     // Block 39's leaf hash lives in the final leaf tree block.
     let block = padded_block(&data, 39, block_size);
     let err = verifier
-        .verify_data_block(&mut reader, (39 * block_size) as u64, &block)
+        .verify_data_block(&mut cache, &mut reader, (39 * block_size) as u64, &block)
         .unwrap_err();
     assert!(matches!(err, ExtError::VerityHashMismatch { inode: 5, .. }));
 }

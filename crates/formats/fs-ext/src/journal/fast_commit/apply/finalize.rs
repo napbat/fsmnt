@@ -1,16 +1,25 @@
+use crate::io::SeekFrom;
+use crate::orphan::parse::{scan_orphan_file, walk_legacy_chain};
+use crate::orphan::plan::OrphanPlan;
+use crate::orphan::release_inodes;
+
 use super::{
-    BTreeSet, BlockOverlay, Ext, ExtError, FastCommitPlan, FastCommitPosition, FastCommitStop,
+    BlockOverlay, Ext, ExtError, FastCommitPlan, FastCommitPosition, FastCommitStop,
     FastCommitTagCounts, FastCommitWarning, FastCommitWarningKind, Mutator, MutatorError,
-    OrphanOverlayDelta, Read, Result, ScanResult, Seek, Vec, WARNING_CAP,
+    OrphanOverlayDelta, Read, Result, ScanResult, Seek, SortedSet, Vec, WARNING_CAP,
 };
 
-pub(crate) fn merge_delta_into_overlay(overlay: &mut BlockOverlay, delta: OrphanOverlayDelta) {
+pub(crate) fn merge_delta_into_overlay(
+    overlay: &mut BlockOverlay,
+    delta: OrphanOverlayDelta,
+) -> Result<()> {
     for (block, content) in delta.blocks {
-        overlay.blocks.insert(block, content);
+        overlay.blocks.insert(block, content)?;
     }
     if let Some(sb_host) = delta.sb_host_override {
         overlay.sb_host_block_content = sb_host;
     }
+    Ok(())
 }
 
 pub(super) fn merge_tag_counts(dst: &mut FastCommitTagCounts, src: &FastCommitTagCounts) {
@@ -100,15 +109,17 @@ pub(crate) fn mutator_error_to_ext(err: MutatorError) -> ExtError {
 }
 
 /// Pass-C: reconcile allocation bitmaps for every inode modified by committed
-/// fast-commit transactions. The returned mutator is finalized and merged by
+/// fast-commit transactions, as `ext4_fc_replay_inode` and the `iput` of a removed
+/// inode do. A removed inode on a list of orphans stays there. The returned mutator is finalized and merged by
 /// the caller after this pass.
 pub(crate) fn finalize_pass<'a, T: Read + Seek>(
     ext: &'a Ext,
     reader: &mut T,
     mut mutator: Mutator<'a>,
-    modified_inodes: &BTreeSet<u32>,
+    modified_inodes: &SortedSet<u32>,
     plan: &mut FastCommitPlan,
 ) -> Result<Mutator<'a>> {
+    let orphans = orphans(ext, reader)?;
     'inode: for &inum in modified_inodes {
         let inode = match ext.inode(reader, inum) {
             Ok(inode) => inode,
@@ -118,6 +129,27 @@ pub(crate) fn finalize_pass<'a, T: Read + Seek>(
                 continue;
             }
         };
+
+        let used = if inode.links_count() > 0 {
+            mutator.mark_inode_used(reader, inum, inode.is_directory())
+        } else if orphans.contains(&inum) {
+            continue;
+        } else {
+            // The records have no time, and zero means that the inode is in use.
+            let time = u32::try_from(inode.ctime().seconds).unwrap_or(1).max(1);
+            release_inodes(ext, reader, &mut mutator, &[inum], time).map_err(MutatorError::Ext)
+        };
+        match used {
+            Ok(()) if inode.links_count() > 0 => {}
+            Ok(()) => continue,
+            Err(MutatorError::Ext(error @ (ExtError::Io(_) | ExtError::OutOfMemory))) => {
+                return Err(error);
+            }
+            Err(_) => {
+                push_finalizer_extent_walk_failed(plan, inum);
+                continue;
+            }
+        }
 
         if inode
             .flags()
@@ -172,6 +204,22 @@ pub(crate) fn finalize_pass<'a, T: Read + Seek>(
     }
 
     Ok(mutator)
+}
+
+/// The inodes that the orphan replay frees or cuts.
+fn orphans<T: Read + Seek>(ext: &Ext, reader: &mut T) -> Result<SortedSet<u32>> {
+    let (host, offset) = ext.superblock_host();
+    let mut head = [0; 4];
+    let place = host * u64::from(ext.block_size()) + offset as u64 + 0xE8;
+    reader.seek(SeekFrom::Start(place))?;
+    reader.read_exact(&mut head)?;
+    let mut plan = OrphanPlan::default();
+    walk_legacy_chain(ext, reader, u32::from_le_bytes(head), &mut plan)?;
+    scan_orphan_file(ext, reader, &mut plan)?;
+    let mut orphans = SortedSet::new();
+    orphans.extend(plan.legacy.iter().map(|entry| entry.inode))?;
+    orphans.extend(plan.orphan_file.iter().map(|entry| entry.inode))?;
+    Ok(orphans)
 }
 
 pub(super) fn allocation_physical_range(allocation: crate::extent::ExtentAllocation) -> (u64, u32) {

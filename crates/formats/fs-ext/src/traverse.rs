@@ -3,10 +3,10 @@
 //! Implements [`FsDirectory`], [`FsDirEntry`], and [`FsTryIterator`] to
 //! enable recursive directory walking via [`fsmnt_parser_core::traverse::walk_dir`].
 
-use alloc::vec;
 use alloc::vec::Vec;
 
 use fsmnt_parser_core::iter::{FsTryIterator, FsTryIteratorType};
+use fsmnt_parser_core::memory::{try_to_vec, try_zeroed};
 use fsmnt_parser_core::traverse::{EntryKind, FsDirEntry, FsDirectory, FsId};
 
 use crate::block_map::resolve_block_map;
@@ -234,7 +234,9 @@ impl<'e> ExtDirectory<'e> {
                 key_ref,
             } => Err(ExtError::MissingFscryptKey {
                 inode: self.inode_number,
-                policy_kind: alloc::format!("{policy_kind:?}"),
+                policy_kind: fsmnt_parser_core::memory::try_format(format_args!(
+                    "{policy_kind:?}"
+                ))?,
                 key_ref,
             }),
         }
@@ -317,7 +319,7 @@ impl<'e> ExtDirectory<'e> {
 
         // Sequential scan (only path for inline dirs, fallback for mapped)
         let casefold = inode.flags().contains(InodeFlags::CASEFOLD_FL);
-        let lookup_name = crate::casefold::prepare_lookup_name(name, casefold);
+        let lookup_name = crate::casefold::prepare_lookup_name(name, casefold)?;
         self.sequential_lookup(r, &inode, &lookup_name, crypto)
     }
 
@@ -350,7 +352,7 @@ impl<'e> ExtDirectory<'e> {
                 let Some(entry) = iter.try_next(r)? else {
                     return Err(ExtError::NotFound);
                 };
-                let presented_name = entry.name_nokey_encoded();
+                let presented_name = entry.name_nokey_encoded()?;
                 (presented_name == name)
                     .then(|| (entry.inode_number(), entry.file_type(), presented_name))
             }) else {
@@ -388,7 +390,7 @@ impl<'e> ExtDirectory<'e> {
                 return Ok(ExtLookupEntry {
                     inode_number: entry.inode_number(),
                     kind: entry.kind(),
-                    name: entry.name_bytes().to_vec(),
+                    name: try_to_vec(entry.name_bytes())?,
                 });
             }
         }
@@ -455,7 +457,7 @@ impl<'e> ExtDirectory<'e> {
             Ok(ExtRawDirectoryIter {
                 variant: RawDirIterVariant::Block(BlockDirectoryIter::new(
                     self.ext, &inode, crypto,
-                )),
+                )?),
             })
         }
     }
@@ -498,7 +500,7 @@ fn make_dir_iter<'e>(
         })
     } else {
         Ok(ExtDirectoryIter {
-            variant: DirIterVariant::Block(BlockDirectoryIter::new(ext, inode, crypto)),
+            variant: DirIterVariant::Block(BlockDirectoryIter::new(ext, inode, crypto)?),
         })
     }
 }
@@ -530,7 +532,8 @@ fn build_inline_dirent_buf(inode: &crate::inode::ExtInode<'_>) -> Result<Vec<u8>
         &[]
     };
     let i_block = inode.i_block();
-    let mut buf = Vec::with_capacity(head_len + overflow.len());
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(head_len + overflow.len())?;
     buf.extend_from_slice(&i_block[4..4 + head_len]);
     buf.extend_from_slice(overflow);
 
@@ -580,8 +583,12 @@ struct BlockDirectoryIter<'e> {
 }
 
 impl<'e> BlockDirectoryIter<'e> {
-    fn new(ext: &'e Ext, inode: &crate::inode::ExtInode<'e>, crypto: DirIterCrypto) -> Self {
-        Self {
+    fn new(
+        ext: &'e Ext,
+        inode: &crate::inode::ExtInode<'e>,
+        crypto: DirIterCrypto,
+    ) -> Result<Self> {
+        Ok(Self {
             ext,
             dir_inode: inode.inode_number(),
             generation: inode.generation(),
@@ -590,17 +597,12 @@ impl<'e> BlockDirectoryIter<'e> {
             has_filetype: ext.has_filetype(),
             i_block: inode.i_block(),
             i_flags: inode.flags(),
-            block_buf: vec![
-                0u8;
-                usize::try_from(ext.block_size()).expect(
-                    "validated ext block sizes fit in the supported address space"
-                )
-            ],
+            block_buf: try_zeroed(ext.block_size() as usize)?,
             block_offset: 0,
             block_loaded: false,
             crypto,
             name_buf: Vec::new(),
-        }
+        })
     }
 
     /// Load the directory block at the current stream position.

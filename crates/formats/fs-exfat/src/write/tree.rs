@@ -4,11 +4,11 @@ use alloc::vec::Vec;
 
 use fsmnt_parser_core::memory::try_path_names;
 
-use super::ExFatWriter;
 use super::directory::{Directory, Located, Place};
 use super::file::{ExFatHandle, Node, SetPlace};
 use super::set::{DataPlace, EntrySet, NewName};
 use super::stream::Stream;
+use super::{ExFatWriter, Metadata};
 use crate::dir_entry::ExFatFileAttributes;
 use crate::error::{ExFatError, Result};
 use crate::io::{Read, Seek, Write};
@@ -52,26 +52,35 @@ impl ExFatWriter {
     ///
     /// # Errors
     ///
-    /// Returns [`ExFatError::AlreadyExists`] if the path exists, and another
-    /// error if the name is invalid or the directory has no space.
+    /// Returns [`ExFatError::AlreadyExists`] if the path exists, and another error
+    /// if the name is invalid or the directory has no space.
     pub fn create_file<T: Read + Write + Seek>(
-        &mut self,
+        &self,
         fs: &mut T,
         path: &str,
         time: ExFatTimestamp,
     ) -> Result<ExFatHandle> {
-        let (mut directory, name) = self.new_name(fs, path)?;
-        let mut set = EntrySet::new(&name, ExFatFileAttributes::ARCHIVE, time)?;
-        let mut place = self.find_place(fs, &directory, set.slots().len(), &[])?;
         // The file must not exist already when an allocation fails.
-        let node = Node::new(SetPlace::Removed, false, (0, 0), Stream::empty());
-        let node = self.files.prepare(node)?;
-        self.change(fs, |volume, fs| {
-            volume.reserve(fs, &mut directory, &mut place)?;
-            let slots = volume.store(fs, &place, &mut set)?;
-            node.set_place(SetPlace::At(slots));
-            volume.open_node(node)
-        })
+        let handle = self.new_handle()?;
+        self.create_at(fs, &handle, path, time)?;
+        Ok(handle)
+    }
+
+    /// Creates an empty file for a handle of [`new_handle`](Self::new_handle).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExFatError::UnknownHandle`] if the handle has a file already. See
+    /// also [`create_file`](Self::create_file).
+    pub fn create_at<T: Read + Write + Seek>(
+        &self,
+        fs: &mut T,
+        handle: &ExFatHandle,
+        path: &str,
+        time: ExFatTimestamp,
+    ) -> Result<()> {
+        let node = self.node(handle)?;
+        self.metadata.lock().create_file(fs, node, path, time)
     }
 
     /// Creates an empty directory. `time` becomes all its times.
@@ -80,6 +89,95 @@ impl ExFatWriter {
     ///
     /// See [`create_file`](Self::create_file).
     pub fn create_directory<T: Read + Write + Seek>(
+        &self,
+        fs: &mut T,
+        path: &str,
+        time: ExFatTimestamp,
+    ) -> Result<()> {
+        self.metadata.lock().create_directory(fs, path, time)
+    }
+
+    /// Removes a file. Its open handles can still use the data.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExFatError::IsADirectory`] for a directory, and another error
+    /// if the file does not exist or its clusters are damaged.
+    pub fn remove_file<T: Read + Write + Seek>(&self, fs: &mut T, path: &str) -> Result<()> {
+        self.metadata.lock().remove_file(fs, path)
+    }
+
+    /// Removes an empty directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExFatError::DirectoryNotEmpty`] if it has entries,
+    /// [`ExFatError::NotADirectory`] for a file, and [`ExFatError::InvalidName`]
+    /// for the root directory.
+    pub fn remove_directory<T: Read + Write + Seek>(&self, fs: &mut T, path: &str) -> Result<()> {
+        self.metadata.lock().remove_directory(fs, path)
+    }
+
+    /// Changes the times and the attributes of a file or directory.
+    ///
+    /// The root directory has no attributes, so it ignores the change.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the path does not exist or a write fails.
+    pub fn set_attributes<T: Read + Write + Seek>(
+        &self,
+        fs: &mut T,
+        path: &str,
+        change: &ExFatAttributeChange,
+    ) -> Result<()> {
+        self.metadata.lock().set_attributes(fs, path, change)
+    }
+
+    /// Moves a file or directory to a new path. The handles stay valid.
+    ///
+    /// With `replace`, a file can take the place of a file, and a directory the
+    /// place of an empty directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExFatError::AlreadyExists`] if `to` exists and `replace` is not
+    /// set, [`ExFatError::MoveIntoItself`] if `to` is below `from`, and another
+    /// error if the move is not possible.
+    pub fn rename<T: Read + Write + Seek>(
+        &self,
+        fs: &mut T,
+        from: &str,
+        to: &str,
+        replace: bool,
+    ) -> Result<()> {
+        self.metadata.lock().rename(fs, from, to, replace)
+    }
+}
+
+impl Metadata {
+    fn create_file<T: Read + Write + Seek>(
+        &mut self,
+        fs: &mut T,
+        node: &Node,
+        path: &str,
+        time: ExFatTimestamp,
+    ) -> Result<()> {
+        if !node.is_new() {
+            return Err(ExFatError::UnknownHandle);
+        }
+        let (mut directory, name) = self.new_name(fs, path)?;
+        let mut set = EntrySet::new(&name, ExFatFileAttributes::ARCHIVE, time)?;
+        let mut place = self.find_place(fs, &directory, set.slots().len(), &[])?;
+        self.change(fs, |volume, fs| {
+            volume.reserve(fs, &mut directory, &mut place)?;
+            let slots = volume.store(fs, &place, &mut set)?;
+            node.set_place(SetPlace::At(slots));
+            Ok(())
+        })
+    }
+
+    fn create_directory<T: Read + Write + Seek>(
         &mut self,
         fs: &mut T,
         path: &str,
@@ -94,7 +192,7 @@ impl ExFatWriter {
                 return Err(ExFatError::DiskFull);
             }
             let mut stream = Stream::empty();
-            stream.grow(&mut volume.space, fs, 1, true)?;
+            stream.grow_with_zeros(&mut volume.space, fs, 1)?;
             let size = volume.space.bytes(1);
             set.set_data(DataPlace {
                 first: stream.first(),
@@ -142,13 +240,7 @@ impl ExFatWriter {
         NewName::parse(name, upcase)
     }
 
-    /// Removes a file. Its open handles can still use the data.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ExFatError::IsADirectory`] for a directory, and another error
-    /// if the file does not exist or its clusters are damaged.
-    pub fn remove_file<T: Read + Write + Seek>(&mut self, fs: &mut T, path: &str) -> Result<()> {
+    fn remove_file<T: Read + Write + Seek>(&mut self, fs: &mut T, path: &str) -> Result<()> {
         let entry = self.find(fs, path)?.ok_or(ExFatError::IsADirectory)?;
         if entry.set.is_directory() {
             return Err(ExFatError::IsADirectory);
@@ -156,18 +248,7 @@ impl ExFatWriter {
         self.remove(fs, &entry)
     }
 
-    /// Removes an empty directory.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ExFatError::DirectoryNotEmpty`] if it has entries,
-    /// [`ExFatError::NotADirectory`] for a file, and [`ExFatError::InvalidName`]
-    /// for the root directory.
-    pub fn remove_directory<T: Read + Write + Seek>(
-        &mut self,
-        fs: &mut T,
-        path: &str,
-    ) -> Result<()> {
+    fn remove_directory<T: Read + Write + Seek>(&mut self, fs: &mut T, path: &str) -> Result<()> {
         let entry = self.find(fs, path)?.ok_or(ExFatError::InvalidName)?;
         if !entry.set.is_directory() {
             return Err(ExFatError::NotADirectory);
@@ -204,14 +285,7 @@ impl ExFatWriter {
         })
     }
 
-    /// Changes the times and the attributes of a file or directory.
-    ///
-    /// The root directory has no attributes, so it ignores the change.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the path does not exist or a write fails.
-    pub fn set_attributes<T: Read + Write + Seek>(
+    fn set_attributes<T: Read + Write + Seek>(
         &mut self,
         fs: &mut T,
         path: &str,
@@ -220,7 +294,8 @@ impl ExFatWriter {
         let Some(entry) = self.find(fs, path)? else {
             return Ok(());
         };
-        self.change(fs, |_, fs| {
+        self.change(fs, |volume, fs| {
+            volume.forget_stamp(entry.slots[0]);
             Self::edit_set(fs, &entry.slots, |set| {
                 if let Some(created) = change.created {
                     set.set_created(created);
@@ -237,17 +312,7 @@ impl ExFatWriter {
         })
     }
 
-    /// Moves a file or directory to a new path. The handles stay valid.
-    ///
-    /// With `replace`, a file can take the place of a file, and a directory the
-    /// place of an empty directory.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ExFatError::AlreadyExists`] if `to` exists and `replace` is not
-    /// set, [`ExFatError::MoveIntoItself`] if `to` is below `from`, and another
-    /// error if the move is not possible.
-    pub fn rename<T: Read + Write + Seek>(
+    fn rename<T: Read + Write + Seek>(
         &mut self,
         fs: &mut T,
         from: &str,

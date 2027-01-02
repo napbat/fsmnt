@@ -1,23 +1,13 @@
 //! Requests whose allocations fail.
 
-use fsmnt_device::{DetectedBootSector, ReadAt};
-use fsmnt_driver_api::{DriverRegistry, FilesystemOpenOptions};
-use fsmnt_drivers::default_registry;
 use fsmnt_testkit::{SharedImage, count_allocations, fail_each_allocation};
 use fsmnt_vfs::{FsError, FsErrorKind, FsResult, OpenedFile, TargetFilesystem};
 
-use crate::images::{files, images, open_writable, options, pattern, writable_images};
+use crate::images::{Parts, bytes_of, files, images, open_writable, pattern, writable_images};
 
 fn is_out_of_memory(error: &FsError) -> bool {
     error.kind() == FsErrorKind::OutOfMemory
 }
-
-type Parts = (
-    DriverRegistry,
-    Box<dyn ReadAt>,
-    DetectedBootSector,
-    FilesystemOpenOptions,
-);
 
 /// Gives the first file whose name has the largest content.
 fn file_of(volume: &dyn TargetFilesystem) -> String {
@@ -28,12 +18,8 @@ fn file_of(volume: &dyn TargetFilesystem) -> String {
 fn opening_without_memory_is_an_error() {
     for image in images() {
         let count = fail_each_allocation(
-            || -> Parts {
-                // A system makes the registry one time, when it loads the driver.
-                let source = Box::new(image.source.clone());
-                (default_registry(), source, image.kind(), options())
-            },
-            |(registry, source, kind, options)| registry.open_with_options(source, kind, &options),
+            || image.parts(image.source.clone()),
+            Parts::open,
             is_out_of_memory,
         );
         assert_ne!(count, 0, "{}", image.name);
@@ -89,7 +75,7 @@ fn scanning_without_memory_is_an_error() {
     }
 }
 
-fn change(volume: &mut dyn TargetFilesystem, data: &[u8]) -> FsResult<()> {
+fn change(volume: &dyn TargetFilesystem, data: &[u8]) -> FsResult<()> {
     let writer = volume.writer().expect("the volume can change");
     writer.create_directory("new")?;
     let file = writer.create_file("new/a file with a long name")?;
@@ -105,15 +91,13 @@ fn change(volume: &mut dyn TargetFilesystem, data: &[u8]) -> FsResult<()> {
 fn changing_without_memory_is_an_error() {
     let data = pattern(3, 5000);
     for image in writable_images() {
-        let mut bytes =
-            vec![0; usize::try_from(image.source.size().expect("size")).expect("small")];
-        image.source.read_exact_at(0, &mut bytes).expect("read");
+        let bytes = bytes_of(&image);
         let count = fail_each_allocation(
             || {
                 let copy = SharedImage::new(bytes.clone());
                 open_writable(image.kind(), copy).expect("open for writes")
             },
-            |mut volume| change(&mut *volume, &data),
+            |volume| change(&*volume, &data),
             is_out_of_memory,
         );
         assert_ne!(count, 0, "{}", image.name);
@@ -123,7 +107,7 @@ fn changing_without_memory_is_an_error() {
 #[test]
 fn a_read_of_an_open_file_keeps_its_buffers() {
     for image in images() {
-        if image.name == "Btrfs" {
+        if image.name.starts_with("Btrfs") {
             // Each read walks the tree of the extents.
             continue;
         }
@@ -138,5 +122,28 @@ fn a_read_of_an_open_file_keeps_its_buffers() {
         let (result, count) = count_allocations(|| read(100));
         result.expect("read");
         assert_eq!(count, 0, "{}", image.name);
+    }
+}
+
+#[test]
+fn a_file_without_a_handle_is_not_created() {
+    for image in writable_images() {
+        let bytes = bytes_of(&image);
+        fail_each_allocation(
+            || {
+                let copy = SharedImage::new(bytes.clone());
+                open_writable(image.kind(), copy).expect("open for writes")
+            },
+            |volume| {
+                let writer = volume.writer().expect("the volume can change");
+                let result = writer.create_file("a new file");
+                if result.is_err() {
+                    let exists = volume.try_exists("a new file");
+                    assert!(!exists.expect("look for the file"), "{}", image.name);
+                }
+                result
+            },
+            is_out_of_memory,
+        );
     }
 }

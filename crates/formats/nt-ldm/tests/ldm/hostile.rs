@@ -2,9 +2,10 @@
 
 use nt_ldm::{LdmError, Member, Structure, unsupported_volumes, volumes};
 
-use crate::support::{
-    Group, MBR_CONTENTS, MBR_DATABASE, MBR_HEADERS, Part, SECTOR, component, disk4, group3, member,
-    put, read, seal, volume,
+use crate::support::{member, read};
+use fsmnt_testkit::ldm::{
+    Group, MBR_CONTENTS, MBR_DATABASE, MBR_HEADERS, Part, SECTOR, component, disk4, group3, put,
+    seal, volume,
 };
 
 fn group_of(sectors: u64, layout: u8, stripe: Option<(u64, u64)>, part: Part) -> Group {
@@ -256,7 +257,7 @@ fn hostile_volumes_are_refused() {
 #[test]
 fn disks_of_two_groups_do_not_mix() {
     let mut other = disk();
-    let guid = crate::support::guid_text(0xAB);
+    let guid = fsmnt_testkit::ldm::guid_text(0xAB);
     patch(&mut other, &MBR_HEADERS, 0xB0, guid.as_bytes());
     put(&mut other, MBR_DATABASE + 0x35, guid.as_bytes());
     // The first record is the one of the group. Its GUID is after two names.

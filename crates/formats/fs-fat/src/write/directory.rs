@@ -7,7 +7,7 @@ use zerocopy::{FromBytes, IntoBytes};
 
 use super::name::{NewName, ShortNames};
 use super::slots::{Directory, Slot, SlotWalk};
-use super::{FatWriter, read_at, write_at, write_zeros};
+use super::{Metadata, read_at, write_at, write_zeros};
 use crate::dir_entry::{
     DIR_ENTRY_DELETED, DIR_ENTRY_SIZE, DIR_MAX_SLOTS, DirFileEntryData, SFN_SIZE,
 };
@@ -47,7 +47,7 @@ pub(super) struct Place {
     short: [u8; SFN_SIZE],
 }
 
-impl FatWriter {
+impl Metadata {
     /// The root directory.
     pub(super) fn root(&self) -> Directory {
         match self.fat.fat_type() {
@@ -220,7 +220,7 @@ impl FatWriter {
     ) -> Result<()> {
         let count = self.clusters_for(place)?;
         if let Some(directory_end) = place.last_cluster.filter(|_| count > 0) {
-            let (first, _) = self.table.allocate(fs, count)?;
+            let first = self.table.allocate(fs, count)?.first;
             if let Err(error) = self.add_clusters(fs, place, first) {
                 // Nothing uses the clusters yet. Report the first error.
                 let _ = self.table.free_chain(fs, first);

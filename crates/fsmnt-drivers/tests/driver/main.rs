@@ -7,6 +7,7 @@
 mod images;
 mod memory;
 mod threads;
+mod writes;
 
 #[global_allocator]
 static ALLOCATOR: fsmnt_testkit::FailingAllocator = fsmnt_testkit::FailingAllocator;

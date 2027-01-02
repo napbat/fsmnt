@@ -1,3 +1,5 @@
+use fsmnt_parser_core::error::{self as fse, ParserError};
+
 use super::*;
 
 #[test]

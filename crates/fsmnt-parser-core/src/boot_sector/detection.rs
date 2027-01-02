@@ -2,7 +2,7 @@ use core::fmt;
 
 use super::{
     BOOT_SECTOR_SIZE, BOOT_SIGNATURE, BootSectorHeader, DosBpb, ExFatBootSector, Fat16Ebpb,
-    Fat32Ebpb, NtfsEbpb, probe_apfs, probe_btrfs_volume, probe_ext, qnx6,
+    Fat32Ebpb, NtfsEbpb, f2fs, probe_apfs, probe_btrfs_volume, probe_ext, qnx6,
 };
 use zerocopy::byteorder::LittleEndian;
 use zerocopy::{FromBytes, Immutable, KnownLayout, U16, Unaligned};
@@ -50,6 +50,8 @@ pub enum DetectedBootSector {
     Apfs,
     /// Btrfs filesystem (primary superblock at 64 KiB)
     Btrfs,
+    /// F2FS filesystem (two superblocks, in the first two blocks)
+    F2fs,
     /// QNX6 Power-Safe filesystem (paired copy-on-write superblocks)
     Qnx6,
     /// BitLocker-encrypted volume (detected container/encrypted-volume type)
@@ -73,6 +75,7 @@ impl fmt::Display for DetectedBootSector {
             Self::Ext => "ext2/3/4",
             Self::Apfs => "APFS",
             Self::Btrfs => "Btrfs",
+            Self::F2fs => "F2FS",
             Self::Qnx6 => "QNX6",
             Self::BitLocker => "BitLocker",
             Self::MbrPartitioned => "MBR partition table",
@@ -128,7 +131,7 @@ impl DetectedBootSector {
     ///
     /// This is useful for exhaustive driver-contract and presentation tests.
     /// Consumers should not infer detection precedence from the order.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Ntfs,
         Self::Fat12,
         Self::Fat16,
@@ -137,6 +140,7 @@ impl DetectedBootSector {
         Self::Ext,
         Self::Apfs,
         Self::Btrfs,
+        Self::F2fs,
         Self::Qnx6,
         Self::BitLocker,
         Self::MbrPartitioned,
@@ -169,6 +173,7 @@ impl DetectedBootSector {
                 | DetectedBootSector::Ext
                 | DetectedBootSector::Apfs
                 | DetectedBootSector::Btrfs
+                | DetectedBootSector::F2fs
                 | DetectedBootSector::Qnx6
         )
     }
@@ -191,6 +196,7 @@ impl DetectedBootSector {
     pub fn declared_volume_size(self, probe: &[u8]) -> Option<u64> {
         match self {
             Self::Ext => super::ext_superblock_info(probe).map(|info| info.size_bytes()),
+            Self::F2fs => f2fs::volume_size(f2fs::first_superblock(probe)),
             Self::Qnx6 => qnx6::volume_size(probe),
             Self::Ntfs
             | Self::BitLocker
@@ -214,7 +220,7 @@ impl DetectedBootSector {
 /// and geometry at byte `0x2000` distinguish that volume. Standard
 /// FAT/NTFS/exFAT/BitLocker classification otherwise remains authoritative.
 /// Only when the standard classification yields `Unknown` do we test APFS,
-/// Btrfs, and ext superblocks.
+/// Btrfs, ext, and F2FS superblocks.
 #[must_use]
 pub fn diagnose_boot_sector(boot_sector: &[u8]) -> BootSectorDiagnosis {
     let standard = diagnose_boot_sector_standard(boot_sector);
@@ -243,6 +249,9 @@ pub fn diagnose_boot_sector(boot_sector: &[u8]) -> BootSectorDiagnosis {
         }
         if probe_ext(boot_sector) {
             return BootSectorDiagnosis::Detected(DetectedBootSector::Ext);
+        }
+        if f2fs::is_superblock(f2fs::first_superblock(boot_sector)) {
+            return BootSectorDiagnosis::Detected(DetectedBootSector::F2fs);
         }
     }
     standard

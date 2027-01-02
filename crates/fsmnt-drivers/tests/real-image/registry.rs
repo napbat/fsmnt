@@ -540,7 +540,7 @@ fn ext_replay_failure_points_at_the_no_replay_view() {
 /// `read_at` must agree with `read` at every offset, and stop at the end:
 /// the mount backends read files in chunks through it, so a mismatch is a
 /// corrupted copy and an over-read is a hang or an OOM on a lying size.
-fn assert_positioned_reads_match(fs: &mut dyn TargetFilesystem, path: &str) {
+fn assert_positioned_reads_match(fs: &dyn TargetFilesystem, path: &str) {
     let whole = fs.read(path).expect("whole-file read");
     assert!(!whole.is_empty(), "{path} should have content");
     let len = whole.len();
@@ -565,14 +565,14 @@ fn positioned_reads_agree_with_whole_file_reads() {
             .into_iter()
             .find(|e| !e.metadata.is_dir && e.metadata.size > 32)
             .expect("a file with content");
-        assert_positioned_reads_match(fs.as_mut(), &file.name);
+        assert_positioned_reads_match(fs.as_ref(), &file.name);
     } else {
         eprintln!("skipping exFAT: fs-exfat/testdata/testfs1 not generated");
     }
     if let Some(image) = fixture("fs-ext", "ext4.img") {
         let (_, mut fs) = open(image);
-        assert_positioned_reads_match(fs.as_mut(), "/hello.txt");
-        assert_positioned_reads_match(fs.as_mut(), "/multiblock.bin");
+        assert_positioned_reads_match(fs.as_ref(), "/hello.txt");
+        assert_positioned_reads_match(fs.as_ref(), "/multiblock.bin");
     } else {
         eprintln!("skipping ext: fs-ext/testdata/ext4.img not generated");
     }

@@ -12,10 +12,9 @@ fsmnt-parser-core = { workspace = true, default-features = false }
 linux-fscrypt = { workspace = true }
 structured-zstd = { workspace = true, optional = true, features = ["caller-workspace", "hash", "kernel-scalar"] }
 thiserror = { workspace = true }
-unicode-normalization = { workspace = true, optional = true }
 
 [dev-dependencies]
-fsmnt-testkit = { workspace = true }
+fsmnt-testkit = { workspace = true, features = ["zstd"] }
 lzokay = { workspace = true, features = ["compress"] }
 sha2 = { workspace = true }
 zstd = { workspace = true }
@@ -29,7 +28,7 @@ std = [
     "thiserror/std",
 ]
 # Compares names with other letters than those of ASCII in casefolded directories.
-unicode-casefold = ["dep:unicode-normalization"]
+unicode-casefold = ["fsmnt-parser-core/unicode-casefold"]
 # Reads zstd clusters. The decoder has the license Apache-2.0 only.
 zstd = ["dep:structured-zstd"]
 

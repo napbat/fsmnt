@@ -162,6 +162,7 @@ impl<F: Format> FormatFilesystem<F> {
     #[cfg(any(
         feature = "exfat",
         feature = "ext",
+        feature = "f2fs",
         feature = "fat",
         feature = "ntfs",
         feature = "qnx6",
@@ -283,10 +284,10 @@ impl<F: Format> TargetFilesystem for FormatFilesystem<F> {
         self.format.read_link(&self.format.resolve(path)?, path)
     }
 
-    /// NTFS, ext and Btrfs read their tables of files instead of each
+    /// NTFS, ext, Btrfs and F2FS read their tables of files instead of each
     /// directory. The progress of NTFS is the number of file records, that of
-    /// ext is an estimate in bytes, and that of Btrfs is the number of blocks,
-    /// without a total.
+    /// ext is an estimate in bytes, and that of Btrfs and F2FS is the number of
+    /// blocks, without a total.
     fn tree_with_progress(&self, progress: &mut dyn Progress) -> FsResult<FsTree> {
         match self.format.tree(progress) {
             Some(tree) => tree,

@@ -130,10 +130,6 @@ pub(crate) fn compute_group_descriptor_csum_crc16(
 }
 
 /// Validate a legacy-path (`GDT_CSUM` without `METADATA_CSUM`) group-descriptor checksum.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "only tests verify this checksum")
-)]
 pub(crate) fn verify_group_descriptor_crc16(
     uuid: &[u8; 16],
     group: u32,
@@ -460,6 +456,15 @@ pub(crate) fn compute_extent_block_csum(
     extent_tail_offset(block).map_or(0, |tail| {
         crc32c_update(inode_crc_prefix(seed, inum, generation), &block[..tail])
     })
+}
+
+/// Stores the checksum that [`verify_extent_block`] expects, if the block has
+/// a place for it.
+pub(crate) fn store_extent_block_csum(seed: u32, inum: u32, generation: u32, block: &mut [u8]) {
+    if let Some(tail) = extent_tail_offset(block) {
+        let sum = compute_extent_block_csum(seed, inum, generation, block);
+        block[tail..tail + 4].copy_from_slice(&sum.to_le_bytes());
+    }
 }
 
 /// Validate a CRC32C checksum on a directory leaf block.

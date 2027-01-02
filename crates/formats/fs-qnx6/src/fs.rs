@@ -2,6 +2,8 @@
 
 mod directory;
 
+pub(crate) use directory::long_name_checksum;
+
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
@@ -24,13 +26,13 @@ const DIRECTORY_ENTRY_SIZE: u64 = 0x20;
 const DIRECTORY_ENTRY_BYTES: usize = 0x20;
 
 /// Maximum inline filename length.
-const SHORT_NAME_MAX: u8 = 27;
+pub(crate) const SHORT_NAME_MAX: u8 = 27;
 
 /// Marker stored in a directory record whose name lives in the long-name tree.
-const LONG_NAME_MARKER: u8 = 0xff;
+pub(crate) const LONG_NAME_MARKER: u8 = 0xff;
 
 /// Maximum QNX6 filename length in bytes.
-const LONG_NAME_MAX: u16 = 510;
+pub(crate) const LONG_NAME_MAX: u16 = 510;
 
 #[derive(Clone, Copy)]
 enum DirectoryRecordName<'record> {
@@ -113,6 +115,25 @@ pub struct Qnx6DirectoryEntry {
 }
 
 impl Qnx6DirectoryEntry {
+    /// Makes the entry of a name in the slot `index`.
+    pub(crate) const fn present(
+        inode: u32,
+        name: Vec<u8>,
+        long_name_index: Option<u32>,
+        index: u64,
+    ) -> Self {
+        Self {
+            inode,
+            name,
+            long_name_index,
+            long_name_checksum_valid: None,
+            stored_long_name_checksum: None,
+            record_offset: index * DIRECTORY_ENTRY_SIZE,
+            snapshot: SuperblockCopy::Primary,
+            deleted: false,
+        }
+    }
+
     /// Inode number referenced by this name.
     #[must_use]
     pub const fn inode(&self) -> u32 {

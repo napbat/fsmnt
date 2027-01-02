@@ -26,16 +26,16 @@ pub(crate) struct Cli {
 #[derive(Args, Clone, Debug, Default)]
 pub(crate) struct FilesystemMountOptions {
     /// Filesystem-owned root to mount (Btrfs and APFS only — the
-    /// single-root formats NTFS, FAT, exFAT, ext, QNX6 and `BitLocker`
-    /// accept just `default`): default, top-level, path:PATH, id:NUMBER,
-    /// index:NUMBER, name:NAME, or role:ROLE.
+    /// single-root formats NTFS, FAT, exFAT, ext, F2FS, QNX6 and
+    /// `BitLocker` accept just `default`): default, top-level, path:PATH,
+    /// id:NUMBER, index:NUMBER, name:NAME, or role:ROLE.
     #[arg(long, value_name = "SELECTOR")]
     pub(crate) fs_root: Option<fsmnt::driver::FilesystemRoot>,
 
     /// Present the volume exactly as it sits on disk: skip ext journal and
-    /// orphan replay. Replay only ever builds an in-memory overlay — the
-    /// source is never written either way — so this selects the raw view
-    /// over the recovered one, e.g. to compare against carving results.
+    /// orphan replay, and show the last checkpoint of F2FS. Replay only ever
+    /// builds an in-memory overlay — the source is never written either way —
+    /// so this selects the raw view over the recovered one, e.g. to compare against carving results.
     #[arg(long)]
     pub(crate) no_journal_replay: bool,
 
@@ -55,8 +55,8 @@ pub(crate) struct FilesystemMountOptions {
 
     /// fscrypt master key to unlock encrypted files and filenames with.
     /// Repeatable; applies to every fscrypt-capable filesystem the drivers
-    /// support (today ext4, which is what Android's file-based encryption
-    /// runs on).
+    /// support (ext4 and F2FS, which Android uses with its file-based
+    /// encryption).
     ///
     /// Spelled `<HEX>` or `v2:<HEX>` for a v2 key (16–64 bytes as 32–128
     /// hex digits), `v1:<DESCRIPTOR>:<HEX>` for a v1 key (the descriptor is

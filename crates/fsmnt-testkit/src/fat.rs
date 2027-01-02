@@ -116,6 +116,7 @@ impl EmptyFat {
             put(0x2C, &2_u32.to_le_bytes());
             put(0x30, &1_u16.to_le_bytes());
             put(0x42, &[0x29]);
+            put(0x47, b"NO NAME    ");
             put(0x52, b"FAT32   ");
             let info = index(1);
             put(info, &0x4161_5252_u32.to_le_bytes());
@@ -127,6 +128,7 @@ impl EmptyFat {
             let table_sectors = u16::try_from(table_sectors).expect("a small table");
             put(0x16, &table_sectors.to_le_bytes());
             put(0x26, &[0x29]);
+            put(0x2B, b"NO NAME    ");
             put(
                 0x36,
                 if self.bits == 12 {

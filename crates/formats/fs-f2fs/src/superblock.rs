@@ -30,11 +30,12 @@ const CHECKSUM_OFFSET: usize = 3068;
 const VOLUME_NAME: core::ops::Range<usize> = 124..1148;
 const DEVICES: usize = 2201;
 const DEVICE_SIZE: usize = 68;
-const MAX_DEVICES: usize = 8;
+pub(crate) const MAX_DEVICES: usize = 8;
 const PATH_SIZE: usize = 64;
 
 /// The bits of the field `feature`.
 pub(crate) mod feature {
+    pub(crate) const ENCRYPTION: u32 = 0x1;
     pub(crate) const PROJECT_QUOTA: u32 = 0x10;
     pub(crate) const INODE_CHECKSUM: u32 = 0x20;
     pub(crate) const FLEXIBLE_INLINE_XATTR: u32 = 0x40;
@@ -76,6 +77,7 @@ pub struct F2fsSuperblock {
     features: u32,
     uuid: [u8; 16],
     volume_name: String,
+    quota_inodes: [u32; 3],
     encoding: u16,
     encoding_flags: u16,
     devices: Vec<F2fsDevice>,
@@ -135,6 +137,7 @@ impl F2fsSuperblock {
             features,
             uuid: core::array::from_fn(|index| bytes[108 + index]),
             volume_name: try_string(name.map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER)))?,
+            quota_inodes: [2745, 2749, 2753].map(|at| le_u32(bytes, at)),
             encoding: le_u16(bytes, 2758),
             encoding_flags: le_u16(bytes, 2760),
             devices: parse_devices(bytes)?,
@@ -148,8 +151,14 @@ impl F2fsSuperblock {
         })
     }
 
-    /// Finds the first valid superblock of a source, and returns which copy it is.
-    pub(crate) fn read<R: ReadAt>(reader: &R) -> Result<(Self, usize)> {
+    /// Reads the first valid superblock of a source, and returns which copy it is: 0 or
+    /// 1.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if neither copy is valid, if the source fails, or if an
+    /// allocation fails.
+    pub fn read<R: ReadAt + ?Sized>(reader: &R) -> Result<(Self, usize)> {
         let mut bytes = try_zeroed(F2FS_SUPERBLOCK_SIZE)?;
         let mut read = |block: u64| -> Result<Self> {
             reader.read_exact_at(block + F2FS_SUPERBLOCK_OFFSET, &mut bytes)?;
@@ -220,6 +229,19 @@ impl F2fsSuperblock {
     #[must_use]
     pub fn volume_name(&self) -> &str {
         &self.volume_name
+    }
+
+    /// Returns whether the volume can have encrypted files.
+    #[must_use]
+    pub const fn supports_encryption(&self) -> bool {
+        self.has(feature::ENCRYPTION)
+    }
+
+    /// Returns the inode numbers of the quota files for users, groups and projects, or
+    /// zero for a file that does not exist. No directory has them.
+    #[must_use]
+    pub const fn quota_inodes(&self) -> [u32; 3] {
+        self.quota_inodes
     }
 
     /// Returns the encoding of the names in casefolded directories: 1 for UTF-8

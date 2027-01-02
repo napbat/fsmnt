@@ -25,6 +25,7 @@ mod superblock;
 #[cfg(test)]
 mod tests;
 mod tree;
+mod write;
 
 pub use error::{Qnx6Error, Result};
 pub use fs::{Qnx6, Qnx6DirectoryEntry};
@@ -34,5 +35,7 @@ pub use superblock::{
     QNX6_SUPERBLOCK_AREA_SIZE, QNX6_SUPERBLOCK_SIZE, Qnx6RootNode, Qnx6Superblock, SuperblockCopy,
     qnx6_crc32,
 };
+
+pub use write::{Qnx6AttributeChange, Qnx6Handle, Qnx6NewObject, Qnx6Writer};
 
 pub use fsmnt_parser_core::io;

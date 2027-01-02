@@ -2,8 +2,6 @@
 
 use std::fmt::Display;
 use std::io;
-use std::ops::Deref;
-use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use fsmnt_vfs::{
     FsError, FsErrorKind, FsResult, MountConfig, OpenedFile, TargetFilesystem, WritableFilesystem,
@@ -18,62 +16,6 @@ struct CountError {
     limit: usize,
 }
 
-/// The filesystem of a volume, for many requests at the same time.
-///
-/// A backend takes this lock first and its own locks after it. It holds its own
-/// locks only for a moment, and never while the filesystem works.
-pub(crate) enum SharedFilesystem {
-    /// Nothing changes, so no lock is necessary.
-    ReadOnly(Box<dyn TargetFilesystem>),
-    /// Reads share the lock. A change has it alone.
-    Writable(RwLock<Box<dyn TargetFilesystem>>),
-}
-
-/// The filesystem during one request that changes nothing.
-pub(crate) enum Reading<'a> {
-    Free(&'a (dyn TargetFilesystem + 'static)),
-    Shared(RwLockReadGuard<'a, Box<dyn TargetFilesystem>>),
-}
-
-/// The filesystem during one change.
-pub(crate) type Changing<'a> = RwLockWriteGuard<'a, Box<dyn TargetFilesystem>>;
-
-impl SharedFilesystem {
-    pub(crate) fn new(fs: Box<dyn TargetFilesystem>, config: &MountConfig) -> Self {
-        if config.is_writable() {
-            Self::Writable(RwLock::new(fs))
-        } else {
-            Self::ReadOnly(fs)
-        }
-    }
-
-    pub(crate) fn read(&self) -> Reading<'_> {
-        match self {
-            Self::ReadOnly(fs) => Reading::Free(&**fs),
-            Self::Writable(fs) => Reading::Shared(fs.read().unwrap()),
-        }
-    }
-
-    /// Waits until no other request uses the filesystem.
-    pub(crate) fn change(&self) -> FsResult<Changing<'_>> {
-        match self {
-            Self::ReadOnly(_) => Err(FsError::Unsupported("change a read-only volume")),
-            Self::Writable(fs) => Ok(fs.write().unwrap()),
-        }
-    }
-}
-
-impl Deref for Reading<'_> {
-    type Target = dyn TargetFilesystem;
-
-    fn deref(&self) -> &Self::Target {
-        match self {
-            Self::Free(fs) => *fs,
-            Self::Shared(fs) => &***fs,
-        }
-    }
-}
-
 /// Returns the size that the volume shows.
 pub(crate) fn total_bytes(fs: &dyn TargetFilesystem, config: &MountConfig) -> u64 {
     match config.total_bytes {
@@ -83,7 +25,7 @@ pub(crate) fn total_bytes(fs: &dyn TargetFilesystem, config: &MountConfig) -> u6
 }
 
 /// Returns the write side. `MountConfig::check_access` ensured that it exists.
-pub(crate) fn writer(fs: &mut dyn TargetFilesystem) -> FsResult<&mut dyn WritableFilesystem> {
+pub(crate) fn writer(fs: &dyn TargetFilesystem) -> FsResult<&dyn WritableFilesystem> {
     fs.writer()
         .ok_or(FsError::Unsupported("change this filesystem"))
 }
@@ -126,7 +68,7 @@ pub(crate) fn read_all(
 ///
 /// The count is short only if an error follows the bytes that it counts.
 pub(crate) fn write_all(
-    fs: &mut dyn WritableFilesystem,
+    fs: &dyn WritableFilesystem,
     file: &OpenedFile,
     offset: u64,
     data: &[u8],

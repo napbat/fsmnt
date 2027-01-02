@@ -70,6 +70,20 @@ impl<R> F2fs<R> {
             .keys
             .add_v2_wrapped(identifier, wrapped_key, unwrapper)?)
     }
+
+    /// Returns whether the key that `policy` names is registered.
+    #[must_use]
+    pub fn has_fscrypt_key(&self, policy: &FscryptPolicy) -> bool {
+        let has_v1 = |descriptor| self.keys.iter_v1().any(|known| known == descriptor);
+        let has_v2 = |identifier| self.keys.iter_v2().any(|known| known == identifier);
+        policy.key_descriptor.is_some_and(has_v1) || policy.key_identifier.is_some_and(has_v2)
+    }
+
+    /// Returns the number of registered keys.
+    #[must_use]
+    pub fn fscrypt_key_count(&self) -> usize {
+        self.keys.iter_v1().count() + self.keys.iter_v2().count()
+    }
 }
 
 impl<R: ReadAt> F2fs<R> {

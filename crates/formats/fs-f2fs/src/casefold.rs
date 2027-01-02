@@ -2,9 +2,9 @@
 
 use alloc::vec::Vec;
 
-use fsmnt_parser_core::memory::{OutOfMemory, try_to_vec};
 #[cfg(feature = "unicode-casefold")]
-use unicode_normalization::UnicodeNormalization;
+use fsmnt_parser_core::casefold::folded;
+use fsmnt_parser_core::memory::{OutOfMemory, try_to_vec};
 
 /// A name to compare with other names.
 pub(crate) struct Query<'n> {
@@ -62,19 +62,16 @@ fn fold(name: &[u8]) -> Result<Option<Vec<u8>>, OutOfMemory> {
     }
     #[cfg(feature = "unicode-casefold")]
     if let Ok(name) = core::str::from_utf8(name) {
-        let folded = fsmnt_parser_core::memory::try_string(name.nfd().flat_map(case_fold))?;
+        let folded = fsmnt_parser_core::memory::try_string(folded(name))?;
         return Ok(Some(folded.into_bytes()));
     }
     Ok(None)
 }
 
 #[cfg(feature = "unicode-casefold")]
-fn matches_folded(candidate: &[u8], folded: &[u8]) -> bool {
-    match (
-        core::str::from_utf8(candidate),
-        core::str::from_utf8(folded),
-    ) {
-        (Ok(candidate), Ok(folded)) => candidate.nfd().flat_map(case_fold).eq(folded.chars()),
+fn matches_folded(candidate: &[u8], query: &[u8]) -> bool {
+    match (core::str::from_utf8(candidate), core::str::from_utf8(query)) {
+        (Ok(candidate), Ok(query)) => folded(candidate).eq(query.chars()),
         _ => false,
     }
 }
@@ -82,27 +79,6 @@ fn matches_folded(candidate: &[u8], folded: &[u8]) -> bool {
 #[cfg(not(feature = "unicode-casefold"))]
 const fn matches_folded(_: &[u8], _: &[u8]) -> bool {
     false
-}
-
-/// Returns the full case folding of `character`, without the Turkish rules.
-///
-/// For almost each character, this is the lowercase form of its uppercase form. The
-/// exceptions are the dotless `ı`, which stays, the capital `ẞ`, whose uppercase
-/// form is not `SS`, and the Cherokee letters, which fold to uppercase.
-#[cfg(feature = "unicode-casefold")]
-fn case_fold(character: char) -> impl Iterator<Item = char> {
-    let stays = character == 'ı';
-    let to_uppercase = matches!(character, '\u{13A0}'..='\u{13FD}' | '\u{AB70}'..='\u{ABBF}');
-    let source = if character == 'ẞ' { 'ß' } else { character };
-    source.to_uppercase().flat_map(move |upper| {
-        let single = if stays {
-            Some(character)
-        } else {
-            to_uppercase.then_some(upper)
-        };
-        let lower = single.is_none().then(|| upper.to_lowercase());
-        single.into_iter().chain(lower.into_iter().flatten())
-    })
 }
 
 #[cfg(test)]

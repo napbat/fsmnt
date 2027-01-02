@@ -216,17 +216,24 @@ fn scan_one_record(state: &mut ScanState, cursor: &mut RegionCursor<'_, '_>) -> 
         return true;
     }
     if !state.transaction_open && tag != FC_TAG_HEAD {
-        let reason = if tag == FC_TAG_TAIL {
-            "TAIL without HEAD"
-        } else {
-            "record outside transaction"
-        };
-        state.stop(
-            relative_block,
-            record_offset,
-            malformed(tag, value_len, reason),
-        );
-        return false;
+        // Only the first fast commit after a full commit has a HEAD.
+        let continues = state.result.last_good_tid.is_some()
+            && tag != FC_TAG_TAIL
+            && is_supported_record_tag(tag);
+        if !continues {
+            let reason = if tag == FC_TAG_TAIL {
+                "TAIL without HEAD"
+            } else {
+                "record outside transaction"
+            };
+            state.stop(
+                relative_block,
+                record_offset,
+                malformed(tag, value_len, reason),
+            );
+            return false;
+        }
+        state.transaction_open = true;
     }
     if !is_supported_record_tag(tag) {
         state.stop(

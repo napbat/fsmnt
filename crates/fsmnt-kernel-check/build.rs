@@ -10,7 +10,7 @@ use flate2::read::GzDecoder;
 use fsmnt_testkit::exfat::EmptyExFat;
 use fsmnt_testkit::fat::EmptyFat;
 use fsmnt_testkit::qnx6::FixtureByteOrder;
-use fsmnt_testkit::{apfs, bitlocker, qnx6};
+use fsmnt_testkit::{apfs, bitlocker, qnx6, read_zstd_fixture};
 
 /// The length of a block in an image. `src/kernel/image.rs` has the same value.
 const BLOCK: usize = 4096;
@@ -47,6 +47,16 @@ fn main() {
     save("exfat", &read("formats/fs-exfat/testdata/testfs1"));
     save("exfat-empty", &exfat.build());
     save("ext", &read("formats/fs-ext/testdata/ext4-fscrypt.img"));
+    for (name, file) in [
+        ("f2fs-hctr2", "hctr2"),
+        ("f2fs-lz4", "read-only"),
+        ("f2fs-unclean", "unclean"),
+    ] {
+        let path = format!("../formats/fs-f2fs/testdata/{file}.img.zst");
+        println!("cargo::rerun-if-changed={path}");
+        let image = read_zstd_fixture(env!("CARGO_MANIFEST_DIR"), path);
+        save(name, &image.expect("Git tracks this fixture"));
+    }
     save("fat-empty", &fat.build());
     save("ntfs", &ntfs);
     save("qnx6", &qnx6::image(FixtureByteOrder::Little, 1, 2));

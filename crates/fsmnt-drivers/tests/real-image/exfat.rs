@@ -62,7 +62,7 @@ fn attributes_and_times_survive() {
         system: None,
     };
     for path in ["file", "a directory"] {
-        let fs = writer(fs.as_mut());
+        let fs = writer(fs.as_ref());
         if path == "file" {
             fs.create_file(path).expect("create a file");
         } else {
@@ -78,7 +78,7 @@ fn attributes_and_times_survive() {
             (true, true, false)
         );
     }
-    let result = writer(fs.as_mut()).open_writable("file");
+    let result = writer(fs.as_ref()).open_writable("file");
     assert!(matches!(result, Err(FsError::PermissionDenied(_))));
 }
 
@@ -86,13 +86,13 @@ fn attributes_and_times_survive() {
 fn a_directory_handle_survives_a_rename() {
     let image = SharedImage::new(layouts()[0].build());
     let mut fs = open_writable(&image, KIND);
-    writer(fs.as_mut()).create_directory("old").expect("create");
-    writer(fs.as_mut()).create_file("old/file").expect("create");
+    writer(fs.as_ref()).create_directory("old").expect("create");
+    writer(fs.as_ref()).create_file("old/file").expect("create");
     let directory = fs
         .open("old")
         .and_then(fsmnt_vfs::OpenedTarget::into_directory)
         .expect("open a directory");
-    writer(fs.as_mut())
+    writer(fs.as_ref())
         .rename("old", "new", false)
         .expect("rename");
     let entries = fs
@@ -106,7 +106,7 @@ fn a_directory_handle_survives_a_rename() {
 fn a_drive_letter_in_a_new_name_is_an_error() {
     let image = SharedImage::new(layouts()[0].build());
     let mut fs = open_writable(&image, KIND);
-    let result = writer(fs.as_mut()).create_file("a:b");
+    let result = writer(fs.as_ref()).create_file("a:b");
     assert!(matches!(result, Err(FsError::InvalidPath(_))));
 }
 
@@ -118,7 +118,7 @@ fn a_new_file_has_the_time_of_the_given_clock() {
     let mut fs = default_registry()
         .open_writable(Box::new(image), KIND, &options)
         .expect("open the volume for writes");
-    writer(fs.as_mut()).create_file("file").expect("create");
+    writer(fs.as_ref()).create_file("file").expect("create");
     let metadata = fs.metadata("file").expect("read the metadata");
     assert_eq!(metadata.created, Some(clock.now()));
 }

@@ -4,7 +4,8 @@
 use fsmnt_testkit::{FailingAllocator, fail_each_allocation, stack_depth};
 use nt_ldm::{LdmError, Member, unsupported_volumes, volumes};
 
-use crate::support::{Group, Part, component, disk3, disk4, group3, member, read, volume};
+use crate::support::{member, read};
+use fsmnt_testkit::ldm::{Group, Part, component, disk3, disk4, group3, volume};
 
 #[global_allocator]
 static ALLOCATOR: FailingAllocator = FailingAllocator;

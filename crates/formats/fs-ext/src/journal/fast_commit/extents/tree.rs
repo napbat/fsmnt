@@ -1,5 +1,7 @@
 use fsmnt_parser_core::bytes::{le_u16, le_u32};
 
+use fsmnt_parser_core::memory::{try_push, try_to_vec, try_zeroed};
+
 use super::{
     EXTENT_ENTRY_SIZE, EXTENT_HEADER_SIZE, Ext, ExtError, ExtentReplayReason, ExtentSurgeryOutcome,
     IndexRecord, LeafRecord, MAX_EXTENT_DEPTH, MAX_INITIALIZED_EXTENT_LEN,
@@ -89,7 +91,7 @@ pub(super) fn read_index_record(buf: &[u8], idx: usize, inum: u32) -> Result<Ind
 pub(super) fn index_records(buf: &[u8], entries: usize, inum: u32) -> Result<Vec<IndexRecord>> {
     let mut records = Vec::new();
     for idx in 0..entries {
-        records.push(read_index_record(buf, idx, inum)?);
+        try_push(&mut records, read_index_record(buf, idx, inum)?)?;
     }
     Ok(records)
 }
@@ -124,7 +126,7 @@ pub(super) fn read_leaf_record(buf: &[u8], idx: usize, inum: u32) -> Result<Leaf
 pub(super) fn leaf_records(buf: &[u8], entries: usize, inum: u32) -> Result<Vec<LeafRecord>> {
     let mut records = Vec::new();
     for idx in 0..entries {
-        records.push(read_leaf_record(buf, idx, inum)?);
+        try_push(&mut records, read_leaf_record(buf, idx, inum)?)?;
     }
     Ok(records)
 }
@@ -157,7 +159,7 @@ pub(super) fn coalesce_records(
             *last = merge_records(*last, record, inum)?;
             continue;
         }
-        out.push(record);
+        try_push(&mut out, record)?;
     }
     Ok(out)
 }
@@ -265,7 +267,7 @@ pub(super) fn build_leaf_block(
     if records.len() > max {
         return Err(ExtError::InvalidExtentHeader { inode: inum });
     }
-    let mut block = alloc::vec![0u8; ext.block_size() as usize];
+    let mut block = try_zeroed(ext.block_size() as usize)?;
     write_node_header(&mut block, records.len(), max, 0, generation);
     for (idx, record) in records.iter().enumerate() {
         write_leaf_record(&mut block, idx, *record, inum)?;
@@ -285,7 +287,7 @@ pub(super) fn build_index_block(
     if records.len() > max {
         return Err(ExtError::InvalidExtentHeader { inode: inum });
     }
-    let mut block = alloc::vec![0u8; ext.block_size() as usize];
+    let mut block = try_zeroed(ext.block_size() as usize)?;
     write_node_header(&mut block, records.len(), max, depth, generation);
     for (idx, record) in records.iter().enumerate() {
         write_index_record(&mut block, idx, *record, inum)?;
@@ -297,7 +299,7 @@ pub(super) fn build_index_block(
 pub(super) fn rewrite_node_leaf(node: &[u8], records: &[LeafRecord], inum: u32) -> Result<Vec<u8>> {
     let hdr = checked_header(node, inum)?;
     let max = usize::from(hdr.eh_max.get());
-    let mut patched = node.to_vec();
+    let mut patched = try_to_vec(node)?;
     rewrite_leaf_records(&mut patched, records, max, inum)?;
     Ok(patched)
 }
@@ -310,7 +312,7 @@ pub(super) fn rewrite_node_index(
 ) -> Result<Vec<u8>> {
     let hdr = checked_header(node, inum)?;
     let max = usize::from(hdr.eh_max.get());
-    let mut patched = node.to_vec();
+    let mut patched = try_to_vec(node)?;
     rewrite_index_records(&mut patched, records, max, inum)?;
     Ok(patched)
 }
@@ -340,7 +342,7 @@ pub(super) fn build_inline_index_root_at_depth(
         return Err(ExtError::InvalidExtentHeader { inode: inum });
     }
     let generation = u32::from_le_bytes(root[8..12].try_into().expect("len 4"));
-    let mut new_root = alloc::vec![0u8; 60];
+    let mut new_root = try_zeroed(60)?;
     write_node_header(&mut new_root, records.len(), max, depth, generation);
     for (idx, record) in records.iter().enumerate() {
         write_index_record(&mut new_root, idx, *record, inum)?;
@@ -469,7 +471,7 @@ pub(super) fn empty_inline_leaf_root(root: &[u8], inum: u32) -> Result<Vec<u8>> 
         return Err(ExtError::InvalidExtentHeader { inode: inum });
     }
     let hdr = checked_header(root, inum)?;
-    let mut empty = alloc::vec![0u8; 60];
+    let mut empty = try_zeroed(60)?;
     empty[0..2].copy_from_slice(&hdr.eh_magic.get().to_le_bytes());
     empty[4..6].copy_from_slice(&4u16.to_le_bytes());
     Ok(empty)
@@ -556,6 +558,38 @@ pub(super) fn mutator_error_to_ext(err: MutatorError) -> ExtError {
             ExtError::InvalidExtentHeader { inode }
         }
     }
+}
+
+pub(super) fn surgery_error_to_ext(err: SurgeryError, inum: u32) -> ExtError {
+    match err {
+        SurgeryError::Ext(err) => err,
+        SurgeryError::Failed(_) | SurgeryError::RequiresMetadataAllocation => {
+            ExtError::InvalidExtentHeader { inode: inum }
+        }
+    }
+}
+
+/// Checks that the logical blocks of a child are between its index entry and
+/// the next one.
+///
+/// Two entries of a damaged tree can lead to one child. A walk over such a tree
+/// would take almost forever.
+pub(super) fn validate_child_range(
+    child: &[u8],
+    low: u32,
+    high: Option<u32>,
+    inum: u32,
+) -> Result<()> {
+    let entries = usize::from(checked_header(child, inum)?.eh_entries.get());
+    let Some(last) = entries.checked_sub(1) else {
+        return Ok(());
+    };
+    // Leaf entries and index entries both start with the logical block.
+    let logical = |index| le_u32(child, entry_offset(index));
+    if logical(0) < low || high.is_some_and(|high| logical(last) >= high) {
+        return Err(ExtError::InvalidExtentHeader { inode: inum });
+    }
+    Ok(())
 }
 
 pub(super) fn surgery_error_to_outcome(err: SurgeryError) -> Result<ExtentSurgeryOutcome> {

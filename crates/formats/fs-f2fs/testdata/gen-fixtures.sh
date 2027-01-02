@@ -29,3 +29,16 @@ DOCKERFILE
 
 docker run --rm --privileged --volume "${here}:/out" "${image}" \
     bash /out/boot-guest.sh "$@"
+
+# The kernel of Debian has no HCTR2.
+docker build --tag "${image}-hctr2" - <<'DOCKERFILE'
+FROM ubuntu:24.04
+RUN apt-get update \
+    && version="$(apt-cache depends linux-image-generic | grep --only-matching '[0-9][^ ]*-generic' | head -1)" \
+    && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends \
+    "linux-image-${version}" "linux-modules-extra-${version}" f2fs-tools qemu-system-x86 \
+    busybox-static kmod cpio zstd python3 xz-utils
+DOCKERFILE
+
+docker run --rm --privileged --volume "${here}:/out" "${image}-hctr2" \
+    bash /out/boot-guest.sh --hctr2

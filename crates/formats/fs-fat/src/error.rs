@@ -1,5 +1,6 @@
 use fsmnt_parser_core::error::{self as fse, ParserError};
 use fsmnt_parser_core::memory::OutOfMemory;
+use fsmnt_parser_core::sync::LockError;
 use thiserror::Error;
 
 use crate::io;
@@ -185,6 +186,15 @@ pub enum FatError {
 impl From<OutOfMemory> for FatError {
     fn from(_: OutOfMemory) -> Self {
         Self::OutOfMemory
+    }
+}
+
+impl From<LockError> for FatError {
+    fn from(error: LockError) -> Self {
+        match error {
+            LockError::OutOfMemory => Self::OutOfMemory,
+            LockError::NoSource => Self::Io(error.into()),
+        }
     }
 }
 

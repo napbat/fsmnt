@@ -9,8 +9,8 @@ mod shrink_inode;
 mod support;
 mod tree_growth;
 
+use crate::sorted_map::SortedMap;
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
 use alloc::vec;
 
 use super::{

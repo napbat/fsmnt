@@ -21,7 +21,7 @@ pub(crate) fn open_writable(
         .expect("open the volume for writes")
 }
 
-pub(crate) fn writer(fs: &mut dyn TargetFilesystem) -> &mut dyn WritableFilesystem {
+pub(crate) fn writer(fs: &dyn TargetFilesystem) -> &dyn WritableFilesystem {
     fs.writer().expect("the volume is writable")
 }
 
@@ -123,7 +123,7 @@ fn is_done(result: FsResult<()>) -> bool {
     }
 }
 
-fn write(model: &mut Model, fs: &mut dyn WritableFilesystem, random: &mut Random, handle: usize) {
+fn write(model: &mut Model, fs: &dyn WritableFilesystem, random: &mut Random, handle: usize) {
     let Handle { file, content } = &mut model.handles[handle];
     let content = &mut model.contents[*content];
     let offset = match random.below(3) {
@@ -142,7 +142,7 @@ fn write(model: &mut Model, fs: &mut dyn WritableFilesystem, random: &mut Random
     }
 }
 
-fn resize(model: &mut Model, fs: &mut dyn WritableFilesystem, random: &mut Random) {
+fn resize(model: &mut Model, fs: &dyn WritableFilesystem, random: &mut Random) {
     let size = random.below(40_000);
     let wanted = u64::try_from(size).expect("a small file");
     if !model.handles.is_empty() && random.below(2) == 0 {
@@ -159,7 +159,7 @@ fn resize(model: &mut Model, fs: &mut dyn WritableFilesystem, random: &mut Rando
     }
 }
 
-fn rename(model: &mut Model, fs: &mut dyn WritableFilesystem, random: &mut Random) {
+fn rename(model: &mut Model, fs: &dyn WritableFilesystem, random: &mut Random) {
     let directory = random.below(3) == 0;
     let Some(from) = model.pick(random, directory) else {
         return;
@@ -212,7 +212,7 @@ fn rename(model: &mut Model, fs: &mut dyn WritableFilesystem, random: &mut Rando
     }
 }
 
-fn remove(model: &mut Model, fs: &mut dyn WritableFilesystem, random: &mut Random) {
+fn remove(model: &mut Model, fs: &dyn WritableFilesystem, random: &mut Random) {
     let directory = random.below(3) == 0;
     let Some(path) = model.pick(random, directory) else {
         return;
@@ -230,7 +230,7 @@ fn remove(model: &mut Model, fs: &mut dyn WritableFilesystem, random: &mut Rando
     model.paths.remove(&path);
 }
 
-fn step(model: &mut Model, fs: &mut dyn WritableFilesystem, random: &mut Random) {
+fn step(model: &mut Model, fs: &dyn WritableFilesystem, random: &mut Random) {
     match random.below(20) {
         0..=3 => {
             let path = model.new_path(random);
@@ -276,7 +276,7 @@ fn step(model: &mut Model, fs: &mut dyn WritableFilesystem, random: &mut Random)
 }
 
 /// Compares each path, each size and each byte.
-fn compare(model: &mut Model, fs: &mut dyn TargetFilesystem) {
+fn compare(model: &mut Model, fs: &dyn TargetFilesystem) {
     let mut found = BTreeMap::new();
     let mut directories = vec![String::new()];
     while let Some(directory) = directories.pop() {
@@ -327,9 +327,9 @@ pub(crate) fn change(
     let mut fs = open_writable(image, kind);
     for batch in 0..batches {
         for _ in 0..40 {
-            step(&mut model, writer(fs.as_mut()), &mut random);
+            step(&mut model, writer(fs.as_ref()), &mut random);
         }
-        compare(&mut model, fs.as_mut());
+        compare(&mut model, fs.as_ref());
         if batch % 4 == 3 {
             // The removed files lose their space, also with an open handle.
             drop(fs);
@@ -337,7 +337,7 @@ pub(crate) fn change(
             let mut reader = default_registry()
                 .open(Box::new(image.clone()), kind)
                 .expect("open the volume for reads");
-            compare(&mut model, reader.as_mut());
+            compare(&mut model, reader.as_ref());
             let free = reader.free_space();
             fs = open_writable(image, kind);
             assert_eq!(fs.notices(), [] as [String; 0], "the volume is clean");
@@ -354,8 +354,8 @@ pub(crate) fn remove_all(image: &SharedImage, kind: DetectedBootSector, model: &
     let mut fs = open_writable(image, kind);
     for (path, content) in model.paths.iter().rev() {
         match content {
-            Some(_) => writer(fs.as_mut()).remove_file(path),
-            None => writer(fs.as_mut()).remove_directory(path),
+            Some(_) => writer(fs.as_ref()).remove_file(path),
+            None => writer(fs.as_ref()).remove_directory(path),
         }
         .expect("remove an object");
     }

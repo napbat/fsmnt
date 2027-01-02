@@ -9,6 +9,14 @@ use crate::error::{FatError, Result};
 use crate::fat::{Fat, FatType};
 use crate::io::{Read, Seek, Write};
 
+/// A chain that belongs to no file yet.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct NewClusters {
+    pub(super) first: u32,
+    pub(super) last: u32,
+    pub(super) count: u32,
+}
+
 /// The FAT with its copies.
 ///
 /// It keeps one sector in memory and writes it when it needs another sector.
@@ -188,14 +196,14 @@ impl Table {
         Ok((count, last))
     }
 
-    /// Makes a chain of `count` free clusters, and returns its ends.
+    /// Makes a chain of `count` free clusters.
     ///
     /// The chain belongs to nothing yet. A failure allocates nothing.
     pub(super) fn allocate<T: Read + Write + Seek>(
         &mut self,
         fs: &mut T,
         count: u32,
-    ) -> Result<(u32, u32)> {
+    ) -> Result<NewClusters> {
         if count == 0 || count > self.free {
             return Err(FatError::DiskFull);
         }
@@ -215,7 +223,7 @@ impl Table {
                 }
             }
         }
-        Ok((first, last))
+        Ok(NewClusters { first, last, count })
     }
 
     /// Takes the next free cluster, as a chain of one.

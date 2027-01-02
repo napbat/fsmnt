@@ -7,10 +7,9 @@
 //! Returns `None` for any condition that should fall back to sequential
 //! scan (unsupported hash version, casefold, missing `INDEX_FL`, etc).
 
-use alloc::vec;
 use alloc::vec::Vec;
-use zerocopy::byteorder::{U16, U32};
-use zerocopy::{FromBytes, Immutable, KnownLayout, LittleEndian as LE, Unaligned};
+use fsmnt_parser_core::bytes::{le_u16, le_u32};
+use fsmnt_parser_core::memory::{try_push, try_to_vec, try_zeroed};
 
 use crate::block_map::resolve_block_map;
 use crate::directory::parse_next_entry;
@@ -22,45 +21,63 @@ use crate::inode::{ExtInode, InodeFlags};
 use crate::io::{Read, Seek, SeekFrom};
 use crate::traverse::{ExtLookupEntry, resolve_kind};
 
-/// On-disk count/limit header at the start of a `dx_entry` array.
-///
-/// At offset 0x20 in block 0 (the root), this holds:
-/// - `limit`: max entries the node can hold
-/// - `count`: actual number of entries (including the sentinel)
-/// - `block`: leftmost child block number
-#[derive(FromBytes, KnownLayout, Immutable, Unaligned)]
-#[repr(C)]
-struct DxCountLimit {
-    limit: U16<LE>,
-    count: U16<LE>,
-    block: U32<LE>,
+/// Offset of the entries in the first block of an indexed directory.
+pub(crate) const DX_ROOT_COUNT_LIMIT_OFFSET: usize = 0x20;
+/// Offset of the entries in the other index blocks.
+pub(crate) const DX_NODE_COUNT_LIMIT_OFFSET: usize = 0x08;
+/// Size of one `dx_entry`: a hash and a block number.
+pub(crate) const DX_ENTRY_SIZE: usize = 8;
+
+/// One index block on the way to a leaf.
+#[derive(Clone, Debug)]
+pub(crate) struct DxNode {
+    /// Block number in the directory. Block 0 is the root.
+    pub(crate) logical_block: u32,
+    pub(crate) bytes: Vec<u8>,
+    /// Offset of the entries. The count and the limit are in the place of the
+    /// hash of the first entry.
+    pub(crate) count_limit_offset: usize,
+    /// Index of the entry that leads to the next block.
+    pub(crate) chosen_entry: usize,
 }
 
-const _: () = assert!(
-    core::mem::size_of::<DxCountLimit>() == 8,
-    "DxCountLimit must be exactly 8 bytes"
-);
+impl DxNode {
+    pub(crate) fn limit(&self) -> usize {
+        usize::from(le_u16(&self.bytes, self.count_limit_offset))
+    }
 
-/// On-disk `dx_entry`: hash + child block pointer (8 bytes).
-#[derive(FromBytes, KnownLayout, Immutable, Unaligned)]
-#[repr(C)]
-struct RawDxEntry {
-    hash: U32<LE>,
-    block: U32<LE>,
+    pub(crate) fn count(&self) -> usize {
+        usize::from(le_u16(&self.bytes, self.count_limit_offset + 2))
+    }
+
+    pub(crate) fn hash(&self, entry: usize) -> u32 {
+        le_u32(&self.bytes, self.count_limit_offset + entry * DX_ENTRY_SIZE)
+    }
+
+    pub(crate) fn child(&self, entry: usize) -> u32 {
+        le_u32(
+            &self.bytes,
+            self.count_limit_offset + entry * DX_ENTRY_SIZE + 4,
+        )
+    }
 }
 
-const _: () = assert!(
-    core::mem::size_of::<RawDxEntry>() == 8,
-    "RawDxEntry must be exactly 8 bytes"
-);
+/// The index blocks from the root to a leaf.
+#[derive(Debug)]
+pub(crate) struct DxPath {
+    pub(crate) nodes: Vec<DxNode>,
+    /// The hash of the name.
+    pub(crate) hash: u32,
+    /// Block number in the directory of the leaf.
+    pub(crate) leaf: u32,
+    /// The number of leaves that a search can still visit.
+    steps: u64,
+}
 
 #[derive(Debug)]
-struct DxRootHeader {
-    hash_version: u8,
-    indirect_levels: u8,
-    count: u16,
-    limit: u16,
-    leftmost_block: u32,
+pub(crate) struct DxRootHeader {
+    pub(crate) hash_version: u8,
+    pub(crate) indirect_levels: u8,
 }
 
 /// Attempt an htree-accelerated directory lookup.
@@ -90,19 +107,25 @@ pub(crate) fn htree_lookup<R: Read + Seek>(
         return None;
     }
 
-    let match_name =
-        crate::casefold::prepare_lookup_name(name, flags.contains(InodeFlags::CASEFOLD_FL));
+    let is_casefolded = flags.contains(InodeFlags::CASEFOLD_FL);
+    let match_name = match crate::casefold::prepare_lookup_name(name, is_casefolded) {
+        Ok(name) => name,
+        Err(error) => return Some(Err(error.into())),
+    };
 
     // Casefolded directories need the name casefolded before hashing.
     // Encrypted+casefolded directories use SipHash (htree v6); the v6
     // dispatch in `htree_lookup_inner` consults the registered fscrypt
     // key to derive the SipHash key. Only UTF-8 encoding (s_encoding != 0)
     // is supported.
-    let hash_name: alloc::borrow::Cow<'_, [u8]> = if flags.contains(InodeFlags::CASEFOLD_FL) {
+    let hash_name: alloc::borrow::Cow<'_, [u8]> = if is_casefolded {
         if ext.encoding() == 0 {
             return None; // encoding not configured
         }
-        crate::casefold::casefold_for_hash(name)?
+        match crate::casefold::casefold_for_hash(name) {
+            Ok(folded) => folded?,
+            Err(error) => return Some(Err(error.into())),
+        }
     } else {
         alloc::borrow::Cow::Borrowed(name)
     };
@@ -119,7 +142,8 @@ pub(crate) fn htree_lookup<R: Read + Seek>(
             | ExtError::InvalidExtentHeader { .. }
             | ExtError::InvalidFscryptPolicy { .. }
             | ExtError::UnsupportedFscryptMode { .. }
-            | ExtError::MissingFscryptKey { .. }),
+            | ExtError::MissingFscryptKey { .. }
+            | ExtError::OutOfMemory),
         ) => Some(Err(e)),
         // Other htree structural failures → fallback to sequential
         Ok(None) | Err(_) => None,
@@ -153,7 +177,7 @@ fn htree_lookup_inner<R: Read + Seek>(
     let dirkey: Option<[u8; 16]> = compute_dirhash_key_if_needed(ext, r, inode)?;
     let hash_result = dx_hash_with_dirkey(
         hash_name,
-        root.hash_version,
+        ext.dx_hash_version(root.hash_version),
         ext.hash_seed(),
         dirkey.as_ref(),
     );
@@ -172,55 +196,171 @@ fn htree_lookup_inner<R: Read + Seek>(
         });
     };
 
-    // Validate dx_root checksum
-    if let Some(seed) = ext.checksum_seed {
-        let state = crate::checksum::verify_dx_root(
-            seed,
-            inode.inode_number(),
-            inode.generation(),
-            &block0,
-            root.count,
-            root.limit,
-        );
-        if state == crate::checksum::ChecksumState::Invalid {
-            return Err(ExtError::InvalidDirectoryEntry {
-                inode: inode.inode_number(),
-                offset: 0x20,
-            });
+    let mut path = probe(ext, r, inode, block0, hash.major)?;
+    loop {
+        let entry = scan_leaf_block(ext, r, inode, path.leaf, match_name, filenames_cipher)?;
+        if entry.is_some() {
+            return Ok(entry);
+        }
+        if !path.next_leaf(ext, r, inode)? {
+            return Ok(None);
         }
     }
+}
 
-    // Parse dx_entry array: count-1 entries starting at offset 0x28
-    let entries_count = (root.count - 1) as usize;
-    let target_block = find_target_block(
-        &block0,
-        0x28,
-        entries_count,
-        root.leftmost_block,
-        hash.major,
-        inode.inode_number(),
-    )?;
-
-    // If there are indirect levels, navigate deeper using minor_hash
-    let leaf_block = if root.indirect_levels == 0 {
-        target_block
-    } else {
-        navigate_interior(
-            ext,
-            r,
-            inode,
-            target_block,
-            root.indirect_levels - 1,
-            hash.minor,
-        )?
+/// Goes from the root, whose bytes are `root`, to the first leaf that can have
+/// a name with the hash `hash`.
+///
+/// Every level uses the major hash, as `dx_probe` of the kernel does.
+pub(crate) fn probe<R: Read + Seek>(
+    ext: &Ext,
+    r: &mut R,
+    inode: &ExtInode<'_>,
+    root: Vec<u8>,
+    hash: u32,
+) -> Result<DxPath> {
+    let max_depth = if ext.has_largedir() { 3 } else { 2 };
+    let levels = parse_dx_root_header(&root, inode.inode_number(), max_depth)?.indirect_levels;
+    let blocks = inode.size().div_ceil(ext.block_size().into());
+    let mut path = DxPath {
+        nodes: Vec::new(),
+        hash,
+        leaf: 0,
+        steps: blocks.min(ext.blocks_count),
     };
+    path.push(ext, inode, 0, root, Some(hash))?;
+    for _ in 0..levels {
+        let block = read_dir_block(ext, r, inode, path.leaf)?;
+        path.push(ext, inode, path.leaf, block, Some(hash))?;
+    }
+    Ok(path)
+}
 
-    // Scan the leaf block for the target name.
-    scan_leaf_block(ext, r, inode, leaf_block, match_name, filenames_cipher)
+impl DxPath {
+    /// Adds the index block `logical_block`, and chooses its entry for `hash`
+    /// or its first entry.
+    fn push(
+        &mut self,
+        ext: &Ext,
+        inode: &ExtInode<'_>,
+        logical_block: u32,
+        bytes: Vec<u8>,
+        hash: Option<u32>,
+    ) -> Result<()> {
+        let offset = if self.nodes.is_empty() {
+            DX_ROOT_COUNT_LIMIT_OFFSET
+        } else {
+            DX_NODE_COUNT_LIMIT_OFFSET
+        };
+        let damaged = ExtError::InvalidDirectoryEntry {
+            inode: inode.inode_number(),
+            offset: u64::from(logical_block) * u64::from(ext.block_size()) + offset as u64,
+        };
+        let (chosen_entry, child) =
+            choose_child(&bytes, offset, hash.unwrap_or(0), inode.inode_number())?;
+        let (limit, count) = (le_u16(&bytes, offset), le_u16(&bytes, offset + 2));
+        if count > limit {
+            return Err(damaged);
+        }
+        if let Some(seed) = ext.checksum_seed {
+            let verify = if self.nodes.is_empty() {
+                crate::checksum::verify_dx_root
+            } else {
+                crate::checksum::verify_dx_node
+            };
+            let (number, generation) = (inode.inode_number(), inode.generation());
+            if verify(seed, number, generation, &bytes, count, limit)
+                == crate::checksum::ChecksumState::Invalid
+            {
+                return Err(damaged);
+            }
+        }
+        let node = DxNode {
+            logical_block,
+            bytes,
+            count_limit_offset: offset,
+            chosen_entry,
+        };
+        try_push(&mut self.nodes, node)?;
+        self.leaf = child;
+        Ok(())
+    }
+
+    /// Goes to the next leaf if it can have names with the same hash.
+    ///
+    /// Names with one hash can be in two leaves. The index marks the second
+    /// leaf with the lowest bit of its hash (`ext4_htree_next_block`).
+    pub(crate) fn next_leaf<R: Read + Seek>(
+        &mut self,
+        ext: &Ext,
+        r: &mut R,
+        inode: &ExtInode<'_>,
+    ) -> Result<bool> {
+        let levels = self.nodes.len();
+        let Some(level) = self
+            .nodes
+            .iter()
+            .rposition(|node| node.chosen_entry + 1 < node.count())
+        else {
+            return Ok(false);
+        };
+        let node = &mut self.nodes[level];
+        let entry = node.chosen_entry + 1;
+        if node.hash(entry) != self.hash | 1 {
+            return Ok(false);
+        }
+        self.steps = self
+            .steps
+            .checked_sub(1)
+            .ok_or(ExtError::InvalidDirectoryEntry {
+                inode: inode.inode_number(),
+                offset: 0,
+            })?;
+        node.chosen_entry = entry;
+        self.leaf = node.child(entry);
+        self.nodes.truncate(level + 1);
+        while self.nodes.len() < levels {
+            let block = read_dir_block(ext, r, inode, self.leaf)?;
+            self.push(ext, inode, self.leaf, block, None)?;
+        }
+        Ok(true)
+    }
+}
+
+/// Picks the entry for `name_hash`: the last one whose hash is not larger. The
+/// first entry has no hash, and counts as zero. Returns its index and its
+/// block.
+pub(crate) fn choose_child(
+    block: &[u8],
+    count_limit_offset: usize,
+    name_hash: u32,
+    inode: u32,
+) -> Result<(usize, u32)> {
+    let damaged = |offset: usize| ExtError::InvalidDirectoryEntry {
+        inode,
+        offset: offset as u64,
+    };
+    let entries = block
+        .get(count_limit_offset..)
+        .ok_or_else(|| damaged(count_limit_offset))?
+        .as_chunks::<DX_ENTRY_SIZE>()
+        .0;
+    let first = entries.first().ok_or_else(|| damaged(count_limit_offset))?;
+    let count = usize::from(le_u16(first, 2));
+    let entries = entries
+        .get(..count)
+        .filter(|entries| !entries.is_empty())
+        .ok_or_else(|| damaged(count_limit_offset + 2))?;
+    let larger = entries[1..].partition_point(|entry| le_u32(entry, 0) <= name_hash);
+    Ok((larger, le_u32(&entries[larger], 4)))
 }
 
 /// Parse and validate the `dx_root` header fields used by lookup.
-fn parse_dx_root_header(block0: &[u8], dir_inode: u32, max_depth: u8) -> Result<DxRootHeader> {
+pub(crate) fn parse_dx_root_header(
+    block0: &[u8],
+    dir_inode: u32,
+    max_depth: u8,
+) -> Result<DxRootHeader> {
     if block0.len() < 0x28 {
         return Err(ExtError::InvalidDirectoryEntry {
             inode: dir_inode,
@@ -228,13 +368,7 @@ fn parse_dx_root_header(block0: &[u8], dir_inode: u32, max_depth: u8) -> Result<
         });
     }
 
-    let reserved_zero = U32::<LE>::ref_from_bytes(&block0[0x18..0x1C])
-        .map_err(|_| ExtError::InvalidDirectoryEntry {
-            inode: dir_inode,
-            offset: 0x18,
-        })?
-        .get();
-    if reserved_zero != 0 {
+    if le_u32(block0, 0x18) != 0 {
         return Err(ExtError::InvalidDirectoryEntry {
             inode: dir_inode,
             offset: 0x18,
@@ -265,16 +399,8 @@ fn parse_dx_root_header(block0: &[u8], dir_inode: u32, max_depth: u8) -> Result<
         });
     }
 
-    let count_limit = DxCountLimit::ref_from_bytes(&block0[0x20..0x28]).map_err(|_| {
-        ExtError::InvalidDirectoryEntry {
-            inode: dir_inode,
-            offset: 0x20,
-        }
-    })?;
-
-    let count = count_limit.count.get();
-    let limit = count_limit.limit.get();
-    if count < 1 || count > limit {
+    let count = le_u16(block0, DX_ROOT_COUNT_LIMIT_OFFSET + 2);
+    if count < 1 || count > le_u16(block0, DX_ROOT_COUNT_LIMIT_OFFSET) {
         return Err(ExtError::InvalidDirectoryEntry {
             inode: dir_inode,
             offset: 0x22,
@@ -284,15 +410,12 @@ fn parse_dx_root_header(block0: &[u8], dir_inode: u32, max_depth: u8) -> Result<
     Ok(DxRootHeader {
         hash_version,
         indirect_levels,
-        count,
-        limit,
-        leftmost_block: count_limit.block.get(),
     })
 }
 
 /// Read a directory-relative block by resolving its logical block number
 /// to a physical block via extent tree or block map.
-fn read_dir_block<R: Read + Seek>(
+pub(crate) fn read_dir_block<R: Read + Seek>(
     ext: &Ext,
     r: &mut R,
     inode: &ExtInode<'_>,
@@ -329,7 +452,7 @@ fn read_dir_block<R: Read + Seek>(
         })
     };
 
-    let mut buf = vec![0u8; block_size as usize];
+    let mut buf = try_zeroed(block_size as usize)?;
 
     match physical {
         None
@@ -351,128 +474,6 @@ fn read_dir_block<R: Read + Seek>(
     }
 
     Ok(buf)
-}
-
-/// Binary search the `dx_entry` array to find which child block contains
-/// entries with the given target hash.
-///
-/// The `dx_entry` array is sorted by hash ascending. We find the last
-/// entry whose hash <= `target_hash`. If no entry qualifies, the
-/// leftmost child block is the target.
-fn find_target_block(
-    block_buf: &[u8],
-    entries_offset: usize,
-    entries_count: usize,
-    leftmost_block: u32,
-    target_hash: u32,
-    dir_inode: u32,
-) -> Result<u32> {
-    let mut result_block = leftmost_block;
-
-    for i in 0..entries_count {
-        let off = entries_offset + i * 8;
-        let end = off + 8;
-        if end > block_buf.len() {
-            return Err(ExtError::InvalidDirectoryEntry {
-                inode: dir_inode,
-                offset: off as u64,
-            });
-        }
-        let entry = RawDxEntry::ref_from_bytes(&block_buf[off..end]).map_err(|_| {
-            ExtError::InvalidDirectoryEntry {
-                inode: dir_inode,
-                offset: off as u64,
-            }
-        })?;
-
-        if entry.hash.get() <= target_hash {
-            result_block = entry.block.get();
-        } else {
-            break;
-        }
-    }
-
-    Ok(result_block)
-}
-
-/// Navigate interior `dx_node` levels to reach the leaf block.
-fn navigate_interior<R: Read + Seek>(
-    ext: &Ext,
-    r: &mut R,
-    inode: &ExtInode<'_>,
-    node_block: u32,
-    remaining_levels: u8,
-    target_hash: u32,
-) -> Result<u32> {
-    let block_data = read_dir_block(ext, r, inode, node_block)?;
-
-    // Interior nodes start with a fake dir entry (8 bytes) followed
-    // by DxCountLimit + dx_entry array.
-    // The fake entry is 8 bytes, then DxCountLimit at offset 8.
-    if block_data.len() < 16 {
-        return Err(ExtError::InvalidDirectoryEntry {
-            inode: inode.inode_number(),
-            offset: 0,
-        });
-    }
-
-    let count_limit = DxCountLimit::ref_from_bytes(&block_data[8..16]).map_err(|_| {
-        ExtError::InvalidDirectoryEntry {
-            inode: inode.inode_number(),
-            offset: 8,
-        }
-    })?;
-
-    let count = count_limit.count.get();
-    let limit = count_limit.limit.get();
-    if count < 1 || count > limit {
-        return Err(ExtError::InvalidDirectoryEntry {
-            inode: inode.inode_number(),
-            offset: 10,
-        });
-    }
-
-    // Validate dx_node checksum
-    if let Some(seed) = ext.checksum_seed {
-        let state = crate::checksum::verify_dx_node(
-            seed,
-            inode.inode_number(),
-            inode.generation(),
-            &block_data,
-            count,
-            limit,
-        );
-        if state == crate::checksum::ChecksumState::Invalid {
-            return Err(ExtError::InvalidDirectoryEntry {
-                inode: inode.inode_number(),
-                offset: 8,
-            });
-        }
-    }
-
-    let leftmost_block = count_limit.block.get();
-    let entries_count = (count - 1) as usize;
-    let target_block = find_target_block(
-        &block_data,
-        16,
-        entries_count,
-        leftmost_block,
-        target_hash,
-        inode.inode_number(),
-    )?;
-
-    if remaining_levels == 0 {
-        Ok(target_block)
-    } else {
-        navigate_interior(
-            ext,
-            r,
-            inode,
-            target_block,
-            remaining_levels - 1,
-            target_hash,
-        )
-    }
 }
 
 /// Scan a leaf block for a directory entry matching `name`.
@@ -543,7 +544,7 @@ fn scan_leaf_block<R: Read + Seek>(
             return Ok(Some(ExtLookupEntry {
                 inode_number: info.inode,
                 kind,
-                name: compare_name.to_vec(),
+                name: try_to_vec(compare_name)?,
             }));
         }
 
@@ -576,6 +577,8 @@ fn compute_dirhash_key_if_needed<R: Read + Seek>(
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+
     use super::*;
     use crate::hash::dx_hash;
 
@@ -634,31 +637,21 @@ mod tests {
     }
 
     #[test]
-    fn navigate_interior_terminates_at_remaining_zero() {
-        // Verify navigate_interior returns the target block directly
-        // when remaining_levels == 0, which is the base case for
-        // the recursive depth traversal.
-        //
-        // At depth 3 (indirect_levels=3), htree_lookup_inner calls
-        // navigate_interior(remaining_levels=2), which recurses to
-        // remaining_levels=1, then 0. The existing htree integration
-        // tests cover depth-1 traversal via the ext4.img fixture.
-        // This test documents the recursion contract.
-        let remaining: u8 = 0;
-        // navigate_interior returns Ok(target_block) when remaining == 0
-        assert_eq!(remaining, 0);
-    }
-
-    #[test]
     fn casefold_produces_same_hash_for_different_case() {
         // For ASCII names, casefolding lowercases. The hash of the
         // casefolded form should be identical regardless of input case.
         let seed = [0x776b_cb4a, 0xb042_dd57, 0x70fd_0fae, 0xda77_dd04];
         let hash_version = 4u8; // half-MD4 unsigned
 
-        let lower = crate::casefold::casefold_for_hash(b"Hello.TXT").unwrap();
-        let upper = crate::casefold::casefold_for_hash(b"hello.txt").unwrap();
-        let mixed = crate::casefold::casefold_for_hash(b"HELLO.txt").unwrap();
+        let lower = crate::casefold::casefold_for_hash(b"Hello.TXT")
+            .unwrap()
+            .unwrap();
+        let upper = crate::casefold::casefold_for_hash(b"hello.txt")
+            .unwrap()
+            .unwrap();
+        let mixed = crate::casefold::casefold_for_hash(b"HELLO.txt")
+            .unwrap()
+            .unwrap();
 
         let h1 = dx_hash(&lower, hash_version, &seed).unwrap();
         let h2 = dx_hash(&upper, hash_version, &seed).unwrap();
@@ -683,7 +676,7 @@ mod tests {
     fn casefold_non_ascii_falls_back_without_feature() {
         // Without the Unicode tables, a non-ASCII name yields `None`,
         // so `htree_lookup` falls back to sequential scan.
-        let result = crate::casefold::casefold_for_hash("Ñoño".as_bytes());
+        let result = crate::casefold::casefold_for_hash("Ñoño".as_bytes()).unwrap();
         assert!(result.is_none());
     }
 
@@ -692,8 +685,12 @@ mod tests {
     fn casefold_non_ascii_folds_with_feature() {
         // With the Unicode tables, a non-ASCII name is folded so the
         // htree fast path can be taken; case variants fold identically.
-        let lower = crate::casefold::casefold_for_hash("ñoño".as_bytes()).unwrap();
-        let upper = crate::casefold::casefold_for_hash("ÑOÑO".as_bytes()).unwrap();
+        let lower = crate::casefold::casefold_for_hash("ñoño".as_bytes())
+            .unwrap()
+            .unwrap();
+        let upper = crate::casefold::casefold_for_hash("ÑOÑO".as_bytes())
+            .unwrap()
+            .unwrap();
         assert_eq!(&*lower, &*upper);
     }
 }

@@ -1,6 +1,8 @@
 //! Parse phase: legacy chain walker and orphan-file scanner.
 
-use alloc::collections::BTreeSet;
+use fsmnt_parser_core::memory::{try_push, try_zeroed};
+
+use crate::sorted_map::SortedSet;
 
 use crate::checksum::{ChecksumState, ORPHAN_FILE_MAGIC, verify_orphan_file_block};
 use crate::error::{ExtError, Result};
@@ -22,10 +24,10 @@ pub(crate) fn walk_legacy_chain<T: Read + Seek>(
     plan: &mut OrphanPlan,
 ) -> Result<()> {
     let mut cur = head;
-    let mut visited: BTreeSet<u32> = BTreeSet::new();
+    let mut visited: SortedSet<u32> = SortedSet::new();
 
     while cur != 0 {
-        if !visited.insert(cur) {
+        if !visited.insert(cur)? {
             plan.stop = Some(OrphanStop {
                 position: OrphanPosition::LegacyInode { inode: cur },
                 reason: OrphanStopReason::LegacyChainCycle { at_inode: cur },
@@ -35,18 +37,21 @@ pub(crate) fn walk_legacy_chain<T: Read + Seek>(
         match ext.inode(overlay, cur) {
             Ok(inode) => {
                 let raw_dtime = inode.raw_i_dtime();
-                plan.legacy.push(LegacyOrphanEntry {
-                    inode: cur,
-                    next_legacy: raw_dtime,
-                    mode: inode.mode(),
-                    links_count: inode.links_count(),
-                    size: inode.size(),
-                    disposition: if inode.links_count() == 0 {
-                        OrphanDisposition::Unlinked
-                    } else {
-                        OrphanDisposition::TruncateDeferred
+                try_push(
+                    &mut plan.legacy,
+                    LegacyOrphanEntry {
+                        inode: cur,
+                        next_legacy: raw_dtime,
+                        mode: inode.mode(),
+                        links_count: inode.links_count(),
+                        size: inode.size(),
+                        disposition: if inode.links_count() == 0 {
+                            OrphanDisposition::Unlinked
+                        } else {
+                            OrphanDisposition::TruncateDeferred
+                        },
                     },
-                });
+                )?;
                 cur = raw_dtime;
             }
             Err(ExtError::InodeOutOfRange { inode }) => {
@@ -148,7 +153,7 @@ pub(crate) fn scan_orphan_file<T: Read + Seek>(
     let mut file = validated.inode.open_file()?;
 
     for block_idx in 0..validated.block_count {
-        let mut buf = alloc::vec![0u8; block_size as usize];
+        let mut buf = try_zeroed(block_size as usize)?;
         let offset = u64::from(block_idx) * u64::from(block_size);
         file.seek(overlay, SeekFrom::Start(offset))?;
         file.read_exact(overlay, &mut buf)?;
@@ -200,19 +205,22 @@ pub(crate) fn scan_orphan_file<T: Read + Seek>(
             }
             match ext.inode(overlay, raw) {
                 Ok(inode) => {
-                    plan.orphan_file.push(OrphanFileEntry {
-                        inode: raw,
-                        file_block_index: block_idx,
-                        slot_index: slot,
-                        mode: inode.mode(),
-                        links_count: inode.links_count(),
-                        size: inode.size(),
-                        disposition: if inode.links_count() == 0 {
-                            OrphanDisposition::Unlinked
-                        } else {
-                            OrphanDisposition::TruncateDeferred
+                    try_push(
+                        &mut plan.orphan_file,
+                        OrphanFileEntry {
+                            inode: raw,
+                            file_block_index: block_idx,
+                            slot_index: slot,
+                            mode: inode.mode(),
+                            links_count: inode.links_count(),
+                            size: inode.size(),
+                            disposition: if inode.links_count() == 0 {
+                                OrphanDisposition::Unlinked
+                            } else {
+                                OrphanDisposition::TruncateDeferred
+                            },
                         },
-                    });
+                    )?;
                 }
                 Err(ExtError::InodeOutOfRange { inode }) => {
                     plan.stop = Some(OrphanStop {
@@ -234,19 +242,24 @@ pub(crate) fn scan_orphan_file<T: Read + Seek>(
 /// Populate `plan.warnings` with one `DuplicateInode` entry per inode
 /// appearing in both source lists. Preserves entry membership in both
 /// `plan.legacy` and `plan.orphan_file`.
-pub(crate) fn detect_duplicates(plan: &mut OrphanPlan) {
-    let legacy_set: BTreeSet<u32> = plan.legacy.iter().map(|e| e.inode).collect();
+pub(crate) fn detect_duplicates(plan: &mut OrphanPlan) -> Result<()> {
+    let mut legacy_set = SortedSet::new();
+    legacy_set.extend(plan.legacy.iter().map(|entry| entry.inode))?;
     for entry in &plan.orphan_file {
         if legacy_set.contains(&entry.inode) {
-            plan.warnings.push(OrphanWarning {
-                kind: OrphanWarningKind::DuplicateInode {
-                    inode: entry.inode,
-                    first_source: OrphanSourceKind::Legacy,
-                    second_source: OrphanSourceKind::OrphanFile,
+            try_push(
+                &mut plan.warnings,
+                OrphanWarning {
+                    kind: OrphanWarningKind::DuplicateInode {
+                        inode: entry.inode,
+                        first_source: OrphanSourceKind::Legacy,
+                        second_source: OrphanSourceKind::OrphanFile,
+                    },
                 },
-            });
+            )?;
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -296,7 +309,7 @@ mod tests {
             size: 0,
             disposition: OrphanDisposition::Unlinked,
         });
-        detect_duplicates(&mut plan);
+        detect_duplicates(&mut plan).expect("memory for the test");
 
         assert_eq!(plan.warnings.len(), 1);
         let crate::orphan::plan::OrphanWarningKind::DuplicateInode {
@@ -376,7 +389,7 @@ mod tests {
             size: 0,
             disposition: OrphanDisposition::Unlinked,
         });
-        detect_duplicates(&mut plan);
+        detect_duplicates(&mut plan).expect("memory for the test");
         assert_eq!(plan.warnings, [] as [OrphanWarning; 0]);
     }
 }

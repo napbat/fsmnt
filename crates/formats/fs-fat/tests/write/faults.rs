@@ -2,7 +2,7 @@
 
 use fs_fat::io::{self, Read, Seek, SeekFrom, Write};
 use fs_fat::{FatError, FatWriter, Result};
-use fsmnt_testkit::Cursor;
+use fsmnt_testkit::{Cursor, checked_locks};
 
 use crate::support::{FAT12, FAT16, FAT32, TIME, check, pattern};
 
@@ -111,7 +111,7 @@ fn a_crash_loses_only_clusters() {
     for layout in [FAT12, FAT16, FAT32] {
         let mut image = layout.build();
         let mut fs = Faulty::new(image.clone(), None);
-        let mut volume = FatWriter::new(&mut fs).expect("open for writes");
+        let mut volume = FatWriter::new(&mut fs, checked_locks()).expect("open for writes");
         let errors = run(&mut volume, &mut fs);
         assert!(errors.is_empty(), "{errors:?}");
         volume.finish(&mut fs).expect("finish");
@@ -134,7 +134,7 @@ fn a_write_error_keeps_the_volume_consistent() {
         let mut fail_at = 0;
         loop {
             let mut fs = Faulty::new(layout.build(), Some(fail_at));
-            let mut volume = FatWriter::new(&mut fs).expect("open for writes");
+            let mut volume = FatWriter::new(&mut fs, checked_locks()).expect("open for writes");
             run(&mut volume, &mut fs);
             if volume.finish(&mut fs).is_err() {
                 volume.finish(&mut fs).expect("finish again");
@@ -163,7 +163,7 @@ fn a_damaged_volume_gives_errors_and_no_panic() {
     };
     for layout in [FAT12, FAT16, FAT32] {
         let mut fs = Faulty::new(layout.build(), None);
-        let mut volume = FatWriter::new(&mut fs).expect("open for writes");
+        let mut volume = FatWriter::new(&mut fs, checked_locks()).expect("open for writes");
         run(&mut volume, &mut fs);
         volume.finish(&mut fs).expect("finish");
         let clean = fs.inner.into_inner();
@@ -179,7 +179,7 @@ fn a_damaged_volume_gives_errors_and_no_panic() {
             image[..512].copy_from_slice(&clean[..512]);
             image[11 + random(40)] = [0, 1, 2, 0x80, 0xFF][random(5)];
             let mut fs = Faulty::new(image, None);
-            if let Ok(mut volume) = FatWriter::new(&mut fs) {
+            if let Ok(mut volume) = FatWriter::new(&mut fs, checked_locks()) {
                 run(&mut volume, &mut fs);
                 // The result can be an error, because the volume is damaged.
                 let _ = volume.finish(&mut fs);

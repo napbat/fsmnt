@@ -143,6 +143,9 @@ pub(crate) fn mount(
     on_mount: impl FnOnce(),
 ) -> Result<(), MountError> {
     let handler = DokanFs::new(fs, config);
+    // Dokany has one thread for each processor, but at least 2 and at most 16, and a request
+    // keeps its thread while it waits for the source. `ALLOW_IPC_BATCHING` promises more
+    // threads, but Dokany 2.3.1 then loses requests until they time out.
     let flags = if config.is_writable() {
         MountFlags::empty()
     } else {

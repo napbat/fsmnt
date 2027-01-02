@@ -8,9 +8,10 @@ use fs_exfat::{
     ExFatTimestamp, ExFatWriter,
 };
 use fsmnt_parser_core::io::{Read, Seek, Write, WriteAt};
-use fsmnt_vfs::{FsEntry, FsResult, MetadataChange};
+use fsmnt_parser_core::sync::Locks;
+use fsmnt_vfs::{FsEntry, FsMetadata, FsResult, MetadataChange};
 
-use super::{ExFatFilesystem, ExFatFormat, list};
+use super::{ExFatFilesystem, ExFatFormat, list, ts_to_utc};
 use crate::adapter::{FormatFilesystem, WritableFormat, WritableVolume, volume_writer};
 
 /// An `exFAT` volume that can change its source.
@@ -40,8 +41,22 @@ volume_writer!(ExFatWriter {
     // The last value is a valid offset of 0 from UTC.
     start: ExFatTimestamp::new(1 << 5 | 1, 0, 0, 0x80),
     convert: ExFatTimestamp::from_chrono,
+    new_file: new_file,
     list: list_directory,
 });
+
+fn new_file(time: ExFatTimestamp) -> FsMetadata {
+    // The time of the last access has steps of two seconds.
+    let (date, seconds) = (time.raw_date(), time.raw_time());
+    let accessed = ExFatTimestamp::new(date, seconds, 0, time.utc_offset_raw());
+    FsMetadata {
+        allocated: Some(0),
+        created: ts_to_utc(time),
+        modified: ts_to_utc(time),
+        accessed: ts_to_utc(accessed),
+        ..FsMetadata::default()
+    }
+}
 
 fn list_directory<T: Read + Seek>(
     exfat: &ExFat,

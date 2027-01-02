@@ -21,18 +21,35 @@ use super::requests::{self, Source};
 /// The lines `1` to `3000`.
 pub(super) static NUMBERS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/numbers.txt"));
 
+/// The fscrypt master key of a file.
+#[derive(Clone, Copy)]
+pub(super) enum Key {
+    /// The hash of a text.
+    HashOf(&'static str),
+    /// The bytes from 0 to 63.
+    Counting,
+}
+
+impl Key {
+    fn bytes(self) -> [u8; 64] {
+        match self {
+            Self::HashOf(text) => Sha512::digest(text).into(),
+            Self::Counting => core::array::from_fn(|index| index.to_le_bytes()[0]),
+        }
+    }
+}
+
 /// A file of a volume.
 pub(super) struct Case {
     pub(super) name: &'static str,
     pub(super) format: DetectedBootSector,
-    /// The text whose hash is the master key of the file.
-    pub(super) key: Option<&'static str>,
+    pub(super) key: Option<Key>,
     pub(super) path: &'static str,
     /// The start of the file.
     pub(super) content: &'static [u8],
 }
 
-static CASES: [(Image, Case); 10] = [
+static CASES: [(Image, Case); 13] = [
     (
         image!("apfs"),
         Case::new(
@@ -73,7 +90,7 @@ static CASES: [(Image, Case); 10] = [
     (
         image!("ext"),
         Case {
-            key: Some("tracium-fscrypt-v2-fixture"),
+            key: Some(Key::HashOf("tracium-fscrypt-v2-fixture")),
             ..Case::new(
                 "ext4",
                 DetectedBootSector::Ext,
@@ -85,7 +102,7 @@ static CASES: [(Image, Case); 10] = [
     (
         image!("ext"),
         Case {
-            key: Some("tracium-fscrypt-v2-adiantum-fixture"),
+            key: Some(Key::HashOf("tracium-fscrypt-v2-adiantum-fixture")),
             ..Case::new(
                 "ext4 with Adiantum",
                 DetectedBootSector::Ext,
@@ -97,12 +114,45 @@ static CASES: [(Image, Case); 10] = [
     (
         image!("ext"),
         Case {
-            key: Some("tracium-fscrypt-v2-hctr2-fixture"),
+            key: Some(Key::HashOf("tracium-fscrypt-v2-hctr2-fixture")),
             ..Case::new(
                 "ext4 with HCTR2",
                 DetectedBootSector::Ext,
                 "/v2_hctr2_dir/hello.txt",
                 b"hctr2 hello\n",
+            )
+        },
+    ),
+    // Clusters with LZ4.
+    (
+        image!("f2fs-lz4"),
+        Case::new(
+            "F2FS with LZ4",
+            DetectedBootSector::F2fs,
+            "/library-0.so",
+            b"dbljkghpneebmal ogncndlaipdbhabl  nhnmnimfecghfojh paflh mpld9000000\n",
+        ),
+    ),
+    // Only `fsync` wrote the file, after the last checkpoint.
+    (
+        image!("f2fs-unclean"),
+        Case::new(
+            "F2FS after an unclean stop",
+            DetectedBootSector::F2fs,
+            "/synced/was-inline",
+            b"heohijfkpbjelkabionocfjgdpkgilmnf mecheoancnhc h fejdjmkaleho6500000\n",
+        ),
+    ),
+    // Names with AES-256-HCTR2 and IV_INO_LBLK_64, in a casefolded directory.
+    (
+        image!("f2fs-hctr2"),
+        Case {
+            key: Some(Key::Counting),
+            ..Case::new(
+                "F2FS with HCTR2",
+                DetectedBootSector::F2fs,
+                "/crypt-hctr2-casefold/content",
+                b"a secret\n",
             )
         },
     ),
@@ -186,10 +236,7 @@ impl Case {
         source: impl Fn() -> FsResult<Box<dyn ReadAt>>,
     ) {
         console::print(format_args!("{}\n", self.name));
-        let keys = self.key.map(|text| {
-            let key: [u8; 64] = Sha512::digest(text).into();
-            FscryptKeySpec::v2(key.to_vec())
-        });
+        let keys = self.key.map(|key| FscryptKeySpec::v2(key.bytes().to_vec()));
         let options = FilesystemOpenOptions::new().with_fscrypt_keys(keys.into_iter().collect());
         let open = || {
             let source = source()?;

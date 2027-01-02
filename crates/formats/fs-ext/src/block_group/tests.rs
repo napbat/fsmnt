@@ -60,8 +60,8 @@ fn free_clusters_after_init_subtracts_reserved_gdt_blocks() {
     };
 
     assert_eq!(
-        free_clusters_after_init(&with_reserved, 0, &gdp),
-        free_clusters_after_init(&without_reserved, 0, &gdp) - 2
+        free_clusters_after_init(&with_reserved, 0, &gdp).expect("the count"),
+        free_clusters_after_init(&without_reserved, 0, &gdp).expect("the count") - 2
     );
 }
 
@@ -96,7 +96,7 @@ fn free_clusters_after_init_counts_reserved_clusters_relative_to_group() {
     };
 
     assert_eq!(
-        free_clusters_after_init(&ext, 0, &gdp),
+        free_clusters_after_init(&ext, 0, &gdp).expect("the count"),
         14,
         "metadata at absolute blocks 1,2,3,4,9 occupies local clusters 0 and 2"
     );
@@ -317,8 +317,8 @@ fn descriptor_block_loc_classical_1k_with_first_data_block_zero() {
     assert_eq!(descriptor_block_loc(&layout, 0), 2);
     assert_eq!(descriptor_block_loc(&layout, 1), 3);
 
-    let mut reserved = alloc::collections::BTreeSet::new();
-    reserve_gdt_blocks_resident_in_group(&layout, 0, &mut reserved);
+    let mut reserved = crate::sorted_map::SortedSet::new();
+    reserve_gdt_blocks_resident_in_group(&layout, 0, &mut reserved).expect("the blocks");
     assert_eq!(reserved.into_iter().collect::<Vec<_>>(), [2]);
 }
 
@@ -553,8 +553,8 @@ fn reserve_classical_only_matches_legacy_span() {
         reserved_gdt_blocks: 7,
     })
     .unwrap();
-    let mut reserved = alloc::collections::BTreeSet::new();
-    reserve_gdt_blocks_resident_in_group(&layout, 0, &mut reserved);
+    let mut reserved = crate::sorted_map::SortedSet::new();
+    reserve_gdt_blocks_resident_in_group(&layout, 0, &mut reserved).expect("the blocks");
     // 1 contiguous GDT block + 7 reserved_gdt_blocks = 8 blocks.
     assert_eq!(reserved.len(), 8);
     // Starting at group_first + 1 = 1.
@@ -582,8 +582,8 @@ fn reserve_meta_bg_pure_reserves_one_block_per_metagroup_position() {
         reserved_gdt_blocks: 0,
     })
     .unwrap();
-    let mut reserved = alloc::collections::BTreeSet::new();
-    reserve_gdt_blocks_resident_in_group(&layout, 0, &mut reserved);
+    let mut reserved = crate::sorted_map::SortedSet::new();
+    reserve_gdt_blocks_resident_in_group(&layout, 0, &mut reserved).expect("the blocks");
     // Pure META_BG, no classical span. Group 0 hosts metagroup 0's primary.
     assert_eq!(reserved.len(), 1);
     assert!(reserved.contains(&descriptor_block_loc(&layout, 0)));
@@ -592,13 +592,13 @@ fn reserve_meta_bg_pure_reserves_one_block_per_metagroup_position() {
     // sparse-super group. The caller must reserve META_BG primary blocks even
     // when group_has_super(group) is false.
     reserved.clear();
-    reserve_gdt_blocks_resident_in_group(&layout, 32, &mut reserved);
+    reserve_gdt_blocks_resident_in_group(&layout, 32, &mut reserved).expect("the blocks");
     assert_eq!(reserved.len(), 1);
     assert!(reserved.contains(&descriptor_block_loc(&layout, 1)));
 
     // Backup1 of metagroup 0: group 1 (sparse-super). primary_bg+1 = 1.
     reserved.clear();
-    reserve_gdt_blocks_resident_in_group(&layout, 1, &mut reserved);
+    reserve_gdt_blocks_resident_in_group(&layout, 1, &mut reserved).expect("the blocks");
     assert_eq!(reserved.len(), 1);
     assert!(
         reserved.contains(&1026),
@@ -607,7 +607,7 @@ fn reserve_meta_bg_pure_reserves_one_block_per_metagroup_position() {
 
     // Backup2 of metagroup 0: group 31 (non-sparse-super). primary_bg+dpb-1 = 31.
     reserved.clear();
-    reserve_gdt_blocks_resident_in_group(&layout, 31, &mut reserved);
+    reserve_gdt_blocks_resident_in_group(&layout, 31, &mut reserved).expect("the blocks");
     assert_eq!(reserved.len(), 1);
     assert!(
         reserved.contains(&31_745),
@@ -632,8 +632,8 @@ fn reserve_meta_bg_mixed_classical_prefix_uses_first_meta_bg_count() {
         reserved_gdt_blocks: 3,
     })
     .unwrap();
-    let mut reserved = alloc::collections::BTreeSet::new();
-    reserve_gdt_blocks_resident_in_group(&layout, 0, &mut reserved);
+    let mut reserved = crate::sorted_map::SortedSet::new();
+    reserve_gdt_blocks_resident_in_group(&layout, 0, &mut reserved).expect("the blocks");
     // Group 0 (sparse-super): 1 classical GDT block + 3 reserved = 4 blocks
     // contiguous starting at group_first + 1 = 2.
     assert!(reserved.contains(&2));
@@ -661,8 +661,8 @@ fn reserve_meta_bg_partial_last_metagroup_dedupes_backups() {
         reserved_gdt_blocks: 0,
     })
     .unwrap();
-    let mut reserved = alloc::collections::BTreeSet::new();
-    reserve_gdt_blocks_resident_in_group(&layout, 32, &mut reserved);
+    let mut reserved = crate::sorted_map::SortedSet::new();
+    reserve_gdt_blocks_resident_in_group(&layout, 32, &mut reserved).expect("the blocks");
     // Group 32 hosts metagroup 1's primary; backup positions collapse onto it.
     assert_eq!(reserved.len(), 1);
     assert!(reserved.contains(&(1u64 + 32 * 1024)));

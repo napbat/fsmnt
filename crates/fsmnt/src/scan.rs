@@ -46,10 +46,10 @@ use std::path::{Path, PathBuf};
 use tracing::debug;
 
 use fsmnt_device::{
-    BTRFS_PRIMARY_SUPERBLOCK_OFFSET, BTRFS_SUPERBLOCK_PROBE_SIZE, DetectedBootSector,
-    ExtStartCheck, FS_DETECT_PROBE_SIZE, HostDriveEnumerator, HostDriveError, HostDriveId, Mbr,
-    ReadAt, SectorReader, ext_root_inode_location, ext_root_inode_plausible, ext_start_check,
-    ext_superblock_info, is_btrfs_primary_superblock,
+    BTRFS_PRIMARY_SUPERBLOCK_OFFSET, DetectedBootSector, ExtStartCheck, FS_DETECT_PROBE_SIZE,
+    HostDriveEnumerator, HostDriveError, HostDriveId, Mbr, ReadAt, SectorReader,
+    ext_root_inode_location, ext_root_inode_plausible, ext_start_check, ext_superblock_info, f2fs,
+    f2fs_size_from_second_superblock, is_btrfs_primary_superblock,
 };
 use fsmnt_image::{ImageOpenError, ImageReader};
 
@@ -312,6 +312,11 @@ pub fn scan_media(
                 break;
             };
             state.classify(&read_media, length, &buffer[..filled], offset, position);
+            if is_second_f2fs_superblock(&buffer[offset..filled])
+                && let Ok(Some(size)) = f2fs_size_from_second_superblock(media, position)
+            {
+                state.record_f2fs(position, size);
+            }
             position = position.saturating_add(options.stride);
         }
     }
@@ -319,11 +324,25 @@ pub fn scan_media(
     Ok(state.into_hits())
 }
 
-/// Bytes past a candidate position every probe together needs: the Btrfs
-/// superblock sits 64 KiB in, further than any other.
+/// Bytes past a candidate position every probe together needs: the second F2FS
+/// superblock can sit 65 KiB in, further than any other.
 fn probe_tail() -> u64 {
-    BTRFS_PRIMARY_SUPERBLOCK_OFFSET
-        .saturating_add(u64::try_from(BTRFS_SUPERBLOCK_PROBE_SIZE).unwrap_or(u64::MAX))
+    let last = f2fs::SECOND_SUPERBLOCK_OFFSETS
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+    last.saturating_add(u64::try_from(f2fs::SUPERBLOCK_PROBE_SIZE).unwrap_or(u64::MAX))
+}
+
+/// Whether the bytes from a candidate position can have the second superblock of an
+/// F2FS volume that starts there.
+fn is_second_f2fs_superblock(tail: &[u8]) -> bool {
+    f2fs::SECOND_SUPERBLOCK_OFFSETS.into_iter().any(|offset| {
+        usize::try_from(offset)
+            .ok()
+            .and_then(|start| tail.get(start..))
+            .is_some_and(|superblock| f2fs::is_second_superblock(superblock, offset))
+    })
 }
 
 /// Read buffer size: [`CHUNK_SIZE`], or the whole of a smaller image, but
@@ -475,6 +494,23 @@ impl ScanState {
                 offset: position,
                 kind,
                 size_bytes,
+                backup_superblocks: Vec::new(),
+            },
+            None,
+        );
+    }
+
+    /// Record an F2FS volume whose first superblock is damaged.
+    fn record_f2fs(&mut self, position: u64, size: u64) {
+        if position < self.covered_end {
+            return;
+        }
+        self.covered_end = position.saturating_add(size);
+        self.push_hit(
+            ScanHit {
+                offset: position,
+                kind: ScanHitKind::Filesystem(DetectedBootSector::F2fs),
+                size_bytes: Some(size),
                 backup_superblocks: Vec::new(),
             },
             None,

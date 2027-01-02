@@ -1,8 +1,10 @@
 use fsmnt_parser_core::bytes::le_u16;
 
+use fsmnt_parser_core::memory::try_collect;
+
 use super::{
-    BTreeMap, BTreeSet, BlockClass, Ext, ExtError, GroupTally, MutatorError, MutatorResult,
-    ScratchBlock,
+    BlockClass, Ext, ExtError, GroupTally, MutatorError, MutatorResult, ScratchBlock, SortedMap,
+    SortedSet,
 };
 
 /// Apply a group tally's freed counts to a raw group descriptor byte slice.
@@ -25,24 +27,28 @@ pub(super) fn apply_group_tally(ext: &Ext, desc_bytes: &mut [u8], tally: GroupTa
         .saturating_sub(u32::try_from(tally.clusters_allocated).unwrap_or(u32::MAX));
     write_desc_u32_split(desc_bytes, 0x0C, hi_off, updated);
 
-    // bg_free_inodes_count: add inodes_freed.
+    // bg_free_inodes_count: add inodes_freed, subtract inodes_allocated.
     let hi_off = is_64.then_some(0x2E);
     let current = read_desc_u32_split(desc_bytes, 0x0E, hi_off);
     write_desc_u32_split(
         desc_bytes,
         0x0E,
         hi_off,
-        current.saturating_add(tally.inodes_freed),
+        current
+            .saturating_add(tally.inodes_freed)
+            .saturating_sub(tally.inodes_allocated),
     );
 
-    // bg_used_dirs_count: subtract dirs_freed.
+    // bg_used_dirs_count: add dirs_allocated, subtract dirs_freed.
     let hi_off = is_64.then_some(0x30);
     let current = read_desc_u32_split(desc_bytes, 0x10, hi_off);
     write_desc_u32_split(
         desc_bytes,
         0x10,
         hi_off,
-        current.saturating_sub(tally.dirs_freed),
+        current
+            .saturating_add(tally.dirs_allocated)
+            .saturating_sub(tally.dirs_freed),
     );
 }
 
@@ -139,13 +145,14 @@ pub(super) fn write_desc_u32_split(
 
 /// Apply accumulated free-count totals to the raw sb-host block bytes.
 ///
-/// Modifies `s_free_blocks_count_lo` (0x0C) and `_hi` (0x150 if 64-bit),
+/// Modifies `s_free_blocks_count_lo` (0x0C) and `_hi` (0x158 if 64-bit),
 /// and `s_free_inodes_count` (0x10) within the 1024-byte superblock region.
+/// Each pair has the freed units and the allocated units.
 pub(super) fn apply_sb_tallies(
     ext: &Ext,
     sb_bytes: &mut [u8],
-    clusters_freed: u64,
-    inodes_freed: u64,
+    (clusters_freed, clusters_allocated): (u64, u64),
+    (inodes_freed, inodes_allocated): (u64, u64),
 ) {
     // The superblock occupies bytes 1024..2048 on >1 KiB-block filesystems,
     // or bytes 0..1024 on 1 KiB-block filesystems. All sb field offsets below
@@ -154,22 +161,26 @@ pub(super) fn apply_sb_tallies(
 
     let current_lo = u32::from_le_bytes(sb_bytes[sb_off + 0x0C..sb_off + 0x10].try_into().unwrap());
     let current_hi = if ext.is_64bit {
-        u32::from_le_bytes(sb_bytes[sb_off + 0x150..sb_off + 0x154].try_into().unwrap())
+        u32::from_le_bytes(sb_bytes[sb_off + 0x158..sb_off + 0x15C].try_into().unwrap())
     } else {
         0
     };
     let current_blocks = (u64::from(current_hi) << 32) | u64::from(current_lo);
-    let new_blocks = current_blocks.saturating_add(clusters_freed);
+    let new_blocks = current_blocks
+        .saturating_add(clusters_freed)
+        .saturating_sub(clusters_allocated);
     let new_block_bytes = new_blocks.to_le_bytes();
     sb_bytes[sb_off + 0x0C..sb_off + 0x10].copy_from_slice(&new_block_bytes[..4]);
     if ext.is_64bit {
-        sb_bytes[sb_off + 0x150..sb_off + 0x154].copy_from_slice(&new_block_bytes[4..]);
+        sb_bytes[sb_off + 0x158..sb_off + 0x15C].copy_from_slice(&new_block_bytes[4..]);
     }
 
     let current_inodes =
         u32::from_le_bytes(sb_bytes[sb_off + 0x10..sb_off + 0x14].try_into().unwrap());
-    let new_inodes =
-        u32::try_from(u64::from(current_inodes).saturating_add(inodes_freed)).unwrap_or(u32::MAX);
+    let new_inodes = u64::from(current_inodes)
+        .saturating_add(inodes_freed)
+        .saturating_sub(inodes_allocated);
+    let new_inodes = u32::try_from(new_inodes).unwrap_or(u32::MAX);
     sb_bytes[sb_off + 0x10..sb_off + 0x14].copy_from_slice(&new_inodes.to_le_bytes());
 }
 
@@ -180,7 +191,7 @@ pub(super) fn apply_sb_tallies(
 /// `recompute_group_descriptor_checksums`.
 pub(super) fn recompute_block_checksums(
     ext: &Ext,
-    blocks: &mut BTreeMap<u64, ScratchBlock>,
+    blocks: &mut SortedMap<u64, ScratchBlock>,
 ) -> MutatorResult<()> {
     use crate::checksum;
     if !ext.has_metadata_csum() {
@@ -189,7 +200,7 @@ pub(super) fn recompute_block_checksums(
     let seed = ext.checksum_seed.unwrap_or(0);
 
     // Collect the block numbers that need processing so we can iterate mutably.
-    let block_nums: alloc::vec::Vec<u64> = blocks.keys().copied().collect();
+    let block_nums: alloc::vec::Vec<u64> = try_collect(blocks.keys().copied())?;
 
     for block_num in block_nums {
         let scratch = blocks.get_mut(&block_num).expect("just collected from map");
@@ -197,7 +208,7 @@ pub(super) fn recompute_block_checksums(
             BlockClass::InodeTable { .. } => {
                 let inode_size = usize::from(ext.inode_size);
                 let mutated: alloc::vec::Vec<u32> =
-                    scratch.mutated_inodes.iter().copied().collect();
+                    try_collect(scratch.mutated_inodes.iter().copied())?;
                 for inum in mutated {
                     let index_in_group = (inum - 1) % ext.inodes_per_group;
                     let byte_offset_in_group = u64::from(index_in_group)
@@ -215,7 +226,8 @@ pub(super) fn recompute_block_checksums(
                     let slot_bytes = &mut scratch.content[slot_offset..slot_offset + inode_size];
                     // Read generation at offset 0x64 before zeroing anything.
                     let generation = u32::from_le_bytes(slot_bytes[0x64..0x68].try_into().unwrap());
-                    let has_hi = inode_size > 128;
+                    // `EXT4_FITS_IN_INODE` of the kernel.
+                    let has_hi = inode_size > 128 && le_u16(slot_bytes, 0x80) >= 4;
                     // Zero checksum fields before computing so they feed as 0.
                     slot_bytes[0x7C..0x7E].copy_from_slice(&[0u8; 2]);
                     if has_hi {
@@ -239,17 +251,12 @@ pub(super) fn recompute_block_checksums(
                 owner_inode,
                 owner_generation,
             } => {
-                let csum = checksum::compute_extent_block_csum(
+                checksum::store_extent_block_csum(
                     seed,
                     owner_inode,
                     owner_generation,
-                    &scratch.content,
+                    &mut scratch.content,
                 );
-                let eh_max = u16::from_le_bytes([scratch.content[4], scratch.content[5]]) as usize;
-                let tail_off = 12 + eh_max * 12;
-                if tail_off + 4 <= scratch.content.len() {
-                    scratch.content[tail_off..tail_off + 4].copy_from_slice(&csum.to_le_bytes());
-                }
             }
             BlockClass::OrphanFileBlock {
                 file_inode,
@@ -275,6 +282,7 @@ pub(super) fn recompute_block_checksums(
             BlockClass::BlockBitmap { .. }
             | BlockClass::InodeBitmap { .. }
             | BlockClass::GroupDescriptor { .. }
+            | BlockClass::FileData
             | BlockClass::IndirectBlock => {
                 // Legacy ext2/3 indirect pointer blocks have no per-block checksum
                 // on any ext filesystem version. Bitmap and descriptor checksums
@@ -289,8 +297,8 @@ pub(super) fn recompute_block_checksums(
 /// then recompute `bg_checksum` for every group descriptor scratch block.
 pub(super) fn recompute_group_descriptor_checksums(
     ext: &Ext,
-    blocks: &mut BTreeMap<u64, ScratchBlock>,
-    dirty_groups: &BTreeSet<u32>,
+    blocks: &mut SortedMap<u64, ScratchBlock>,
+    dirty_groups: &SortedSet<u32>,
 ) -> MutatorResult<()> {
     use crate::checksum;
 
@@ -300,23 +308,27 @@ pub(super) fn recompute_group_descriptor_checksums(
     if ext.has_metadata_csum() {
         let seed = ext.checksum_seed.unwrap_or(0);
         let dpb = ext.gdt_layout.desc_per_block();
+        // The checksum covers only the bits of the group, not the whole block.
+        let covered = |content: &[u8], bits: u32| {
+            let bytes = (bits / 8) as usize;
+            let covered = content.get(..bytes).unwrap_or(content);
+            checksum::compute_bitmap_csum(seed, covered)
+        };
 
         for &group in dirty_groups {
             // Compute CRC pairs under immutable borrow, then apply under
             // mutable borrow — avoids cloning full bitmap blocks (up to 64 KiB
             // each) that the previous snapshot approach required.
-            let pairs: alloc::vec::Vec<(BlockClass, (u16, u16))> = blocks
-                .values()
-                .filter_map(|s| match s.class {
+            let pairs: alloc::vec::Vec<(BlockClass, (u16, u16))> =
+                try_collect(blocks.values().filter_map(|s| match s.class {
                     BlockClass::BlockBitmap { group: g } if g == group => {
-                        Some((s.class, checksum::compute_bitmap_csum(seed, &s.content)))
+                        Some((s.class, covered(&s.content, ext.clusters_per_group)))
                     }
                     BlockClass::InodeBitmap { group: g } if g == group => {
-                        Some((s.class, checksum::compute_bitmap_csum(seed, &s.content)))
+                        Some((s.class, covered(&s.content, ext.inodes_per_group)))
                     }
                     _ => None,
-                })
-                .collect();
+                }))?;
 
             if pairs.is_empty() {
                 continue;
@@ -353,13 +365,11 @@ pub(super) fn recompute_group_descriptor_checksums(
     }
 
     // Step B: recompute bg_checksum on every dirty GDT scratch block.
-    let gdt_blocks: alloc::vec::Vec<(u64, u32)> = blocks
-        .iter()
-        .filter_map(|(&b, s)| match s.class {
+    let gdt_blocks: alloc::vec::Vec<(u64, u32)> =
+        try_collect(blocks.iter().filter_map(|(&b, s)| match s.class {
             BlockClass::GroupDescriptor { desc_block_nr } => Some((b, desc_block_nr)),
             _ => None,
-        })
-        .collect();
+        }))?;
 
     let dpb = ext.gdt_layout.desc_per_block();
     for (gdt_block, desc_block_nr) in gdt_blocks {

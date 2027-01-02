@@ -1,4 +1,4 @@
-use fsmnt_parser_core::io::{ChainCursor, FsReadSeek, read_chain};
+use fsmnt_parser_core::io::{ChainCursor, ChainStart, FsReadSeek, read_chain};
 use fsmnt_parser_core::memory::Spare;
 
 use crate::error::{FatError, Result};
@@ -23,6 +23,8 @@ pub(crate) struct Content {
     pub(crate) geometry: FatFileGeometry,
     /// `None` for a file without data.
     pub(crate) first_cluster: Option<u32>,
+    /// See [`ChainStart::version`].
+    pub(crate) version: u64,
     pub(crate) size: u64,
 }
 
@@ -41,7 +43,9 @@ impl Content {
         match self.first_cluster {
             Some(first) if count > 0 => {
                 let buffer = &mut buffer[..count];
-                read_chain(&self.geometry, fs, first, cursors, offset, buffer)
+                let version = self.version;
+                let chain = ChainStart { first, version };
+                read_chain(&self.geometry, fs, chain, cursors, offset, buffer)
             }
             _ => Ok(0),
         }
@@ -69,6 +73,7 @@ impl FatFileValue {
             content: Content {
                 geometry: fat.file_geometry(),
                 first_cluster,
+                version: 0,
                 size: data_size,
             },
             cursors: Spare::new(),

@@ -1,4 +1,24 @@
 //! The operations of a mounted volume, without the Dokan protocol.
+//!
+//! # Requests at the same time
+//!
+//! Dokany calls from several threads, and the filesystem orders its own operations.
+//! The locks here only keep together what one request does in several steps. A request
+//! takes them in this order, and leaves out those that it does not need:
+//!
+//! 1. The names in [`Paths`]: an open shares its path. A creation, a removal and a
+//!    rename have their paths alone. A request takes these names one time.
+//! 2. [`Node::share`] or [`Node::alone`]: a request with a handle shares the node, so
+//!    the path and the open file stay valid. A rename, a removal and a change of the
+//!    attributes have it alone. Only a request that has the names alone takes more
+//!    than one node.
+//! 3. [`Node::share_end`] or [`Node::keep_end`]: a write at a position shares the end
+//!    of the file. An append and a change of the size keep it.
+//! 4. The map of the [`Nodes`], and after it the state of a [`Node`].
+//!
+//! A request keeps the locks of the steps 1 to 3 while the filesystem works. They stop
+//! only requests for the same names or the same file. It holds a lock of step 4 only to
+//! copy or to change a value, and closes a file after it.
 
 mod write;
 
@@ -8,20 +28,19 @@ use dokan::{CreatedFile, DiskSpace, EntryKind, FileInfo, NtStatus, OperationResu
 use fsmnt_vfs::{FsEntry, FsError, FsMetadata, MountConfig, OpenedTarget, TargetFilesystem};
 
 use super::convert::meta_to_file_info;
-use super::node::{FileHandle, Node, NodeState, Nodes};
+use super::node::{FileHandle, Node, Nodes};
 use super::status::failed;
 use crate::dokan::cache::{CachedMetadata, MetadataCache};
-use crate::volume::{SharedFilesystem, read_all, total_bytes};
+use crate::paths::Paths;
+use crate::volume::{read_all, total_bytes};
 
 pub(super) use write::CreateRequest;
 
-/// Answers the callbacks that Dokan makes on several threads.
-///
-/// An operation that needs more than one lock takes them in the order of the
-/// fields, and the lock of a [`Node`] last. Only the first lock stays during the
-/// work of the filesystem.
+/// Answers the callbacks that Dokan makes on several threads. The module
+/// documentation tells the order of the locks.
 pub(super) struct DokanFs {
-    fs: SharedFilesystem,
+    fs: Box<dyn TargetFilesystem>,
+    paths: Paths,
     /// The metadata of recent paths. Only a read-only volume uses it: there a
     /// path never changes.
     metadata: MetadataCache,
@@ -44,7 +63,8 @@ impl DokanFs {
         let free_bytes = fs.free_space().unwrap_or(total_bytes);
 
         Self {
-            fs: SharedFilesystem::new(fs, config),
+            fs,
+            paths: Paths::new(config.is_writable()),
             metadata: MetadataCache::new(),
             nodes: Mutex::new(Nodes::default()),
             filesystem_name: config.fsname.as_str().into(),
@@ -68,13 +88,14 @@ impl DokanFs {
             Some(CachedMetadata::Found(metadata)) => (metadata, None),
             Some(CachedMetadata::Missing) => return Err(NtStatus::OBJECT_NAME_NOT_FOUND),
             None => {
-                let target = self.resolve_target(&*self.fs.read(), &path)?;
+                let target = self.resolve_target(&path)?;
                 (target.metadata().clone(), Some(Arc::new(target)))
             }
         };
         let is_dir = metadata.is_dir;
+        let (context, _) = FileHandle::new(Node::new(path, metadata, target), None);
         Ok(CreatedFile {
-            context: FileHandle::new(Node::new(path, metadata, target)),
+            context,
             kind: entry_kind(is_dir),
             is_new: false,
         })
@@ -82,12 +103,8 @@ impl DokanFs {
 
     /// Resolve a target through the parser. A read-only volume records the
     /// result.
-    fn resolve_target(
-        &self,
-        fs: &dyn TargetFilesystem,
-        path: &str,
-    ) -> OperationResult<OpenedTarget> {
-        let result = fs.open(path);
+    fn resolve_target(&self, path: &str) -> OperationResult<OpenedTarget> {
+        let result = self.fs.open(path);
         if !self.writable {
             match &result {
                 Ok(target) => self.metadata.insert_found(path, target.metadata().clone()),
@@ -98,22 +115,15 @@ impl DokanFs {
         result.map_err(failed("open", path))
     }
 
-    /// Returns the parser state of a node, and makes it if there is none.
-    fn target(&self, fs: &dyn TargetFilesystem, node: &Node) -> OperationResult<Arc<OpenedTarget>> {
-        let path = {
-            let node = node.lock();
-            if let Some(target) = &node.target {
-                return Ok(Arc::clone(target));
-            }
-            if node.removed {
-                return Err(NtStatus::OBJECT_NAME_NOT_FOUND);
-            }
-            node.path.clone()
-        };
-        // No change can run now, so the path stays the same.
-        let target = Arc::new(self.resolve_target(fs, &path)?);
-        // Another request can have opened it in between.
-        Ok(Arc::clone(node.lock().target.get_or_insert(target)))
+    /// Returns the parser state of a node, and makes it if there is none. The caller
+    /// shares the node.
+    fn target(&self, node: &Node) -> OperationResult<Arc<OpenedTarget>> {
+        if let Some(target) = &node.lock().target {
+            return Ok(Arc::clone(target));
+        }
+        let path = node.path().ok_or(NtStatus::OBJECT_NAME_NOT_FOUND)?;
+        // Another request can open it at the same time.
+        Ok(node.keep_target(Arc::new(self.resolve_target(&path)?)))
     }
 
     /// Seed child metadata from the listing that already supplied it.
@@ -139,25 +149,31 @@ impl DokanFs {
         handle: &FileHandle,
         visit: impl FnMut(&FsEntry) -> bool,
     ) -> OperationResult<()> {
-        let fs = self.fs.read();
+        let node = &handle.node;
+        let shared = node.share();
         if self.writable {
             // The directory can have changed since the handle was opened.
-            let path = handle.node.lock().path.clone();
-            let entries = fs.read_dir(&path).map_err(failed("list", &path))?;
-            drop(fs);
-            fsmnt_vfs::filter_entries(&entries).all(visit);
+            let path = node.lock().path.clone();
+            let entries = self.fs.read_dir(&path).map_err(failed("list", &path))?;
+            drop(shared);
+            fsmnt_vfs::filter_entries(&entries)
+                .map_err(failed("list", &path))?
+                .all(visit);
             return Ok(());
         }
 
-        let target = self.target(&*fs, &handle.node)?;
+        let target = self.target(node)?;
         let OpenedTarget::Directory(directory) = &*target else {
             return Err(NtStatus::UNSUCCESSFUL);
         };
-        let entries = fs
+        let entries = self
+            .fs
             .opened_directory_entries(directory)
             .map_err(failed("list", directory.path()))?;
-        self.cache_directory_entries(directory.path(), fsmnt_vfs::filter_entries(entries));
-        fsmnt_vfs::filter_entries(entries).all(visit);
+        let visible =
+            || fsmnt_vfs::filter_entries(entries).map_err(failed("list", directory.path()));
+        self.cache_directory_entries(directory.path(), visible()?);
+        visible()?.all(visit);
         Ok(())
     }
 
@@ -169,28 +185,41 @@ impl DokanFs {
         offset: u64,
         buffer: &mut [u8],
     ) -> OperationResult<usize> {
-        let fs = self.fs.read();
-        let target = self.target(&*fs, &handle.node)?;
+        let _shared = handle.node.share();
+        let target = self.target(&handle.node)?;
         let OpenedTarget::File(file) = &*target else {
             return Err(NtStatus::UNSUCCESSFUL);
         };
         read_all(offset, buffer, |offset, buffer| {
-            fs.read_open_file(file, offset, buffer)
+            self.fs.read_open_file(file, offset, buffer)
         })
         .map_err(failed("read", file.path()))
     }
 
     pub(super) fn file_info(&self, handle: &FileHandle) -> FileInfo {
         if self.writable {
-            let metadata = refreshed(&*self.fs.read(), &handle.node);
-            return meta_to_file_info(&metadata, true);
+            let _shared = handle.node.share();
+            return meta_to_file_info(&self.refreshed(&handle.node), true);
         }
         meta_to_file_info(&handle.node.lock().metadata, false)
     }
 
+    /// Returns the metadata of a node on a writable volume, and stores them. The caller
+    /// shares the node or has it alone.
+    ///
+    /// A removed file keeps the last known metadata.
+    fn refreshed(&self, node: &Node) -> FsMetadata {
+        let current = node.path().and_then(|path| self.fs.metadata(&path).ok());
+        let mut state = node.lock();
+        if let Some(metadata) = current {
+            state.metadata = metadata;
+        }
+        state.metadata.clone()
+    }
+
     pub(super) fn disk_space(&self) -> DiskSpace {
         let free_bytes = if self.writable {
-            self.fs.read().free_space().unwrap_or(self.total_bytes)
+            self.fs.free_space().unwrap_or(self.total_bytes)
         } else {
             self.free_bytes
         };
@@ -208,26 +237,6 @@ fn entry_kind(is_dir: bool) -> EntryKind {
     } else {
         EntryKind::File
     }
-}
-
-/// Returns the metadata of a node on a writable volume, and stores them.
-///
-/// A removed file keeps the last known metadata.
-fn refreshed(fs: &dyn TargetFilesystem, node: &Node) -> FsMetadata {
-    let (path, is_removed) = {
-        let node = node.lock();
-        (node.path.clone(), node.removed)
-    };
-    let current = if is_removed {
-        None
-    } else {
-        fs.metadata(&path).ok()
-    };
-    let mut node = node.lock();
-    if let Some(metadata) = current {
-        node.metadata = metadata;
-    }
-    node.metadata.clone()
 }
 
 #[cfg(test)]

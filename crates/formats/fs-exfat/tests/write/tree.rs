@@ -3,14 +3,14 @@
 use fs_exfat::{
     ExFatAttributeChange, ExFatError, ExFatFileAttributes, ExFatTimestamp, ExFatWriter,
 };
-use fsmnt_testkit::Cursor;
+use fsmnt_testkit::{Cursor, checked_locks};
 
 use crate::support::{LARGE, LAYOUTS, MEDIUM, SMALL, TIME, check, entry, pattern};
 
 #[test]
 fn names_ignore_the_case_as_the_volume_says() {
     let mut fs = Cursor::new(MEDIUM.build());
-    let mut volume = ExFatWriter::new(&mut fs).expect("open for writes");
+    let volume = ExFatWriter::new(&mut fs, checked_locks()).expect("open for writes");
     for name in ["Größe 日本.txt", ".profile", "a", "ß"] {
         volume
             .create_file(&mut fs, name, TIME)
@@ -28,7 +28,7 @@ fn names_ignore_the_case_as_the_volume_says() {
 #[test]
 fn a_name_that_exfat_cannot_store_is_an_error() {
     let mut fs = Cursor::new(SMALL.build());
-    let mut volume = ExFatWriter::new(&mut fs).expect("open for writes");
+    let volume = ExFatWriter::new(&mut fs, checked_locks()).expect("open for writes");
     let long = "x".repeat(256);
     for name in ["a:b", "a*", "tab\t", "dot.", "space ", &long] {
         let result = volume.create_file(&mut fs, name, TIME);
@@ -49,7 +49,7 @@ fn a_name_that_exfat_cannot_store_is_an_error() {
 fn directories_grow_and_give_their_slots_back() {
     for layout in LAYOUTS {
         let mut fs = Cursor::new(layout.build());
-        let mut volume = ExFatWriter::new(&mut fs).expect("open for writes");
+        let mut volume = ExFatWriter::new(&mut fs, checked_locks()).expect("open for writes");
         volume
             .create_directory(&mut fs, "sub", TIME)
             .expect("create a directory");
@@ -85,7 +85,7 @@ fn directories_grow_and_give_their_slots_back() {
 #[test]
 fn slots_after_the_end_of_a_directory_stay_hidden() {
     let mut fs = Cursor::new(LARGE.build());
-    let mut volume = ExFatWriter::new(&mut fs).expect("open for writes");
+    let volume = ExFatWriter::new(&mut fs, checked_locks()).expect("open for writes");
     for name in ["one", "two", "three"] {
         volume
             .create_file(&mut fs, name, TIME)
@@ -101,7 +101,7 @@ fn slots_after_the_end_of_a_directory_stay_hidden() {
     let mut image = fs.into_inner();
     image[first] = 0;
     let mut fs = Cursor::new(image);
-    let mut volume = ExFatWriter::new(&mut fs).expect("open for writes");
+    let volume = ExFatWriter::new(&mut fs, checked_locks()).expect("open for writes");
     for (count, name) in (1..).zip(["new", "a name with more than fifteen letters"]) {
         volume
             .create_file(&mut fs, name, TIME)
@@ -114,7 +114,7 @@ fn slots_after_the_end_of_a_directory_stay_hidden() {
 fn rename_moves_replaces_and_changes_the_case() {
     for layout in LAYOUTS {
         let mut fs = Cursor::new(layout.build());
-        let mut volume = ExFatWriter::new(&mut fs).expect("open for writes");
+        let mut volume = ExFatWriter::new(&mut fs, checked_locks()).expect("open for writes");
         for path in ["one", "one/two", "three", "empty"] {
             volume
                 .create_directory(&mut fs, path, TIME)
@@ -169,7 +169,7 @@ fn rename_moves_replaces_and_changes_the_case() {
 #[test]
 fn a_directory_goes_only_when_it_is_empty() {
     let mut fs = Cursor::new(SMALL.build());
-    let mut volume = ExFatWriter::new(&mut fs).expect("open for writes");
+    let volume = ExFatWriter::new(&mut fs, checked_locks()).expect("open for writes");
     let free = volume.free_clusters();
     volume
         .create_directory(&mut fs, "sub", TIME)
@@ -197,7 +197,7 @@ fn a_directory_goes_only_when_it_is_empty() {
 #[test]
 fn attributes_and_times_change_alone() {
     let mut fs = Cursor::new(MEDIUM.build());
-    let mut volume = ExFatWriter::new(&mut fs).expect("open for writes");
+    let volume = ExFatWriter::new(&mut fs, checked_locks()).expect("open for writes");
     volume
         .create_file(&mut fs, "file", TIME)
         .expect("create a file");
@@ -231,7 +231,7 @@ fn attributes_and_times_change_alone() {
 #[test]
 fn vendor_entries_move_and_go_with_their_file() {
     let mut fs = Cursor::new(MEDIUM.build());
-    let mut volume = ExFatWriter::new(&mut fs).expect("open for writes");
+    let volume = ExFatWriter::new(&mut fs, checked_locks()).expect("open for writes");
     let free = volume.free_clusters();
     volume
         .create_file(&mut fs, "file", TIME)
@@ -269,7 +269,7 @@ fn vendor_entries_move_and_go_with_their_file() {
     image[file + 2..file + 4].copy_from_slice(&sum.to_le_bytes());
 
     let mut fs = Cursor::new(image);
-    let mut volume = ExFatWriter::new(&mut fs).expect("open for writes");
+    let volume = ExFatWriter::new(&mut fs, checked_locks()).expect("open for writes");
     volume
         .rename(&mut fs, "file", "a longer name for the file", false)
         .expect("rename");
@@ -287,7 +287,7 @@ fn vendor_entries_move_and_go_with_their_file() {
 #[test]
 fn a_contiguous_directory_has_all_its_files() {
     let mut fs = Cursor::new(SMALL.build());
-    let mut volume = ExFatWriter::new(&mut fs).expect("open for writes");
+    let volume = ExFatWriter::new(&mut fs, checked_locks()).expect("open for writes");
     volume
         .create_directory(&mut fs, "sub", TIME)
         .expect("create a directory");

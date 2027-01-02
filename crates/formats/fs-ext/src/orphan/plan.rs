@@ -1,7 +1,7 @@
 //! Data model for orphan recovery.
 
+use crate::sorted_map::SortedMap;
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 /// Block-level delta contributed by orphan apply on top of a journal overlay.
@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 /// when apply did not touch the superblock (e.g. on a stop).
 #[derive(Debug, Default)]
 pub(crate) struct OrphanOverlayDelta {
-    pub(crate) blocks: BTreeMap<u64, Box<[u8]>>,
+    pub(crate) blocks: SortedMap<u64, Box<[u8]>>,
     pub(crate) sb_host_override: Option<Box<[u8]>>,
 }
 
@@ -29,7 +29,7 @@ impl OrphanOverlayDelta {
 
 #[cfg(test)]
 mod overlay_delta_tests {
-    use super::{BTreeMap, OrphanOverlayDelta};
+    use super::{OrphanOverlayDelta, SortedMap};
 
     #[test]
     fn is_empty_requires_no_blocks_and_no_sb_override() {
@@ -40,8 +40,10 @@ mod overlay_delta_tests {
         // both the `is_empty -> true` mutant and the `&& -> ||` mutant
         // (with blocks non-empty and the override `None`, `||` would
         // wrongly report empty).
-        let mut blocks = BTreeMap::new();
-        blocks.insert(0u64, alloc::vec![0u8; 4].into_boxed_slice());
+        let mut blocks = SortedMap::new();
+        blocks
+            .insert(0u64, alloc::vec![0u8; 4].into_boxed_slice())
+            .expect("memory for the test");
         let with_block = OrphanOverlayDelta {
             blocks,
             sb_host_override: None,
@@ -50,7 +52,7 @@ mod overlay_delta_tests {
 
         // An sb-host override alone is also a non-empty delta.
         let with_sb = OrphanOverlayDelta {
-            blocks: BTreeMap::new(),
+            blocks: SortedMap::new(),
             sb_host_override: Some(alloc::vec![0u8; 4].into_boxed_slice()),
         };
         assert!(!with_sb.is_empty());

@@ -171,6 +171,24 @@ pub trait FilesystemDriver: Send + Sync {
         Ok(None)
     }
 
+    /// Recognize a member that has no identity of its own.
+    ///
+    /// `primary` is a member that [`discover_members`](Self::discover_members)
+    /// identified. Only the first device of an F2FS volume has a superblock, so its
+    /// driver compares the content of `candidate` with what `primary` says about it.
+    /// Returns the required member that `candidate` is, or `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the metadata of `primary` cannot be read.
+    fn recognize_member(
+        &self,
+        _primary: &DeviceMember,
+        _candidate: &DeviceMember,
+    ) -> FsResult<Option<FilesystemMemberId>> {
+        Ok(None)
+    }
+
     /// Open a filesystem over `reader`.
     ///
     /// # Errors
@@ -189,7 +207,7 @@ pub trait FilesystemDriver: Send + Sync {
     /// and delegates to [`open`](Self::open). It ignores
     /// [`FilesystemOpenOptions::journal_replay`]: a driver that never
     /// replays a journal already presents the on-disk state, so declining
-    /// replay changes nothing. Drivers that do replay (ext) override this
+    /// replay changes nothing. Drivers that do replay (ext, F2FS) override this
     /// method to honour it. [`FilesystemOpenOptions::fscrypt_keys`] is
     /// ignored for the same reason: a format with no fscrypt has nothing to
     /// unlock, and one key set is meant to cover every partition of a

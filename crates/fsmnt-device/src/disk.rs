@@ -425,6 +425,7 @@ impl<R: ReadAt> DiskReader<R> {
             | DetectedBootSector::Ext
             | DetectedBootSector::Apfs
             | DetectedBootSector::Btrfs
+            | DetectedBootSector::F2fs
             | DetectedBootSector::Qnx6 => Ok(DiskLayout::Bare(detected)),
 
             DetectedBootSector::GptPartitioned => {

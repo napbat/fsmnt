@@ -7,21 +7,17 @@ use fsmnt_testkit::{
 
 use crate::image_file::ImageFile;
 
-#[allow(dead_code)]
-const _X: usize = 0;
 #[global_allocator]
 static ALLOCATOR: FailingAllocator = FailingAllocator;
 
 /// A kernel has 12 to 24 KiB of stack for all callers together. A build without
 /// optimization needs more.
-#[allow(dead_code)]
 const REQUEST_STACK: usize = if cfg!(debug_assertions) {
     96 * 1024
 } else {
     4 * 1024
 };
 /// The opening of a volume or of a file, and the lookup of a path.
-#[allow(dead_code)]
 const OPEN_STACK: usize = if cfg!(debug_assertions) {
     96 * 1024
 } else {
@@ -133,12 +129,12 @@ fn a_request_needs_a_small_stack() {
     };
     let (volume, depth) = stack_depth(move || Btrfs::from_devices(readers));
     let volume = volume.expect("open both members");
-    eprintln!("open: {depth}");
+    assert!(depth < OPEN_STACK, "open: {depth}");
     for name in FILES {
         let (entry, depth) = stack_depth(|| volume.resolve_path([*name]));
-        eprintln!("resolve: {depth}");
+        assert!(depth < OPEN_STACK, "resolve: {depth}");
         let (file, depth) = stack_depth(|| volume.open_file(entry.expect("compressed file")));
-        eprintln!("open file: {depth}");
+        assert!(depth < OPEN_STACK, "open file: {depth}");
         let file = file.expect("open the file");
         let mut buffer = vec![0; 300_000];
         let (count, depth) = stack_depth(|| file.read_at(&volume, 5, &mut buffer));
@@ -150,7 +146,7 @@ fn a_request_needs_a_small_stack() {
             REQUEST_STACK
         };
         let name = name.escape_ascii();
-        eprintln!("read {name}: {depth}");
+        assert!(depth < limit, "read {name}: {depth}");
     }
 }
 
@@ -178,4 +174,5 @@ fn a_slow_read_does_not_stop_the_other_ones() {
         || read(&files[1], 4096),
     );
     first.0.expect("read the first file");
-    second.expect("read the second fi
+    second.expect("read the second file again");
+}

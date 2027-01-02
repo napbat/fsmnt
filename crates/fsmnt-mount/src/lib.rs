@@ -3,6 +3,10 @@
 
 mod error;
 #[cfg(any(unix, windows))]
+mod paths;
+#[cfg(all(test, any(unix, windows)))]
+mod paused;
+#[cfg(any(unix, windows))]
 mod volume;
 
 #[cfg(windows)]
@@ -45,12 +49,12 @@ pub use error::MountError;
 /// apart a missing driver, a mount point that cannot be used or that another
 /// volume uses, and a `config` that `fs` or the system cannot follow.
 pub fn mount(
-    mut fs: Box<dyn TargetFilesystem>,
+    fs: Box<dyn TargetFilesystem>,
     mountpoint: &str,
     config: &MountConfig,
     on_mount: impl FnOnce(),
 ) -> Result<(), MountError> {
-    config.check_access(&mut *fs).map_err(MountError::Access)?;
+    config.check_access(&*fs).map_err(MountError::Access)?;
     for label in [&config.fsname, &config.volname] {
         if label.contains('\0') {
             return Err(MountError::InvalidLabel(label.clone()));

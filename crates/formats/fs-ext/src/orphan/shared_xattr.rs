@@ -4,8 +4,10 @@
 //! Module name is historical; the scope covers every xattr block
 //! referenced by Unlinked hosts regardless of `h_refcount`.
 
-use alloc::collections::BTreeMap;
+use crate::sorted_map::SortedMap;
 use alloc::vec::Vec;
+
+use fsmnt_parser_core::memory::{OutOfMemory, try_zeroed};
 
 use crate::checksum::ChecksumState;
 use crate::error::ExtError;
@@ -34,7 +36,7 @@ fn header_buf_too_short(buf: &[u8]) -> bool {
 
 #[derive(Debug)]
 pub(crate) struct SharedXattrPlan {
-    pub actions: BTreeMap<u64, SharedXattrAction>,
+    pub actions: SortedMap<u64, SharedXattrAction>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -47,6 +49,12 @@ pub(crate) enum SharedXattrAction {
 pub(crate) enum SharedXattrPlanError {
     Ext(ExtError),
     Stop(OrphanStopReason),
+}
+
+impl From<OutOfMemory> for SharedXattrPlanError {
+    fn from(error: OutOfMemory) -> Self {
+        Self::Ext(error.into())
+    }
 }
 
 impl From<ExtError> for SharedXattrPlanError {
@@ -75,7 +83,7 @@ fn read_xattr_block_header<T: Read + Seek>(
     let block_size = ext.block_size() as usize;
     let offset = block * u64::from(ext.block_size());
     overlay.seek(SeekFrom::Start(offset))?;
-    let mut buf = alloc::vec![0u8; block_size];
+    let mut buf = try_zeroed(block_size)?;
     overlay.read_exact(&mut buf)?;
 
     // Defensive guard on the 32-byte header. `buf` is sized to
@@ -134,10 +142,10 @@ fn read_xattr_block_header<T: Read + Seek>(
 pub(crate) fn plan_shared_xattr_blocks<T: Read + Seek>(
     ext: &Ext,
     overlay: &mut T,
-    xattr_refs: &BTreeMap<u64, Vec<u32>>,
+    xattr_refs: &SortedMap<u64, Vec<u32>>,
 ) -> SharedXattrPlanResult<SharedXattrPlan> {
     let mut plan = SharedXattrPlan {
-        actions: BTreeMap::new(),
+        actions: SortedMap::new(),
     };
 
     for (&block, hosts) in xattr_refs {
@@ -183,7 +191,7 @@ pub(crate) fn plan_shared_xattr_blocks<T: Read + Seek>(
         } else {
             SharedXattrAction::SetRefcount { new_refcount }
         };
-        plan.actions.insert(block, action);
+        plan.actions.insert(block, action)?;
     }
 
     Ok(plan)
@@ -201,7 +209,7 @@ pub(crate) fn apply_shared_xattr_plan<T: Read + Seek>(
     overlay: &mut T,
     mutator: &mut Mutator<'_>,
     plan: &SharedXattrPlan,
-    xattr_refs: &BTreeMap<u64, alloc::vec::Vec<u32>>,
+    xattr_refs: &SortedMap<u64, alloc::vec::Vec<u32>>,
 ) -> MutatorResult<()> {
     for (&xattr_block, &action) in &plan.actions {
         match action {
@@ -258,8 +266,8 @@ mod tests {
     fn build_xattr_refs_from_orphan_chain<T: Read + Seek>(
         ext: &Ext,
         overlay: &mut T,
-    ) -> BTreeMap<u64, alloc::vec::Vec<u32>> {
-        let mut map: BTreeMap<u64, alloc::vec::Vec<u32>> = BTreeMap::new();
+    ) -> SortedMap<u64, alloc::vec::Vec<u32>> {
+        let mut map: SortedMap<u64, alloc::vec::Vec<u32>> = SortedMap::new();
         let head = Ext::read_last_orphan(overlay).expect("read s_last_orphan");
         let mut current = head;
         let mut seen = alloc::collections::BTreeSet::new();
@@ -273,7 +281,7 @@ mod tests {
 
             let block = host.xattr_block_number();
             if block != 0 {
-                map.entry(block).or_default().push(current);
+                map.push(block, current).expect("memory for the test");
             }
 
             current = next;
@@ -359,8 +367,10 @@ mod tests {
         let orphan_host = hosts[0];
 
         // Build synthetic refs: real orphan host + a fake second host pointing at the same block.
-        let mut synthetic = BTreeMap::new();
-        synthetic.insert(block, alloc::vec![orphan_host, 99999]);
+        let mut synthetic = SortedMap::new();
+        synthetic
+            .insert(block, alloc::vec![orphan_host, 99999])
+            .expect("memory for the test");
 
         match plan_shared_xattr_blocks(&ext, &mut cursor, &synthetic) {
             Err(SharedXattrPlanError::Stop(OrphanStopReason::SharedXattrBlockRefcountZero {
@@ -375,7 +385,7 @@ mod tests {
     #[test]
     fn shared_xattr_plan_empty_default() {
         let plan = SharedXattrPlan {
-            actions: BTreeMap::new(),
+            actions: SortedMap::new(),
         };
         assert!(plan.actions.is_empty());
     }
@@ -404,7 +414,8 @@ mod tests {
         let plan = plan_shared_xattr_blocks(&ext, &mut cursor, &xattr_refs).expect("plan");
 
         let sb_bytes = read_sb_block_from_overlay(&ext, &mut cursor);
-        let mut mutator = crate::orphan::mutator::Mutator::new(&ext, &sb_bytes);
+        let mut mutator =
+            crate::orphan::mutator::Mutator::new(&ext, &sb_bytes).expect("the mutator");
         apply_shared_xattr_plan(&ext, &mut cursor, &mut mutator, &plan, &xattr_refs)
             .expect("apply");
 
@@ -427,7 +438,8 @@ mod tests {
         let (&xattr_block, _) = plan.actions.iter().next().expect("one action");
 
         let sb_bytes = read_sb_block_from_overlay(&ext, &mut cursor);
-        let mut mutator = crate::orphan::mutator::Mutator::new(&ext, &sb_bytes);
+        let mut mutator =
+            crate::orphan::mutator::Mutator::new(&ext, &sb_bytes).expect("the mutator");
         apply_shared_xattr_plan(&ext, &mut cursor, &mut mutator, &plan, &xattr_refs)
             .expect("apply");
 
@@ -479,8 +491,10 @@ mod tests {
         let block_nr = 1u64;
         let mut cursor = image_with_xattr_block(block_nr, EXT4_XATTR_REFCOUNT_MAX);
 
-        let mut xattr_refs: BTreeMap<u64, alloc::vec::Vec<u32>> = BTreeMap::new();
-        xattr_refs.insert(block_nr, alloc::vec![5u32]);
+        let mut xattr_refs: SortedMap<u64, alloc::vec::Vec<u32>> = SortedMap::new();
+        xattr_refs
+            .insert(block_nr, alloc::vec![5u32])
+            .expect("memory for the test");
 
         let plan =
             plan_shared_xattr_blocks(ext, &mut cursor, &xattr_refs).expect("max refcount is legal");
@@ -503,8 +517,10 @@ mod tests {
         let block_nr = 1u64;
         let mut cursor = image_with_xattr_block(block_nr, EXT4_XATTR_REFCOUNT_MAX + 1);
 
-        let mut xattr_refs: BTreeMap<u64, alloc::vec::Vec<u32>> = BTreeMap::new();
-        xattr_refs.insert(block_nr, alloc::vec![5u32]);
+        let mut xattr_refs: SortedMap<u64, alloc::vec::Vec<u32>> = SortedMap::new();
+        xattr_refs
+            .insert(block_nr, alloc::vec![5u32])
+            .expect("memory for the test");
 
         match plan_shared_xattr_blocks(ext, &mut cursor, &xattr_refs) {
             Err(SharedXattrPlanError::Stop(

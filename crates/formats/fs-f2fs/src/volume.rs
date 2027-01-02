@@ -86,10 +86,24 @@ impl<R: ReadAt> F2fs<R> {
     pub fn from_devices(readers: Vec<Option<R>>, view: F2fsView) -> Result<Self> {
         let first = readers.first().and_then(Option::as_ref);
         let first = first.ok_or(F2fsError::MissingDevice { index: 0 })?;
-        let (superblock, superblock_copy) = F2fsSuperblock::read(first)?;
+        let (superblock, copy) = F2fsSuperblock::read(first)?;
+        let mut volume = Self::without_recovery(readers, superblock, copy)?;
+        if view == F2fsView::Recovered {
+            volume.roll_forward()?;
+        }
+        volume.directory(F2FS_ROOT_INODE)?;
+        Ok(volume)
+    }
+
+    /// Opens the last checkpoint, without a look at any file.
+    pub(crate) fn without_recovery(
+        readers: Vec<Option<R>>,
+        superblock: F2fsSuperblock,
+        superblock_copy: usize,
+    ) -> Result<Self> {
         let devices = Devices::new(readers, &superblock)?;
         let checkpoint = F2fsCheckpoint::read(&devices, &superblock)?;
-        let mut volume = Self {
+        Ok(Self {
             devices,
             superblock,
             superblock_copy,
@@ -97,12 +111,7 @@ impl<R: ReadAt> F2fs<R> {
             recovered: Recovered::default(),
             scratch: Spare::new(),
             keys: linux_fscrypt::FscryptKeystore::default(),
-        };
-        if view == F2fsView::Recovered {
-            volume.roll_forward()?;
-        }
-        volume.directory(F2FS_ROOT_INODE)?;
-        Ok(volume)
+        })
     }
 
     /// Returns the superblock.

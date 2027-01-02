@@ -9,7 +9,7 @@ use super::directory::{Located, Place};
 use super::file::{EntryPlace, FatHandle, Node};
 use super::name::NewName;
 use super::slots::Directory;
-use super::{FatWriter, write_at, write_zeros};
+use super::{FatWriter, Metadata, write_at, write_zeros};
 use crate::dir_entry::{DIR_ENTRY_SIZE, DirFileEntryData, FatAttributes};
 use crate::error::{FatError, Result};
 use crate::io::{Read, Seek, Write};
@@ -65,22 +65,32 @@ impl FatWriter {
     /// Returns [`FatError::AlreadyExists`] if the path exists, and another error
     /// if the name is invalid or the directory has no space.
     pub fn create_file<T: Read + Write + Seek>(
-        &mut self,
+        &self,
         fs: &mut T,
         path: &str,
         time: FatTime,
     ) -> Result<FatHandle> {
-        let (_, name, place) = self.prepare_new(fs, path)?;
-        let data = new_entry(FatAttributes::ARCHIVE, time);
         // The file must not exist already when an allocation fails.
-        let node = self
-            .files
-            .prepare(Node::new(EntryPlace::Removed, false, 0, None))?;
-        self.change(fs, |volume, fs| {
-            let offset = volume.add_entry(fs, place, &name, data)?;
-            node.set_place(EntryPlace::At(offset));
-            volume.open_node(node)
-        })
+        let handle = self.new_handle()?;
+        self.create_at(fs, &handle, path, time)?;
+        Ok(handle)
+    }
+
+    /// Creates an empty file for a handle of [`new_handle`](Self::new_handle).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FatError::UnknownHandle`] if the handle has a file already. See
+    /// also [`create_file`](Self::create_file).
+    pub fn create_at<T: Read + Write + Seek>(
+        &self,
+        fs: &mut T,
+        handle: &FatHandle,
+        path: &str,
+        time: FatTime,
+    ) -> Result<()> {
+        let node = self.node(handle)?;
+        self.metadata.lock().create_file(fs, node, path, time)
     }
 
     /// Creates an empty directory. `time` becomes all its times.
@@ -89,6 +99,93 @@ impl FatWriter {
     ///
     /// See [`create_file`](Self::create_file).
     pub fn create_directory<T: Read + Write + Seek>(
+        &self,
+        fs: &mut T,
+        path: &str,
+        time: FatTime,
+    ) -> Result<()> {
+        self.metadata.lock().create_directory(fs, path, time)
+    }
+
+    /// Removes a file. Its open handles can still use the data.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FatError::IsADirectory`] for a directory, and another error if
+    /// the file does not exist or its clusters are damaged.
+    pub fn remove_file<T: Read + Write + Seek>(&self, fs: &mut T, path: &str) -> Result<()> {
+        self.metadata.lock().remove_file(fs, path)
+    }
+
+    /// Removes an empty directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FatError::DirectoryNotEmpty`] if it has entries,
+    /// [`FatError::NotADirectory`] for a file, and [`FatError::InvalidName`] for
+    /// the root directory.
+    pub fn remove_directory<T: Read + Write + Seek>(&self, fs: &mut T, path: &str) -> Result<()> {
+        self.metadata.lock().remove_directory(fs, path)
+    }
+
+    /// Changes the times and the attributes of a file or directory.
+    ///
+    /// The root directory has no attributes, so it ignores the change.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the path does not exist or a write fails.
+    pub fn set_attributes<T: Read + Write + Seek>(
+        &self,
+        fs: &mut T,
+        path: &str,
+        change: &FatAttributeChange,
+    ) -> Result<()> {
+        self.metadata.lock().set_attributes(fs, path, change)
+    }
+
+    /// Moves a file or directory to a new path. The handles stay valid.
+    ///
+    /// With `replace`, a file can take the place of a file, and a directory the
+    /// place of an empty directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FatError::AlreadyExists`] if `to` exists and `replace` is not
+    /// set, [`FatError::MoveIntoItself`] if `to` is below `from`, and another
+    /// error if the move is not possible.
+    pub fn rename<T: Read + Write + Seek>(
+        &self,
+        fs: &mut T,
+        from: &str,
+        to: &str,
+        replace: bool,
+    ) -> Result<()> {
+        self.metadata.lock().rename(fs, from, to, replace)
+    }
+}
+
+impl Metadata {
+    fn create_file<T: Read + Write + Seek>(
+        &mut self,
+        fs: &mut T,
+        node: &Node,
+        path: &str,
+        time: FatTime,
+    ) -> Result<()> {
+        if !node.is_new() {
+            return Err(FatError::UnknownHandle);
+        }
+        let (_, name, place) = self.prepare_new(fs, path)?;
+        let data = new_entry(FatAttributes::ARCHIVE, time);
+        self.change(fs, |volume, fs| {
+            let offset = volume.add_entry(fs, place, &name, data)?;
+            node.set_place(EntryPlace::At(offset));
+            Ok(())
+        })
+    }
+
+    fn create_directory<T: Read + Write + Seek>(
         &mut self,
         fs: &mut T,
         path: &str,
@@ -100,7 +197,7 @@ impl FatWriter {
             if volume.clusters_for(&place)? >= volume.table.free_count() {
                 return Err(FatError::DiskFull);
             }
-            let (cluster, _) = volume.table.allocate(fs, 1)?;
+            let cluster = volume.table.allocate(fs, 1)?.first;
             let mut data = new_entry(FatAttributes::DIRECTORY, time);
             data.set_first_cluster(Some(cluster));
             let result = volume
@@ -171,13 +268,7 @@ impl FatWriter {
         }
     }
 
-    /// Removes a file. Its open handles can still use the data.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FatError::IsADirectory`] for a directory, and another error if
-    /// the file does not exist or its clusters are damaged.
-    pub fn remove_file<T: Read + Write + Seek>(&mut self, fs: &mut T, path: &str) -> Result<()> {
+    fn remove_file<T: Read + Write + Seek>(&mut self, fs: &mut T, path: &str) -> Result<()> {
         let entry = self.find(fs, path)?.ok_or(FatError::IsADirectory)?;
         if entry.data.is_directory() {
             return Err(FatError::IsADirectory);
@@ -185,18 +276,7 @@ impl FatWriter {
         self.remove(fs, &entry)
     }
 
-    /// Removes an empty directory.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FatError::DirectoryNotEmpty`] if it has entries,
-    /// [`FatError::NotADirectory`] for a file, and [`FatError::InvalidName`] for
-    /// the root directory.
-    pub fn remove_directory<T: Read + Write + Seek>(
-        &mut self,
-        fs: &mut T,
-        path: &str,
-    ) -> Result<()> {
+    fn remove_directory<T: Read + Write + Seek>(&mut self, fs: &mut T, path: &str) -> Result<()> {
         let entry = self.find(fs, path)?.ok_or(FatError::InvalidName)?;
         if !entry.data.is_directory() {
             return Err(FatError::NotADirectory);
@@ -233,14 +313,7 @@ impl FatWriter {
         })
     }
 
-    /// Changes the times and the attributes of a file or directory.
-    ///
-    /// The root directory has no attributes, so it ignores the change.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the path does not exist or a write fails.
-    pub fn set_attributes<T: Read + Write + Seek>(
+    fn set_attributes<T: Read + Write + Seek>(
         &mut self,
         fs: &mut T,
         path: &str,
@@ -254,7 +327,8 @@ impl FatWriter {
         let Some(entry) = self.find(fs, path)? else {
             return Ok(());
         };
-        self.change(fs, |_, fs| {
+        self.change(fs, |volume, fs| {
+            volume.forget_stamp(entry.offset);
             Self::edit_entry(fs, entry.offset, |data| {
                 if let Some(created) = change.created {
                     data.set_created(created);
@@ -271,17 +345,7 @@ impl FatWriter {
         })
     }
 
-    /// Moves a file or directory to a new path. The handles stay valid.
-    ///
-    /// With `replace`, a file can take the place of a file, and a directory the
-    /// place of an empty directory.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FatError::AlreadyExists`] if `to` exists and `replace` is not
-    /// set, [`FatError::MoveIntoItself`] if `to` is below `from`, and another
-    /// error if the move is not possible.
-    pub fn rename<T: Read + Write + Seek>(
+    fn rename<T: Read + Write + Seek>(
         &mut self,
         fs: &mut T,
         from: &str,

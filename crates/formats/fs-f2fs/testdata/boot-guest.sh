@@ -13,11 +13,13 @@ while read -r module; do
     cp "${module}" "${root}/modules/"
 done < "${root}/modules/list"
 xz --decompress "${root}"/modules/*.xz 2>/dev/null || true
+zstd --decompress --quiet --rm "${root}"/modules/*.zst 2>/dev/null || true
 cat > "${root}/init" <<'INIT'
 #!/bin/busybox sh
 while read -r module; do
     name="${module##*/}"
-    /bin/busybox insmod "/modules/${name%.xz}"
+    name="${name%.xz}"
+    /bin/busybox insmod "/modules/${name%.zst}"
 done < /modules/list
 /bin/busybox mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144 files /root
 exec /bin/busybox switch_root /root /bin/bash /out/run-guest.sh

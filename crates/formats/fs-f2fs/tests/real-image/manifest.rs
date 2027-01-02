@@ -259,6 +259,25 @@ fn a_volume_over_two_devices_has_all_files() {
 }
 
 #[test]
+fn names_with_hctr2_are_as_the_kernel_shows_them() {
+    check_image("hctr2", Source::Kernel);
+    let image = fixture::image("hctr2").expect("Git tracks this fixture");
+    let volume = F2fs::new(image).expect("open the image");
+    check(&volume, &fixture::manifest("hctr2-locked"), Source::Locked);
+}
+
+#[test]
+fn the_nodes_of_a_device_show_its_place() {
+    let [first, second] = ["devices-1", "devices-2"]
+        .map(|name| fixture::image(name).expect("Git tracks this fixture"));
+    let find = |candidate: &[u8]| F2fs::find_device(&first[..], candidate).expect("search");
+    assert_eq!(find(&second), Some(1));
+    assert_eq!(find(&second[..second.len() / 2]), None);
+    assert_eq!(find(&vec![0; second.len()]), None);
+    assert_eq!(find(fixture::features()), None);
+}
+
+#[test]
 fn a_volume_with_blocks_of_16_kib_has_all_files() {
     check_image("block-16k", Source::Tool);
     check_image("block-16k-packed", Source::Tool);

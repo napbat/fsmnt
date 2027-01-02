@@ -1,9 +1,9 @@
 //! Finds the blocks of a directory on the disk.
 
-use alloc::vec;
 use alloc::vec::Vec;
 
 use fsmnt_parser_core::bytes::le_u32;
+use fsmnt_parser_core::memory::{try_push, try_zeroed};
 use zerocopy::FromBytes;
 
 use crate::error::{ExtError, Result};
@@ -164,12 +164,13 @@ impl Mapper {
             last.length += length;
             return Ok(());
         }
-        self.runs.push(Run {
+        let run = Run {
             physical,
             directory: target.directory,
             logical,
             length,
-        });
+        };
+        try_push(&mut self.runs, run)?;
         Ok(())
     }
 
@@ -257,7 +258,7 @@ impl Mapper {
                 return Err(ExtError::BlockOutOfRange { block });
             }
             self.spend(1, target)?;
-            let mut list = vec![0; ext.block_size as usize];
+            let mut list = try_zeroed(ext.block_size as usize)?;
             fs.seek(SeekFrom::Start(block * u64::from(ext.block_size)))?;
             fs.read_exact(&mut list)?;
             self.add_pointers(ext, fs, target, &list, below)?;

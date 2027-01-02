@@ -1,5 +1,7 @@
 //! Unit tests for changes to a volume over a host directory, without a mount.
 
+mod overlap;
+
 use std::fs;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

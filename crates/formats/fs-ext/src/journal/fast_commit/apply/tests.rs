@@ -7,7 +7,7 @@ mod inode;
 mod links;
 mod transactions;
 
-use alloc::collections::BTreeMap;
+use crate::sorted_map::SortedMap;
 use alloc::vec::Vec;
 
 use fsmnt_parser_core::iter::FsTryIterator;
@@ -40,7 +40,7 @@ fn classic_overlay_for_fixture(
         .expect("read sb host block");
     BlockOverlay {
         block_size,
-        blocks: BTreeMap::new(),
+        blocks: SortedMap::new(),
         sb_host_block,
         sb_host_block_content: sb_host_content.into_boxed_slice(),
     }

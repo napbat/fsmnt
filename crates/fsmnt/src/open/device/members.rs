@@ -130,12 +130,11 @@ pub(super) fn open_raw_partitions<E: HostVolumeResolver>(
     for address in additional {
         let located = locate_partition::<E>(address.drive(), address.partition(), sector_size)?;
         let mut member = open_raw_member::<E>(&located, policy)?;
-        if let (Some(primary), Some(candidate)) = (
-            primary_discovery.as_ref(),
-            discover_member(drivers, &mut member)?,
-        ) && member_matches(primary, &candidate, &discovered_ids)
+        if let Some(primary) = primary_discovery.as_ref()
+            && let Some(identity) =
+                new_member(drivers, primary, &discovered_ids, &devices, &mut member)?
         {
-            discovered_ids.push(candidate.discovery().member().clone());
+            discovered_ids.push(identity);
         }
         extents.push(located.extent.clone());
         devices.push(member)?;
@@ -185,16 +184,26 @@ fn discover_member(
     Ok(drivers.discover_members(member, detected)?)
 }
 
-fn member_matches(
+/// The identity of `candidate`, if the filesystem of `primary` needs it and the set does
+/// not have it yet.
+fn new_member(
+    drivers: &DriverRegistry,
     primary: &ResolvedMemberDiscovery,
-    candidate: &ResolvedMemberDiscovery,
     discovered_ids: &[FilesystemMemberId],
-) -> bool {
-    let candidate_id = candidate.discovery().member();
-    primary.driver_name() == candidate.driver_name()
-        && primary.discovery().detected() == candidate.discovery().detected()
-        && primary.discovery().requires(candidate_id)
-        && !discovered_ids.contains(candidate_id)
+    devices: &DeviceSet,
+    candidate: &mut DeviceMember,
+) -> Result<Option<FilesystemMemberId>, OpenDeviceError> {
+    let identity = match discover_member(drivers, candidate)? {
+        Some(found) => {
+            let is_same_format = primary.driver_name() == found.driver_name()
+                && primary.discovery().detected() == found.discovery().detected();
+            is_same_format.then(|| found.discovery().member().clone())
+        }
+        None => drivers.recognize_member(primary, devices.primary(), candidate)?,
+    };
+    Ok(identity.filter(|identity| {
+        primary.discovery().requires(identity) && !discovered_ids.contains(identity)
+    }))
 }
 
 fn discovery_complete(
@@ -244,22 +253,21 @@ fn discover_raw_partitions<E: HostVolumeResolver>(
             let Ok(mut member) = open_raw_member::<E>(&located, policy) else {
                 continue;
             };
-            let Ok(Some(candidate)) = discover_member(drivers, &mut member) else {
+            let Ok(Some(identity)) =
+                new_member(drivers, primary, discovered_ids, devices, &mut member)
+            else {
                 continue;
             };
-            if !member_matches(primary, &candidate, discovered_ids) {
-                continue;
-            }
             if devices.push(member).is_err() {
                 continue;
             }
             debug!(
                 drive = %located.extent.drive(),
                 offset = located.extent.offset(),
-                member = ?candidate.discovery().member(),
+                member = ?identity,
                 "adopted another partition as a member of the same filesystem"
             );
-            discovered_ids.push(candidate.discovery().member().clone());
+            discovered_ids.push(identity);
             extents.push(located.extent);
             if discovery_complete(primary, discovered_ids) {
                 return;

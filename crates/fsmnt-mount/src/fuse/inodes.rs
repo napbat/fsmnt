@@ -54,6 +54,13 @@ impl Inodes {
         Some(names.join("/"))
     }
 
+    /// Return whether the kernel has `ino`, so that a request can come for it.
+    pub(super) fn is_known(&self, ino: u64) -> bool {
+        self.entries
+            .get(&ino)
+            .is_some_and(|entry| entry.lookups > 0)
+    }
+
     /// Return the number of `name` in `parent`, if it has one.
     pub(super) fn child(&self, parent: u64, name: &str) -> Option<u64> {
         self.entries.get(&parent)?.children.get(name).copied()

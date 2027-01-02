@@ -418,7 +418,7 @@ impl<R: ReadAt> Qnx6<R> {
 }
 
 /// Checksum used by QNX6 long-name directory records.
-fn long_name_checksum(name: &[u8]) -> u32 {
+pub(crate) fn long_name_checksum(name: &[u8]) -> u32 {
     let mut checksum = 0_u32;
     for &byte in name {
         let low_bit = checksum & 1;

@@ -623,11 +623,7 @@ fn validate_supported_rejects_v1_xts_hctr2_pair() {
 }
 
 #[test]
-fn validate_supported_rejects_iv_ino_lblk_with_hctr2() {
-    // Kernel allows IV_INO_LBLK_* with (XTS, HCTR2) — contents is
-    // XTS, which is the mode the kernel `supported_iv_ino_lblk_policy`
-    // explicitly whitelists. fs-ext scopes this combo out per
-    // issue #153 ("Out of scope: HCTR2 + IV_INO_LBLK_*").
+fn validate_supported_accepts_iv_ino_lblk_with_hctr2() {
     use crate::types::{FSCRYPT_MODE_AES_256_HCTR2, FSCRYPT_MODE_AES_256_XTS};
     for flag in [
         FSCRYPT_POLICY_FLAG_IV_INO_LBLK_64,
@@ -644,8 +640,8 @@ fn validate_supported_rejects_iv_ino_lblk_with_hctr2() {
             nonce: [0u8; 16],
         };
         assert!(
-            validate_supported(&p, 1, 12, true).is_err(),
-            "(XTS, HCTR2) + IV_INO_LBLK must be rejected (flag = {flag:#x})"
+            validate_supported(&p, 1, 12, true).is_ok(),
+            "Linux supports this policy (flag = {flag:#x})"
         );
     }
 }

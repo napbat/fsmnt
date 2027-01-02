@@ -197,12 +197,9 @@ mod tests {
     const REFERENCE_CT128_FULL_HEX: &str =
         "fbcfc60bc261dd864166b6233b08a087d25363fc721337648a68f34abef3b405";
 
-    /// SM4-CBC-CTS (CS3) reference vectors, computed via
-    /// `cryptography.hazmat.primitives.ciphers.algorithms.SM4` under
-    /// the same key (0..16) and zero IV with the same CS3 reconstruction
-    /// the AES vectors use. SM4 shares the 16-byte block size of AES, so
-    /// the CS3 layout is byte-for-byte identical — only the inner block
-    /// cipher differs.
+    /// SM4-CBC-CTS (CS3) reference vectors under the same key (0..16) and
+    /// zero IV. The partial one comes from `cts(cbc(sm4))` of Linux 6.8, and
+    /// the full one from `cryptography` with the last two blocks swapped.
     const REFERENCE_SM4_CT_PARTIAL_HEX: &str =
         "635a64ac6bd4ef3cacd587b5083db8bbb28bd0aea2b8b84fc104657c772eaabd422e";
     const REFERENCE_SM4_CT_FULL_HEX: &str =
@@ -266,9 +263,7 @@ mod tests {
     #[test]
     fn decrypt_sm4_round_trips_reference_partial_block() {
         // SM4 plugs into the same generic CS3 path as AES, with a
-        // 16-byte key. The reference vector was computed with the
-        // pyca-cryptography SM4 backend under the same construction
-        // used for the AES vectors above.
+        // 16-byte key.
         let (key, iv) = key128_and_iv();
         let ct = hex(REFERENCE_SM4_CT_PARTIAL_HEX);
         let pt = decrypt_cs3::<Sm4>(&key, &iv, &ct).unwrap();

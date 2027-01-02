@@ -57,7 +57,7 @@ impl<'n, 'f> NtfsIndexAllocation<'n, 'f> {
     {
         // Seek to the byte offset of the given VCN.
         let mut value = self.value.try_clone()?;
-        let offset = vcn.offset(self.ntfs)?;
+        let offset = vcn.index_offset(self.ntfs, index_record_size)?;
         value.seek(fs, SeekFrom::Current(offset))?;
 
         if value.stream_position() >= value.len() {

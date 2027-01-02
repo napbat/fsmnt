@@ -48,7 +48,7 @@ fn complete_truncate_to_zero_frees_every_data_block() {
     assert_ne!(target_inum, 0, "fixture must have a chain head");
 
     let sb_bytes = read_sb_block(&ext, &mut cursor);
-    let mut mutator = crate::orphan::mutator::Mutator::new(&ext, &sb_bytes);
+    let mut mutator = crate::orphan::mutator::Mutator::new(&ext, &sb_bytes).expect("the mutator");
 
     complete_truncate(&ext, &mut cursor, &mut mutator, target_inum, 0).expect("truncate to 0");
 
@@ -71,7 +71,7 @@ fn complete_truncate_to_zero_rewrites_extent_header_with_zero_entries() {
     assert_ne!(target_inum, 0, "fixture must have a chain head");
 
     let sb_bytes = read_sb_block(&ext, &mut cursor);
-    let mut mutator = crate::orphan::mutator::Mutator::new(&ext, &sb_bytes);
+    let mut mutator = crate::orphan::mutator::Mutator::new(&ext, &sb_bytes).expect("the mutator");
 
     complete_truncate(&ext, &mut cursor, &mut mutator, target_inum, 0).expect("truncate to 0");
 
@@ -120,7 +120,7 @@ fn complete_truncate_partial_retains_first_cluster_and_frees_rest() {
     let target_size = 2049u64;
 
     let sb_bytes = read_sb_block(&ext, &mut cursor);
-    let mut mutator = crate::orphan::mutator::Mutator::new(&ext, &sb_bytes);
+    let mut mutator = crate::orphan::mutator::Mutator::new(&ext, &sb_bytes).expect("the mutator");
 
     complete_truncate(&ext, &mut cursor, &mut mutator, target_inum, target_size)
         .expect("truncate partial");

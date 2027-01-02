@@ -1,6 +1,7 @@
 //! Staged filesystem detection over a byte source.
 
 mod dos;
+mod f2fs;
 mod qnx6;
 
 use alloc::vec::Vec;
@@ -14,6 +15,8 @@ use crate::{
     BTRFS_PRIMARY_SUPERBLOCK_OFFSET, BTRFS_SUPERBLOCK_PROBE_SIZE, DetectedBootSector,
     ExtBackupSuperblock, FS_DETECT_PROBE_SIZE, is_btrfs_primary_superblock,
 };
+
+pub use f2fs::f2fs_size_from_second_superblock;
 
 pub(crate) struct DetectionProbe {
     pub(crate) detected: DetectedBootSector,
@@ -64,7 +67,8 @@ pub fn detect_boot_sector_within(
     if detected != DetectedBootSector::Unknown {
         return Ok(detected);
     }
-    Ok(dos::detect_backup(source, offset, Some(length))?.unwrap_or(DetectedBootSector::Unknown))
+    Ok(detect_backup_near_start(source, offset, Some(length))?
+        .unwrap_or(DetectedBootSector::Unknown))
 }
 
 /// Classify a volume whose primary metadata is unreadable by consulting the
@@ -90,7 +94,20 @@ pub fn detect_backup_boot_sector_at(
     {
         return Ok(Some(detected));
     }
-    dos::detect_backup(source, offset, length)
+    detect_backup_near_start(source, offset, length)
+}
+
+/// Looks for the copies that do not need the end of the volume.
+fn detect_backup_near_start(
+    source: &(impl ReadAt + ?Sized),
+    offset: u64,
+    length: Option<u64>,
+) -> io::Result<Option<DetectedBootSector>> {
+    if let Some(detected) = dos::detect_backup(source, offset, length)? {
+        return Ok(Some(detected));
+    }
+    let f2fs = f2fs_size_from_second_superblock(source, offset)?;
+    Ok(f2fs.map(|_| DetectedBootSector::F2fs))
 }
 
 /// If `offset` holds an ext **backup** superblock, return the block group

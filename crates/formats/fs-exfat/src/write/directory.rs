@@ -7,7 +7,7 @@ use fsmnt_parser_core::memory::{OutOfMemory, try_push};
 use super::set::{DataPlace, EntrySet, SlotBytes};
 use super::slots::{Item, MAX_SLOTS, Offsets, SlotWalk};
 use super::stream::Stream;
-use super::{ExFatWriter, read_at, write_at};
+use super::{Metadata, read_at, write_at};
 use crate::dir_entry::DIR_ENTRY_SIZE;
 use crate::error::{ExFatError, Result};
 use crate::io::{Read, Seek, Write};
@@ -54,7 +54,7 @@ pub(super) struct Place {
     stale: Vec<u64>,
 }
 
-impl ExFatWriter {
+impl Metadata {
     pub(super) fn root_directory(&self) -> Directory {
         Directory {
             slots: None,
@@ -256,7 +256,9 @@ impl ExFatWriter {
         let count = self.clusters_for(place)?;
         if count > 0 {
             let old_count = directory.stream.count();
-            directory.stream.grow(&mut self.space, fs, count, true)?;
+            directory
+                .stream
+                .grow_with_zeros(&mut self.space, fs, count)?;
             let missing = u64::try_from(place.needed - place.slots.len())
                 .map_err(|_| ExFatError::DirectoryFull)?;
             let start = self.space.bytes(old_count);

@@ -174,14 +174,21 @@ pub fn read_chain<C: ClusterChains, R: Read + Seek>(
 ) -> Result<usize, C::Error> {
     let length = buffer.len() as u64;
     let mut filled = 0;
-    visit_chain(volume, fs, chain, cursors, (offset, length), |fs, start, piece| {
-        let rest = &mut buffer[filled..];
-        let piece = usize::try_from(piece).map_or(rest.len(), |piece| piece.min(rest.len()));
-        fs.seek(SeekFrom::Start(start))?;
-        fs.read_exact(&mut rest[..piece])?;
-        filled += piece;
-        Ok(())
-    })?;
+    visit_chain(
+        volume,
+        fs,
+        chain,
+        cursors,
+        (offset, length),
+        |fs, start, piece| {
+            let rest = &mut buffer[filled..];
+            let piece = usize::try_from(piece).map_or(rest.len(), |piece| piece.min(rest.len()));
+            fs.seek(SeekFrom::Start(start))?;
+            fs.read_exact(&mut rest[..piece])?;
+            filled += piece;
+            Ok(())
+        },
+    )?;
     Ok(filled)
 }
 

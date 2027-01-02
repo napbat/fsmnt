@@ -14,6 +14,8 @@ extern crate std;
 
 pub mod block_map;
 pub mod bytes;
+#[cfg(feature = "unicode-casefold")]
+pub mod casefold;
 mod checksum;
 /// Error types shared by filesystem parsers.
 pub mod error;

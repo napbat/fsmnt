@@ -2,6 +2,7 @@ pub(crate) mod inline;
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use fsmnt_parser_core::memory::{OutOfMemory, try_push, try_string, try_to_vec};
 use zerocopy::byteorder::{U16, U32};
 use zerocopy::{FromBytes, Immutable, KnownLayout, LittleEndian as LE, Unaligned};
 
@@ -246,11 +247,77 @@ fn find_entry_by(
                 });
             }
             let value = entry_value(entry, buf, value_base, inode)?;
-            return Ok(XattrLookup::Found(value.to_vec()));
+            return Ok(XattrLookup::Found(try_to_vec(value)?));
         }
         pos = align4(name.end);
     }
     Ok(XattrLookup::NotFound)
+}
+
+/// Finds the access ACL in a list of attributes, and puts the permission bits of
+/// `mode` in it. Returns `false` if the list has none.
+///
+/// It sets the hash of the entry. The caller sets the one of a block.
+fn set_acl_mode(
+    buf: &mut [u8],
+    entries_start: usize,
+    value_base: usize,
+    inode: u32,
+    mode: u16,
+) -> Result<bool> {
+    /// The name index of `system.posix_acl_access`, which has no more name.
+    const ACL_ACCESS: u8 = 2;
+
+    let mut pos = entries_start;
+    while let Some(entry) = next_entry(buf, pos, inode)? {
+        let name = entry_name_range(entry, pos, buf, inode)?;
+        if entry.e_name_index != ACL_ACCESS || entry.e_name_len != 0 {
+            pos = align4(name.end);
+            continue;
+        }
+        if entry.e_value_inum.get() != 0 {
+            return Err(ExtError::InvalidXattrBlock {
+                inode,
+                reason: "an access control list is in an inode of its own",
+            });
+        }
+        entry_value(entry, buf, value_base, inode)?;
+        let start = value_base + usize::from(entry.e_value_offs.get());
+        let size = entry.e_value_size.get() as usize;
+        let value = &mut buf[start..start + size];
+        crate::posix_acl::set_mode(inode, value, mode)?;
+        let hash = xattr_hash_entry(&[], &read_value_words(value)?);
+        buf[pos + 12..pos + 16].copy_from_slice(&hash.to_le_bytes());
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Puts a new mode in the access ACL of the attributes in an inode.
+pub(crate) fn set_ibody_acl_mode(ibody: &mut [u8], inode: u32, mode: u16) -> Result<bool> {
+    if !has_ibody_magic(ibody) {
+        return Ok(false);
+    }
+    set_acl_mode(ibody, 4, 4, inode, mode)
+}
+
+/// Puts a new mode in the access ACL of an attribute block, and sets the hash of
+/// the block. The checksum is the work of the caller.
+pub(crate) fn set_block_acl_mode(block: &mut [u8], inode: u32, mode: u16) -> Result<bool> {
+    validate_block_header(block, inode)?;
+    let start = core::mem::size_of::<RawXattrBlockHeader>();
+    if !set_acl_mode(block, start, 0, inode, mode)? {
+        return Ok(false);
+    }
+    let mut hashes = Vec::new();
+    let mut pos = start;
+    while let Some(entry) = next_entry(block, pos, inode)? {
+        try_push(&mut hashes, entry.e_hash.get())?;
+        pos = align4(entry_name_range(entry, pos, block, inode)?.end);
+    }
+    let hash = xattr_block_hash(hashes);
+    block[12..16].copy_from_slice(&hash.to_le_bytes());
+    Ok(true)
 }
 
 /// Locate the name suffix of the entry at `pos` in `buf`.
@@ -412,25 +479,22 @@ fn parse_entries(
         };
 
         let suffix = &buf[name_range];
-        let mut name = String::with_capacity(prefix.len() + suffix.len());
-        name.push_str(prefix);
-        for &b in suffix {
-            name.push(b as char);
-        }
+        let name = full_name(prefix, suffix)?;
 
         let ea_inode = entry.e_value_inum.get();
         let value = if ea_inode != 0 {
             Vec::new()
         } else {
-            entry_value(entry, buf, value_base, inode)?.to_vec()
+            try_to_vec(entry_value(entry, buf, value_base, inode)?)?
         };
 
-        out.push(Xattr {
+        let attribute = Xattr {
             name,
             value,
             ea_inode,
             ea_value_size: entry.e_value_size.get(),
-        });
+        };
+        try_push(out, attribute)?;
     }
 
     Ok(())
@@ -514,9 +578,10 @@ pub(crate) fn xattr_block_hash<I: IntoIterator<Item = u32>>(entry_hashes: I) -> 
 ///
 /// The kernel reads from the in-block value slot which is always
 /// 4-byte-aligned; bytes past `e_value_size` are zero on disk.
-fn read_value_words(bytes: &[u8]) -> Vec<u32> {
+fn read_value_words(bytes: &[u8]) -> Result<Vec<u32>, OutOfMemory> {
     let word_count = bytes.len().div_ceil(4);
-    let mut out = Vec::with_capacity(word_count);
+    let mut out = Vec::new();
+    out.try_reserve_exact(word_count)?;
     for chunk_idx in 0..word_count {
         let start = chunk_idx * 4;
         let end = (start + 4).min(bytes.len());
@@ -524,7 +589,16 @@ fn read_value_words(bytes: &[u8]) -> Vec<u32> {
         buf[..end - start].copy_from_slice(&bytes[start..end]);
         out.push(u32::from_le_bytes(buf));
     }
-    out
+    Ok(out)
+}
+
+/// The name of an attribute, with the prefix of its namespace.
+fn full_name(prefix: &str, suffix: &[u8]) -> Result<String, OutOfMemory> {
+    try_string(
+        prefix
+            .chars()
+            .chain(suffix.iter().map(|&byte| char::from(byte))),
+    )
 }
 
 /// Validate the `h_hash` and per-entry `e_hash` fields of an external
@@ -571,14 +645,10 @@ pub fn verify_xattr_block_hashes(block: &[u8], inode: u32) -> Result<XattrBlockH
         }
         let name_bytes = &block[name_start..name_end];
         let prefix = namespace_prefix(entry.e_name_index).unwrap_or("");
-        let mut name = String::with_capacity(prefix.len() + name_bytes.len());
-        name.push_str(prefix);
-        for &b in name_bytes {
-            name.push(char::from(b));
-        }
+        let name = full_name(prefix, name_bytes)?;
 
         let on_disk_e = entry.e_hash.get();
-        on_disk_hashes.push(on_disk_e);
+        try_push(&mut on_disk_hashes, on_disk_e)?;
 
         let state = if entry.e_value_inum.get() != 0 {
             ChecksumState::Unknown
@@ -603,7 +673,7 @@ pub fn verify_xattr_block_hashes(block: &[u8], inode: u32) -> Result<XattrBlockH
                     reason: "value extends past buffer",
                 });
             }
-            let words = read_value_words(&block[value_start..value_start + padded_size]);
+            let words = read_value_words(&block[value_start..value_start + padded_size])?;
             let computed = xattr_hash_entry(name_bytes, &words);
             let computed_signed = xattr_hash_entry_signed(name_bytes, &words);
             // xattr.c:496-517: kernel accepts either the unsigned or
@@ -615,7 +685,7 @@ pub fn verify_xattr_block_hashes(block: &[u8], inode: u32) -> Result<XattrBlockH
             }
         };
 
-        entries.push(XattrEntryHashStatus { name, state });
+        try_push(&mut entries, XattrEntryHashStatus { name, state })?;
         pos = align4(name_start + name_len);
     }
 

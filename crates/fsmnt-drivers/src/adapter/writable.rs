@@ -9,9 +9,9 @@ use chrono::{DateTime, Utc};
 use fsmnt_driver_api::{
     Clock, FilesystemOpenOptions, reject_unsupported_recovery, reject_unsupported_root,
 };
-use fsmnt_parser_core::io::{self, Read, ReadCursor, Seek, Write, WriteAt};
+use fsmnt_parser_core::io::{Read, ReadCursor, Seek, Write, WriteAt, read_growing};
 use fsmnt_parser_core::memory::{try_box, try_format};
-use fsmnt_parser_core::sync::{Lock, LockRank};
+use fsmnt_parser_core::sync::Locks;
 use fsmnt_vfs::{
     FsEntry, FsError, FsMetadata, FsResult, MetadataChange, OpenedDirectory, OpenedFile,
     OpenedTarget, TargetFilesystem, WritableFilesystem, relative_path,
@@ -40,8 +40,8 @@ pub trait WritableFormat: Format + Sized {
 /// The operations of a writer. Each one is an operation of the parser with the
 /// same name.
 ///
-/// The writer does not wait for a lock during I/O: many threads can read at the
-/// same time, and a change runs alone.
+/// Many threads can use a writer at the same time, each with a `device` of its own.
+/// The writer has the locks.
 pub trait VolumeWriter: fmt::Debug + Send + Sync + Sized {
     /// The error type of the parser.
     type Error: FormatError;
@@ -54,21 +54,29 @@ pub trait VolumeWriter: fmt::Debug + Send + Sync + Sized {
 
     /// Converts a time, if the format can store it.
     fn time(time: DateTime<Utc>) -> Option<Self::Time>;
+    /// Returns the metadata of a new file.
+    fn new_file(time: Self::Time) -> FsMetadata;
 
     /// Starts the changes of a volume.
-    fn new<D: Read + Write + Seek>(device: &mut D) -> Result<Self, Self::Error>;
+    fn new<D: Read + Write + Seek>(device: &mut D, locks: Locks) -> Result<Self, Self::Error>;
     /// Whether the last writer did not close the volume.
     fn was_dirty(&self) -> bool;
     /// Writes what the writer holds back.
-    fn flush<D: Read + Write + Seek>(&mut self, device: &mut D) -> Result<(), Self::Error>;
+    fn flush<D: Read + Write + Seek>(&self, device: &mut D) -> Result<(), Self::Error>;
     /// Ends the changes, and marks the volume as clean.
     fn finish<D: Read + Write + Seek>(&mut self, device: &mut D) -> Result<(), Self::Error>;
     /// Returns the free space in bytes.
     fn free_space(&self) -> u64;
+    /// Calls `read` while no directory changes. It must not use the writer.
+    fn without_changes<R>(&self, read: impl FnOnce() -> R) -> R;
 
-    /// Opens a file or a directory.
-    fn open<D: Read + Seek>(&self, device: &mut D, path: &str)
-    -> Result<Self::Handle, Self::Error>;
+    /// Opens a file or a directory, and calls `read` before it can change.
+    fn open_with<D: Read + Seek, R>(
+        &self,
+        device: &mut D,
+        path: &str,
+        read: impl FnOnce(&mut D) -> R,
+    ) -> Result<(Self::Handle, R), Self::Error>;
     /// Reads the entries of an open directory.
     fn list<D: Read + Seek>(
         &self,
@@ -85,7 +93,7 @@ pub trait VolumeWriter: fmt::Debug + Send + Sync + Sized {
     ) -> Result<usize, Self::Error>;
     /// Writes to an open file.
     fn write<D: Read + Write + Seek>(
-        &mut self,
+        &self,
         device: &mut D,
         handle: &Self::Handle,
         offset: u64,
@@ -94,42 +102,45 @@ pub trait VolumeWriter: fmt::Debug + Send + Sync + Sized {
     ) -> Result<usize, Self::Error>;
     /// Changes the length of an open file.
     fn set_size<D: Read + Write + Seek>(
-        &mut self,
+        &self,
         device: &mut D,
         handle: &Self::Handle,
         size: u64,
         time: Self::Time,
     ) -> Result<(), Self::Error>;
 
-    /// Creates an empty file and opens it.
-    fn create_file<D: Read + Write + Seek>(
-        &mut self,
+    /// Makes a handle for [`create_at`](Self::create_at).
+    fn new_handle(&self) -> Result<Self::Handle, Self::Error>;
+    /// Creates an empty file for a new handle.
+    fn create_at<D: Read + Write + Seek>(
+        &self,
         device: &mut D,
+        handle: &Self::Handle,
         path: &str,
         time: Self::Time,
-    ) -> Result<Self::Handle, Self::Error>;
+    ) -> Result<(), Self::Error>;
     /// Creates an empty directory.
     fn create_directory<D: Read + Write + Seek>(
-        &mut self,
+        &self,
         device: &mut D,
         path: &str,
         time: Self::Time,
     ) -> Result<(), Self::Error>;
     /// Removes a file.
     fn remove_file<D: Read + Write + Seek>(
-        &mut self,
+        &self,
         device: &mut D,
         path: &str,
     ) -> Result<(), Self::Error>;
     /// Removes an empty directory.
     fn remove_directory<D: Read + Write + Seek>(
-        &mut self,
+        &self,
         device: &mut D,
         path: &str,
     ) -> Result<(), Self::Error>;
     /// Moves a file or a directory.
     fn rename<D: Read + Write + Seek>(
-        &mut self,
+        &self,
         device: &mut D,
         from: &str,
         to: &str,
@@ -138,7 +149,7 @@ pub trait VolumeWriter: fmt::Debug + Send + Sync + Sized {
     /// Changes the times and the attributes. It leaves out a time that the
     /// format cannot store.
     fn set_metadata<D: Read + Write + Seek>(
-        &mut self,
+        &self,
         device: &mut D,
         path: &str,
         change: &MetadataChange,
@@ -158,6 +169,7 @@ macro_rules! volume_writer {
             volume: $volume:ident,
             start: $start:expr,
             convert: $convert:expr,
+            new_file: $new_file:expr,
             list: $list:expr $(,)?
         }
     ) => {
@@ -171,15 +183,19 @@ macro_rules! volume_writer {
                 $convert(time)
             }
 
-            fn new<D: Read + Write + Seek>(device: &mut D) -> Result<Self, $error> {
-                <$writer>::new(device)
+            fn new_file(time: $time) -> FsMetadata {
+                $new_file(time)
+            }
+
+            fn new<D: Read + Write + Seek>(device: &mut D, locks: Locks) -> Result<Self, $error> {
+                <$writer>::new(device, locks)
             }
 
             fn was_dirty(&self) -> bool {
                 <$writer>::was_dirty(self)
             }
 
-            fn flush<D: Read + Write + Seek>(&mut self, device: &mut D) -> Result<(), $error> {
+            fn flush<D: Read + Write + Seek>(&self, device: &mut D) -> Result<(), $error> {
                 <$writer>::flush(self, device)
             }
 
@@ -191,8 +207,17 @@ macro_rules! volume_writer {
                 u64::from(self.free_clusters()) * u64::from(self.$volume().cluster_size())
             }
 
-            fn open<D: Read + Seek>(&self, device: &mut D, path: &str) -> Result<$handle, $error> {
-                <$writer>::open(self, device, path)
+            fn without_changes<R>(&self, read: impl FnOnce() -> R) -> R {
+                <$writer>::without_changes(self, read)
+            }
+
+            fn open_with<D: Read + Seek, R>(
+                &self,
+                device: &mut D,
+                path: &str,
+                read: impl FnOnce(&mut D) -> R,
+            ) -> Result<($handle, R), $error> {
+                <$writer>::open_with(self, device, path, read)
             }
 
             fn list<D: Read + Seek>(
@@ -200,7 +225,9 @@ macro_rules! volume_writer {
                 device: &mut D,
                 handle: &$handle,
             ) -> Result<Vec<FsEntry>, $error> {
-                $list(self.$volume(), self.dir_entries(handle)?, device)
+                <$writer>::list(self, handle, |entries| {
+                    $list(self.$volume(), entries, device)
+                })?
             }
 
             fn read<D: Read + Seek>(
@@ -214,7 +241,7 @@ macro_rules! volume_writer {
             }
 
             fn write<D: Read + Write + Seek>(
-                &mut self,
+                &self,
                 device: &mut D,
                 handle: &$handle,
                 offset: u64,
@@ -225,7 +252,7 @@ macro_rules! volume_writer {
             }
 
             fn set_size<D: Read + Write + Seek>(
-                &mut self,
+                &self,
                 device: &mut D,
                 handle: &$handle,
                 size: u64,
@@ -234,17 +261,22 @@ macro_rules! volume_writer {
                 <$writer>::set_size(self, device, handle, size, time)
             }
 
-            fn create_file<D: Read + Write + Seek>(
-                &mut self,
+            fn new_handle(&self) -> Result<$handle, $error> {
+                <$writer>::new_handle(self)
+            }
+
+            fn create_at<D: Read + Write + Seek>(
+                &self,
                 device: &mut D,
+                handle: &$handle,
                 path: &str,
                 time: $time,
-            ) -> Result<$handle, $error> {
-                <$writer>::create_file(self, device, path, time)
+            ) -> Result<(), $error> {
+                <$writer>::create_at(self, device, handle, path, time)
             }
 
             fn create_directory<D: Read + Write + Seek>(
-                &mut self,
+                &self,
                 device: &mut D,
                 path: &str,
                 time: $time,
@@ -253,7 +285,7 @@ macro_rules! volume_writer {
             }
 
             fn remove_file<D: Read + Write + Seek>(
-                &mut self,
+                &self,
                 device: &mut D,
                 path: &str,
             ) -> Result<(), $error> {
@@ -261,7 +293,7 @@ macro_rules! volume_writer {
             }
 
             fn remove_directory<D: Read + Write + Seek>(
-                &mut self,
+                &self,
                 device: &mut D,
                 path: &str,
             ) -> Result<(), $error> {
@@ -269,7 +301,7 @@ macro_rules! volume_writer {
             }
 
             fn rename<D: Read + Write + Seek>(
-                &mut self,
+                &self,
                 device: &mut D,
                 from: &str,
                 to: &str,
@@ -279,7 +311,7 @@ macro_rules! volume_writer {
             }
 
             fn set_metadata<D: Read + Write + Seek>(
-                &mut self,
+                &self,
                 device: &mut D,
                 path: &str,
                 change: &MetadataChange,
@@ -335,11 +367,11 @@ macro_rules! fat_error {
 }
 pub(crate) use fat_error;
 
-/// A volume that can change its source.
+/// A volume that can change its source, with many requests at the same time.
 ///
-/// Reads through a path use the [`FormatFilesystem`] inside. Reads and writes
-/// through an open handle use the writer of the parser, which finds the file of
-/// a handle also after a move or a removal.
+/// The writer of the parser has the locks, and it finds the file of a handle also
+/// after a move or a removal. The [`FormatFilesystem`] inside reads the directories,
+/// while the writer keeps them as they are.
 ///
 /// The drop ends the changes: it frees the space of removed files that were
 /// still open, and marks the volume as clean.
@@ -348,7 +380,7 @@ pub(crate) use fat_error;
 /// `WritableFatFilesystem`.
 pub struct WritableVolume<F: WritableFormat> {
     volume: FormatFilesystem<F>,
-    writer: Lock<F::Writer>,
+    writer: F::Writer,
     clock: Clock,
 }
 
@@ -379,7 +411,8 @@ impl<F: WritableFormat> WritableVolume<F> {
     /// See [`new`](Self::new).
     pub fn with_options(device: F::Device, options: &FilesystemOpenOptions) -> FsResult<Self> {
         let mut volume = F::open(device)?;
-        let writer = F::Writer::new(&mut ReadCursor::new(volume.format.device())).at("/")?;
+        let mut cursor = ReadCursor::new(volume.format.device());
+        let writer = F::Writer::new(&mut cursor, options.locks()).at("/")?;
         if writer.was_dirty() {
             volume.add_notice(&try_format(format_args!(
                 "The last program did not close this {} volume. It can have errors, so check it.",
@@ -388,23 +421,12 @@ impl<F: WritableFormat> WritableVolume<F> {
         }
         Ok(Self {
             volume,
-            writer: Lock::new(options.locks(), LockRank::Metadata, writer)
-                .map_err(io::Error::from)?,
+            writer,
             clock: options.clock(),
         })
     }
 
-    /// Run a change of the object at `path`.
-    fn change<R>(
-        &self,
-        path: &str,
-        operation: impl FnOnce(&mut F::Writer, &mut ReadCursor<'_, F::Device>) -> Result<R, F::Error>,
-    ) -> FsResult<R> {
-        let mut device = ReadCursor::new(self.volume.format.device());
-        operation(&mut *self.writer.lock(), &mut device).at(path)
-    }
-
-    /// The position of one read in the source.
+    /// The position of one request in the source.
     fn device(&self) -> ReadCursor<'_, F::Device> {
         ReadCursor::new(self.volume.format.device())
     }
@@ -414,15 +436,16 @@ impl<F: WritableFormat> WritableVolume<F> {
         F::Writer::time(self.clock.now()).unwrap_or(F::Writer::START)
     }
 
-    fn handle(file: &OpenedFile) -> FsResult<&<F::Writer as VolumeWriter>::Handle> {
-        file.context()
+    /// Reads through a path, while no directory changes.
+    fn lookup<R>(&self, read: impl FnOnce(&FormatFilesystem<F>) -> R) -> R {
+        self.writer.without_changes(|| read(&self.volume))
     }
 }
 
 impl<F: WritableFormat> Drop for WritableVolume<F> {
     fn drop(&mut self) {
         let mut device = ReadCursor::new(self.volume.format.device());
-        if let Err(error) = self.writer.get_mut().finish(&mut device) {
+        if let Err(error) = self.writer.finish(&mut device) {
             warn!(format = F::NAME, %error, "could not close a volume; it needs a check");
         }
     }
@@ -434,12 +457,13 @@ impl<F: WritableFormat> TargetFilesystem for WritableVolume<F> {
     }
 
     fn open(&self, path: &str) -> FsResult<OpenedTarget> {
-        let metadata = self.volume.metadata(path)?;
-        let handle = self
+        let (handle, metadata) = self
             .writer
-            .share()
-            .open(&mut self.device(), relative_path(path))
+            .open_with(&mut self.device(), relative_path(path), |_| {
+                self.volume.metadata(path)
+            })
             .at(path)?;
+        let metadata = metadata?;
         Ok(if metadata.is_dir {
             OpenedTarget::directory(path, metadata, handle)?
         } else {
@@ -448,47 +472,55 @@ impl<F: WritableFormat> TargetFilesystem for WritableVolume<F> {
     }
 
     fn read_open_file(&self, file: &OpenedFile, offset: u64, buffer: &mut [u8]) -> FsResult<usize> {
-        let handle = Self::handle(file)?;
         self.writer
-            .share()
-            .read(&mut self.device(), handle, offset, buffer)
+            .read(&mut self.device(), file.context()?, offset, buffer)
             .at(file.path())
     }
 
     fn load_open_directory(&self, directory: &OpenedDirectory) -> FsResult<Vec<FsEntry>> {
-        let handle = directory.context()?;
         self.writer
-            .share()
-            .list(&mut self.device(), handle)
+            .list(&mut self.device(), directory.context()?)
             .at(directory.path())
     }
 
+    /// The handle keeps the clusters of the file, also if another request removes or
+    /// cuts it.
     fn read(&self, path: &str) -> FsResult<Vec<u8>> {
-        self.volume.read(path)
-    }
-
-    fn read_at(&self, path: &str, offset: u64, buffer: &mut [u8]) -> FsResult<usize> {
-        self.volume.read_at(path, offset, buffer)
+        let file = self.open(path)?.into_file()?;
+        let handle = file.context()?;
+        let mut device = self.device();
+        let length = usize::try_from(file.metadata().size).map_err(|_| FsError::OutOfMemory)?;
+        let mut content = Vec::new();
+        read_growing(
+            &mut content,
+            length,
+            || FsError::OutOfMemory,
+            |offset, buffer| {
+                let count = self.writer.read(&mut device, handle, offset, buffer);
+                count.at(path)
+            },
+        )?;
+        Ok(content)
     }
 
     fn try_exists(&self, path: &str) -> FsResult<bool> {
-        self.volume.try_exists(path)
+        self.lookup(|volume| volume.try_exists(path))
     }
 
     fn try_is_dir(&self, path: &str) -> FsResult<bool> {
-        self.volume.try_is_dir(path)
+        self.lookup(|volume| volume.try_is_dir(path))
     }
 
     fn try_is_file(&self, path: &str) -> FsResult<bool> {
-        self.volume.try_is_file(path)
+        self.lookup(|volume| volume.try_is_file(path))
     }
 
     fn metadata(&self, path: &str) -> FsResult<FsMetadata> {
-        self.volume.metadata(path)
+        self.lookup(|volume| volume.metadata(path))
     }
 
     fn read_dir(&self, path: &str) -> FsResult<Vec<FsEntry>> {
-        self.volume.read_dir(path)
+        self.lookup(|volume| volume.read_dir(path))
     }
 
     fn total_size(&self) -> Option<u64> {
@@ -496,7 +528,7 @@ impl<F: WritableFormat> TargetFilesystem for WritableVolume<F> {
     }
 
     fn free_space(&self) -> Option<u64> {
-        Some(self.writer.share().free_space())
+        Some(self.writer.free_space())
     }
 
     fn volume_uuid(&self) -> Option<String> {
@@ -519,23 +551,33 @@ impl<F: WritableFormat> WritableFilesystem for WritableVolume<F> {
         Ok(file)
     }
 
+    /// The handle comes first, because the file must not stay when there is no memory
+    /// for it.
     fn create_file(&self, path: &str) -> FsResult<OpenedFile> {
         let now = self.now();
-        let handle = self.change(path, |writer, device| writer.create_file(device, path, now))?;
-        Ok(OpenedFile::new(path, self.volume.metadata(path)?, handle)?)
+        let handle = self.writer.new_handle().at(path)?;
+        let file = OpenedFile::new(path, F::Writer::new_file(now), handle)?;
+        self.writer
+            .create_at(&mut self.device(), file.context()?, path, now)
+            .at(path)?;
+        Ok(file)
     }
 
     fn write_open_file(&self, file: &OpenedFile, offset: u64, data: &[u8]) -> FsResult<usize> {
-        let now = self.now();
-        let handle = Self::handle(file)?;
-        self.change(file.path(), |writer, device| {
-            writer.write(device, handle, offset, data, now)
-        })
+        self.writer
+            .write(
+                &mut self.device(),
+                file.context()?,
+                offset,
+                data,
+                self.now(),
+            )
+            .at(file.path())
     }
 
     fn sync_open_file(&self, file: &OpenedFile) -> FsResult<()> {
-        Self::handle(file)?;
-        self.change(file.path(), |writer, device| writer.flush(device))
+        file.context::<<F::Writer as VolumeWriter>::Handle>()?;
+        self.writer.flush(&mut self.device()).at(file.path())
     }
 
     fn set_file_size(&self, path: &str, size: u64) -> FsResult<()> {
@@ -544,44 +586,43 @@ impl<F: WritableFormat> WritableFilesystem for WritableVolume<F> {
     }
 
     fn set_open_file_size(&self, file: &OpenedFile, size: u64) -> FsResult<()> {
-        let now = self.now();
-        let handle = Self::handle(file)?;
-        self.change(file.path(), |writer, device| {
-            writer.set_size(device, handle, size, now)
-        })
+        self.writer
+            .set_size(&mut self.device(), file.context()?, size, self.now())
+            .at(file.path())
     }
 
     fn set_metadata(&self, path: &str, change: &MetadataChange) -> FsResult<()> {
-        self.change(path, |writer, device| {
-            writer.set_metadata(device, path, change)
-        })
+        self.writer
+            .set_metadata(&mut self.device(), path, change)
+            .at(path)
     }
 
     fn create_directory(&self, path: &str) -> FsResult<()> {
-        let now = self.now();
-        self.change(path, |writer, device| {
-            writer.create_directory(device, path, now)
-        })
+        self.writer
+            .create_directory(&mut self.device(), path, self.now())
+            .at(path)
     }
 
     fn remove_file(&self, path: &str) -> FsResult<()> {
-        self.change(path, |writer, device| writer.remove_file(device, path))
+        self.writer.remove_file(&mut self.device(), path).at(path)
     }
 
     fn remove_directory(&self, path: &str) -> FsResult<()> {
-        self.change(path, |writer, device| writer.remove_directory(device, path))
+        self.writer
+            .remove_directory(&mut self.device(), path)
+            .at(path)
     }
 
     fn rename(&self, from: &str, to: &str, replace: bool) -> FsResult<()> {
-        self.change(from, |writer, device| {
-            writer.rename(device, from, to, replace)
-        })
-        .map_err(|error| match error {
-            FsError::AlreadyExists(_) => FsError::with_path(FsError::AlreadyExists, to),
-            FsError::DirectoryNotEmpty(_) => FsError::with_path(FsError::DirectoryNotEmpty, to),
-            FsError::InvalidPath(_) => FsError::with_path(FsError::InvalidPath, to),
-            error => error,
-        })
+        self.writer
+            .rename(&mut self.device(), from, to, replace)
+            .at(from)
+            .map_err(|error| match error {
+                FsError::AlreadyExists(_) => FsError::with_path(FsError::AlreadyExists, to),
+                FsError::DirectoryNotEmpty(_) => FsError::with_path(FsError::DirectoryNotEmpty, to),
+                FsError::InvalidPath(_) => FsError::with_path(FsError::InvalidPath, to),
+                error => error,
+            })
     }
 }
 

@@ -4,9 +4,12 @@
 //! [`TargetFilesystem`], letting the standalone CLI mount any folder as a
 //! volume.  Paths that name something above the root directory are rejected.
 
+mod details;
+mod list;
 mod write;
 
 use std::io;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -15,9 +18,11 @@ use chrono::{DateTime, Utc};
 use fsmnt_hostfile::HostFile;
 use fsmnt_parser_core::io::ReadAt as _;
 
+use self::list::HostDirectory;
 use crate::{
-    FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, OpenedDirectory, OpenedFile,
-    OpenedTarget, TargetFilesystem, WritableFilesystem,
+    AttributeEntry, DetailMask, FileRef, FsDetails, FsEntry, FsError, FsMetadata, FsResult,
+    ListDetail, ListEntry, ListOutcome, ListPosition, OpenedDirectory, OpenedFile, OpenedTarget,
+    StreamEntry, TargetFilesystem, VolumeInfo, WritableFilesystem,
 };
 
 /// Convert [`SystemTime`] to `DateTime<Utc>`.
@@ -146,7 +151,8 @@ impl TargetFilesystem for DirFilesystem {
         let metadata = std::fs::metadata(&resolved).map_err(|e| io_error(path, e))?;
         let target_metadata = metadata_from_std(&metadata);
         if metadata.is_dir() {
-            Ok(OpenedTarget::directory(path, target_metadata, resolved)?)
+            let directory = HostDirectory::open(resolved).map_err(|e| io_error(path, e))?;
+            Ok(OpenedTarget::directory(path, target_metadata, directory)?)
         } else if metadata.is_file() {
             let file = HostFile::open(&resolved).map_err(|e| io_error(path, e))?;
             Ok(OpenedTarget::file(path, target_metadata, file)?)
@@ -162,7 +168,81 @@ impl TargetFilesystem for DirFilesystem {
     }
 
     fn load_open_directory(&self, directory: &OpenedDirectory) -> FsResult<Vec<FsEntry>> {
-        read_host_directory(directory.context::<PathBuf>()?, directory.path())
+        let opened: &HostDirectory = directory.context()?;
+        list::read_all(opened.path(), directory.path())
+    }
+
+    fn list_open_directory(
+        &self,
+        directory: &OpenedDirectory,
+        from: ListPosition,
+        detail: ListDetail,
+        visit: &mut dyn FnMut(&ListEntry<'_>) -> ControlFlow<()>,
+    ) -> FsResult<ListOutcome> {
+        let opened: &HostDirectory = directory.context()?;
+        opened.list(directory.path(), from, detail, visit)
+    }
+
+    /// Unlike [`metadata`](Self::metadata), this does not follow a link.
+    fn details(&self, file: FileRef<'_>, want: DetailMask) -> FsResult<FsDetails> {
+        self.host_details(file, want)
+    }
+
+    fn read_link(&self, path: &str) -> FsResult<Vec<u8>> {
+        let target = std::fs::read_link(self.resolve(path)?).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                io_error(path, error)
+            } else {
+                FsError::InvalidPath(path.to_string())
+            }
+        })?;
+        Ok(target.into_os_string().into_encoded_bytes())
+    }
+
+    fn list_attributes(
+        &self,
+        file: FileRef<'_>,
+        visit: &mut dyn FnMut(&AttributeEntry<'_>) -> ControlFlow<()>,
+    ) -> FsResult<()> {
+        self.host_attributes(file, visit)
+    }
+
+    fn attribute_size(&self, file: FileRef<'_>, name: &[u8]) -> FsResult<Option<u64>> {
+        let value = self.host_attribute(file, name)?;
+        Ok(value.map(|value| value.len() as u64))
+    }
+
+    fn read_attribute(
+        &self,
+        file: FileRef<'_>,
+        name: &[u8],
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> FsResult<Option<usize>> {
+        let value = self.host_attribute(file, name)?;
+        Ok(value
+            .map(|value| value.read_at(offset, buffer))
+            .transpose()?)
+    }
+
+    fn list_streams(
+        &self,
+        file: FileRef<'_>,
+        visit: &mut dyn FnMut(&StreamEntry<'_>) -> ControlFlow<()>,
+    ) -> FsResult<()> {
+        self.host_streams(file, visit)
+    }
+
+    fn open_stream(&self, file: FileRef<'_>, name: &str) -> FsResult<OpenedFile> {
+        self.host_stream(file, name, std::fs::OpenOptions::new().read(true))
+    }
+
+    fn security_descriptor(&self, file: FileRef<'_>) -> FsResult<Option<Vec<u8>>> {
+        self.host_security(file)
+    }
+
+    fn volume_info(&self) -> FsResult<VolumeInfo> {
+        self.host_volume()
     }
 
     fn read(&self, path: &str) -> FsResult<Vec<u8>> {
@@ -208,7 +288,7 @@ impl TargetFilesystem for DirFilesystem {
 
     fn read_dir(&self, path: &str) -> FsResult<Vec<FsEntry>> {
         let resolved = self.resolve(path)?;
-        read_host_directory(&resolved, path)
+        list::read_all(&resolved, path)
     }
 
     fn total_size(&self) -> Option<u64> {
@@ -218,28 +298,6 @@ impl TargetFilesystem for DirFilesystem {
     fn free_space(&self) -> Option<u64> {
         fs4::available_space(&self.root).ok()
     }
-}
-
-fn read_host_directory(resolved: &Path, path: &str) -> FsResult<Vec<FsEntry>> {
-    let entries = std::fs::read_dir(resolved).map_err(|e| io_error(path, e))?;
-
-    let mut result = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(FsError::Io)?;
-        let meta = entry.metadata().map_err(FsError::Io)?;
-        result.push(FsEntry {
-            name: entry.file_name().to_string_lossy().into_owned(),
-            flags: FsEntryFlags::empty(),
-            // The hard links of a file share its number. Other systems tell it
-            // only for an open file.
-            #[cfg(unix)]
-            file_id: Some(std::os::unix::fs::MetadataExt::ino(&meta)),
-            #[cfg(not(unix))]
-            file_id: None,
-            metadata: metadata_from_std(&meta),
-        });
-    }
-    Ok(result)
 }
 
 #[cfg(test)]

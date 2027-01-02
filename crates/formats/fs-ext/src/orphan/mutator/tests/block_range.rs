@@ -197,7 +197,7 @@ fn mark_block_range_free_bigalloc_aligned_one_cluster_changes_one_unit() {
     set_synthetic_bitmap_bit(&mut bytes, &ext, 0, 0, true);
     let mut cursor = fsmnt_testkit::Cursor::new(bytes);
     let sb_host_block = alloc::vec![0u8; usize::try_from(ext.block_size()).expect("the test block size fits in usize")];
-    let mut mutator = Mutator::new(&ext, &sb_host_block);
+    let mut mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
 
     let changed = mutator
         .mark_block_range_free(&mut cursor, 0, 4)
@@ -219,7 +219,7 @@ fn mark_block_range_free_bigalloc_mid_cluster_start_changes_two_units() {
     set_synthetic_bitmap_bit(&mut bytes, &ext, 0, 1, true);
     let mut cursor = fsmnt_testkit::Cursor::new(bytes);
     let sb_host_block = alloc::vec![0u8; usize::try_from(ext.block_size()).expect("the test block size fits in usize")];
-    let mut mutator = Mutator::new(&ext, &sb_host_block);
+    let mut mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
 
     let changed = mutator
         .mark_block_range_free(&mut cursor, 2, 4)
@@ -241,7 +241,7 @@ fn mark_block_range_allocated_inside_already_allocated_cluster_changes_zero() {
     set_synthetic_bitmap_bit(&mut bytes, &ext, 0, 1, true);
     let mut cursor = fsmnt_testkit::Cursor::new(bytes);
     let sb_host_block = alloc::vec![0u8; usize::try_from(ext.block_size()).expect("the test block size fits in usize")];
-    let mut mutator = Mutator::new(&ext, &sb_host_block);
+    let mut mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
 
     let changed = mutator
         .mark_block_range_allocated(&mut cursor, 5, 1)
@@ -263,7 +263,7 @@ fn mark_block_range_bigalloc_count_direction_matches_alloc_vs_free() {
     let mut free_bytes = synthetic_overlay(&ext);
     set_synthetic_bitmap_bit(&mut free_bytes, &ext, 0, 0, true);
     let mut free_cursor = fsmnt_testkit::Cursor::new(free_bytes);
-    let mut free_mutator = Mutator::new(&ext, &sb_host_block);
+    let mut free_mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
     assert_eq!(
         free_mutator
             .mark_block_range_free(&mut free_cursor, 0, 4)
@@ -278,7 +278,7 @@ fn mark_block_range_bigalloc_count_direction_matches_alloc_vs_free() {
 
     let alloc_bytes = synthetic_overlay(&ext);
     let mut alloc_cursor = fsmnt_testkit::Cursor::new(alloc_bytes);
-    let mut alloc_mutator = Mutator::new(&ext, &sb_host_block);
+    let mut alloc_mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
     assert_eq!(
         alloc_mutator
             .mark_block_range_allocated(&mut alloc_cursor, 0, 4)
@@ -300,7 +300,7 @@ fn mark_block_range_splits_bigalloc_range_across_group_boundary() {
     set_synthetic_bitmap_bit(&mut bytes, &ext, 1, 0, true);
     let mut cursor = fsmnt_testkit::Cursor::new(bytes);
     let sb_host_block = alloc::vec![0u8; usize::try_from(ext.block_size()).expect("the test block size fits in usize")];
-    let mut mutator = Mutator::new(&ext, &sb_host_block);
+    let mut mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
 
     let changed = mutator
         .mark_block_range_free(&mut cursor, 13, 8)
@@ -323,13 +323,13 @@ fn mark_block_range_splits_bigalloc_range_across_group_boundary() {
 
 #[test]
 fn mark_block_range_finalize_recomputes_bitmap_and_group_descriptor_checksums() {
-    let ext = synthetic_bigalloc_ext(1, 0, 16, true);
+    let ext = synthetic_bigalloc_ext(1, 0, 32, true);
     let seed = ext.checksum_seed.expect("metadata checksum seed");
     let mut bytes = synthetic_overlay(&ext);
     set_synthetic_bitmap_bit(&mut bytes, &ext, 0, 0, true);
     let mut cursor = fsmnt_testkit::Cursor::new(bytes);
     let sb_host_block = alloc::vec![0u8; usize::try_from(ext.block_size()).expect("the test block size fits in usize")];
-    let mut mutator = Mutator::new(&ext, &sb_host_block);
+    let mut mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
 
     let changed = mutator
         .mark_block_range_free(&mut cursor, 0, 4)
@@ -345,7 +345,8 @@ fn mark_block_range_finalize_recomputes_bitmap_and_group_descriptor_checksums() 
     assert_eq!(
         crate::checksum::verify_bitmap_csum(
             seed,
-            bitmap,
+            // Only the bits of the 8 clusters count.
+            &bitmap[..1],
             block_bitmap_csum_lo,
             Some(block_bitmap_csum_hi),
         ),
@@ -372,7 +373,7 @@ fn mark_block_range_free_clears_bitmap_bits_and_increments_gdp_count() {
         [usize::try_from(group).expect("the test group index fits in usize")]
     .free_blocks_count;
     let sb_host_block = read_sb_block(&ext, &mut cursor);
-    let mut mutator = Mutator::new(&ext, &sb_host_block);
+    let mut mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
 
     let changed = mutator
         .mark_block_range_free(&mut cursor, first_data_block, 1)
@@ -418,7 +419,7 @@ fn mark_block_range_allocated_already_allocated_unit_changes_zero() {
         [usize::try_from(group).expect("the test group index fits in usize")]
     .free_blocks_count;
     let sb_host_block = read_sb_block(&ext, &mut cursor);
-    let mut mutator = Mutator::new(&ext, &sb_host_block);
+    let mut mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
 
     let changed = mutator
         .mark_block_range_allocated(&mut cursor, first_data_block, 1)

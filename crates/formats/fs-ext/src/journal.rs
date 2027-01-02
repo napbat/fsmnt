@@ -3,14 +3,14 @@
 //! See `docs/superpowers/specs/2026-04-22-fs-ext-journal-recovery-design.md`
 //! for the design.
 
-mod checksum;
+pub(crate) mod checksum;
 pub(crate) mod fast_commit;
-mod features;
+pub(crate) mod features;
 mod overlay;
 mod replay;
 pub(crate) mod source;
-mod superblock;
-mod tags;
+pub(crate) mod superblock;
+pub(crate) mod tags;
 
 pub use fast_commit::{
     DirectoryReplayReason, ExtentReplayReason, FastCommitPlan, FastCommitPosition, FastCommitStop,

@@ -19,15 +19,16 @@
 //! | ext2/3/4        | [`ExtFilesystem`]      | [`ExtDriver`]         |
 //! | APFS            | [`ApfsFilesystem`]     | [`ApfsDriver`]        |
 //! | Btrfs           | [`BtrfsFilesystem`]    | [`BtrfsDriver`]       |
+//! | F2FS            | [`F2fsFilesystem`]     | [`F2fsDriver`]        |
 //! | QNX6 Power-Safe | [`Qnx6Filesystem`]     | [`Qnx6Driver`]        |
 //! | `BitLocker`     | (unlocks to NTFS)      | [`BitLockerDriver`]   |
 //!
 //! # Cargo features
 //!
 //! Each format has a feature: `ntfs`, `fat`, `exfat`, `ext`, `apfs`, `btrfs`,
-//! `qnx6`, `bitlocker`, and `lvm`, `md` and `ldm` for the volume managers of
-//! [`find_volumes`]. `zstd` reads the files of Btrfs with that compression, with
-//! a decoder whose license is Apache-2.0 only. `all` turns on all of them. None
+//! `f2fs`, `qnx6`, `bitlocker`, and `lvm`, `md` and `ldm` for the volume managers
+//! of [`find_volumes`]. `zstd` reads the files of Btrfs and F2FS with that
+//! compression, with a decoder whose license is Apache-2.0 only. `all` turns on all of them. None
 //! is on by default, so a driver for one filesystem does not compile the others.
 //!
 //! The crate needs only `core` and `alloc`. The feature `std` uses the traits of
@@ -84,6 +85,7 @@ extern crate alloc;
     feature = "btrfs",
     feature = "exfat",
     feature = "ext",
+    feature = "f2fs",
     feature = "fat",
     feature = "ntfs",
     feature = "qnx6",
@@ -101,15 +103,18 @@ mod btrfs;
 mod exfat;
 #[cfg(feature = "ext")]
 mod ext;
+#[cfg(feature = "f2fs")]
+mod f2fs;
 #[cfg(feature = "fat")]
 mod fat;
-#[cfg(feature = "ext")]
+#[cfg(any(feature = "ext", feature = "f2fs"))]
 mod fscrypt;
 #[cfg(any(
     feature = "apfs",
     feature = "btrfs",
     feature = "exfat",
     feature = "ext",
+    feature = "f2fs",
     feature = "fat",
     feature = "ntfs",
     feature = "qnx6",
@@ -129,6 +134,7 @@ mod volumes;
     feature = "btrfs",
     feature = "exfat",
     feature = "ext",
+    feature = "f2fs",
     feature = "fat",
     feature = "ntfs",
     feature = "qnx6",
@@ -148,6 +154,8 @@ pub use btrfs::{BtrfsDriver, BtrfsFilesystem};
 pub use exfat::{ExFatDriver, ExFatFilesystem, WritableExFatFilesystem};
 #[cfg(feature = "ext")]
 pub use ext::{ExtDriver, ExtFilesystem, ExtOpenError};
+#[cfg(feature = "f2fs")]
+pub use f2fs::{F2fsDriver, F2fsFilesystem, F2fsOpenError};
 #[cfg(feature = "fat")]
 pub use fat::{FatDriver, FatFilesystem, WritableFatFilesystem};
 #[cfg(feature = "ntfs")]
@@ -167,7 +175,7 @@ use fsmnt_driver_api::{DriverRegistry, FilesystemDriver};
 
 /// A registry holding every driver that needs no configuration.
 ///
-/// Registration order is NTFS, FAT, `exFAT`, ext, APFS, Btrfs, QNX6.
+/// Registration order is NTFS, FAT, `exFAT`, ext, APFS, Btrfs, F2FS, QNX6.
 /// `BitLocker` partitions are *not* covered — that driver carries
 /// credentials, so use [`registry_with_bitlocker`] (a clear-key-only
 /// [`BitLockerDriver::new`] still unlocks suspended volumes).
@@ -188,6 +196,8 @@ pub fn default_registry() -> DriverRegistry {
         Box::new(ApfsDriver),
         #[cfg(feature = "btrfs")]
         Box::new(BtrfsDriver),
+        #[cfg(feature = "f2fs")]
+        Box::new(F2fsDriver),
         #[cfg(feature = "qnx6")]
         Box::new(Qnx6Driver),
     ];
@@ -221,13 +231,14 @@ mod tests {
     #[test]
     fn each_driver_has_a_stable_name_and_supports_only_its_own_types() {
         let bitlocker = BitLockerDriver::new();
-        let drivers: [(&dyn FilesystemDriver, &str, &[D]); 8] = [
+        let drivers: [(&dyn FilesystemDriver, &str, &[D]); 9] = [
             (&NtfsDriver, "ntfs", &[D::Ntfs]),
             (&FatDriver, "fat", &[D::Fat12, D::Fat16, D::Fat32]),
             (&ExFatDriver, "exfat", &[D::ExFat]),
             (&ExtDriver, "ext", &[D::Ext]),
             (&ApfsDriver, "apfs", &[D::Apfs]),
             (&BtrfsDriver, "btrfs", &[D::Btrfs]),
+            (&F2fsDriver, "f2fs", &[D::F2fs]),
             (&Qnx6Driver, "qnx6", &[D::Qnx6]),
             (&bitlocker, "bitlocker", &[D::BitLocker]),
         ];
@@ -265,7 +276,9 @@ mod tests {
         assert!(!registry.is_empty());
         assert_eq!(
             registry.names(),
-            ["ntfs", "fat", "exfat", "ext", "apfs", "btrfs", "qnx6"],
+            [
+                "ntfs", "fat", "exfat", "ext", "apfs", "btrfs", "f2fs", "qnx6"
+            ],
             "registration order is part of the dispatch contract"
         );
     }
@@ -282,6 +295,7 @@ mod tests {
             (D::Ext, "ext"),
             (D::Apfs, "apfs"),
             (D::Btrfs, "btrfs"),
+            (D::F2fs, "f2fs"),
             (D::Qnx6, "qnx6"),
         ] {
             let driver = registry
@@ -338,6 +352,7 @@ mod tests {
                 "ext",
                 "apfs",
                 "btrfs",
+                "f2fs",
                 "qnx6",
                 "bitlocker"
             ]

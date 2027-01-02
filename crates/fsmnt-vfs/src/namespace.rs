@@ -1,5 +1,6 @@
 //! Composition of independent filesystems into one mounted namespace.
 
+mod extra;
 mod write;
 
 use alloc::boxed::Box;
@@ -7,7 +8,12 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::string::ToString;
 use alloc::vec::Vec;
+use core::ops::ControlFlow;
 
+use crate::{
+    AttributeEntry, Detail, DetailMask, FileKind, FileRef, FsDetails, ListDetail, ListEntry,
+    ListOutcome, ListPosition, StreamEntry, VolumeFeatures, VolumeInfo,
+};
 use crate::{
     FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, OpenedDirectory, OpenedFile,
     OpenedTarget, TargetFilesystem, WritableFilesystem, normalize_path,
@@ -272,6 +278,99 @@ impl TargetFilesystem for MountNamespace {
             NamespaceDirectory::Synthetic => Vec::new(),
         };
         self.merge_directory_entries(&path, entries)
+    }
+
+    fn list_open_directory(
+        &self,
+        directory: &OpenedDirectory,
+        from: ListPosition,
+        detail: ListDetail,
+        visit: &mut dyn FnMut(&ListEntry<'_>) -> ControlFlow<()>,
+    ) -> FsResult<ListOutcome> {
+        self.list(directory, from, detail, visit)
+    }
+
+    fn details(&self, file: FileRef<'_>, want: DetailMask) -> FsResult<FsDetails> {
+        let file = self.place(file)?;
+        if file.is_synthetic() {
+            return Ok(FsDetails {
+                kind: Detail::Known(FileKind::Directory),
+                ..FsDetails::default()
+            });
+        }
+        file.filesystem.details(file.inner(), want)
+    }
+
+    fn list_attributes(
+        &self,
+        file: FileRef<'_>,
+        visit: &mut dyn FnMut(&AttributeEntry<'_>) -> ControlFlow<()>,
+    ) -> FsResult<()> {
+        let file = self.place(file)?;
+        if file.is_synthetic() {
+            return Ok(());
+        }
+        file.filesystem.list_attributes(file.inner(), visit)
+    }
+
+    fn attribute_size(&self, file: FileRef<'_>, name: &[u8]) -> FsResult<Option<u64>> {
+        let file = self.place(file)?;
+        if file.is_synthetic() {
+            return Ok(None);
+        }
+        file.filesystem.attribute_size(file.inner(), name)
+    }
+
+    fn read_attribute(
+        &self,
+        file: FileRef<'_>,
+        name: &[u8],
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> FsResult<Option<usize>> {
+        let file = self.place(file)?;
+        if file.is_synthetic() {
+            return Ok(None);
+        }
+        file.filesystem
+            .read_attribute(file.inner(), name, offset, buffer)
+    }
+
+    fn list_streams(
+        &self,
+        file: FileRef<'_>,
+        visit: &mut dyn FnMut(&StreamEntry<'_>) -> ControlFlow<()>,
+    ) -> FsResult<()> {
+        let file = self.place(file)?;
+        if file.is_synthetic() {
+            return Ok(());
+        }
+        file.filesystem.list_streams(file.inner(), visit)
+    }
+
+    fn open_stream(&self, file: FileRef<'_>, name: &str) -> FsResult<OpenedFile> {
+        let file = self.place(file)?;
+        if file.is_synthetic() {
+            return Err(FsError::with_path(FsError::NotFound, name));
+        }
+        let stream = file.filesystem.open_stream(file.inner(), name)?;
+        file.wrap(stream)
+    }
+
+    fn security_descriptor(&self, file: FileRef<'_>) -> FsResult<Option<Vec<u8>>> {
+        let file = self.place(file)?;
+        if file.is_synthetic() {
+            return Ok(None);
+        }
+        file.filesystem.security_descriptor(file.inner())
+    }
+
+    /// The information of the root filesystem.
+    fn volume_info(&self) -> FsResult<VolumeInfo> {
+        let mut info = self.root.volume_info()?;
+        // The other filesystems can have other rules for their positions.
+        info.features.remove(VolumeFeatures::STABLE_POSITIONS);
+        Ok(info)
     }
 
     fn read(&self, path: &str) -> FsResult<Vec<u8>> {

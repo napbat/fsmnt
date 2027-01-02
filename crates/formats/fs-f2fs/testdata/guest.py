@@ -33,12 +33,13 @@ SET_COMPRESSION = 0x4002F516
 SHUTDOWN = 0x8004587D
 RELEASE_BLOCKS = 0x8008F512
 COMPRESS, CASEFOLD = 0x4, 0x4000_0000
+GET_EXTENTS = 0xC020660B
 NO_SYNC = 2
 
 # The tests know these keys.
 KEY = bytes(range(64))
 DESCRIPTOR = b"\x01\x23\x45\x67\x89\xab\xcd\xef"
-XTS, CTS, CBC128, CTS128, ADIANTUM = 1, 4, 5, 6, 9
+XTS, CTS, CBC128, CTS128, ADIANTUM, HCTR2 = 1, 4, 5, 6, 9, 10
 IV_64, IV_32 = 0x08, 0x10
 LZO, LZ4, ZSTD, LZO_RLE = 0, 1, 2, 3
 ALGORITHMS = {"lzo": LZO, "lz4": LZ4, "zstd": ZSTD, "lzo-rle": LZO_RLE}
@@ -365,6 +366,17 @@ def special_files(root: Path) -> None:
     run("fsverity", "enable", root / "verity")
 
 
+def fill_encrypted(folder: Path) -> None:
+    """Make a few files in an encrypted directory."""
+    write(folder / "secret.txt", b"a secret\n")
+    write(folder / "Large", text(50, 5_000))
+    write(folder / ("n" * 195), b"")
+    os.symlink("../a/target", folder / "link")
+    (folder / "below").mkdir()
+    write(folder / "below" / "file", b"")
+    os.setxattr(folder / "Large", "user.note", b"not encrypted")
+
+
 def encrypted_files(root: Path) -> None:
     """Make an encrypted directory for each policy."""
     identifier = add_v2_key()
@@ -388,13 +400,7 @@ def encrypted_files(root: Path) -> None:
     ioctl(folder, SET_POLICY, struct.pack("<BBBB", 0, XTS, CTS, 1) + DESCRIPTOR)
     folders.append(folder)
     for folder in folders:
-        write(folder / "secret.txt", b"a secret\n")
-        write(folder / "Large", text(50, 5_000))
-        write(folder / ("n" * 195), b"")
-        os.symlink("../a/target", folder / "link")
-        (folder / "below").mkdir()
-        write(folder / "below" / "file", b"")
-        os.setxattr(folder / "Large", "user.note", b"not encrypted")
+        fill_encrypted(folder)
     for index in range(100):
         write(root / "crypt-v2" / "below" / f"many-{index}", b"")
     path = root / "crypt-v2-iv64" / "compressed"
@@ -420,6 +426,41 @@ def tree(image: Image, is_tracked: bool, scale: int) -> None:
     add_v2_key()
     add_v1_key()
     manifest(image.name)
+    image.unmount()
+
+
+def fill_names(folder: Path) -> None:
+    """Make names of several lengths, without content that does not compress."""
+    for name in ("a", "Exactly-16-bytes", "one-more-than-16b", "n" * 195, "m" * 255):
+        write(folder / name, b"")
+    os.symlink("../a/target", folder / "link")
+    (folder / "below").mkdir()
+    write(folder / "below" / "file", b"")
+
+
+def hctr2_image() -> None:
+    """Make directories with names in AES-256-HCTR2, as newer Android phones have them."""
+    image = Image("hctr2", 64)
+    image.format("-O", "extra_attr,casefold,encrypt", "-C", "utf8")
+    image.mount()
+    identifier = add_v2_key()
+    for name, flags in {"hctr2": 3, "hctr2-iv64": IV_64, "hctr2-iv32": IV_32}.items():
+        folder = MOUNT / f"crypt-{name}"
+        encrypt_v2(folder, identifier, (XTS, HCTR2), flags)
+        fill_names(folder)
+    folder = MOUNT / "crypt-hctr2-casefold"
+    encrypt_v2(folder, identifier, (XTS, HCTR2), 3 | IV_64)
+    ioctl(folder, SET_FLAGS, struct.pack("<Q", CASEFOLD))
+    fill_names(folder)
+    write(folder / "content", b"a secret\n")
+    image.unmount()
+    image.store(is_tracked=True)
+    image.mount("ro,noatime")
+    manifest("hctr2-locked", is_locked=True)
+    image.unmount()
+    image.mount("ro,noatime")
+    add_v2_key()
+    manifest("hctr2")
     image.unmount()
 
 
@@ -486,13 +527,47 @@ def unclean(name: str, options: tuple[str, ...], is_tracked: bool) -> None:
     image.unmount()
 
 
+def place(path: Path) -> int:
+    """Return the address of the first block of a file in the volume."""
+    request = struct.pack("<QQIIII", 0, 1 << 40, 0, 0, 1, 0) + bytes(56)
+    return struct.unpack_from("<Q", ioctl(path, GET_EXTENTS, request), 40)[0]
+
+
 def several_devices(is_tracked: bool) -> None:
     """Fill a volume over two devices."""
     image = Image("devices", 64, parts=2)
     image.format("-c", "{2}")
     image.mount()
-    for index in range(12):
-        write(MOUNT / f"file-{index}", pages(80 + index, 1_500_000))
+    # Linux prefers the first device for node blocks. They get to the second one only if
+    # the first one is full, but Linux keeps a reserve there until other space is free.
+    filler = bytes([1]) * (2 << 20)
+    fillers = []
+    for index in range(200):
+        fillers.append(MOUNT / f"filler-{index}")
+        try:
+            fillers[-1].write_bytes(filler)
+        except OSError:
+            break
+    os.sync()
+    for path in fillers:
+        if place(path) >= 64 << 20:
+            path.unlink()
+    os.sync()
+    for index in range(200, 210):
+        fillers.append(MOUNT / f"filler-{index}")
+        write(fillers[-1], filler)
+    os.sync()
+    for index in range(8):
+        write(MOUNT / f"file-{index}", pages(80 + index, 800_000))
+    os.sync()
+    handle = os.open(MOUNT / "synced", os.O_RDWR | os.O_CREAT, 0o644)
+    # Each `fsync` writes a node block, and a segment has 512.
+    for index in range(560):
+        os.pwrite(handle, b"%d" % index, 0)
+        os.fsync(handle)
+    os.close(handle)
+    for path in fillers:
+        path.unlink(missing_ok=True)
     os.sync()
     for loop in image.loops:
         os.system(f"blockdev --flushbufs {loop}")
@@ -572,6 +647,9 @@ def main() -> None:
     MOUNT.mkdir()
     run("modprobe", "f2fs")
     run("modprobe", "loop")
+    if "--hctr2" in sys.argv:
+        hctr2_image()
+        return
     image = Image("features", 64)
     image.format("-O", ALL_FEATURES, "-C", "utf8")
     tree(image, is_tracked=True, scale=1)

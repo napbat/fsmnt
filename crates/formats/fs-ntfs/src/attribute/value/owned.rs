@@ -75,6 +75,18 @@ impl NtfsAttributeValueOwned {
         }
     }
 
+    /// Describes a compressed stream with units of `unit_size` bytes.
+    #[cfg(feature = "compression")]
+    pub(crate) fn from_units(
+        map: DataRunMap,
+        data_size: u64,
+        initialized_size: u64,
+        unit_size: u64,
+    ) -> Result<Self> {
+        let data = CompressedData::new(map, data_size, initialized_size, unit_size)?;
+        Ok(Self::compressed(data, data_size))
+    }
+
     /// Returns the logical length of the attribute value in bytes.
     #[must_use]
     pub const fn len(&self) -> u64 {

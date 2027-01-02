@@ -33,6 +33,7 @@ mod directory;
 mod error;
 mod file;
 mod fscrypt;
+mod identify;
 mod inode;
 mod node;
 mod recovery;

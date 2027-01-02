@@ -1,7 +1,7 @@
 //! File data, the allocation and the marks of the volume.
 
 use fs_exfat::{ExFatError, ExFatWriter};
-use fsmnt_testkit::Cursor;
+use fsmnt_testkit::{Cursor, checked_locks};
 
 use crate::support::{
     FLAGS, LAYOUTS, MEDIUM, SMALL, TIME, check, entry, pattern, seal_boot_region,
@@ -11,7 +11,7 @@ use crate::support::{
 fn bytes_that_nobody_wrote_are_zeros() {
     for layout in LAYOUTS {
         let mut fs = Cursor::new(layout.build());
-        let mut volume = ExFatWriter::new(&mut fs).expect("open for writes");
+        let mut volume = ExFatWriter::new(&mut fs, checked_locks()).expect("open for writes");
         // Old data in the free clusters must not appear.
         let free = volume.free_clusters();
         let space = usize::try_from(free * layout.cluster_size()).expect("small");
@@ -58,7 +58,7 @@ fn a_file_gets_a_chain_when_it_is_no_longer_contiguous() {
     for layout in LAYOUTS {
         let size = usize::try_from(layout.cluster_size()).expect("small");
         let mut fs = Cursor::new(layout.build());
-        let mut volume = ExFatWriter::new(&mut fs).expect("open for writes");
+        let volume = ExFatWriter::new(&mut fs, checked_locks()).expect("open for writes");
         let free = volume.free_clusters();
         let one = volume.create_file(&mut fs, "one", TIME).expect("create");
         let two = volume.create_file(&mut fs, "two", TIME).expect("create");
@@ -97,7 +97,7 @@ fn a_file_gets_a_chain_when_it_is_no_longer_contiguous() {
 fn a_full_volume_keeps_what_fits() {
     for layout in LAYOUTS {
         let mut fs = Cursor::new(layout.build());
-        let mut volume = ExFatWriter::new(&mut fs).expect("open for writes");
+        let mut volume = ExFatWriter::new(&mut fs, checked_locks()).expect("open for writes");
         let free = volume.free_clusters();
         let space = usize::try_from(free * layout.cluster_size()).expect("small");
         let data = pattern(3, space + 1);
@@ -137,7 +137,7 @@ fn a_full_volume_keeps_what_fits() {
 #[test]
 fn a_handle_outlives_the_name() {
     let mut fs = Cursor::new(SMALL.build());
-    let mut volume = ExFatWriter::new(&mut fs).expect("open for writes");
+    let volume = ExFatWriter::new(&mut fs, checked_locks()).expect("open for writes");
     let free = volume.free_clusters();
     let file = volume.create_file(&mut fs, "file", TIME).expect("create");
     volume
@@ -180,13 +180,15 @@ fn a_handle_outlives_the_name() {
     volume
         .create_file(&mut fs, &name.replace("name", "other"), TIME)
         .expect("create");
-    let mut entries = volume.dir_entries(&directory).expect("list");
-    let mut count = 0;
-    while let Some(item) = entries.next(&mut fs) {
-        item.expect("read an entry set");
-        count += 1;
-    }
-    assert_eq!(count, 2);
+    let count = volume.list(&directory, |mut entries| {
+        let mut count = 0;
+        while let Some(item) = entries.next(&mut fs) {
+            item.expect("read an entry set");
+            count += 1;
+        }
+        count
+    });
+    assert_eq!(count.expect("list"), 2);
 
     drop((file, second, new));
     let found = check(fs.get_ref());
@@ -207,7 +209,7 @@ fn a_handle_outlives_the_name() {
 fn the_marks_follow_the_changes() {
     let clean = MEDIUM.build();
     let mut fs = Cursor::new(clean.clone());
-    let mut volume = ExFatWriter::new(&mut fs).expect("open for writes");
+    let mut volume = ExFatWriter::new(&mut fs, checked_locks()).expect("open for writes");
     volume.finish(&mut fs).expect("finish");
     assert!(*fs.get_ref() == clean, "no change, no write");
 
@@ -216,7 +218,7 @@ fn the_marks_follow_the_changes() {
         .write(&mut fs, &file, 0, &pattern(1, 400_000), TIME)
         .expect("write");
     assert_eq!(fs.get_ref()[FLAGS], 2);
-    let again = ExFatWriter::new(&mut fs).expect("open the dirty volume");
+    let again = ExFatWriter::new(&mut fs, checked_locks()).expect("open the dirty volume");
     assert!(again.was_dirty());
 
     volume.finish(&mut fs).expect("finish");
@@ -224,7 +226,7 @@ fn the_marks_follow_the_changes() {
     let free = volume.free_clusters();
     let percent = (MEDIUM.clusters - free) * 100 / MEDIUM.clusters;
     assert_eq!(u32::from(fs.get_ref()[112]), percent);
-    let again = ExFatWriter::new(&mut fs).expect("open the clean volume");
+    let again = ExFatWriter::new(&mut fs, checked_locks()).expect("open the clean volume");
     assert!(!again.was_dirty());
 }
 
@@ -233,7 +235,7 @@ fn a_dirty_volume_stays_dirty() {
     let mut image = MEDIUM.build();
     image[FLAGS] = 0b1010;
     let mut fs = Cursor::new(image);
-    let mut volume = ExFatWriter::new(&mut fs).expect("open for writes");
+    let mut volume = ExFatWriter::new(&mut fs, checked_locks()).expect("open for writes");
     assert!(volume.was_dirty());
     volume.create_file(&mut fs, "file", TIME).expect("create");
     volume.finish(&mut fs).expect("finish");
@@ -263,7 +265,7 @@ fn a_layout_that_is_not_safe_is_not_writable() {
         let mut image = MEDIUM.build();
         damage(&mut image);
         seal_boot_region(&mut image, 512);
-        let result = ExFatWriter::new(&mut Cursor::new(image));
+        let result = ExFatWriter::new(&mut Cursor::new(image), checked_locks());
         assert!(
             matches!(
                 result,
@@ -275,7 +277,7 @@ fn a_layout_that_is_not_safe_is_not_writable() {
     // The checksum of the boot region is wrong.
     let mut image = MEDIUM.build();
     image[0x64] ^= 1;
-    let result = ExFatWriter::new(&mut Cursor::new(image));
+    let result = ExFatWriter::new(&mut Cursor::new(image), checked_locks());
     assert!(matches!(result, Err(ExFatError::NotWritable { .. })));
 }
 
@@ -283,7 +285,7 @@ fn a_layout_that_is_not_safe_is_not_writable() {
 fn a_damaged_chain_is_an_error_and_changes_nothing() {
     for link in [0_u32, 2, 0xFFFF_FFF7, 0xFFFF_FFFF, 5000, 390] {
         let mut fs = Cursor::new(MEDIUM.build());
-        let mut volume = ExFatWriter::new(&mut fs).expect("open for writes");
+        let mut volume = ExFatWriter::new(&mut fs, checked_locks()).expect("open for writes");
         let file = volume.create_file(&mut fs, "file", TIME).expect("create");
         let other = volume.create_file(&mut fs, "other", TIME).expect("create");
         for index in 0..5 {
@@ -302,7 +304,7 @@ fn a_damaged_chain_is_an_error_and_changes_nothing() {
         let mut image = fs.into_inner();
         image[place..place + 4].copy_from_slice(&link.to_le_bytes());
         let mut fs = Cursor::new(image.clone());
-        let mut volume = ExFatWriter::new(&mut fs).expect("open for writes");
+        let mut volume = ExFatWriter::new(&mut fs, checked_locks()).expect("open for writes");
         assert!(volume.remove_file(&mut fs, "file").is_err(), "{link}");
         let file = volume.open(&mut fs, "file").expect("open");
         for size in [0, 100, 50_000] {

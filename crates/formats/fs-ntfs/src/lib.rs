@@ -83,6 +83,7 @@ mod traverse;
 pub mod types;
 mod upcase_table;
 mod usn_journal;
+mod write;
 
 /// Re-export of [`fsmnt_parser_core::io`] for convenience.
 pub use fsmnt_parser_core::io;
@@ -130,6 +131,7 @@ pub use crate::structured_values::NtfsFileNamespace;
 pub use crate::time::{NTFS_TIMESTAMP_1997, NTFS_TIMESTAMP_2030, NtfsTime, TimestampBounds};
 pub use crate::traverse::{NtfsDirectory, NtfsDirectoryIter, NtfsTraversalEntry};
 pub use crate::upcase_table::{CaseSensitiveOrd, UpcaseOrd};
+pub use crate::write::{NtfsAttributeChange, NtfsHandle, NtfsStream, NtfsWriter};
 pub use crate::usn_journal::{
     NtfsUsnJournal, NtfsUsnRecords, UsnJournalMetadata, UsnReason, UsnRecord, UsnRecordV3,
     UsnRecordVersion, UsnSourceInfo,

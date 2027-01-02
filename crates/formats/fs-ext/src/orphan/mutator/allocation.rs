@@ -1,8 +1,9 @@
 use fsmnt_parser_core::bytes::le_u16;
+use fsmnt_parser_core::memory::{try_collect, try_to_vec, try_zeroed};
 
 use super::{
-    AllocationKind, AllocationRun, BTreeMap, BTreeSet, BlockClass, Box, CurrentDirInode,
-    DirLeafAppendCtx, ExtError, GroupTally, Mutator, MutatorError, MutatorResult, Read, Seek,
+    AllocationKind, AllocationRun, BlockClass, Box, CurrentDirInode, DirLeafAppendCtx, ExtError,
+    GroupTally, Mutator, MutatorError, MutatorResult, Read, Seek, SortedMap, SortedSet,
     aligned_dir_entry_len, allocation_units_per_group, apply_dir_append_slot,
     apply_dir_remove_slot, apply_group_tally, apply_sb_tallies, find_dir_append_slot,
     find_dir_remove_slot, mark_bitmap_bits, project_block_range_to_alloc_units,
@@ -12,6 +13,11 @@ use super::{
 
 #[cfg(test)]
 use super::Ext;
+
+/// The inode bitmap of the group has never been written.
+pub(super) const BG_INODE_UNINIT: u16 = 0x0001;
+/// The block bitmap of the group has never been written.
+pub(super) const BG_BLOCK_UNINIT: u16 = 0x0002;
 
 impl Mutator<'_> {
     /// Locate `(block_num, byte_offset_within_block, inode_size)` for `inum`.
@@ -25,7 +31,7 @@ impl Mutator<'_> {
         let inode_size = u64::from(self.ext.inode_size());
         let byte_in_table = index_in_group * inode_size;
         let block_size = u64::from(self.ext.block_size());
-        let table_block = self.ext.group_descs[group as usize].inode_table;
+        let table_block = self.groups[group as usize].inode_table;
         let block = table_block + byte_in_table / block_size;
         let offset_in_block = usize::try_from(byte_in_table % block_size)
             .expect("the test fixture value fits in usize");
@@ -47,9 +53,8 @@ impl Mutator<'_> {
     ) -> MutatorResult<Box<[u8]>> {
         let (block, offset, size) = self.inode_table_slot(inum)?;
         if let Some(scratch) = self.blocks.get(&block) {
-            return Ok(scratch.content[offset..offset + size]
-                .to_vec()
-                .into_boxed_slice());
+            let bytes = try_to_vec(&scratch.content[offset..offset + size])?;
+            return Ok(bytes.into_boxed_slice());
         }
 
         let block_offset = block
@@ -58,7 +63,7 @@ impl Mutator<'_> {
         let byte_offset = block_offset
             .checked_add(offset as u64)
             .ok_or(MutatorError::Ext(ExtError::BlockOutOfRange { block }))?;
-        let mut inode_bytes = alloc::vec![0u8; size].into_boxed_slice();
+        let mut inode_bytes = try_zeroed(size)?.into_boxed_slice();
         fs.seek(crate::io::SeekFrom::Start(byte_offset))
             .map_err(ExtError::Io)?;
         fs.read_exact(&mut inode_bytes).map_err(ExtError::Io)?;
@@ -84,7 +89,7 @@ impl Mutator<'_> {
         let byte_offset = block
             .checked_mul(u64::from(self.ext.block_size()))
             .ok_or(MutatorError::Ext(ExtError::BlockOutOfRange { block }))?;
-        let mut backing = alloc::vec![0u8; self.ext.block_size() as usize];
+        let mut backing = try_zeroed(self.ext.block_size() as usize)?;
         fs.seek(crate::io::SeekFrom::Start(byte_offset))
             .map_err(ExtError::Io)?;
         fs.read_exact(&mut backing).map_err(ExtError::Io)?;
@@ -105,7 +110,7 @@ impl Mutator<'_> {
         block: u64,
     ) -> MutatorResult<(Box<[u8]>, bool)> {
         if let Some(scratch) = self.blocks.get(&block) {
-            return Ok((scratch.content.to_vec().into_boxed_slice(), true));
+            return Ok((try_to_vec(&scratch.content)?.into_boxed_slice(), true));
         }
         if block >= self.ext.blocks_count {
             return Err(MutatorError::Ext(ExtError::BlockOutOfRange { block }));
@@ -114,7 +119,7 @@ impl Mutator<'_> {
         let byte_offset = block
             .checked_mul(u64::from(self.ext.block_size()))
             .ok_or(MutatorError::Ext(ExtError::BlockOutOfRange { block }))?;
-        let mut block_bytes = alloc::vec![0u8; self.ext.block_size() as usize].into_boxed_slice();
+        let mut block_bytes = try_zeroed(self.ext.block_size() as usize)?.into_boxed_slice();
         fs.seek(crate::io::SeekFrom::Start(byte_offset))
             .map_err(ExtError::Io)?;
         fs.read_exact(&mut block_bytes).map_err(ExtError::Io)?;
@@ -134,12 +139,12 @@ impl Mutator<'_> {
     /// honouring already-staged extent-tree edits. Exposed for htree
     /// directory surgery, which navigates directory-logical blocks.
     pub(crate) fn resolve_dir_block<T: Read + Seek>(
-        &mut self,
+        &self,
         fs: &mut T,
         dir: &CurrentDirInode,
         logical: u32,
     ) -> MutatorResult<u64> {
-        resolve_dir_logical_block(self.ext, fs, dir, logical)
+        resolve_dir_logical_block(self.ext, &mut self.view(fs), dir, logical)
     }
 
     /// Append one entry to a linear directory block (`physical`), splitting
@@ -216,27 +221,6 @@ impl Mutator<'_> {
         Ok(true)
     }
 
-    /// Replace the full content of directory block `physical` with `bytes`,
-    /// recording it as a directory block. The caller must have already set
-    /// the dir-tail checksum (htree leaf rewrites do this inline).
-    pub(crate) fn write_dir_block<T: Read + Seek>(
-        &mut self,
-        fs: &mut T,
-        parent_inum: u32,
-        physical: u64,
-        bytes: &[u8],
-    ) -> MutatorResult<()> {
-        self.patch_directory_block(fs, physical, parent_inum, |dir_block| {
-            if dir_block.len() != bytes.len() {
-                return Err(MutatorError::Ext(ExtError::BlockOutOfRange {
-                    block: physical,
-                }));
-            }
-            dir_block.copy_from_slice(bytes);
-            Ok(())
-        })
-    }
-
     /// Clear the inode-bitmap bit for `inum` on scratch. Tallies the
     /// decrement for the containing group (plus `dirs_freed` when
     /// `was_dir`). Bits already clear are silent no-ops — no tally
@@ -254,8 +238,7 @@ impl Mutator<'_> {
         let group = self.group_of_inode(inum);
         let index_in_group = (inum - 1) % self.ext.inodes_per_group;
         let bitmap_block = self
-            .ext
-            .group_descs
+            .groups
             .get(group as usize)
             .ok_or(MutatorError::Ext(ExtError::InodeOutOfRange { inode: inum }))?
             .inode_bitmap;
@@ -266,7 +249,9 @@ impl Mutator<'_> {
         let mask = 1u8 << bit;
         if scratch.content[byte] & mask != 0 {
             scratch.content[byte] &= !mask;
-            let tally = self.group_tallies.entry(group).or_default();
+            let tally = self
+                .group_tallies
+                .get_or_insert_with(group, GroupTally::default)?;
             tally.inodes_freed = tally.inodes_freed.saturating_add(1);
             if was_dir {
                 tally.dirs_freed = tally.dirs_freed.saturating_add(1);
@@ -296,13 +281,19 @@ impl Mutator<'_> {
         inode: u32,
         runs: &[AllocationRun],
     ) -> MutatorResult<()> {
+        if self.live.is_some() {
+            // A writer has no clusters, and it checks that each block is in use.
+            for run in runs {
+                self.mark_block_range_free(overlay, run.physical_start, run.block_len)?;
+            }
+            return Ok(());
+        }
         let blocks_per_cluster = u64::from(self.ext.blocks_per_cluster);
         let first_data_block = u64::from(self.ext.first_data_block);
-        let blocks_per_group = u64::from(self.ext.blocks_per_group);
 
         // Pass 1: detect Data-run logical-cluster overlaps; collect unique clusters.
-        let mut cluster_owners: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
-        let mut clusters_to_free: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut cluster_owners: SortedMap<u64, (u64, u64)> = SortedMap::new();
+        let mut clusters_to_free: SortedMap<u64, u64> = SortedMap::new();
 
         for run in runs {
             for off in 0..u64::from(run.block_len) {
@@ -336,47 +327,19 @@ impl Mutator<'_> {
                                 });
                             }
                         } else {
-                            cluster_owners.insert(cluster, (logical_cluster, phys));
+                            cluster_owners.insert(cluster, (logical_cluster, phys))?;
                         }
                     }
                     AllocationKind::Metadata => {}
                 }
-                clusters_to_free.entry(cluster).or_insert(phys);
+                clusters_to_free.get_or_insert_with(cluster, || phys)?;
             }
         }
 
         // Pass 2: for each unique cluster, clear the bitmap bit and tally.
-        for (cluster, repr_block) in clusters_to_free {
-            let repr_rel = repr_block
-                .checked_sub(first_data_block)
-                .ok_or(MutatorError::Ext(ExtError::BlockOutOfRange {
-                    block: repr_block,
-                }))?;
-            let group = u32::try_from(repr_rel / blocks_per_group)
-                .expect("the test fixture value fits in u32");
-            let block_bitmap = self
-                .ext
-                .group_descs
-                .get(group as usize)
-                .ok_or(MutatorError::Ext(ExtError::InodeOutOfRange { inode }))?
-                .block_bitmap;
-            let scratch =
-                self.seed_block(overlay, block_bitmap, BlockClass::BlockBitmap { group })?;
-
-            let cluster_in_group = cluster
-                .checked_sub(u64::from(group) * blocks_per_group / blocks_per_cluster)
-                .ok_or(MutatorError::Ext(ExtError::BlockOutOfRange {
-                    block: repr_block,
-                }))?;
-            let byte = (cluster_in_group / 8) as usize;
-            let bit = (cluster_in_group % 8) as u8;
-            let mask = 1u8 << bit;
-            if scratch.content[byte] & mask != 0 {
-                scratch.content[byte] &= !mask;
-                let tally = self.group_tallies.entry(group).or_default();
-                tally.clusters_freed = tally.clusters_freed.saturating_add(1);
-                self.total_clusters_freed = self.total_clusters_freed.saturating_add(1);
-            }
+        for repr_block in clusters_to_free.into_values() {
+            let freed = self.mark_block_range_free(overlay, repr_block, 1)?;
+            self.total_clusters_freed += u64::from(freed);
         }
 
         Ok(())
@@ -446,23 +409,44 @@ impl Mutator<'_> {
             let run_end = end_alloc_unit.min(group_end);
             let count = run_end - alloc_unit;
 
-            if group as usize >= self.ext.group_descs.len() {
+            if group as usize >= self.groups.len() {
                 return Err(MutatorError::Ext(ExtError::BlockOutOfRange { block: pblk }));
             }
             self.ensure_block_group_initialized(fs, group)?;
 
-            let block_bitmap = self.ext.group_descs[group as usize].block_bitmap;
-            let scratch = self.seed_block(fs, block_bitmap, BlockClass::BlockBitmap { group })?;
+            let block_bitmap = self.groups[group as usize].block_bitmap;
+            let class = BlockClass::BlockBitmap { group };
             let bit_start = alloc_unit - group_start;
+            if !alloc {
+                let block = first_data_block + alloc_unit * ratio;
+                self.note_free(fs, group, block, count * ratio)?;
+            }
+            let scratch = self.seed_block(fs, block_bitmap, class)?;
             let changed = mark_bitmap_bits(&mut scratch.content, bit_start, count, alloc)?;
+            if self.live.is_some() && u64::from(changed) != count {
+                return Err(MutatorError::Ext(ExtError::InvalidGroupDescriptor {
+                    group,
+                    reason: "its block bitmap disagrees with the files",
+                }));
+            }
 
             if changed > 0 {
-                let tally = self.group_tallies.entry(group).or_default();
-                if alloc {
-                    tally.clusters_allocated =
-                        tally.clusters_allocated.saturating_add(u64::from(changed));
+                let units = u64::from(changed);
+                let tally = self
+                    .group_tallies
+                    .get_or_insert_with(group, GroupTally::default)?;
+                let (in_group, total) = if alloc {
+                    (
+                        &mut tally.clusters_allocated,
+                        &mut self.total_clusters_allocated,
+                    )
                 } else {
-                    tally.clusters_freed = tally.clusters_freed.saturating_add(u64::from(changed));
+                    (&mut tally.clusters_freed, &mut self.total_clusters_freed)
+                };
+                *in_group = in_group.saturating_add(units);
+                // The replay of a fast commit does not change the superblock.
+                if self.live.is_some() {
+                    *total = total.saturating_add(units);
                 }
                 changed_total = changed_total.saturating_add(changed);
             }
@@ -473,34 +457,36 @@ impl Mutator<'_> {
         Ok(changed_total)
     }
 
-    fn ensure_block_group_initialized<T: Read + Seek>(
+    pub(super) fn ensure_block_group_initialized<T: Read + Seek>(
         &mut self,
         fs: &mut T,
         group: u32,
     ) -> MutatorResult<()> {
-        const EXT4_BG_BLOCK_UNINIT: u16 = 0x0002;
-
-        let Some(gdp) = self.ext.group_descs.get(group as usize) else {
+        let Some(gdp) = self.groups.get(group as usize) else {
             return Err(MutatorError::Ext(ExtError::BlockOutOfRange {
                 block: u64::from(group) * u64::from(self.ext.blocks_per_group),
             }));
         };
-        if gdp.flags & EXT4_BG_BLOCK_UNINIT == 0 {
+        if gdp.flags & BG_BLOCK_UNINIT == 0 {
             return Ok(());
         }
         if self.initialized_block_groups.contains(&group) {
             return Ok(());
         }
+        // A replay can know newer descriptors than `groups`.
+        if self.group_flags(fs, group)? & BG_BLOCK_UNINIT == 0 {
+            return Ok(());
+        }
 
         let block_bitmap = gdp.block_bitmap;
-        let initialized_free = crate::block_group::free_clusters_after_init(self.ext, group, gdp);
-        let mut reserved_units = BTreeSet::new();
+        let initialized_free = crate::block_group::free_clusters_after_init(self.ext, group, gdp)?;
+        let mut reserved_units = SortedSet::new();
         crate::block_group::reserve_metadata_allocation_units(
             self.ext,
             group,
             gdp,
             &mut reserved_units,
-        );
+        )?;
         let real_units = crate::block_group::allocation_units_in_group(self.ext, group);
         let bitmap_scratch =
             self.seed_block(fs, block_bitmap, BlockClass::BlockBitmap { group })?;
@@ -518,20 +504,13 @@ impl Mutator<'_> {
             )?;
         }
 
-        let (gdt_block, offset_in_block, desc_size) = self.group_desc_slot(group)?;
-        let desc_block_nr = group / self.ext.gdt_layout.desc_per_block();
-        let scratch =
-            self.seed_block(fs, gdt_block, BlockClass::GroupDescriptor { desc_block_nr })?;
-        let desc_bytes = &mut scratch.content[offset_in_block..offset_in_block + desc_size];
-        let flags = le_u16(desc_bytes, 0x12) & !EXT4_BG_BLOCK_UNINIT;
-        write_desc_u16(desc_bytes, 0x12, flags);
-        write_desc_u32_split(
-            desc_bytes,
-            0x0C,
-            (desc_size >= 64).then_some(0x2C),
-            initialized_free,
-        );
-        self.initialized_block_groups.insert(group);
+        self.patch_group_descriptor(fs, group, |desc_bytes| {
+            let flags = le_u16(desc_bytes, 0x12) & !BG_BLOCK_UNINIT;
+            write_desc_u16(desc_bytes, 0x12, flags);
+            let high = (desc_bytes.len() >= 64).then_some(0x2C);
+            write_desc_u32_split(desc_bytes, 0x0C, high, initialized_free);
+        })?;
+        self.initialized_block_groups.insert(group)?;
         Ok(())
     }
 
@@ -547,80 +526,15 @@ impl Mutator<'_> {
         fs: &mut T,
         near_inum: u32,
     ) -> MutatorResult<u64> {
-        let group_count = self.ext.group_descs.len();
-        if group_count == 0 {
-            return Err(MutatorError::Ext(ExtError::InvalidSuperblock {
-                reason: "no block groups",
-            }));
-        }
-        let start_group = if near_inum == 0 || near_inum > self.ext.inodes_count {
+        let group = if near_inum == 0 || near_inum > self.ext.inodes_count {
             0
         } else {
             self.group_of_inode(near_inum)
         };
-        for offset in 0..group_count {
-            let group = u32::try_from((start_group as usize + offset) % group_count)
-                .expect("the test fixture value fits in u32");
-            if let Some(pblk) = self.try_allocate_in_group(fs, group)? {
-                return Ok(pblk);
-            }
-        }
-        Err(MutatorError::Ext(ExtError::BlockOutOfRange {
-            block: self.ext.blocks_count,
-        }))
-    }
-
-    /// Scan one block group's bitmap for a free allocation unit. Returns the
-    /// physical block of the first free unit and marks it allocated, or `None`
-    /// if the group is full.
-    fn try_allocate_in_group<T: Read + Seek>(
-        &mut self,
-        fs: &mut T,
-        group: u32,
-    ) -> MutatorResult<Option<u64>> {
-        let real_units = crate::block_group::allocation_units_in_group(self.ext, group);
-        if real_units == 0 {
-            return Ok(None);
-        }
-        self.ensure_block_group_initialized(fs, group)?;
-        let block_bitmap = self.ext.group_descs[group as usize].block_bitmap;
-        let scratch = self.seed_block(fs, block_bitmap, BlockClass::BlockBitmap { group })?;
-        let mut free_unit = None;
-        for unit in 0..real_units {
-            let byte = (unit / 8) as usize;
-            let mask = 1u8 << (unit % 8);
-            if scratch
-                .content
-                .get(byte)
-                .is_some_and(|slot| slot & mask == 0)
-            {
-                free_unit = Some(unit);
-                break;
-            }
-        }
-        let Some(unit) = free_unit else {
-            return Ok(None);
-        };
-
-        let ratio = u64::from(self.ext.blocks_per_cluster).max(1);
-        let clusters_per_group = allocation_units_per_group(self.ext, ratio)?;
-        let global_unit = u64::from(group)
-            .checked_mul(clusters_per_group)
-            .and_then(|base| base.checked_add(unit))
-            .ok_or(MutatorError::Ext(ExtError::BlockOutOfRange {
-                block: self.ext.blocks_count,
-            }))?;
-        let pblk = global_unit
-            .checked_mul(ratio)
-            .and_then(|rel| rel.checked_add(u64::from(self.ext.first_data_block)))
-            .ok_or(MutatorError::Ext(ExtError::BlockOutOfRange {
-                block: self.ext.blocks_count,
-            }))?;
-        if pblk >= self.ext.blocks_count {
-            return Ok(None);
-        }
-        self.mark_block_range_allocated(fs, pblk, 1)?;
-        Ok(Some(pblk))
+        let goal = u64::from(self.ext.first_data_block)
+            + u64::from(group) * u64::from(self.ext.blocks_per_group);
+        let (block, _) = self.allocate_run(fs, goal, 1, u64::MAX)?;
+        Ok(block)
     }
 
     /// Consume the mutator. Materializes accumulated tallies into group-
@@ -633,17 +547,34 @@ impl Mutator<'_> {
         mut self,
         overlay: &mut T,
     ) -> MutatorResult<crate::orphan::plan::OrphanOverlayDelta> {
+        self.settle(overlay)?;
+        let sb_host_override = self.sb_dirty.then_some(self.sb_host_scratch);
+        let blocks = self.blocks.into_iter().map(|(k, v)| (k, v.content));
+        let blocks = SortedMap::from_sorted(try_collect(blocks)?);
+
+        Ok(crate::orphan::plan::OrphanOverlayDelta {
+            blocks,
+            sb_host_override,
+        })
+    }
+
+    /// Puts the tallies in the descriptors and the superblock, and computes
+    /// all checksums. Returns the groups whose descriptors changed.
+    pub(super) fn settle<T: Read + Seek>(
+        &mut self,
+        overlay: &mut T,
+    ) -> MutatorResult<SortedSet<u32>> {
         // Phase 1: collect all groups that need a GDT scratch entry — either
         // because they have a tally change, or because a bitmap scratch paired
         // with this group exists.
-        let mut dirty_groups: BTreeSet<u32> = BTreeSet::new();
+        let mut dirty_groups: SortedSet<u32> = SortedSet::new();
         for &group in self.group_tallies.keys() {
-            dirty_groups.insert(group);
+            dirty_groups.insert(group)?;
         }
         for scratch in self.blocks.values() {
             match scratch.class {
                 BlockClass::BlockBitmap { group } | BlockClass::InodeBitmap { group } => {
-                    dirty_groups.insert(group);
+                    dirty_groups.insert(group)?;
                 }
                 _ => {}
             }
@@ -651,10 +582,10 @@ impl Mutator<'_> {
 
         // Snapshot tallies to avoid simultaneous borrows through seed_block.
         let tallies_snapshot: alloc::vec::Vec<(u32, GroupTally)> =
-            self.group_tallies.iter().map(|(&g, t)| (g, *t)).collect();
+            try_collect(self.group_tallies.iter().map(|(&g, t)| (g, *t)))?;
 
         // Materialize GDT scratch for each dirty group and apply tally changes.
-        let dirty_copy: alloc::vec::Vec<u32> = dirty_groups.iter().copied().collect();
+        let dirty_copy: alloc::vec::Vec<u32> = try_collect(dirty_groups.iter().copied())?;
         for &group in &dirty_copy {
             let (gdt_block, offset_in_block, desc_size) = self.group_desc_slot(group)?;
             let desc_block_nr = group / self.ext.gdt_layout.desc_per_block();
@@ -668,13 +599,10 @@ impl Mutator<'_> {
         }
 
         // Phase 2: apply sb totals when any group tally is non-zero.
-        if self.total_clusters_freed > 0 || self.total_inodes_freed > 0 {
-            apply_sb_tallies(
-                self.ext,
-                &mut self.sb_host_scratch,
-                self.total_clusters_freed,
-                self.total_inodes_freed,
-            );
+        let clusters = (self.total_clusters_freed, self.total_clusters_allocated);
+        let inodes = (self.total_inodes_freed, self.total_inodes_allocated);
+        if clusters != (0, 0) || inodes != (0, 0) {
+            apply_sb_tallies(self.ext, &mut self.sb_host_scratch, clusters, inodes);
             self.sb_dirty = true;
         }
 
@@ -702,22 +630,7 @@ impl Mutator<'_> {
             self.sb_host_scratch[abs..abs + 4].copy_from_slice(&new_sum.to_le_bytes());
         }
 
-        // Phase 6: assemble delta.
-        let sb_host_override = if self.sb_dirty {
-            Some(self.sb_host_scratch)
-        } else {
-            None
-        };
-        let blocks = self
-            .blocks
-            .into_iter()
-            .map(|(k, v)| (k, v.content))
-            .collect();
-
-        Ok(crate::orphan::plan::OrphanOverlayDelta {
-            blocks,
-            sb_host_override,
-        })
+        Ok(dirty_groups)
     }
 
     /// Return `(gdt_block_num, byte_offset_within_block, desc_size_in_bytes)`

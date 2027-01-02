@@ -53,7 +53,16 @@ fn a_volume_without_memory_is_an_error() {
 fn a_request_needs_a_small_stack() {
     let (volume, depth) = stack_depth(open);
     assert!(depth < OPEN_STACK, "open: {depth}");
-    let (result, depth) = stack_depth(|| walk(&volume));
-    result.expect("read the image");
+    let root = volume.root_inode().expect("read the root");
+    let (entries, depth) = stack_depth(|| volume.read_directory(&root));
+    entries.expect("read the directory");
+    assert!(depth < REQUEST_STACK, "directory: {depth}");
+    let (inode, depth) = stack_depth(|| volume.resolve_path(LONG_NAME.as_bytes()));
+    inode.expect("find the long name");
+    assert!(depth < REQUEST_STACK, "resolve: {depth}");
+    let inode = volume.resolve_path(b"indirect.bin").expect("find the file");
+    let mut buffer = [0; 600];
+    let (count, depth) = stack_depth(|| volume.read_file_range(&inode, 700, &mut buffer));
+    count.expect("read the file");
     assert!(depth < REQUEST_STACK, "read: {depth}");
 }

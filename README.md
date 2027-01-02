@@ -66,8 +66,8 @@ FAT16, FAT32 or exFAT. Two points that matter for evidence handling:
   FAT32, exFAT and NTFS volumes whose sector 0 is dead are opened through
   their backup boot sectors automatically; QNX6 likewise opens through its
   trailing checksummed snapshot, and F2FS through its second superblock, when
-  the primary superblock is damaged. All
-  of these read through the same read-only path: the backup bytes are used
+  the primary superblock is damaged. All of these read through the same
+  read-only path: the backup bytes are used
   in memory, never written back — and every such fallback is announced as a
   `warn:` line (see [Damaged and partial images](#damaged-and-partial-images)).
 
@@ -825,7 +825,8 @@ handing it wrapped blobs; fsmnt's command line does not expose that path.
 fscrypt is not an ext4 feature but a VFS one — F2FS, UBIFS and Ceph store
 the same policies — so `--fscrypt-key` is written against fscrypt rather
 than against ext. The drivers for ext2/3/4 and F2FS use it. A key handed to
-any other driver is ignored rather than refused, so one key set can be passed to a whole-device mount.
+any other driver is ignored rather than refused, so one key set can be passed
+to a whole-device mount.
 
 ### BitLocker
 

@@ -14,11 +14,12 @@ use std::io;
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use fsmnt_vfs::{MountConfig, TargetFilesystem};
-use fuser::MountOption;
-use tracing::debug;
+use fuser::{BackgroundSession, MountOption};
+use tracing::{debug, warn};
 
 use self::handler::FuseFs;
 use self::workers::Pool;
@@ -30,6 +31,11 @@ static STOP_REQUESTS: AtomicUsize = AtomicUsize::new(0);
 
 /// How often the mount loop looks for a signal, and for the volume.
 const LIVENESS_POLL: Duration = Duration::from_millis(200);
+
+/// How long [`mount`] waits for the last requests, and how often it looks. A program can
+/// keep a file open for longer than that.
+const END_TIMEOUT: Duration = Duration::from_secs(10);
+const END_POLL: Duration = Duration::from_millis(5);
 
 /// Mounts `fs` as a FUSE volume at `mountpoint`.
 ///
@@ -92,10 +98,25 @@ pub(crate) fn mount(
         std::thread::sleep(LIVENESS_POLL);
     }
 
-    // Dropping the session unmounts the volume (and is a no-op once it has
-    // been unmounted from elsewhere).
-    drop(session);
+    let requests = unmount_session(session);
+    let deadline = Instant::now() + END_TIMEOUT;
+    while !requests.is_finished() {
+        if Instant::now() >= deadline {
+            warn!(mountpoint, "a program still uses the volume");
+            break;
+        }
+        std::thread::sleep(END_POLL);
+    }
     Ok(())
+}
+
+/// Unmounts the volume of this process, unless something else did that before.
+///
+/// Returns the thread that ends after the last request. It also drops the filesystem,
+/// which can have changes to finish.
+fn unmount_session(session: BackgroundSession) -> JoinHandle<io::Result<()>> {
+    // The drop of the other fields unmounts the volume.
+    session.guard
 }
 
 /// Handles the signals that end a process, and returns the current number of

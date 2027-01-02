@@ -8,11 +8,14 @@ use fsmnt_hostfile::HostFile;
 use fsmnt_parser_core::io::WriteAt as _;
 
 use super::{DirFilesystem, io_error, metadata_from_std, native_file};
-use crate::{FsError, FsResult, MetadataChange, OpenedFile, WritableFilesystem};
+use crate::{
+    AttributeWrite, DetailChange, FileRef, FsError, FsResult, MetadataChange, NewEntry, OpenedFile,
+    WritableFilesystem,
+};
 
 impl DirFilesystem {
     /// Resolve a path whose name can change, so not the root itself.
-    fn resolve_name(&self, path: &str) -> FsResult<PathBuf> {
+    pub(super) fn resolve_name(&self, path: &str) -> FsResult<PathBuf> {
         let resolved = self.resolve(path)?;
         if resolved == self.root {
             return Err(FsError::InvalidPath(path.to_string()));
@@ -21,10 +24,7 @@ impl DirFilesystem {
     }
 
     fn open_with(&self, path: &str, options: &mut OpenOptions) -> FsResult<OpenedFile> {
-        let file = HostFile::open_with(options, self.resolve_name(path)?)
-            .map_err(|e| io_error(path, e))?;
-        let metadata = file.file().metadata().map_err(|e| io_error(path, e))?;
-        Ok(OpenedFile::new(path, metadata_from_std(&metadata), file)?)
+        opened(path, HostFile::open_with(options, self.resolve_name(path)?))
     }
 }
 
@@ -125,6 +125,53 @@ impl WritableFilesystem for DirFilesystem {
         }
         fs::rename(source, target).map_err(|e| io_error(from, e))
     }
+
+    fn set_details(&self, file: FileRef<'_>, change: &DetailChange) -> FsResult<()> {
+        self.change_details(file, change)
+    }
+
+    fn set_attribute(
+        &self,
+        file: FileRef<'_>,
+        name: &[u8],
+        value: &[u8],
+        write: AttributeWrite,
+    ) -> FsResult<bool> {
+        self.change_attribute(file, name, value, write)
+    }
+
+    fn remove_attribute(&self, file: FileRef<'_>, name: &[u8]) -> FsResult<bool> {
+        self.drop_attribute(file, name)
+    }
+
+    fn open_stream_writable(
+        &self,
+        file: FileRef<'_>,
+        name: &str,
+        create: bool,
+    ) -> FsResult<OpenedFile> {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(create);
+        self.host_stream(file, name, &mut options)
+    }
+
+    fn remove_stream(&self, file: FileRef<'_>, name: &str) -> FsResult<()> {
+        self.drop_stream(file, name)
+    }
+
+    fn set_security_descriptor(&self, file: FileRef<'_>, descriptor: &[u8]) -> FsResult<()> {
+        self.change_security(file, descriptor)
+    }
+
+    /// A program can see the entry for a moment before it has all its attributes. On Unix,
+    /// it has no rights for others until then.
+    fn create_entry(&self, path: &str, new: &NewEntry<'_>) -> FsResult<Option<OpenedFile>> {
+        self.make_entry(path, new)
+    }
+
+    fn create_link(&self, existing: FileRef<'_>, path: &str) -> FsResult<()> {
+        self.make_link(existing, path)
+    }
 }
 
 /// Whether two existing paths are one directory entry, as `foo` and `Foo` are
@@ -174,4 +221,11 @@ fn set_readonly(permissions: &mut fs::Permissions, readonly: bool) {
 #[cfg(not(unix))]
 fn set_readonly(permissions: &mut fs::Permissions, readonly: bool) {
     permissions.set_readonly(readonly);
+}
+
+/// Make a handle from a file of the host.
+pub(super) fn opened(path: &str, file: std::io::Result<HostFile>) -> FsResult<OpenedFile> {
+    let file = file.map_err(|e| io_error(path, e))?;
+    let metadata = file.file().metadata().map_err(|e| io_error(path, e))?;
+    Ok(OpenedFile::new(path, metadata_from_std(&metadata), file)?)
 }

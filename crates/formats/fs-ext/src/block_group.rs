@@ -1,5 +1,6 @@
 use alloc::vec::Vec;
 use fsmnt_parser_core::io_error_kind;
+use fsmnt_parser_core::memory::{try_push, try_zeroed};
 use zerocopy::byteorder::{U16, U32};
 use zerocopy::{FromBytes, Immutable, KnownLayout, LittleEndian as LE, Unaligned};
 
@@ -7,6 +8,10 @@ use crate::error::{ExtError, Result};
 use crate::ext::Ext;
 use crate::feature_flags::{CompatFeatures, RoCompatFeatures};
 use crate::io::{Read, Seek, SeekFrom};
+
+mod system;
+
+pub(crate) use system::SystemBlocks;
 
 /// Pure-data carrier for GDT-layout parameters. Constructed once at
 /// [`Ext`] open and reused everywhere code needs to resolve GDT block
@@ -203,16 +208,12 @@ const _: () = assert!(
 );
 
 /// Processed group descriptor with combined 64-bit fields.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct GroupDescriptor {
     pub inode_table: u64,
     pub block_bitmap: u64,
     pub inode_bitmap: u64,
     pub free_blocks_count: u32,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "parsed for group descriptor accounting")
-    )]
     pub free_inodes_count: u32,
     /// The inodes at the end of the table that were never in use. It only has a
     /// meaning with descriptor checksums.
@@ -232,46 +233,50 @@ fn combine_u64(lo: u32, hi: u32) -> u64 {
 /// Mirrors the kernel shape in Linux v6.12 `fs/ext4/balloc.c`
 /// `ext4_free_clusters_after_init`: start with this group's cluster count and
 /// subtract metadata clusters resident in the group.
-pub(crate) fn free_clusters_after_init(ext: &Ext, group: u32, gdp: &GroupDescriptor) -> u32 {
-    let mut reserved = alloc::collections::BTreeSet::new();
-    reserve_metadata_allocation_units(ext, group, gdp, &mut reserved);
+pub(crate) fn free_clusters_after_init(
+    ext: &Ext,
+    group: u32,
+    gdp: &GroupDescriptor,
+) -> Result<u32> {
+    let mut reserved = crate::sorted_map::SortedSet::new();
+    reserve_metadata_allocation_units(ext, group, gdp, &mut reserved)?;
 
-    u32::try_from(
+    Ok(u32::try_from(
         allocation_units_in_group(ext, group).saturating_sub(
             u64::try_from(reserved.len())
                 .expect("the number of reserved units fits in the u64 filesystem count"),
         ),
     )
-    .expect("one block group cannot contain more than u32::MAX allocation units")
+    .expect("one block group cannot contain more than u32::MAX allocation units"))
 }
 
 pub(crate) fn reserve_metadata_allocation_units(
     ext: &Ext,
     group: u32,
     gdp: &GroupDescriptor,
-    reserved: &mut alloc::collections::BTreeSet<u64>,
-) {
+    reserved: &mut crate::sorted_map::SortedSet<u64>,
+) -> Result<()> {
     let group_first = group_first_block(ext, group);
     if group_has_super(ext, group) {
-        reserve_block_range_units(ext, group, group_first, 1, reserved);
+        reserve_block_range_units(ext, group, group_first, 1, reserved)?;
     }
 
     // GDT blocks (classical-contiguous + META_BG primary/backups) must be
     // computed independently of group_has_super(). In pure META_BG layouts a
     // metagroup's primary GDT block can live in a non-sparse-super group
     // (for example group 32 with 1 KiB blocks and desc_per_block = 32).
-    let mut gdt_blocks = alloc::collections::BTreeSet::new();
-    reserve_gdt_blocks_resident_in_group(&ext.gdt_layout, group, &mut gdt_blocks);
+    let mut gdt_blocks = crate::sorted_map::SortedSet::new();
+    reserve_gdt_blocks_resident_in_group(&ext.gdt_layout, group, &mut gdt_blocks)?;
     for &block in &gdt_blocks {
-        reserve_block_range_units(ext, group, block, 1, reserved);
+        reserve_block_range_units(ext, group, block, 1, reserved)?;
     }
 
-    reserve_block_range_units(ext, group, gdp.block_bitmap, 1, reserved);
-    reserve_block_range_units(ext, group, gdp.inode_bitmap, 1, reserved);
+    reserve_block_range_units(ext, group, gdp.block_bitmap, 1, reserved)?;
+    reserve_block_range_units(ext, group, gdp.inode_bitmap, 1, reserved)?;
 
     let inode_table_bytes = u64::from(ext.inodes_per_group) * u64::from(ext.inode_size);
     let inode_table_blocks = inode_table_bytes.div_ceil(u64::from(ext.block_size));
-    reserve_block_range_units(ext, group, gdp.inode_table, inode_table_blocks, reserved);
+    reserve_block_range_units(ext, group, gdp.inode_table, inode_table_blocks, reserved)
 }
 
 pub(crate) fn allocation_units_in_group(ext: &Ext, group: u32) -> u64 {
@@ -291,8 +296,8 @@ fn reserve_block_range_units(
     group: u32,
     start: u64,
     len: u64,
-    reserved: &mut alloc::collections::BTreeSet<u64>,
-) {
+    reserved: &mut crate::sorted_map::SortedSet<u64>,
+) -> Result<()> {
     let ratio = u64::from(ext.blocks_per_cluster).max(1);
     let group_first = group_first_block(ext, group);
     let group_blocks = ext
@@ -305,9 +310,10 @@ fn reserve_block_range_units(
     while block < end {
         let local = block - group_first;
         let unit = local / ratio;
-        reserved.insert(unit);
+        reserved.insert(unit)?;
         block = group_first.saturating_add(unit.saturating_add(1).saturating_mul(ratio));
     }
+    Ok(())
 }
 
 fn group_first_block(ext: &Ext, group: u32) -> u64 {
@@ -417,10 +423,10 @@ pub(crate) fn group_first_block_for_layout(layout: &GdtLayout, group: u32) -> u6
 pub(crate) fn reserve_gdt_blocks_resident_in_group(
     layout: &GdtLayout,
     group: u32,
-    reserved: &mut alloc::collections::BTreeSet<u64>,
-) {
+    reserved: &mut crate::sorted_map::SortedSet<u64>,
+) -> Result<()> {
     if layout.group_count() == 0 {
-        return;
+        return Ok(());
     }
 
     let group_first = group_first_block_for_layout(layout, group);
@@ -441,14 +447,14 @@ pub(crate) fn reserve_gdt_blocks_resident_in_group(
             group_first
         };
         for offset in 0..len {
-            reserved.insert(superblock + 1 + offset);
+            reserved.insert(superblock + 1 + offset)?;
         }
     }
 
     // META_BG primary/backup positions: 1 GDT block per metagroup at
     // primary, 2nd-BG backup, last-BG backup. Skip when not META_BG.
     if !layout.meta_bg() {
-        return;
+        return Ok(());
     }
     let dpb = layout.desc_per_block();
     let group_count = layout.group_count();
@@ -461,7 +467,7 @@ pub(crate) fn reserve_gdt_blocks_resident_in_group(
     // So a single candidate metagroup suffices and the lookup is O(1).
     let mg = group / dpb;
     if mg < layout.first_meta_bg() || mg >= layout.total_desc_blocks() {
-        return;
+        return Ok(());
     }
     let primary_bg = mg * dpb;
     let backup1_bg = (primary_bg + 1).min(group_count - 1);
@@ -474,8 +480,9 @@ pub(crate) fn reserve_gdt_blocks_resident_in_group(
         }
         let bg_first = group_first_block_for_layout(layout, bg);
         let offset = u64::from(group_has_super_for_layout(layout, bg));
-        reserved.insert(bg_first + offset);
+        reserved.insert(bg_first + offset)?;
     }
+    Ok(())
 }
 
 /// Read one descriptor block into `buf`, mapping `UnexpectedEof` to a
@@ -513,7 +520,7 @@ pub(crate) fn read_group_descriptors<T: Read + Seek>(
     // The list grows with the descriptors that the source holds. A damaged
     // block count can state billions of groups.
     let mut descs = Vec::new();
-    let mut block_buf = alloc::vec![0u8; block_size as usize];
+    let mut block_buf = try_zeroed(block_size as usize)?;
 
     for desc_block_nr in 0..layout.total_desc_blocks() {
         let block = descriptor_block_loc(layout, desc_block_nr);
@@ -529,65 +536,68 @@ pub(crate) fn read_group_descriptors<T: Read + Seek>(
             let off = (desc_idx as usize) * (desc_size as usize);
             let desc_bytes = &block_buf[off..off + desc_size as usize];
 
-            let base = RawGroupDesc32::ref_from_bytes(&desc_bytes[..32]).map_err(|_| {
-                ExtError::InvalidGroupDescriptor {
-                    group,
-                    reason: "descriptor too short",
-                }
-            })?;
-
-            let (
-                bitmap_hi,
-                inode_bmp_hi,
-                table_hi,
-                free_blk_hi,
-                free_ino_hi,
-                unused_hi,
-                used_dirs_hi,
-            ) = if is_64bit && desc_size >= 64 {
-                let ext = RawGroupDesc64Ext::ref_from_bytes(&desc_bytes[32..64]).map_err(|_| {
-                    ExtError::InvalidGroupDescriptor {
-                        group,
-                        reason: "64-bit extension too short",
-                    }
-                })?;
-                (
-                    ext.bg_block_bitmap_hi.get(),
-                    ext.bg_inode_bitmap_hi.get(),
-                    ext.bg_inode_table_hi.get(),
-                    ext.bg_free_blocks_count_hi.get(),
-                    ext.bg_free_inodes_count_hi.get(),
-                    ext.bg_itable_unused_hi.get(),
-                    ext.bg_used_dirs_count_hi.get(),
-                )
-            } else {
-                (0u32, 0u32, 0u32, 0u16, 0u16, 0u16, 0u16)
-            };
-
-            let csum = match checksum_seed {
-                Some(seed) => crate::checksum::verify_group_descriptor(seed, group, desc_bytes),
-                None => crate::checksum::ChecksumState::Unknown,
-            };
-
-            descs.push(GroupDescriptor {
-                inode_table: combine_u64(base.bg_inode_table_lo.get(), table_hi),
-                block_bitmap: combine_u64(base.bg_block_bitmap_lo.get(), bitmap_hi),
-                inode_bitmap: combine_u64(base.bg_inode_bitmap_lo.get(), inode_bmp_hi),
-                free_blocks_count: u32::from(base.bg_free_blocks_count_lo.get())
-                    | (u32::from(free_blk_hi) << 16),
-                free_inodes_count: u32::from(base.bg_free_inodes_count_lo.get())
-                    | (u32::from(free_ino_hi) << 16),
-                itable_unused: u32::from(base.bg_itable_unused_lo.get())
-                    | (u32::from(unused_hi) << 16),
-                used_dirs_count: u32::from(base.bg_used_dirs_count_lo.get())
-                    | (u32::from(used_dirs_hi) << 16),
-                flags: base.bg_flags.get(),
-                checksum: csum,
-            });
+            let descriptor = parse_group_descriptor(group, desc_bytes, is_64bit, checksum_seed)?;
+            try_push(&mut descs, descriptor)?;
         }
     }
 
     Ok(descs)
+}
+
+/// Parses the descriptor of one group, and checks its CRC32C checksum.
+pub(crate) fn parse_group_descriptor(
+    group: u32,
+    desc_bytes: &[u8],
+    is_64bit: bool,
+    checksum_seed: Option<u32>,
+) -> Result<GroupDescriptor> {
+    let base = RawGroupDesc32::ref_from_bytes(&desc_bytes[..32]).map_err(|_| {
+        ExtError::InvalidGroupDescriptor {
+            group,
+            reason: "descriptor too short",
+        }
+    })?;
+
+    let (bitmap_hi, inode_bmp_hi, table_hi, free_blk_hi, free_ino_hi, unused_hi, used_dirs_hi) =
+        if is_64bit && desc_bytes.len() >= 64 {
+            let ext = RawGroupDesc64Ext::ref_from_bytes(&desc_bytes[32..64]).map_err(|_| {
+                ExtError::InvalidGroupDescriptor {
+                    group,
+                    reason: "64-bit extension too short",
+                }
+            })?;
+            (
+                ext.bg_block_bitmap_hi.get(),
+                ext.bg_inode_bitmap_hi.get(),
+                ext.bg_inode_table_hi.get(),
+                ext.bg_free_blocks_count_hi.get(),
+                ext.bg_free_inodes_count_hi.get(),
+                ext.bg_itable_unused_hi.get(),
+                ext.bg_used_dirs_count_hi.get(),
+            )
+        } else {
+            (0u32, 0u32, 0u32, 0u16, 0u16, 0u16, 0u16)
+        };
+
+    let csum = match checksum_seed {
+        Some(seed) => crate::checksum::verify_group_descriptor(seed, group, desc_bytes),
+        None => crate::checksum::ChecksumState::Unknown,
+    };
+
+    Ok(GroupDescriptor {
+        inode_table: combine_u64(base.bg_inode_table_lo.get(), table_hi),
+        block_bitmap: combine_u64(base.bg_block_bitmap_lo.get(), bitmap_hi),
+        inode_bitmap: combine_u64(base.bg_inode_bitmap_lo.get(), inode_bmp_hi),
+        free_blocks_count: u32::from(base.bg_free_blocks_count_lo.get())
+            | (u32::from(free_blk_hi) << 16),
+        free_inodes_count: u32::from(base.bg_free_inodes_count_lo.get())
+            | (u32::from(free_ino_hi) << 16),
+        itable_unused: u32::from(base.bg_itable_unused_lo.get()) | (u32::from(unused_hi) << 16),
+        used_dirs_count: u32::from(base.bg_used_dirs_count_lo.get())
+            | (u32::from(used_dirs_hi) << 16),
+        flags: base.bg_flags.get(),
+        checksum: csum,
+    })
 }
 
 #[cfg(test)]

@@ -151,7 +151,7 @@ fn directory_handles_load_their_listing_once() {
     assert!(child.context.node.lock().target.is_none());
     assert_eq!(calls.metadata.load(Ordering::Relaxed), 1);
 
-    let target = filesystem.target(&*filesystem.fs.read(), &child.context.node);
+    let target = filesystem.target(&child.context.node);
     assert!(matches!(target.as_deref(), Ok(OpenedTarget::File(_))));
     assert_eq!(calls.metadata.load(Ordering::Relaxed), 2);
 }

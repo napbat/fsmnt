@@ -12,10 +12,11 @@ use fsmnt_vfs::{
 };
 use tracing::warn;
 
-use super::{DokanFs, FileHandle, Node, NodeState, entry_kind, refreshed};
+use super::{DokanFs, FileHandle, Node, entry_kind};
 use crate::dokan::convert::attribute_change;
 use crate::dokan::status::{failed, failed_to_make, status};
-use crate::volume::{Changing, advance, write_all};
+use crate::paths::{PathLock, rest_below};
+use crate::volume::write_all;
 
 /// The rights that let a handle change the content of a file.
 const WRITE_ACCESS: AccessRights = AccessRights::WRITE_DATA
@@ -69,15 +70,14 @@ impl DokanFs {
         path: Box<str>,
         request: &CreateRequest,
     ) -> OperationResult<CreatedFile<FileHandle>> {
-        // Most requests open an object to read it, or look for a file that is not
-        // there. They do not stop the other requests.
-        if !request.changes_existing() {
-            let fs = self.fs.read();
-            match existing(&*fs, &path)? {
-                Some(metadata) => {
-                    check_existing(&*fs, &path, &metadata, request)?;
-                    return Ok(self.register(path, metadata, None, false));
-                }
+        // Most requests open an object that exists, or look for a file that is not
+        // there. They do not wait for each other.
+        if !request.disposition.replaces_existing()
+            && request.disposition != CreateDisposition::Create
+        {
+            let _name = self.paths.share(&path);
+            match self.existing(&path)? {
+                Some(metadata) => return self.open_existing(path, metadata, request),
                 None if !request.disposition.creates_missing() => {
                     return Err(NtStatus::OBJECT_NAME_NOT_FOUND);
                 }
@@ -85,21 +85,15 @@ impl DokanFs {
             }
         }
 
-        let mut fs = self.change()?;
-        let existing = existing(&**fs, &path)?;
-        let created = existing.is_none();
-        let (metadata, file) = match existing {
-            Some(metadata) => {
-                check_existing(&**fs, &path, &metadata, request)?;
-                open_existing(&mut fs, &path, metadata, request)
-            }
-            None => create_new(&mut fs, &path, request),
-        }?;
-        Ok(self.register(path, metadata, file, created))
+        // Another request can have created the object in between.
+        let _name = self.paths.change(&path);
+        match self.existing(&path)? {
+            Some(metadata) => self.open_existing(path, metadata, request),
+            None => self.create_new(path, request),
+        }
     }
 
-    /// Makes a handle for an object. The caller holds the filesystem, so the object
-    /// does not change.
+    /// Makes a handle for an object. The caller has the path, so the object stays there.
     fn register(
         &self,
         path: Box<str>,
@@ -108,24 +102,19 @@ impl DokanFs {
         created: bool,
     ) -> CreatedFile<FileHandle> {
         let is_dir = metadata.is_dir;
-        let mut nodes = self.nodes();
-        let node = nodes.get(&path).unwrap_or_else(|| {
-            let node = Node::new(path.clone(), metadata.clone(), None);
-            nodes.insert(path, &node);
-            node
-        });
-        let mut state = node.lock();
-        state.metadata = metadata;
-        if let Some(file) = file
-            && !state.writable
-        {
-            state.target = Some(Arc::new(OpenedTarget::File(file)));
-            state.writable = true;
-        }
-        drop(state);
-        // Until the handle counts as a user, `release` must not see the node.
-        let context = FileHandle::new(node);
-        drop(nodes);
+        let file = file.map(|file| Arc::new(OpenedTarget::File(file)));
+        let (context, unused) = {
+            let mut nodes = self.nodes();
+            let node = nodes.get(&path).unwrap_or_else(|| {
+                let node = Node::new(path.clone(), metadata.clone(), None);
+                nodes.insert(path, &node);
+                node
+            });
+            node.lock().metadata = metadata;
+            // Until the handle counts, `release` must not see the node.
+            FileHandle::new(node, file)
+        };
+        drop(unused);
         CreatedFile {
             context,
             kind: entry_kind(is_dir),
@@ -133,9 +122,95 @@ impl DokanFs {
         }
     }
 
-    /// Returns the filesystem for a change, when no other request uses it.
-    fn change(&self) -> OperationResult<Changing<'_>> {
-        self.fs.change().map_err(|error| status(&error))
+    /// Returns the metadata of `path`, or `None` if nothing is there.
+    fn existing(&self, path: &str) -> OperationResult<Option<FsMetadata>> {
+        match self.fs.metadata(path) {
+            Ok(metadata) => Ok(Some(metadata)),
+            Err(FsError::NotFound(_)) => Ok(None),
+            Err(error) => Err(failed("open", path)(error)),
+        }
+    }
+
+    /// Opens an object that exists. The caller has the path alone if the request
+    /// replaces the content.
+    fn open_existing(
+        &self,
+        path: Box<str>,
+        metadata: FsMetadata,
+        request: &CreateRequest,
+    ) -> OperationResult<CreatedFile<FileHandle>> {
+        let fs = &*self.fs;
+        check_existing(fs, &path, &metadata, request)?;
+        if metadata.is_dir || !request.changes_existing() {
+            return Ok(self.register(path, metadata, None, false));
+        }
+        let writer = self.writer()?;
+        let file = writer.open_writable(&path).map_err(failed("open", &path))?;
+        if !request.disposition.replaces_existing() {
+            return Ok(self.register(path, metadata, Some(file), false));
+        }
+
+        // Other programs can have the file open. Their requests wait, so none of them
+        // writes at the old end of the file.
+        let node = self.nodes().get(&path);
+        let alone = node.as_ref().map(|node| node.alone());
+        writer
+            .set_open_file_size(&file, 0)
+            .map_err(failed("resize", &path))?;
+        set_new_attributes(writer, &path, request.attributes, &metadata);
+        let metadata = fs.metadata(&path).map_err(failed("open", &path))?;
+        drop(alone);
+        Ok(self.register(path, metadata, Some(file), false))
+    }
+
+    /// Creates the object that `request` names. The caller has the path alone.
+    fn create_new(
+        &self,
+        path: Box<str>,
+        request: &CreateRequest,
+    ) -> OperationResult<CreatedFile<FileHandle>> {
+        if !request.disposition.creates_missing() {
+            return Err(NtStatus::OBJECT_NAME_NOT_FOUND);
+        }
+        let directory = request.options.contains(CreateOptions::DIRECTORY_FILE);
+        if directory && request.disposition.replaces_existing() {
+            return Err(NtStatus::INVALID_PARAMETER);
+        }
+        let writer = self.writer()?;
+        let failed_to_create = failed_to_make("create", &path);
+        let file = if directory {
+            writer.create_directory(&path).map_err(failed_to_create)?;
+            None
+        } else {
+            Some(writer.create_file(&path).map_err(failed_to_create)?)
+        };
+        set_new_attributes(writer, &path, request.attributes, &FsMetadata::default());
+        let metadata = self.fs.metadata(&path).map_err(failed("open", &path))?;
+        Ok(self.register(path, metadata, file, true))
+    }
+
+    /// Returns the write side of a writable volume.
+    fn writer(&self) -> OperationResult<&dyn WritableFilesystem> {
+        if !self.writable {
+            return Err(NtStatus::ACCESS_DENIED);
+        }
+        crate::volume::writer(&*self.fs).map_err(|error| status(&error))
+    }
+
+    /// Takes the path of a node alone, and `to` with it. Returns `None` if the object is
+    /// not there any more.
+    fn change_path(&self, node: &Node, to: Option<&str>) -> Option<(PathLock<'_>, Box<str>)> {
+        loop {
+            let path = node.path()?;
+            let names = match to {
+                Some(to) => self.paths.change_both(&path, to),
+                None => self.paths.change(&path),
+            };
+            // A rename can have moved the node before this request got the path.
+            if node.path()? == path {
+                return Some((names, path));
+            }
+        }
     }
 
     /// Write `data`, and return the number of bytes written.
@@ -149,63 +224,69 @@ impl DokanFs {
         data: &[u8],
         paging: bool,
     ) -> OperationResult<usize> {
-        self.check_writable()?;
-        let mut fs = self.change()?;
-        if offset.is_none() || paging {
-            refreshed(&**fs, &handle.node);
-        }
-        let mut node = handle.node.lock();
-        let size = node.metadata.size;
-        let offset = offset.unwrap_or(size);
+        let writer = self.writer()?;
+        let node = &handle.node;
+        let _shared = node.share();
+        let Some(offset) = offset else {
+            let _end = node.keep_end();
+            return self.write_at(writer, node, self.size(node)?, data);
+        };
+        let _end = node.share_end();
         let data = if paging {
-            let limit = usize::try_from(size.saturating_sub(offset)).unwrap_or(usize::MAX);
+            let rest = self.size(node)?.saturating_sub(offset);
+            let limit = usize::try_from(rest).unwrap_or(usize::MAX);
             &data[..data.len().min(limit)]
         } else {
             data
         };
+        self.write_at(writer, node, offset, data)
+    }
+
+    fn write_at(
+        &self,
+        writer: &dyn WritableFilesystem,
+        node: &Node,
+        offset: u64,
+        data: &[u8],
+    ) -> OperationResult<usize> {
         if data.is_empty() {
             return Ok(0);
         }
-
-        let target = writable_target(&mut fs, &mut node)?;
+        let target = writable_target(writer, node)?;
         let file = opened_file(&target)?;
-        let written = write_all(writer(&mut fs)?, file, offset, data)
-            .map_err(failed("write", file.path()))?;
-        let end = advance(offset, written).map_err(|error| status(&error))?;
-        node.metadata.size = size.max(end);
-        Ok(written)
+        write_all(writer, file, offset, data).map_err(failed("write", file.path()))
+    }
+
+    /// Returns the current size of a file. The caller shares the node.
+    fn size(&self, node: &Node) -> OperationResult<u64> {
+        let path = node.path().ok_or(NtStatus::OBJECT_NAME_NOT_FOUND)?;
+        let metadata = self.fs.metadata(&path).map_err(failed("open", &path))?;
+        Ok(metadata.size)
     }
 
     /// Make the written data of a file durable.
     pub(crate) fn flush(&self, handle: &FileHandle) -> OperationResult<()> {
-        self.check_writable()?;
-        // Without a write through this node, the other requests can go on.
-        if !handle.node.lock().writable {
-            return Ok(());
-        }
-        let mut fs = self.change()?;
-        let node = handle.node.lock();
-        match node.target.as_deref() {
-            Some(OpenedTarget::File(file)) if node.writable => writer(&mut fs)?
+        let writer = self.writer()?;
+        let _shared = handle.node.share();
+        let target = {
+            let state = handle.node.lock();
+            // Without a write through this node, there is nothing to store.
+            state.target.clone().filter(|_| state.writable)
+        };
+        match target.as_deref() {
+            Some(OpenedTarget::File(file)) => writer
                 .sync_open_file(file)
                 .map_err(failed("flush", file.path())),
-            // A change closed the file in between, and that stored the writes.
             _ => Ok(()),
         }
     }
 
     /// Cut a file to `size` bytes, or extend it.
     pub(crate) fn set_size(&self, handle: &FileHandle, size: u64) -> OperationResult<()> {
-        self.check_writable()?;
-        let mut fs = self.change()?;
-        let mut node = handle.node.lock();
-        let target = writable_target(&mut fs, &mut node)?;
-        let file = opened_file(&target)?;
-        writer(&mut fs)?
-            .set_open_file_size(file, size)
-            .map_err(failed("resize", file.path()))?;
-        node.metadata.size = size;
-        Ok(())
+        let writer = self.writer()?;
+        let _shared = handle.node.share();
+        let _end = handle.node.keep_end();
+        resize(writer, &handle.node, size)
     }
 
     /// Take the allocation size that a program expects for a file.
@@ -217,9 +298,11 @@ impl DokanFs {
         handle: &FileHandle,
         size: u64,
     ) -> OperationResult<()> {
-        self.check_writable()?;
-        if size < self.file_info(handle).size {
-            self.set_size(handle, size)?;
+        let writer = self.writer()?;
+        let _shared = handle.node.share();
+        let _end = handle.node.keep_end();
+        if size < self.size(&handle.node)? {
+            resize(writer, &handle.node, size)?;
         }
         Ok(())
     }
@@ -229,15 +312,19 @@ impl DokanFs {
         handle: &FileHandle,
         attributes: FileAttributes,
     ) -> OperationResult<()> {
-        self.check_writable()?;
+        let writer = self.writer()?;
         if attributes.is_empty() {
             // Windows sends zero to keep the attributes.
             return Ok(());
         }
-        let mut fs = self.change()?;
-        let current = refreshed(&**fs, &handle.node);
-        let change = attribute_change(attributes, &current);
-        set_metadata(&mut fs, &handle.node, &change)
+        // The change depends on the attributes that another program can change.
+        let _alone = handle.node.alone();
+        let current = self.refreshed(&handle.node);
+        self.set_metadata(
+            writer,
+            &handle.node,
+            &attribute_change(attributes, &current),
+        )
     }
 
     pub(crate) fn set_times(
@@ -245,18 +332,35 @@ impl DokanFs {
         handle: &FileHandle,
         change: &MetadataChange,
     ) -> OperationResult<()> {
-        self.check_writable()?;
-        let mut fs = self.change()?;
-        if *change != MetadataChange::default() {
-            let mut node = handle.node.lock();
-            if !node.removed {
-                // On a Windows host, the close of a file that was written sets its
-                // time again. So close it before the change.
-                node.target = None;
-                node.writable = false;
-            }
+        let writer = self.writer()?;
+        if *change == MetadataChange::default() {
+            return Ok(());
         }
-        set_metadata(&mut fs, &handle.node, change)
+        // On a Windows host, the close of a file that was written sets its time again.
+        // So close it before the change.
+        let _alone = handle.node.alone();
+        handle.node.close();
+        self.set_metadata(writer, &handle.node, change)
+    }
+
+    /// Changes the attributes of a node that the caller has alone.
+    fn set_metadata(
+        &self,
+        writer: &dyn WritableFilesystem,
+        node: &Node,
+        change: &MetadataChange,
+    ) -> OperationResult<()> {
+        let Some(path) = node.path() else {
+            return Ok(());
+        };
+        if *change == MetadataChange::default() {
+            return Ok(());
+        }
+        writer
+            .set_metadata(&path, change)
+            .map_err(failed("change the attributes", &path))?;
+        self.refreshed(node);
+        Ok(())
     }
 
     /// Check that the object of a handle can be removed.
@@ -264,27 +368,23 @@ impl DokanFs {
     /// Windows asks this first and removes the object when the last handle
     /// closes. It gets no answer then.
     pub(crate) fn check_remove(&self, handle: &FileHandle) -> OperationResult<()> {
-        self.check_writable()?;
-        let fs = self.fs.read();
-        let metadata = refreshed(&*fs, &handle.node);
+        self.writer()?;
+        let _shared = handle.node.share();
+        let metadata = self.refreshed(&handle.node);
         let path = handle.node.lock().path.clone();
-        check_remove(&*fs, &path, &metadata)
+        check_remove(&*self.fs, &path, &metadata)
     }
 
     /// Remove the object of a handle.
     pub(crate) fn remove(&self, handle: &FileHandle) -> OperationResult<()> {
-        self.check_writable()?;
-        let mut fs = self.change()?;
-        let (path, is_dir) = {
-            let mut node = handle.node.lock();
-            if node.removed {
-                return Ok(());
-            }
-            node.target = None;
-            node.writable = false;
-            (node.path.clone(), node.metadata.is_dir)
+        let writer = self.writer()?;
+        let node = &handle.node;
+        let Some((_name, path)) = self.change_path(node, None) else {
+            return Ok(());
         };
-        let writer = writer(&mut fs)?;
+        let _alone = node.alone();
+        node.close();
+        let is_dir = node.lock().metadata.is_dir;
         if is_dir {
             writer.remove_directory(&path)
         } else {
@@ -292,7 +392,7 @@ impl DokanFs {
         }
         .map_err(failed("remove", &path))?;
         self.nodes().remove(&path);
-        handle.node.lock().removed = true;
+        node.lock().removed = true;
         Ok(())
     }
 
@@ -303,15 +403,10 @@ impl DokanFs {
         to: &str,
         replace: bool,
     ) -> OperationResult<()> {
-        self.check_writable()?;
-        let mut fs = self.change()?;
-        let (from, removed) = {
-            let node = handle.node.lock();
-            (node.path.clone(), node.removed)
-        };
-        if removed {
-            return Err(NtStatus::OBJECT_NAME_NOT_FOUND);
-        }
+        let writer = self.writer()?;
+        let (_names, from) = self
+            .change_path(&handle.node, Some(to))
+            .ok_or(NtStatus::OBJECT_NAME_NOT_FOUND)?;
         if *from == *to {
             return Ok(());
         }
@@ -319,52 +414,48 @@ impl DokanFs {
             return Err(NtStatus::ACCESS_DENIED);
         }
         // A new spelling of the same name does not replace anything.
-        let replaced = if from.eq_ignore_ascii_case(to) {
+        let replaced = if rest_below(&from, to) == Some("") {
             None
         } else {
-            check_replace(&**fs, to, replace)?;
+            check_replace(&*self.fs, to, replace)?;
             self.nodes().get(to)
         };
-        if let Some(node) = &replaced {
-            let mut node = node.lock();
-            if node.users > 0 {
-                return Err(NtStatus::ACCESS_DENIED);
-            }
-            node.target = None;
-            node.writable = false;
+        if let Some(node) = &replaced
+            && node.lock().users > 0
+        {
+            return Err(NtStatus::ACCESS_DENIED);
         }
 
+        // No other request has a node of these names and waits for another node, so the
+        // order of the nodes does not matter.
+        let moved = self.nodes().at_or_below(&from);
+        let nodes = moved.iter().map(|below| &below.node).chain(&replaced);
+        let _alone: Vec<_> = nodes.map(|node| node.alone()).collect();
         // A Windows host does not rename a directory with open files in it.
         // They open again at the new path when a program uses them.
-        let moved = self.nodes().at_or_below(&from);
-        for below in moved.iter().filter(|below| !below.rest.is_empty()) {
-            let mut node = below.node.lock();
-            node.target = None;
-            node.writable = false;
+        let below = moved.iter().filter(|below| !below.rest.is_empty());
+        for node in below.map(|below| &below.node).chain(&replaced) {
+            node.close();
         }
 
-        writer(&mut fs)?
+        writer
             .rename(&from, to, replace)
             .map_err(failed_to_make("rename", &from))?;
 
         // On a filesystem that knows case, another spelling is another file, and it
         // is still there.
-        let moved = moved
-            .into_iter()
-            .filter(|below| below.exact || !fs.exists(&below.path));
-        let moved: Vec<_> = moved.collect();
+        let moved: Vec<_> = moved
+            .iter()
+            .filter(|below| below.exact || !self.fs.exists(&below.path))
+            .collect();
         let mut nodes = self.nodes();
-        if let Some(node) = replaced {
+        if let Some(node) = &replaced {
             node.lock().removed = true;
             nodes.remove(to);
         }
         for below in moved {
-            let path: Box<str> = format!("{to}{}", below.rest).into();
-            nodes.remove(&below.path);
-            nodes.insert(path.clone(), &below.node);
-            below.node.lock().path.clone_from(&path);
-            // The last handle can have closed in between.
-            nodes.release(&path, &below.node);
+            let path = format!("{to}{}", below.rest).into();
+            nodes.move_node(&below.path, path, &below.node);
         }
         Ok(())
     }
@@ -372,31 +463,8 @@ impl DokanFs {
     /// Forget a handle that is about to be dropped.
     pub(crate) fn release(&self, handle: &FileHandle) {
         if self.writable {
-            let mut nodes = self.nodes();
-            let path = handle.node.lock().path.clone();
-            nodes.release(&path, &handle.node);
+            self.nodes().release(&handle.node);
         }
-    }
-
-    fn check_writable(&self) -> OperationResult<()> {
-        if self.writable {
-            Ok(())
-        } else {
-            Err(NtStatus::ACCESS_DENIED)
-        }
-    }
-}
-
-fn writer<'a>(fs: &'a mut Changing<'_>) -> OperationResult<&'a mut dyn WritableFilesystem> {
-    crate::volume::writer(&mut ***fs).map_err(|error| status(&error))
-}
-
-/// Returns the metadata of `path`, or `None` if nothing is there.
-fn existing(fs: &dyn TargetFilesystem, path: &str) -> OperationResult<Option<FsMetadata>> {
-    match fs.metadata(path) {
-        Ok(metadata) => Ok(Some(metadata)),
-        Err(FsError::NotFound(_)) => Ok(None),
-        Err(error) => Err(failed("open", path)(error)),
     }
 }
 
@@ -439,60 +507,11 @@ fn check_existing(
     Ok(())
 }
 
-/// Open an object, and return a handle for writes if `request` needs one.
-fn open_existing(
-    fs: &mut Changing<'_>,
-    path: &str,
-    metadata: FsMetadata,
-    request: &CreateRequest,
-) -> OperationResult<(FsMetadata, Option<OpenedFile>)> {
-    if metadata.is_dir || !request.changes_existing() {
-        return Ok((metadata, None));
-    }
-    let writer = writer(fs)?;
-    let file = writer.open_writable(path).map_err(failed("open", path))?;
-    if !request.disposition.replaces_existing() {
-        return Ok((metadata, Some(file)));
-    }
-    writer
-        .set_open_file_size(&file, 0)
-        .map_err(failed("resize", path))?;
-    set_new_attributes(writer, path, request.attributes, &metadata);
-    let metadata = fs.metadata(path).map_err(failed("open", path))?;
-    Ok((metadata, Some(file)))
-}
-
-/// Create the object that `request` names.
-fn create_new(
-    fs: &mut Changing<'_>,
-    path: &str,
-    request: &CreateRequest,
-) -> OperationResult<(FsMetadata, Option<OpenedFile>)> {
-    if !request.disposition.creates_missing() {
-        return Err(NtStatus::OBJECT_NAME_NOT_FOUND);
-    }
-    let failed_to_create = failed_to_make("create", path);
-    let directory = request.options.contains(CreateOptions::DIRECTORY_FILE);
-    if directory && request.disposition.replaces_existing() {
-        return Err(NtStatus::INVALID_PARAMETER);
-    }
-    let writer = writer(fs)?;
-    let file = if directory {
-        writer.create_directory(path).map_err(failed_to_create)?;
-        None
-    } else {
-        Some(writer.create_file(path).map_err(failed_to_create)?)
-    };
-    set_new_attributes(writer, path, request.attributes, &FsMetadata::default());
-    let metadata = fs.metadata(path).map_err(failed("open", path))?;
-    Ok((metadata, file))
-}
-
 /// Set the attributes of a new or overwritten object.
 ///
 /// The object is there already, so a failure does not fail the request.
 fn set_new_attributes(
-    fs: &mut dyn WritableFilesystem,
+    fs: &dyn WritableFilesystem,
     path: &str,
     attributes: FileAttributes,
     current: &FsMetadata,
@@ -518,7 +537,8 @@ fn check_remove(
     }
     if metadata.is_dir {
         let entries = fs.read_dir(path).map_err(failed("list", path))?;
-        if filter_entries(&entries).next().is_some() {
+        let mut visible = filter_entries(&entries).map_err(failed("list", path))?;
+        if visible.next().is_some() {
             return Err(NtStatus::DIRECTORY_NOT_EMPTY);
         }
     }
@@ -537,45 +557,32 @@ fn check_replace(fs: &dyn TargetFilesystem, to: &str, replace: bool) -> Operatio
     }
 }
 
-fn set_metadata(
-    fs: &mut Changing<'_>,
+/// Returns the shared target of a file, opened for writes. The caller shares the node.
+fn writable_target(
+    writer: &dyn WritableFilesystem,
     node: &Node,
-    change: &MetadataChange,
-) -> OperationResult<()> {
-    let (path, is_removed) = {
-        let node = node.lock();
-        (node.path.clone(), node.removed)
-    };
-    if *change == MetadataChange::default() || is_removed {
-        return Ok(());
+) -> OperationResult<Arc<OpenedTarget>> {
+    {
+        let state = node.lock();
+        if let Some(target) = &state.target
+            && state.writable
+        {
+            return Ok(Arc::clone(target));
+        }
     }
-    writer(fs)?
-        .set_metadata(&path, change)
-        .map_err(failed("change the attributes", &path))?;
-    refreshed(&***fs, node);
-    Ok(())
+    let path = node.path().ok_or(NtStatus::OBJECT_NAME_NOT_FOUND)?;
+    let file = writer.open_writable(&path).map_err(failed("open", &path))?;
+    // Another request can open it at the same time.
+    Ok(node.keep_writable(Arc::new(OpenedTarget::File(file))))
 }
 
-/// Return the shared target of a file, opened for writes.
-fn writable_target(
-    fs: &mut Changing<'_>,
-    node: &mut NodeState,
-) -> OperationResult<Arc<OpenedTarget>> {
-    if let Some(target) = &node.target
-        && node.writable
-    {
-        return Ok(Arc::clone(target));
-    }
-    if node.removed {
-        return Err(NtStatus::OBJECT_NAME_NOT_FOUND);
-    }
-    let file = writer(fs)?
-        .open_writable(&node.path)
-        .map_err(failed("open", &node.path))?;
-    let target = Arc::new(OpenedTarget::File(file));
-    node.target = Some(Arc::clone(&target));
-    node.writable = true;
-    Ok(target)
+/// Changes the size of a file. The caller keeps its end.
+fn resize(writer: &dyn WritableFilesystem, node: &Node, size: u64) -> OperationResult<()> {
+    let target = writable_target(writer, node)?;
+    let file = opened_file(&target)?;
+    writer
+        .set_open_file_size(file, size)
+        .map_err(failed("resize", file.path()))
 }
 
 fn opened_file(target: &OpenedTarget) -> OperationResult<&OpenedFile> {

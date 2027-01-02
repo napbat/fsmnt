@@ -18,7 +18,7 @@ fn orphan_replay_implements_overlay_source() {
 fn build_empty_block_overlay() -> crate::journal::BlockOverlay {
     crate::journal::BlockOverlay {
         block_size: 4096,
-        blocks: alloc::collections::BTreeMap::new(),
+        blocks: crate::sorted_map::SortedMap::new(),
         sb_host_block: 0,
         sb_host_block_content: alloc::vec![0u8; 4096].into_boxed_slice(),
     }
@@ -530,7 +530,7 @@ fn patch_orphan_linkage_in_sb_clears_correct_bytes_for_1k_block_size() {
         .copy_from_slice(&RO_COMPAT_ORPHAN_PRESENT_BIT.to_le_bytes());
     host[S_LAST_ORPHAN_OFFSET..S_LAST_ORPHAN_OFFSET + 4].copy_from_slice(&canary.to_le_bytes());
 
-    let mut mutator = Mutator::new(ext, &host);
+    let mut mutator = Mutator::new(ext, &host).expect("the mutator");
     patch_orphan_linkage_in_sb(ext, &mut mutator).expect("patch");
 
     // Inspect the post-patch scratch by re-borrowing it via a
@@ -644,7 +644,7 @@ fn collect_unlinked_host_runs_returns_non_empty_runs_for_real_fixture_inode() {
 fn sb_host_block_forwards_non_zero_value_from_inner_journal() {
     let overlay = crate::journal::BlockOverlay {
         block_size: 1024,
-        blocks: alloc::collections::BTreeMap::new(),
+        blocks: crate::sorted_map::SortedMap::new(),
         sb_host_block: 1, // 1 KiB-block-size images: sb host is block 1
         sb_host_block_content: alloc::vec![0u8; 1024].into_boxed_slice(),
     };

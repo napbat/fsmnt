@@ -3,7 +3,9 @@
 //! See `docs/superpowers/specs/2026-04-22-fs-ext-journal-recovery-design.md`.
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use fsmnt_parser_core::memory::{TryMap, try_push, try_zeroed};
+
+use crate::sorted_map::SortedMap;
 use alloc::vec::Vec;
 
 use super::features::{JournalChecksumMode, JournalIncompatFeatures};
@@ -24,6 +26,9 @@ pub(crate) struct PendingTx {
     pub writes: Vec<PendingWrite>,
     pub revocations: Vec<u64>,
     pub descriptor_count: u32,
+    /// The first block with a wrong checksum. It is an error only if the
+    /// transaction has a commit block. Else the writer stopped in the middle.
+    pub damaged: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -162,7 +167,7 @@ pub struct JournalPosition {
 #[derive(Debug)]
 pub(crate) struct BlockOverlay {
     pub(crate) block_size: u32,
-    pub(crate) blocks: BTreeMap<u64, Box<[u8]>>,
+    pub(crate) blocks: SortedMap<u64, Box<[u8]>>,
     pub(crate) sb_host_block: u64,
     pub(crate) sb_host_block_content: Box<[u8]>,
 }
@@ -172,7 +177,8 @@ struct WalkState {
     expected_seq: u32,
     cur: u32,
     first: u32,
-    maxlen: u32,
+    /// The block after the last one. The blocks of fast commits come later.
+    end: u32,
     block_size: u32,
     is_64bit: bool,
     mode: JournalChecksumMode,
@@ -184,13 +190,13 @@ struct WalkState {
         clippy::type_complexity,
         reason = "per-block latest-write record: (sequence, tx_index, content, escape)"
     )]
-    latest: BTreeMap<u64, (u32, usize, Box<[u8]>, bool)>,
-    revocations: BTreeMap<u64, u32>,
+    latest: TryMap<u64, (u32, usize, Box<[u8]>, bool)>,
+    revocations: TryMap<u64, u32>,
     plan_committed: Vec<CommittedTx>,
 }
 
 impl WalkState {
-    fn new(source: &JournalSource) -> Self {
+    fn new(source: &JournalSource) -> Result<Self> {
         let seed = if matches!(
             source.version,
             super::features::JournalSuperblockVersion::V2
@@ -202,33 +208,31 @@ impl WalkState {
         } else {
             0
         };
-        Self {
+        Ok(Self {
             expected_seq: source.sequence,
             cur: source.start,
             first: source.first,
-            maxlen: source.maxlen,
+            end: source
+                .maxlen
+                .saturating_sub(source.effective_num_fc_blocks()),
             block_size: source.block_size,
             is_64bit: source.features.contains(JournalIncompatFeatures::_64BIT),
             mode: source.checksum_mode,
             seed,
-            scratch: alloc::vec![0u8; source.block_size as usize].into_boxed_slice(),
+            scratch: try_zeroed(source.block_size as usize)?.into_boxed_slice(),
             pending: PendingTx::default(),
             committed_meta: Vec::new(),
-            latest: BTreeMap::new(),
-            revocations: BTreeMap::new(),
+            latest: TryMap::new(),
+            revocations: TryMap::new(),
             plan_committed: Vec::new(),
-        }
+        })
     }
 
-    /// Advance a journal block index by one, wrapping from `maxlen` back
-    /// to `first` so the ring-buffer layout is honored.
-    ///
-    /// Kernel jbd2 uses 1-indexed data blocks: block 0 is the journal
-    /// superblock, and data blocks live at indices `first..=maxlen`
-    /// inclusive. The wrap point is the slot after `maxlen`, not `maxlen`.
+    /// Advance a journal block index by one, wrapping from the end of the log
+    /// back to `first` (`wrap` in the recovery of the kernel).
     fn next_block(&self, block: u32) -> u32 {
         let next = block.wrapping_add(1);
-        if next > self.maxlen { self.first } else { next }
+        if next >= self.end { self.first } else { next }
     }
 }
 
@@ -285,7 +289,7 @@ fn process_descriptor<R: JournalBlockReader>(
             Err(e) => return Err(e),
         };
 
-        let mut data = alloc::vec![0u8; block_size as usize];
+        let mut data = try_zeroed(block_size as usize)?;
         // An `UnexpectedEof` here means the journal ran out mid-transaction;
         // treat it the same as truncation at the walk top-level rather than
         // bubbling it as a setup error.
@@ -301,29 +305,30 @@ fn process_descriptor<R: JournalBlockReader>(
             JournalChecksumMode::V2Crc32c | JournalChecksumMode::V3Crc32c => {
                 let computed = tag_block_checksum(mode, seed, expected_seq, &data);
                 if computed != tag.checksum {
-                    return Ok(Some(StopReason::DataBlockChecksumInvalid {
-                        fs_block: tag.fs_block,
-                    }));
+                    st.pending.damaged.get_or_insert(tag.fs_block);
                 }
             }
             _ => {}
         }
 
-        st.pending.writes.push(PendingWrite {
-            fs_block: tag.fs_block,
-            content: data.into_boxed_slice(),
-            escape: tag.escape,
-        });
+        try_push(
+            &mut st.pending.writes,
+            PendingWrite {
+                fs_block: tag.fs_block,
+                content: data.into_boxed_slice(),
+                escape: tag.escape,
+            },
+        )?;
         block = st.next_block(block);
     }
     st.cur = block;
     Ok(None)
 }
 
-fn process_revocation(st: &mut WalkState) -> Option<StopReason> {
+fn process_revocation(st: &mut WalkState) -> Result<Option<StopReason>> {
     let r_count = u32::from_be_bytes(st.scratch[12..16].try_into().expect("fixed slice")) as usize;
     if r_count < 16 || r_count > st.scratch.len() {
-        return Some(StopReason::RevocationTailChecksumInvalid);
+        return Ok(Some(StopReason::RevocationTailChecksumInvalid));
     }
 
     let data_end = match st.mode {
@@ -334,7 +339,7 @@ fn process_revocation(st: &mut WalkState) -> Option<StopReason> {
             let stored =
                 u32::from_be_bytes(st.scratch[off..off + 4].try_into().expect("fixed slice"));
             if computed != stored {
-                return Some(StopReason::RevocationTailChecksumInvalid);
+                return Ok(Some(StopReason::RevocationTailChecksumInvalid));
             }
             r_count.min(st.scratch.len() - 4)
         }
@@ -357,14 +362,14 @@ fn process_revocation(st: &mut WalkState) -> Option<StopReason> {
                     .expect("fixed slice"),
             ))
         };
-        st.pending.revocations.push(block);
+        try_push(&mut st.pending.revocations, block)?;
         offset += entry_width;
     }
     st.cur = st.next_block(st.cur);
-    None
+    Ok(None)
 }
 
-fn process_commit(st: &mut WalkState) -> Option<StopReason> {
+fn process_commit(st: &mut WalkState) -> Result<Option<StopReason>> {
     match st.mode {
         JournalChecksumMode::V2Crc32c | JournalChecksumMode::V3Crc32c => {
             const CSUM_OFF: usize = 0x10;
@@ -379,7 +384,7 @@ fn process_commit(st: &mut WalkState) -> Option<StopReason> {
                     .expect("fixed slice"),
             );
             if computed != stored {
-                return Some(StopReason::CommitChecksumInvalid);
+                return Ok(Some(StopReason::CommitChecksumInvalid));
             }
         }
         JournalChecksumMode::CompatCrc32 => {
@@ -391,28 +396,32 @@ fn process_commit(st: &mut WalkState) -> Option<StopReason> {
             let stored =
                 u32::from_be_bytes(st.scratch[0x10..0x14].try_into().expect("fixed slice"));
             if computed != stored {
-                return Some(StopReason::CommitChecksumInvalid);
+                return Ok(Some(StopReason::CommitChecksumInvalid));
             }
         }
         JournalChecksumMode::None => {}
+    }
+    if let Some(fs_block) = st.pending.damaged {
+        return Ok(Some(StopReason::DataBlockChecksumInvalid { fs_block }));
     }
 
     let tx_index = st.plan_committed.len();
     let sequence = st.expected_seq;
 
     for &blk in &st.pending.revocations {
-        let entry = st.revocations.entry(blk).or_insert(0);
-        if sequence > *entry {
-            *entry = sequence;
+        if st.revocations.get(&blk).is_none_or(|&old| sequence > old) {
+            st.revocations.insert(blk, sequence)?;
         }
     }
 
     let writes = core::mem::take(&mut st.pending.writes);
     for pw in writes {
-        st.committed_meta
-            .push((pw.fs_block, sequence, tx_index, pw.escape));
+        try_push(
+            &mut st.committed_meta,
+            (pw.fs_block, sequence, tx_index, pw.escape),
+        )?;
         st.latest
-            .insert(pw.fs_block, (sequence, tx_index, pw.content, pw.escape));
+            .insert(pw.fs_block, (sequence, tx_index, pw.content, pw.escape))?;
     }
 
     let commit_time = {
@@ -428,20 +437,23 @@ fn process_commit(st: &mut WalkState) -> Option<StopReason> {
     let descriptor_count = st.pending.descriptor_count;
     let revocation_count = u32::try_from(st.pending.revocations.len()).unwrap_or(u32::MAX);
 
-    st.plan_committed.push(CommittedTx {
-        sequence,
-        commit_time,
-        data_blocks_applied: 0,
-        data_blocks_revoked: 0,
-        data_blocks_escaped: 0,
-        revocation_entries: revocation_count,
-        descriptor_blocks: descriptor_count,
-    });
+    try_push(
+        &mut st.plan_committed,
+        CommittedTx {
+            sequence,
+            commit_time,
+            data_blocks_applied: 0,
+            data_blocks_revoked: 0,
+            data_blocks_escaped: 0,
+            revocation_entries: revocation_count,
+            descriptor_blocks: descriptor_count,
+        },
+    )?;
 
     st.pending = PendingTx::default();
     st.expected_seq = st.expected_seq.wrapping_add(1);
     st.cur = st.next_block(st.cur);
-    None
+    Ok(None)
 }
 
 fn stop_here(st: &WalkState, reason: StopReason) -> ReplayStop {
@@ -464,7 +476,7 @@ fn walk<R: JournalBlockReader>(
     reader: &mut R,
     plan: &mut ReplayPlan,
 ) -> Result<WalkState> {
-    let mut st = WalkState::new(source);
+    let mut st = WalkState::new(source)?;
     if st.cur == 0 {
         return Ok(st);
     }
@@ -502,8 +514,8 @@ fn walk<R: JournalBlockReader>(
 
         let outcome = match hdr.h_blocktype.get() {
             BT_DESCRIPTOR => process_descriptor(reader, &mut st)?,
-            BT_REVOCATION => process_revocation(&mut st),
-            BT_COMMIT => process_commit(&mut st),
+            BT_REVOCATION => process_revocation(&mut st)?,
+            BT_COMMIT => process_commit(&mut st)?,
             _ => {
                 plan.stop = Some(stop_here(&st, StopReason::BadMagic));
                 break;
@@ -515,7 +527,7 @@ fn walk<R: JournalBlockReader>(
         }
 
         iterations += 1;
-        if st.cur > source.maxlen {
+        if st.cur >= st.end {
             st.cur = source.first;
         }
         if st.cur == start_cur && iterations > 0 {
@@ -568,12 +580,12 @@ fn apply_pass<T: Read + Seek>(
         }
     }
     plan.revocation_summary.distinct_blocks_revoked =
-        u32::try_from(st.revocations.len()).unwrap_or(u32::MAX);
+        u32::try_from(st.revocations.keys().count()).unwrap_or(u32::MAX);
 
-    let mut blocks: BTreeMap<u64, Box<[u8]>> = BTreeMap::new();
+    let mut blocks: Vec<(u64, Box<[u8]>)> = Vec::new();
     let mut sb_host_stash: Option<Box<[u8]>> = None;
     let latest = core::mem::take(&mut st.latest);
-    for (fs_block, (sequence, _tx_index, mut content, escape)) in latest {
+    for (fs_block, (sequence, _tx_index, mut content, escape)) in latest.into_sorted() {
         if fs_block >= blocks_count {
             // Enforces BlockOverlay::blocks invariant from the design spec.
             continue;
@@ -587,14 +599,14 @@ fn apply_pass<T: Read + Seek>(
         if fs_block == sb_host_block {
             sb_host_stash = Some(content);
         } else {
-            blocks.insert(fs_block, content);
+            try_push(&mut blocks, (fs_block, content))?;
         }
     }
 
     let mut host = if let Some(buf) = sb_host_stash {
         buf
     } else {
-        let mut buf = alloc::vec![0u8; st.block_size as usize].into_boxed_slice();
+        let mut buf = try_zeroed(st.block_size as usize)?.into_boxed_slice();
         fs.seek(SeekFrom::Start(sb_host_block * u64::from(st.block_size)))?;
         fs.read_exact(&mut buf[..])?;
         buf
@@ -619,7 +631,7 @@ fn apply_pass<T: Read + Seek>(
 
     Ok(BlockOverlay {
         block_size: st.block_size,
-        blocks,
+        blocks: SortedMap::from_sorted(blocks),
         sb_host_block,
         sb_host_block_content: host,
     })
@@ -803,6 +815,16 @@ impl JournalReplay {
             fast_commit_plan: None,
             overlay,
         }
+    }
+}
+
+impl JournalReplay {
+    /// The recovered blocks, without the one that has the superblock.
+    pub(crate) fn blocks(&self) -> impl Iterator<Item = (u64, &[u8])> {
+        self.overlay
+            .blocks
+            .iter()
+            .map(|(&block, content)| (block, content.as_ref()))
     }
 }
 

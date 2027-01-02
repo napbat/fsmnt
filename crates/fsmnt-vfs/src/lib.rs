@@ -16,7 +16,9 @@
 
 extern crate alloc;
 
+mod attribute;
 mod deleted;
+mod details;
 #[cfg(feature = "std")]
 mod directory;
 mod entry;
@@ -27,14 +29,20 @@ mod filesystem;
 mod filter;
 mod fstab;
 mod handle;
+mod listing;
 mod mount;
 mod namespace;
 mod path;
 #[cfg(feature = "std")]
 mod time;
 mod tree;
+mod volume;
 
+pub use attribute::{AttributeEntry, AttributeWrite, StreamEntry};
 pub use deleted::{DeletedContent, DeletedFile};
+pub use details::{
+    Detail, DetailChange, DetailMask, DeviceNumber, FileKind, FileRef, FsDetails, NewEntry, NewKind,
+};
 #[cfg(feature = "std")]
 pub use directory::DirFilesystem;
 pub use entry::{FsEntry, FsEntryFlags, FsMetadata};
@@ -47,6 +55,7 @@ pub use filesystem::{MetadataChange, TargetFilesystem, WritableFilesystem};
 pub use filter::filter_entries;
 pub use fstab::{Fstab, FstabEntry, FstabParseError, FstabSource};
 pub use handle::{OpenedDirectory, OpenedFile, OpenedTarget};
+pub use listing::{ListDetail, ListEntry, ListOutcome, ListPosition};
 pub use mount::{MountAccess, MountConfig};
 pub use namespace::MountNamespace;
 pub use nostdio::{NoProgress, Progress};
@@ -54,3 +63,6 @@ pub use path::{normalize_path, relative_path};
 #[cfg(feature = "std")]
 pub use time::{from_system_time, to_system_time};
 pub use tree::{FsTree, FsTreeBuilder, TreeEntry, TreeMetadata, read_directories};
+pub use volume::{
+    AttributeNames, CaseRule, NameLimit, NameUnit, TimeRule, VolumeFeatures, VolumeInfo,
+};

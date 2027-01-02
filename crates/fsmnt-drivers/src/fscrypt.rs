@@ -17,9 +17,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
-use fs_ext::{FscryptPolicy, FscryptPolicyKind};
 use fsmnt_driver_api::FscryptKeyRef;
 use fsmnt_parser_core::memory::{OutOfMemory, TryMap, try_format, try_push, try_to_string};
+use linux_fscrypt::{FscryptPolicy, FscryptPolicyKind};
 
 /// How far below the mounted root a key census should look.
 ///
@@ -240,7 +240,7 @@ mod tests {
     use super::*;
     use alloc::format;
     use alloc::string::ToString;
-    use fs_ext::{FscryptKeyDescriptor, FscryptKeyIdentifier};
+    use linux_fscrypt::{FscryptKeyDescriptor, FscryptKeyIdentifier};
 
     fn v2_policy(contents: u8, filenames: u8, flags: u8) -> FscryptPolicy {
         FscryptPolicy {

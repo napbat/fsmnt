@@ -1,6 +1,7 @@
 //! The blocks of a volume over one or more devices.
 
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use fsmnt_parser_core::memory::try_push;
 
@@ -47,6 +48,17 @@ impl<R: ReadAt> Devices<R> {
             members,
             log_block_size: superblock.log_block_size(),
         })
+    }
+
+    /// Returns the device that has `block`, and the blocks of this device.
+    pub(crate) fn place(&self, block: u32) -> Option<(usize, Range<u64>)> {
+        let block = u64::from(block);
+        let index = self.members.iter().position(|member| block < member.end)?;
+        let start = match index {
+            0 => 0,
+            _ => self.members[index - 1].end,
+        };
+        Some((index, start..self.members[index].end))
     }
 
     /// Returns the blocks that all sources together can have, as far as they know

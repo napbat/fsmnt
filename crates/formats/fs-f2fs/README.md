@@ -24,8 +24,10 @@ let count = file.read_at(&volume, 0, &mut buffer)?;
   decoder has the license Apache-2.0 only, which is not compatible with
   GPL-2.0-only.
 - Encrypted files, names and links through `linux-fscrypt`, with policies of
-  version 1 and 2. Without its key, a name has the form that Linux shows.
+  version 1 and 2, also with `AES-256-HCTR2` names. Without its key, a name has the form that Linux shows.
 - Blocks from 4 KiB to 64 KiB, volumes over several devices, and zoned devices.
+  Only the first device has a superblock. `F2fs::find_device` finds the place of
+  another one from its node blocks.
 
 ## After an unclean stop
 
@@ -40,8 +42,6 @@ last checkpoint. Linux also drops the later changes.
 
 - It does not check the content of a file with fs-verity.
 - It does not read quota files. Free space comes from the checkpoint.
-- A policy with `AES-256-HCTR2` names and `IV_INO_LBLK_64` or `IV_INO_LBLK_32` gives
-  an error, because `linux-fscrypt` does not support it.
 - A lookup in an encrypted directory that is not casefolded compares all names.
 
 ## Tests

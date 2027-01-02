@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn ea_inode_plan_empty_default() {
     let plan = EaInodePlan {
-        actions: BTreeMap::new(),
+        actions: SortedMap::new(),
     };
     assert!(plan.actions.is_empty());
 }
@@ -288,8 +288,8 @@ fn load_dirty(name: &str) -> Option<(Ext, fsmnt_testkit::Cursor<alloc::vec::Vec<
 fn build_ea_refs_from_orphan_chain<T: Read + Seek>(
     ext: &Ext,
     overlay: &mut T,
-) -> BTreeMap<u32, alloc::vec::Vec<EaRef>> {
-    let mut map: BTreeMap<u32, alloc::vec::Vec<EaRef>> = BTreeMap::new();
+) -> SortedMap<u32, alloc::vec::Vec<EaRef>> {
+    let mut map: SortedMap<u32, alloc::vec::Vec<EaRef>> = SortedMap::new();
 
     let head = Ext::read_last_orphan(overlay).expect("read s_last_orphan");
     let mut current = head;
@@ -315,7 +315,7 @@ fn build_ea_refs_from_orphan_chain<T: Read + Seek>(
 fn collect_ea_refs_from_ibody(
     ibody: &[u8],
     host_inode: u32,
-    map: &mut BTreeMap<u32, alloc::vec::Vec<EaRef>>,
+    map: &mut SortedMap<u32, alloc::vec::Vec<EaRef>>,
 ) {
     if ibody.len() < 8 {
         return;
@@ -347,10 +347,14 @@ fn collect_ea_refs_from_ibody(
             ibody[pos + 11],
         ]);
         if e_value_inum != 0 {
-            map.entry(e_value_inum).or_default().push(EaRef {
-                host_inode,
-                value_size: u64::from(value_size),
-            });
+            map.push(
+                e_value_inum,
+                EaRef {
+                    host_inode,
+                    value_size: u64::from(value_size),
+                },
+            )
+            .expect("memory for the test");
         }
         let name_start = pos + EA_XATTR_ENTRY_SIZE;
         let next = name_start + name_len;
@@ -487,7 +491,7 @@ fn apply_cascade_free_zeros_ea_inode_scratch_and_clears_bitmap() {
     let (&ea_inum, _) = plan.actions.iter().next().expect("one action");
 
     let sb_bytes = read_sb_block_from_overlay(&ext, &mut cursor);
-    let mut mutator = crate::orphan::mutator::Mutator::new(&ext, &sb_bytes);
+    let mut mutator = crate::orphan::mutator::Mutator::new(&ext, &sb_bytes).expect("the mutator");
     apply_ea_inode_plan(&ext, &mut cursor, &mut mutator, &plan).expect("apply");
 
     // Verify: EA inode scratch is fully zeroed.
@@ -545,7 +549,7 @@ fn apply_set_refcount_patches_refcount_without_bitmap_changes() {
     let (&ea_inum, _) = plan.actions.iter().next().expect("one action");
 
     let sb_bytes = read_sb_block_from_overlay(&ext, &mut cursor);
-    let mut mutator = crate::orphan::mutator::Mutator::new(&ext, &sb_bytes);
+    let mut mutator = crate::orphan::mutator::Mutator::new(&ext, &sb_bytes).expect("the mutator");
     apply_ea_inode_plan(&ext, &mut cursor, &mut mutator, &plan).expect("apply");
 
     // Verify: refcount in scratch = 1 (was 2, decremented by 1 host).
@@ -776,7 +780,7 @@ fn enumerate_ea_inode_data_blocks_tags_index_blocks_as_metadata_on_bigalloc_dept
     // index blocks share cluster 50 but are both Metadata so the
     // overlap check skips them by design.
     let sb_bytes = alloc::vec![0u8; usize::try_from(DEPTH_ONE_BLOCK_SIZE).expect("the test fixture value fits in usize")];
-    let mut mutator = Mutator::new(ext, &sb_bytes);
+    let mut mutator = Mutator::new(ext, &sb_bytes).expect("the mutator");
     mutator
         .free_allocations(&mut overlay, DEPTH_ONE_EA_INUM, &runs)
         .expect("free_allocations must not raise BigallocClusterOverlap");

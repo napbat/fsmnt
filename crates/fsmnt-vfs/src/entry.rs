@@ -72,6 +72,10 @@ bitflags::bitflags! {
         const VOLUME_LABEL     = 0x0020;
         /// OS/filesystem metadata file (e.g. NTFS `$MFT`, `$Volume`).
         const SYSTEM_FILE      = 0x0040;
+        /// The short name of a file that also has a long name in this directory. A listing
+        /// of a whole directory can find that out later, but one that gives its entries
+        /// one after the other must say it. Such an entry has `SHORT_NAME` too.
+        const SHORT_ALIAS      = 0x0080;
     }
 }
 

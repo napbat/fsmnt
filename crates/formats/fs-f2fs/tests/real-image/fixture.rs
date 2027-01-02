@@ -35,17 +35,7 @@ fn path(name: &str) -> PathBuf {
 }
 
 fn unpack(name: &str) -> Option<Vec<u8>> {
-    let data = fsmnt_testkit::read_optional_fixture(
-        env!("CARGO_MANIFEST_DIR"),
-        format!("testdata/{name}.zst"),
-    )?;
-    let mut decoder = zstd::stream::read::Decoder::new(data.as_slice()).expect("a zstd file");
-    decoder
-        .window_log_max(27)
-        .expect("the window of the script");
-    let mut output = Vec::new();
-    std::io::Read::read_to_end(&mut decoder, &mut output).expect("unpack the fixture");
-    Some(output)
+    fsmnt_testkit::read_zstd_fixture(env!("CARGO_MANIFEST_DIR"), format!("testdata/{name}.zst"))
 }
 
 /// Returns the bytes of an image, or `None` if Git does not track it and nobody made

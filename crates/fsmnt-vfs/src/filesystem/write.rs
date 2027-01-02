@@ -2,7 +2,10 @@
 
 use chrono::{DateTime, Utc};
 
-use crate::{FsError, FsResult, OpenedFile, TargetFilesystem};
+use crate::{
+    AttributeWrite, DetailChange, FileRef, FsError, FsResult, NewEntry, NewKind, OpenedFile,
+    TargetFilesystem,
+};
 
 /// The attributes to change on a file or directory. `None` keeps a value.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -165,5 +168,130 @@ pub trait WritableFilesystem: TargetFilesystem {
     /// set. See also the trait documentation.
     fn rename(&self, _from: &str, _to: &str, _replace: bool) -> FsResult<()> {
         Err(FsError::Unsupported("rename a file"))
+    }
+
+    /// Change the owner, the group or the rights of a file.
+    ///
+    /// This does everything or nothing. Unlike [`set_metadata`](Self::set_metadata), it
+    /// ignores nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::Unsupported`] if the filesystem cannot store one of the values. See
+    /// also the trait documentation.
+    fn set_details(&self, _file: FileRef<'_>, _change: &DetailChange) -> FsResult<()> {
+        Err(FsError::Unsupported("change the owner or the rights"))
+    }
+
+    /// Store a whole extended attribute. Return `false` if `write` does not permit it: the
+    /// attribute exists and the write must make a new one, or the other way round.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::Unsupported`] if the filesystem has no place for the attribute,
+    /// [`FsError::InvalidArgument`] for a name that no attribute can have, and
+    /// [`FsError::NoSpace`] if the value does not fit. See also the trait documentation.
+    fn set_attribute(
+        &self,
+        _file: FileRef<'_>,
+        _name: &[u8],
+        _value: &[u8],
+        _write: AttributeWrite,
+    ) -> FsResult<bool> {
+        Err(FsError::Unsupported("change extended attributes"))
+    }
+
+    /// Remove an extended attribute. Return `false` if the file did not have it.
+    ///
+    /// # Errors
+    ///
+    /// See [`set_attribute`](Self::set_attribute).
+    fn remove_attribute(&self, _file: FileRef<'_>, _name: &[u8]) -> FsResult<bool> {
+        Err(FsError::Unsupported("change extended attributes"))
+    }
+
+    /// Open a named stream for reads and writes, as
+    /// [`open_writable`](Self::open_writable) opens a file. With `create`, this makes an
+    /// empty stream, which must not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::NotFound`] if there is no such stream to open, and
+    /// [`FsError::AlreadyExists`] if there is one to create. See also the trait
+    /// documentation.
+    fn open_stream_writable(
+        &self,
+        _file: FileRef<'_>,
+        _name: &str,
+        _create: bool,
+    ) -> FsResult<OpenedFile> {
+        Err(FsError::Unsupported("change named streams"))
+    }
+
+    /// Remove a named stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::NotFound`] if there is no such stream. See also the trait
+    /// documentation.
+    fn remove_stream(&self, _file: FileRef<'_>, _name: &str) -> FsResult<()> {
+        Err(FsError::Unsupported("change named streams"))
+    }
+
+    /// Store a security descriptor in the self-relative form. A part that the descriptor does
+    /// not have stays as it is.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::InvalidArgument`] if the bytes are no descriptor. See also the trait
+    /// documentation.
+    fn set_security_descriptor(&self, _file: FileRef<'_>, _descriptor: &[u8]) -> FsResult<()> {
+        Err(FsError::Unsupported("change security descriptors"))
+    }
+
+    /// Change the label of the volume. An empty text removes it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::InvalidArgument`] if the format cannot store the label. See also the
+    /// trait documentation.
+    fn set_label(&self, _label: &str) -> FsResult<()> {
+        Err(FsError::Unsupported("change the label"))
+    }
+
+    /// Create an entry of any type with its attributes. No other request sees the entry
+    /// without them. Return the open file for [`NewKind::File`], and `None` for the other
+    /// types.
+    ///
+    /// The default makes files and directories without attributes, through
+    /// [`create_file`](Self::create_file) and [`create_directory`](Self::create_directory).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::AlreadyExists`] if `path` exists, and [`FsError::Unsupported`] if
+    /// the filesystem cannot store the type or one of the attributes. Nothing is made then.
+    /// See also the trait documentation.
+    fn create_entry(&self, path: &str, new: &NewEntry<'_>) -> FsResult<Option<OpenedFile>> {
+        if !new.has_defaults() {
+            return Err(FsError::Unsupported("create a file with attributes"));
+        }
+        match new.kind {
+            NewKind::File => self.create_file(path).map(Some),
+            NewKind::Directory => self.create_directory(path).map(|()| None),
+            NewKind::Symlink { .. } => Err(FsError::Unsupported("create a symbolic link")),
+            NewKind::Pipe | NewKind::Socket | NewKind::CharDevice(_) | NewKind::BlockDevice(_) => {
+                Err(FsError::Unsupported("create a special file"))
+            }
+        }
+    }
+
+    /// Give a file another name, as a hard link.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::AlreadyExists`] if `path` exists, and [`FsError::NotAFile`] for a
+    /// directory. See also the trait documentation.
+    fn create_link(&self, _existing: FileRef<'_>, _path: &str) -> FsResult<()> {
+        Err(FsError::Unsupported("create a hard link"))
     }
 }

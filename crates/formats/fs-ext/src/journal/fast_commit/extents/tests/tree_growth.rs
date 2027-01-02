@@ -18,7 +18,7 @@ fn index_root_second_child(root: &[u8]) -> u64 {
 }
 
 fn verify_finalized_extent_block(
-    blocks: &BTreeMap<u64, Box<[u8]>>,
+    blocks: &SortedMap<u64, Box<[u8]>>,
     ext: &Ext,
     inum: u32,
     block: u64,
@@ -34,7 +34,7 @@ fn verify_finalized_extent_block(
 /// Walk the finalized extent tree (inode root + external blocks) and
 /// collect every leaf extent record, sorted by logical block.
 fn finalized_all_leaf_records<T: crate::io::Read + crate::io::Seek>(
-    blocks: &BTreeMap<u64, Box<[u8]>>,
+    blocks: &SortedMap<u64, Box<[u8]>>,
     ext: &Ext,
     inum: u32,
     cursor: &mut T,
@@ -47,7 +47,7 @@ fn finalized_all_leaf_records<T: crate::io::Read + crate::io::Seek>(
 }
 
 fn collect_leaf_records<T: crate::io::Read + crate::io::Seek>(
-    blocks: &BTreeMap<u64, Box<[u8]>>,
+    blocks: &SortedMap<u64, Box<[u8]>>,
     ext: &Ext,
     node: &[u8],
     cursor: &mut T,
@@ -366,8 +366,9 @@ fn add_range_returns_requires_metadata_allocation_when_depth_would_exceed_max() 
         ),
     );
     // spine[0] is depth-4; spine[3] is depth-1 (children are leaves). Each
-    // node's filler entries occupy a per-level numeric band so that keys
-    // propagated upward by a split never collide with a parent's keys.
+    // node's filler entries occupy a per-level numeric band below the band of
+    // its parent, because the keys of a child are before the next key of its
+    // parent.
     let stubs = |band: u32| [(band + 1, 300u64), (band + 2, 301u64), (band + 3, 302u64)];
     for (level, &block) in spine.iter().enumerate() {
         let depth = u16::try_from(4 - level).expect("the test fixture value fits in u16");
@@ -377,7 +378,7 @@ fn add_range_returns_requires_metadata_allocation_when_depth_would_exceed_max() 
             leaf_block
         };
         let band = stubs(
-            ((u32::try_from(level).expect("the test fixture value fits in u32")) + 1) * 1_000_000,
+            (5 - u32::try_from(level).expect("the test fixture value fits in u32")) * 1_000_000,
         );
         stage_extent_block(
             ext,

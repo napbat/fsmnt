@@ -4,7 +4,13 @@ use alloc::string::String;
 
 use fsmnt_parser_core::memory::{OutOfMemory, try_format};
 
-#[cfg(any(feature = "apfs", feature = "btrfs", feature = "ext", feature = "qnx6"))]
+#[cfg(any(
+    feature = "apfs",
+    feature = "btrfs",
+    feature = "ext",
+    feature = "f2fs",
+    feature = "qnx6"
+))]
 pub(crate) fn uuid(bytes: &[u8; 16]) -> Result<String, OutOfMemory> {
     let number = u128::from_be_bytes(*bytes);
     try_format(format_args!(

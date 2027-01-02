@@ -1,3 +1,5 @@
+use fsmnt_parser_core::memory::{OutOfMemory, try_to_vec};
+
 use super::{
     BlockDirectoryIter, ExtError, FsTryIterator, FsTryIteratorType, InlineDirectoryIter, Read,
     Result, Seek,
@@ -82,9 +84,12 @@ impl<'a> ExtRawDirEntry<'a> {
     /// `ext4_extended_dir_entry_2` (hash, `minor_hash`) trailer the raw
     /// iterator extracted, so the no-key string byte-matches the
     /// kernel's `readdir()` output for those directories too.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the allocation of the name fails.
     #[cfg(feature = "fscrypt")]
-    #[must_use]
-    pub fn name_nokey_encoded(&self) -> alloc::vec::Vec<u8> {
+    pub fn name_nokey_encoded(&self) -> core::result::Result<alloc::vec::Vec<u8>, OutOfMemory> {
         // Kernel `fscrypt_fname_disk_to_usr` short-circuits dot entries
         // before the no-key branch: `if (fscrypt_is_dot_dotdot(&qname)) {
         // ...; return 0; }`. Today our `parse_next_entry` skips dot
@@ -94,7 +99,7 @@ impl<'a> ExtRawDirEntry<'a> {
         if self.encrypted && self.name != b"." && self.name != b".." {
             crate::fscrypt::encode_nokey_name(self.dirhash, self.name)
         } else {
-            self.name.to_vec()
+            try_to_vec(self.name)
         }
     }
 
@@ -103,9 +108,13 @@ impl<'a> ExtRawDirEntry<'a> {
     /// Without the `fscrypt` feature, encrypted directories are rejected
     /// upstream so this method only ever sees plaintext entries. Returns
     /// a byte copy of [`Self::name_bytes`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the allocation of the name fails.
     #[cfg(not(feature = "fscrypt"))]
-    pub fn name_nokey_encoded(&self) -> alloc::vec::Vec<u8> {
-        self.name.to_vec()
+    pub fn name_nokey_encoded(&self) -> core::result::Result<alloc::vec::Vec<u8>, OutOfMemory> {
+        try_to_vec(self.name)
     }
 }
 

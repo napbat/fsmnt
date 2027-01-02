@@ -1,4 +1,5 @@
 use fsmnt_parser_core::memory::OutOfMemory;
+use fsmnt_parser_core::sync::LockError;
 use thiserror::Error;
 
 use crate::io;
@@ -254,6 +255,15 @@ impl ParserError for ExFatError {
             | Self::UnknownCriticalEntry { byte_offset, .. }
             | Self::InvalidEntrySet { byte_offset, .. } => Some(*byte_offset),
             _ => None,
+        }
+    }
+}
+
+impl From<LockError> for ExFatError {
+    fn from(error: LockError) -> Self {
+        match error {
+            LockError::OutOfMemory => Self::OutOfMemory,
+            LockError::NoSource => Self::Io(error.into()),
         }
     }
 }

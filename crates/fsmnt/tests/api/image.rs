@@ -2,6 +2,7 @@
 
 mod containers;
 mod ext_recovery;
+mod f2fs;
 mod fscrypt;
 mod head_absent;
 mod partitions;

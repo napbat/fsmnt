@@ -200,7 +200,7 @@ where
                 position: self.index_root_position,
             })?;
 
-        let vcn_byte_offset = u64::try_from(vcn.offset(self.ntfs)?).map_err(|_| {
+        let vcn_byte_offset = u64::try_from(vcn.index_offset(self.ntfs, self.index_record_size)?).map_err(|_| {
             NtfsError::VcnOutOfBoundsInIndexAllocation {
                 position: alloc.data_position,
                 vcn,

@@ -1,6 +1,8 @@
+use fsmnt_parser_core::memory::{try_push, try_zeroed};
+
 use super::{
     AllocationKind, AllocationRun, Ext, ExtError, IndirectTruncateResult, Read, Result, Seek,
-    SeekFrom,
+    SeekFrom, try_extend,
 };
 
 /// Result returned by `walk_indirect_block` for one indirect block.
@@ -9,6 +11,8 @@ struct IndirectBlockResult {
     /// Count of child indirect-pointer blocks (not this block itself) that
     /// remain live. The caller adds 1 if `survivor.is_some()`.
     surviving_metadata_blocks: u64,
+    /// Count of data blocks that remain live below this block.
+    surviving_data_blocks: u64,
     /// `Some((mutated, content))` when this indirect block survives (at least
     /// one non-sparse pointer was kept). `mutated` is `true` when freed child-
     /// pointer slots were zeroed in `content` — callers push to
@@ -27,6 +31,11 @@ struct WalkParams {
     ppb: u64,
     blocks_count: u64,
     block_size: u64,
+    /// Whether to walk the blocks before the cutoff, for the counts.
+    count_kept: bool,
+    /// Number of pointer blocks that the walk can still read. A damaged map
+    /// can lead to one block again and again.
+    budget: core::cell::Cell<u64>,
 }
 
 fn read_indirect_block<T: Read + Seek>(
@@ -34,6 +43,14 @@ fn read_indirect_block<T: Read + Seek>(
     overlay: &mut T,
     physical_block: u64,
 ) -> Result<alloc::vec::Vec<u8>> {
+    let budget = params.budget.get();
+    if budget == 0 {
+        return Err(ExtError::InvalidIndirectBlock {
+            inode: params.inode_num,
+            reason: "the map has more blocks than the volume",
+        });
+    }
+    params.budget.set(budget - 1);
     let block_size =
         usize::try_from(params.block_size).map_err(|_| ExtError::InvalidIndirectBlock {
             inode: params.inode_num,
@@ -46,7 +63,7 @@ fn read_indirect_block<T: Read + Seek>(
                 inode: params.inode_num,
                 reason: "block pointer byte offset overflows u64",
             })?;
-    let mut buffer = alloc::vec![0u8; block_size];
+    let mut buffer = try_zeroed(block_size)?;
     overlay
         .seek(SeekFrom::Start(byte_offset))
         .map_err(ExtError::Io)?;
@@ -81,6 +98,7 @@ fn walk_indirect_block<T: Read + Seek>(
     let mut buf_mutated = false;
     // Count of child indirect-pointer blocks that survive (not this block itself).
     let mut child_meta: u64 = 0;
+    let mut kept_data: u64 = 0;
     let mut patches: alloc::vec::Vec<(u64, alloc::boxed::Box<[u8]>)> = alloc::vec::Vec::new();
 
     for slot in 0..p.ppb {
@@ -117,15 +135,19 @@ fn walk_indirect_block<T: Read + Seek>(
             if lblock_start < p.cutoff {
                 // Before cutoff — keep.
                 any_kept = true;
+                kept_data += 1;
             } else {
                 // At or past cutoff — free as Data run; zero this slot in buf.
-                runs.push(AllocationRun {
-                    physical_start: ptr64,
-                    block_len: 1,
-                    kind: AllocationKind::Data {
-                        logical_cluster_start: lblock_start,
+                try_push(
+                    &mut runs,
+                    AllocationRun {
+                        physical_start: ptr64,
+                        block_len: 1,
+                        kind: AllocationKind::Data {
+                            logical_cluster_start: lblock_start,
+                        },
                     },
-                });
+                )?;
                 buf[slot_offset..slot_offset + 4].copy_from_slice(&0u32.to_le_bytes());
                 buf_mutated = true;
             }
@@ -137,49 +159,46 @@ fn walk_indirect_block<T: Read + Seek>(
                 // Entire subtree before cutoff — keep everything.
                 // This child indirect block survives; count it + its children.
                 any_kept = true;
+                if !p.count_kept {
+                    continue;
+                }
                 let child_result = walk_indirect_block(p, overlay, ptr64, lblock_start, level - 1)?;
                 // child block itself + its surviving descendants.
                 child_meta += 1 + child_result.surviving_metadata_blocks;
+                kept_data += child_result.surviving_data_blocks;
                 // Propagate patches from the child's subtree.
-                patches.extend(child_result.surviving_indirect_patches);
+                try_extend(&mut patches, child_result.surviving_indirect_patches)?;
                 // The child itself survives entirely — add its patch if mutated.
                 if let Some((true, child_buf)) = child_result.survivor {
-                    patches.push((ptr64, child_buf));
+                    try_push(&mut patches, (ptr64, child_buf))?;
                 }
             } else if lblock_start >= p.cutoff {
                 // Entire subtree at or past cutoff — collect recursively and
                 // then free the indirect block itself.
                 let child_result = walk_indirect_block(p, overlay, ptr64, lblock_start, level - 1)?;
-                runs.extend(child_result.freed_runs);
+                try_extend(&mut runs, child_result.freed_runs)?;
                 // Free this indirect block as Metadata; zero the slot.
-                runs.push(AllocationRun {
-                    physical_start: ptr64,
-                    block_len: 1,
-                    kind: AllocationKind::Metadata,
-                });
+                try_push(&mut runs, metadata_run(ptr64))?;
                 buf[slot_offset..slot_offset + 4].copy_from_slice(&0u32.to_le_bytes());
                 buf_mutated = true;
             } else {
                 // Subtree straddles the cutoff — recurse, keep partial, maybe
                 // collapse if nothing survived.
                 let child_result = walk_indirect_block(p, overlay, ptr64, lblock_start, level - 1)?;
-                runs.extend(child_result.freed_runs);
-                patches.extend(child_result.surviving_indirect_patches);
+                try_extend(&mut runs, child_result.freed_runs)?;
+                try_extend(&mut patches, child_result.surviving_indirect_patches)?;
                 if let Some((mutated, child_buf)) = child_result.survivor {
                     any_kept = true;
                     // This child indirect block survives + its surviving descendants.
                     child_meta += 1 + child_result.surviving_metadata_blocks;
+                    kept_data += child_result.surviving_data_blocks;
                     if mutated {
-                        patches.push((ptr64, child_buf));
+                        try_push(&mut patches, (ptr64, child_buf))?;
                     }
                 } else {
                     // All child slots were freed — collapse this indirect block;
                     // zero the slot in our buffer.
-                    runs.push(AllocationRun {
-                        physical_start: ptr64,
-                        block_len: 1,
-                        kind: AllocationKind::Metadata,
-                    });
+                    try_push(&mut runs, metadata_run(ptr64))?;
                     buf[slot_offset..slot_offset + 4].copy_from_slice(&0u32.to_le_bytes());
                     buf_mutated = true;
                 }
@@ -196,6 +215,7 @@ fn walk_indirect_block<T: Read + Seek>(
     Ok(IndirectBlockResult {
         freed_runs: runs,
         surviving_metadata_blocks: child_meta,
+        surviving_data_blocks: kept_data,
         survivor,
         surviving_indirect_patches: patches,
     })
@@ -219,6 +239,7 @@ struct IndirectMapState {
     freed_runs: alloc::vec::Vec<AllocationRun>,
     new_i_block: [u8; 60],
     surviving_metadata_blocks: u64,
+    surviving_data_blocks: u64,
     surviving_indirect_patches: alloc::vec::Vec<(u64, alloc::boxed::Box<[u8]>)>,
 }
 
@@ -254,52 +275,49 @@ fn process_indirect_root<T: Read + Seek>(
     let last_logical_block = first_logical_block + root_span - 1;
 
     if last_logical_block < params.cutoff {
-        if level == 1 {
-            state.surviving_metadata_blocks += 1;
+        if !params.count_kept {
             return Ok(());
         }
         let child =
             walk_indirect_block(params, overlay, physical_block, first_logical_block, level)?;
         state.surviving_metadata_blocks += 1 + child.surviving_metadata_blocks;
-        state
-            .surviving_indirect_patches
-            .extend(child.surviving_indirect_patches);
+        state.surviving_data_blocks += child.surviving_data_blocks;
+        try_extend(
+            &mut state.surviving_indirect_patches,
+            child.surviving_indirect_patches,
+        )?;
         if let Some((true, buffer)) = child.survivor {
-            state
-                .surviving_indirect_patches
-                .push((physical_block, buffer));
+            try_push(
+                &mut state.surviving_indirect_patches,
+                (physical_block, buffer),
+            )?;
         }
         return Ok(());
     }
 
     let child = walk_indirect_block(params, overlay, physical_block, first_logical_block, level)?;
-    state.freed_runs.extend(child.freed_runs);
+    try_extend(&mut state.freed_runs, child.freed_runs)?;
     if first_logical_block >= params.cutoff {
-        state.freed_runs.push(AllocationRun {
-            physical_start: physical_block,
-            block_len: 1,
-            kind: AllocationKind::Metadata,
-        });
+        try_push(&mut state.freed_runs, metadata_run(physical_block))?;
         state.new_i_block[byte_offset..byte_offset + 4].fill(0);
         return Ok(());
     }
 
-    state
-        .surviving_indirect_patches
-        .extend(child.surviving_indirect_patches);
+    try_extend(
+        &mut state.surviving_indirect_patches,
+        child.surviving_indirect_patches,
+    )?;
     if let Some((mutated, buffer)) = child.survivor {
         state.surviving_metadata_blocks += 1 + child.surviving_metadata_blocks;
+        state.surviving_data_blocks += child.surviving_data_blocks;
         if mutated {
-            state
-                .surviving_indirect_patches
-                .push((physical_block, buffer));
+            try_push(
+                &mut state.surviving_indirect_patches,
+                (physical_block, buffer),
+            )?;
         }
     } else {
-        state.freed_runs.push(AllocationRun {
-            physical_start: physical_block,
-            block_len: 1,
-            kind: AllocationKind::Metadata,
-        });
+        try_push(&mut state.freed_runs, metadata_run(physical_block))?;
         state.new_i_block[byte_offset..byte_offset + 4].fill(0);
     }
     Ok(())
@@ -324,6 +342,19 @@ pub(crate) fn walk_indirect_map<T: Read + Seek>(
     i_block: &[u8; 60],
     cutoff: u64,
 ) -> Result<IndirectTruncateResult> {
+    walk_block_map(ext, overlay, inode_num, i_block, cutoff, true)
+}
+
+/// See [`walk_indirect_map`]. Without `count_kept`, the walk skips the pointer
+/// blocks before the cutoff, and the counts of surviving blocks are too small.
+pub(super) fn walk_block_map<T: Read + Seek>(
+    ext: &Ext,
+    overlay: &mut T,
+    inode_num: u32,
+    i_block: &[u8; 60],
+    cutoff: u64,
+    count_kept: bool,
+) -> Result<IndirectTruncateResult> {
     let ppb = u64::from(ext.block_size) / 4;
     let p = WalkParams {
         inode_num,
@@ -331,12 +362,15 @@ pub(crate) fn walk_indirect_map<T: Read + Seek>(
         ppb,
         blocks_count: ext.blocks_count,
         block_size: u64::from(ext.block_size),
+        count_kept,
+        budget: core::cell::Cell::new(ext.blocks_count),
     };
 
     let mut state = IndirectMapState {
         freed_runs: alloc::vec::Vec::new(),
         new_i_block: *i_block,
         surviving_metadata_blocks: 0,
+        surviving_data_blocks: 0,
         surviving_indirect_patches: alloc::vec::Vec::new(),
     };
 
@@ -359,14 +393,19 @@ pub(crate) fn walk_indirect_map<T: Read + Seek>(
             });
         }
         if slot >= cutoff {
-            state.freed_runs.push(AllocationRun {
-                physical_start: ptr64,
-                block_len: 1,
-                kind: AllocationKind::Data {
-                    logical_cluster_start: slot,
+            try_push(
+                &mut state.freed_runs,
+                AllocationRun {
+                    physical_start: ptr64,
+                    block_len: 1,
+                    kind: AllocationKind::Data {
+                        logical_cluster_start: slot,
+                    },
                 },
-            });
+            )?;
             state.new_i_block[byte_off..byte_off + 4].fill(0);
+        } else {
+            state.surviving_data_blocks += 1;
         }
     }
 
@@ -378,6 +417,16 @@ pub(crate) fn walk_indirect_map<T: Read + Seek>(
         freed_runs: state.freed_runs,
         new_i_block: state.new_i_block,
         surviving_metadata_blocks: state.surviving_metadata_blocks,
+        surviving_data_blocks: state.surviving_data_blocks,
         surviving_indirect_patches: state.surviving_indirect_patches,
     })
+}
+
+/// A block of pointers that becomes free.
+const fn metadata_run(block: u64) -> AllocationRun {
+    AllocationRun {
+        physical_start: block,
+        block_len: 1,
+        kind: AllocationKind::Metadata,
+    }
 }

@@ -10,7 +10,8 @@ use tracing::debug;
 use fsmnt_device::{DetectedBootSector, DeviceMember, DeviceSet, ReadAt, WriteAt};
 
 use crate::{
-    FilesystemDriver, FilesystemOpenOptions, OpenError, ResolvedFilesystem, ResolvedMemberDiscovery,
+    FilesystemDriver, FilesystemMemberId, FilesystemOpenOptions, OpenError, ResolvedFilesystem,
+    ResolvedMemberDiscovery,
 };
 
 /// An ordered collection of [`FilesystemDriver`]s.
@@ -197,6 +198,30 @@ impl DriverRegistry {
             }
         }
         Ok(None)
+    }
+
+    /// Ask the driver that made `discovery` whether `candidate` is one of the
+    /// required members, although it has no identity of its own. `primary` is the
+    /// inspected member.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the driver cannot read the metadata of `primary`.
+    pub fn recognize_member(
+        &self,
+        discovery: &ResolvedMemberDiscovery,
+        primary: &DeviceMember,
+        candidate: &DeviceMember,
+    ) -> FsResult<Option<FilesystemMemberId>> {
+        let driver = self
+            .drivers
+            .iter()
+            .find(|driver| driver.name() == discovery.driver_name());
+        let member = match driver {
+            Some(driver) => driver.recognize_member(primary, candidate)?,
+            None => None,
+        };
+        Ok(member.filter(|member| discovery.discovery().requires(member)))
     }
 
     fn find_for_devices<'a>(

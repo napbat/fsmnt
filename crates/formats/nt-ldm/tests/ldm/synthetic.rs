@@ -3,10 +3,10 @@
 use fsmnt_parser_core::block_map::{ManagedVolume, Mapping, ParityLayout, Place};
 use nt_ldm::{DatabaseState, LdmError, Structure, VolumeKind, unsupported_volumes, volumes};
 
-use crate::support::{
-    GPT_DATA, Group, MBR_DATABASE, MBR_HEADERS, MIB, Part, at, component, component_in_state,
-    disk3, disk4, disk4_with_flags, group3, group4, guid, guid_text, member, put, segments, volume,
-    with_status,
+use crate::support::{at, member, segments};
+use fsmnt_testkit::ldm::{
+    GPT_DATA, Group, MBR_DATABASE, MBR_HEADERS, MIB, Part, component, component_in_state, disk3,
+    disk4, disk4_with_flags, group3, group4, guid, guid_text, put, volume, with_status,
 };
 
 const VOLUME: u64 = 10;

@@ -23,7 +23,7 @@ spin = { workspace = true }
 # The build script makes the images of the volumes on the host.
 [build-dependencies]
 flate2 = { workspace = true }
-fsmnt-testkit = { workspace = true, features = ["bitlocker"] }
+fsmnt-testkit = { workspace = true, features = ["bitlocker", "zstd"] }
 
 [lints]
 workspace = true

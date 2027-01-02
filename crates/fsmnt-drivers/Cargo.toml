@@ -27,11 +27,14 @@ fs-ext = { workspace = true, features = [
     "fscrypt",
     "verity",
 ], optional = true }
+# An Android phone has names of all languages in directories without upper case.
+fs-f2fs = { workspace = true, features = ["unicode-casefold"], optional = true }
 fs-fat = { workspace = true, features = ["chrono"], optional = true }
 # `chrono` supplies `From<NtfsTime> for DateTime<Utc>`; `compression`
 # enables transparent decompression of WOF/LZNT1 compressed files.
 fs-ntfs = { workspace = true, features = ["chrono", "compression"], optional = true }
 fs-qnx6 = { workspace = true, optional = true }
+linux-fscrypt = { workspace = true, optional = true }
 linux-lvm = { workspace = true, optional = true }
 linux-md = { workspace = true, optional = true }
 nt-bitlocker = { workspace = true, optional = true }
@@ -47,6 +50,7 @@ std = [
     "fs-btrfs?/std",
     "fs-exfat?/std",
     "fs-ext?/std",
+    "fs-f2fs?/std",
     "fs-fat?/std",
     "fs-ntfs?/std",
     "fs-qnx6?/std",
@@ -54,6 +58,7 @@ std = [
     "fsmnt-driver-api/std",
     "fsmnt-parser-core/std",
     "fsmnt-vfs/std",
+    "linux-fscrypt?/std",
     "linux-lvm?/std",
     "linux-md?/std",
     "nt-bitlocker?/std",
@@ -69,6 +74,7 @@ all = [
     "btrfs",
     "exfat",
     "ext",
+    "f2fs",
     "fat",
     "ldm",
     "lvm",
@@ -82,22 +88,24 @@ apfs = ["dep:fs-apfs"]
 bitlocker = ["dep:nt-bitlocker", "ntfs"]
 btrfs = ["dep:fs-btrfs"]
 exfat = ["dep:fs-exfat"]
-ext = ["dep:fs-ext", "dep:once_cell"]
+ext = ["dep:fs-ext", "dep:linux-fscrypt", "dep:once_cell"]
+f2fs = ["dep:fs-f2fs", "dep:linux-fscrypt"]
 fat = ["dep:fs-fat"]
 ldm = ["dep:nt-ldm"]
 lvm = ["dep:linux-lvm"]
 md = ["dep:linux-md"]
 ntfs = ["dep:fs-ntfs"]
 qnx6 = ["dep:fs-qnx6"]
-# Btrfs files with Zstandard compression. The decoder has the license Apache-2.0
-# only.
-zstd = ["btrfs", "fs-btrfs/zstd"]
+# Files of Btrfs and F2FS with Zstandard compression. The decoder has the license
+# Apache-2.0 only.
+zstd = ["fs-btrfs?/zstd", "fs-f2fs?/zstd"]
 
 [lints]
 workspace = true
 
 [dev-dependencies]
-fsmnt-testkit = { workspace = true }
+flate2 = { workspace = true }
+fsmnt-testkit = { workspace = true, features = ["bitlocker", "zstd"] }
 sha2 = { workspace = true }
 
 [[test]]

@@ -27,6 +27,8 @@ use sha2::{Digest, Sha256, Sha512};
 use zerocopy::byteorder::{U32, U64};
 use zerocopy::{FromBytes, Immutable, KnownLayout, LittleEndian as LE, Unaligned};
 
+use fsmnt_parser_core::memory::{try_collect, try_push, try_to_vec, try_zeroed};
+
 use crate::error::{ExtError, Result};
 
 /// fs-verity always rounds the Merkle tree start up to 64 KiB within
@@ -240,21 +242,21 @@ impl VerityDescriptor {
                     inode,
                     reason: "signature end offset overflow",
                 })?;
-        let signature = bytes
-            .get(DESCRIPTOR_SIZE..signature_end)
-            .ok_or(ExtError::InvalidVerityDescriptor {
-                inode,
-                reason: "descriptor truncated before end of signature",
-            })?
-            .to_vec();
+        let signature =
+            bytes
+                .get(DESCRIPTOR_SIZE..signature_end)
+                .ok_or(ExtError::InvalidVerityDescriptor {
+                    inode,
+                    reason: "descriptor truncated before end of signature",
+                })?;
 
         Ok(Self {
             algorithm,
             log_blocksize: raw.log_blocksize,
             data_size: raw.data_size.get(),
-            root_hash: raw.root_hash[..algorithm.digest_len()].to_vec(),
-            salt: raw.salt[..salt_size].to_vec(),
-            signature,
+            root_hash: try_to_vec(&raw.root_hash[..algorithm.digest_len()])?,
+            salt: try_to_vec(&raw.salt[..salt_size])?,
+            signature: try_to_vec(signature)?,
         })
     }
 }
@@ -371,7 +373,7 @@ impl MerkleTreeParams {
         let mut items = data_blocks;
         loop {
             let blocks = items.div_ceil(hashes_per_block);
-            level_blocks.push(blocks);
+            try_push(&mut level_blocks, blocks)?;
             if blocks <= 1 {
                 break;
             }
@@ -381,7 +383,7 @@ impl MerkleTreeParams {
         // Levels are laid out top-level first: assign offsets while
         // iterating from the top level down to level 0.
         let num_levels = level_blocks.len();
-        let mut level_start = alloc::vec![0u64; num_levels];
+        let mut level_start = try_collect((0..num_levels).map(|_| 0_u64))?;
         let mut offset = 0u64;
         for level in (0..num_levels).rev() {
             level_start[level] = offset;
@@ -404,21 +406,21 @@ impl MerkleTreeParams {
 
 /// Verifies data blocks of a `VERITY_FL` inode against its Merkle tree.
 ///
-/// Holds the parsed descriptor and tree geometry plus a cache of
-/// already-verified tree blocks, so a sequential read does not
-/// re-verify the same interior tree block repeatedly.
+/// Holds the parsed descriptor and the tree geometry. Many reads can use it at
+/// the same time, each with a [`TreeCache`] of its own.
 pub(crate) struct VerityVerifier {
     inode: u32,
     descriptor: VerityDescriptor,
     params: MerkleTreeParams,
     /// First byte of the Merkle tree within the inode's data stream.
     tree_offset: u64,
-    /// Last tree block used at each level.
-    ///
-    /// Sequential reads reuse each block for all of its child hashes while
-    /// memory remains bounded by `tree_depth * block_size` for large files.
-    cache: Vec<Option<CachedTreeBlock>>,
 }
+
+/// The last tree block that a read used at each level.
+///
+/// Sequential reads reuse each block for all of its child hashes while
+/// memory remains bounded by `tree_depth * block_size` for large files.
+pub(crate) struct TreeCache(Vec<CachedTreeBlock>);
 
 struct CachedTreeBlock {
     index: Option<u64>,
@@ -452,15 +454,33 @@ impl VerityVerifier {
         // fs/ext4/verity.c ext4_verity_metadata_pos: tree starts at the
         // 64 KiB-aligned offset past the protected data.
         let tree_offset = i_size.div_ceil(VERITY_METADATA_ALIGN) * VERITY_METADATA_ALIGN;
-        let mut cache = Vec::with_capacity(params.num_levels());
-        cache.resize_with(params.num_levels(), || None);
         Ok(Self {
             inode,
             descriptor,
             params,
             tree_offset,
-            cache,
         })
+    }
+
+    /// The size of a data block and of a tree block.
+    pub(crate) fn block_size(&self) -> Result<usize> {
+        usize::try_from(self.params.block_size).map_err(|_| ExtError::InvalidVerityDescriptor {
+            inode: self.inode,
+            reason: "verity block size exceeds addressable memory",
+        })
+    }
+
+    /// Makes an empty cache.
+    pub(crate) fn new_cache(&self) -> Result<TreeCache> {
+        let mut levels = Vec::new();
+        levels.try_reserve_exact(self.params.num_levels())?;
+        for _ in 0..self.params.num_levels() {
+            levels.push(CachedTreeBlock {
+                index: None,
+                bytes: try_zeroed(self.block_size()?)?,
+            });
+        }
+        Ok(TreeCache(levels))
     }
 
     /// Verify the data block containing byte `file_offset`.
@@ -471,7 +491,8 @@ impl VerityVerifier {
     /// [`ExtError::VerityHashMismatch`] naming `file_offset` on any
     /// mismatch along the path from the leaf up to the root.
     pub(crate) fn verify_data_block<R: TreeBlockReader>(
-        &mut self,
+        &self,
+        cache: &mut TreeCache,
         reader: &mut R,
         file_offset: u64,
         block: &[u8],
@@ -497,7 +518,7 @@ impl VerityVerifier {
                 }
             })?;
             let digest_len = self.params.digest_len;
-            let tree_block = self.tree_block(reader, level, tree_block_index)?;
+            let tree_block = self.tree_block(cache, reader, level, tree_block_index)?;
             let off = slot * digest_len;
             let stored = &tree_block[off..off + digest_len];
             if stored != want.as_slice() {
@@ -526,12 +547,13 @@ impl VerityVerifier {
     ///
     /// A cached block has already been confirmed against its parent;
     /// freshly-read blocks are verified by the caller's level walk.
-    fn tree_block<R: TreeBlockReader>(
-        &mut self,
+    fn tree_block<'c, R: TreeBlockReader>(
+        &self,
+        cache: &'c mut TreeCache,
         reader: &mut R,
         level: usize,
         index: u64,
-    ) -> Result<&[u8]> {
+    ) -> Result<&'c [u8]> {
         let level_block =
             self.params
                 .level_start
@@ -541,23 +563,13 @@ impl VerityVerifier {
                     reason: "tree level index out of range",
                 })?;
         let byte_offset = self.tree_offset + (level_block + index) * self.params.block_size;
-        let block_size = usize::try_from(self.params.block_size).map_err(|_| {
-            ExtError::InvalidVerityDescriptor {
-                inode: self.inode,
-                reason: "verity block size exceeds addressable memory",
-            }
-        })?;
-        let cached = self
-            .cache
+        let cached = cache
+            .0
             .get_mut(level)
             .ok_or(ExtError::InvalidVerityDescriptor {
                 inode: self.inode,
                 reason: "tree level cache index out of range",
-            })?
-            .get_or_insert_with(|| CachedTreeBlock {
-                index: None,
-                bytes: alloc::vec![0_u8; block_size],
-            });
+            })?;
         if cached.index != Some(index) {
             // Clear the key before I/O so a partial read can never be treated
             // as a valid cache hit after the caller retries.

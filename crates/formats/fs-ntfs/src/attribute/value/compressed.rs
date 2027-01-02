@@ -63,6 +63,24 @@ pub(super) fn slice_length(bytes: usize) -> u64 {
 }
 
 impl CompressedData {
+    pub(super) fn new(
+        map: DataRunMap,
+        size: u64,
+        initialized_size: u64,
+        unit_size: u64,
+    ) -> Result<Self> {
+        let unit_size = usize::try_from(unit_size)
+            .ok()
+            .filter(|&size| size != 0)
+            .ok_or(NtfsError::InvalidCompressionUnit)?;
+        Ok(Self {
+            map,
+            unit_size,
+            initialized_size: initialized_size.min(size),
+            recovery_mode: CompressionRecoveryMode::default(),
+        })
+    }
+
     #[cfg(test)]
     pub(super) fn for_test(map: DataRunMap, unit_size: usize, initialized_size: u64) -> Self {
         Self {
@@ -216,18 +234,14 @@ impl<'n> NtfsCompressedNonResidentAttributeValue<'n> {
         decompressed_size: u64,
         initialized_size: u64,
     ) -> Result<Self> {
-        let unit_size = usize::try_from(compression_unit_size)
-            .ok()
-            .filter(|&size| size != 0)
-            .ok_or(NtfsError::InvalidCompressionUnit)?;
         Ok(Self {
             ntfs,
-            data: CompressedData {
+            data: CompressedData::new(
                 map,
-                unit_size,
-                initialized_size: initialized_size.min(decompressed_size),
-                recovery_mode: CompressionRecoveryMode::default(),
-            },
+                decompressed_size,
+                initialized_size,
+                compression_unit_size,
+            )?,
             decompressed_size,
             stream_position: 0,
             buffers: UnitBuffers::default(),

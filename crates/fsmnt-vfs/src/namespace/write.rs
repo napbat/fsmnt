@@ -3,7 +3,10 @@
 use alloc::string::ToString;
 
 use super::{MountNamespace, NamespaceFile, Route, canonical_path};
-use crate::{FsError, FsResult, MetadataChange, OpenedFile, WritableFilesystem};
+use crate::{
+    AttributeWrite, DetailChange, FileRef, FsError, FsResult, MetadataChange, NewEntry, OpenedFile,
+    WritableFilesystem,
+};
 
 impl MountNamespace {
     /// The write side of the filesystem at `mount_point`.
@@ -47,6 +50,27 @@ impl MountNamespace {
         operation: impl FnOnce(&dyn WritableFilesystem, &str) -> FsResult<OpenedFile>,
     ) -> FsResult<OpenedFile> {
         let file = self.change(path, operation)?;
+        self.wrap(path, file)
+    }
+
+    /// Run `operation` on a file that can also be a mount point or something open.
+    fn change_placed<T>(
+        &self,
+        file: FileRef<'_>,
+        operation: impl FnOnce(&dyn WritableFilesystem, FileRef<'_>) -> FsResult<T>,
+    ) -> FsResult<T> {
+        let file = self.place(file)?;
+        if file.is_synthetic() {
+            return Err(FsError::with_path(FsError::ReadOnly, file.path()));
+        }
+        operation(
+            self.writer_at(file.mount_point(), file.path())?,
+            file.inner(),
+        )
+    }
+
+    /// Make a handle of this namespace from a handle of the filesystem with `path`.
+    fn wrap(&self, path: &str, file: OpenedFile) -> FsResult<OpenedFile> {
         let mount_point = self.route(&canonical_path(path)?).mount_point;
         let metadata = file.metadata().clone();
         Ok(OpenedFile::new(
@@ -117,5 +141,67 @@ impl WritableFilesystem for MountNamespace {
             &target.relative,
             replace,
         )
+    }
+
+    fn set_details(&self, file: FileRef<'_>, change: &DetailChange) -> FsResult<()> {
+        self.change_placed(file, |fs, file| fs.set_details(file, change))
+    }
+
+    fn set_attribute(
+        &self,
+        file: FileRef<'_>,
+        name: &[u8],
+        value: &[u8],
+        write: AttributeWrite,
+    ) -> FsResult<bool> {
+        self.change_placed(file, |fs, file| fs.set_attribute(file, name, value, write))
+    }
+
+    fn remove_attribute(&self, file: FileRef<'_>, name: &[u8]) -> FsResult<bool> {
+        self.change_placed(file, |fs, file| fs.remove_attribute(file, name))
+    }
+
+    fn open_stream_writable(
+        &self,
+        file: FileRef<'_>,
+        name: &str,
+        create: bool,
+    ) -> FsResult<OpenedFile> {
+        let stream =
+            self.change_placed(file, |fs, file| fs.open_stream_writable(file, name, create))?;
+        self.place(file)?.wrap(stream)
+    }
+
+    fn remove_stream(&self, file: FileRef<'_>, name: &str) -> FsResult<()> {
+        self.change_placed(file, |fs, file| fs.remove_stream(file, name))
+    }
+
+    fn set_security_descriptor(&self, file: FileRef<'_>, descriptor: &[u8]) -> FsResult<()> {
+        self.change_placed(file, |fs, file| {
+            fs.set_security_descriptor(file, descriptor)
+        })
+    }
+
+    /// Changes the label of the root filesystem.
+    fn set_label(&self, label: &str) -> FsResult<()> {
+        self.writer_at(None, "")?.set_label(label)
+    }
+
+    fn create_entry(&self, path: &str, new: &NewEntry<'_>) -> FsResult<Option<OpenedFile>> {
+        let file = self.change(path, |fs, path| fs.create_entry(path, new))?;
+        file.map(|file| self.wrap(path, file)).transpose()
+    }
+
+    fn create_link(&self, existing: FileRef<'_>, path: &str) -> FsResult<()> {
+        let target = self.route_name(path)?;
+        let existing = self.place(existing)?;
+        if existing.is_synthetic() {
+            return Err(FsError::with_path(FsError::NotAFile, existing.path()));
+        }
+        if existing.mount_point() != target.mount_point.as_deref() {
+            return Err(FsError::CrossesDevices);
+        }
+        self.writer_at(target.mount_point.as_deref(), path)?
+            .create_link(existing.inner(), &target.relative)
     }
 }

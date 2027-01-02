@@ -45,7 +45,7 @@ fn adjust_links_count_applies_increment() {
     let mut cursor = fsmnt_testkit::Cursor::new(bytes);
     let ext = Ext::open_lenient(&mut cursor).expect("open ext4.img");
     let sb_host_block = read_sb_block(&ext, &mut cursor);
-    let mut mutator = Mutator::new(&ext, &sb_host_block);
+    let mut mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
     let inum = 2u32;
     let pre = ext
         .inode(&mut cursor, inum)
@@ -83,7 +83,7 @@ fn adjust_links_count_returns_underflow_without_modifying_bytes() {
     let mut cursor = fsmnt_testkit::Cursor::new(bytes);
     let ext = Ext::open_lenient(&mut cursor).expect("open ext4.img");
     let sb_host_block = read_sb_block(&ext, &mut cursor);
-    let mut mutator = Mutator::new(&ext, &sb_host_block);
+    let mut mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
     let inum = 11u32;
     mutator
         .patch_inode_scratch(&mut cursor, inum, |bytes| {
@@ -126,7 +126,7 @@ fn adjust_links_count_underflow_without_existing_scratch_does_not_patch_inode() 
     set_inode_links_count_in_image(&mut bytes, &ext, inum, 0);
     let mut cursor = fsmnt_testkit::Cursor::new(bytes);
     let sb_host_block = read_sb_block(&ext, &mut cursor);
-    let mut mutator = Mutator::new(&ext, &sb_host_block);
+    let mut mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
     let (inode_block, _inode_offset, _inode_size) =
         Mutator::inode_table_slot_for_test(&ext, inum).expect("locate inode");
     let original_block_count = mutator.blocks.len();
@@ -159,7 +159,7 @@ fn adjust_links_count_returns_overflow_at_u16_max() {
     let mut cursor = fsmnt_testkit::Cursor::new(bytes);
     let ext = Ext::open_lenient(&mut cursor).expect("open ext4.img");
     let sb_host_block = read_sb_block(&ext, &mut cursor);
-    let mut mutator = Mutator::new(&ext, &sb_host_block);
+    let mut mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
     let inum = 12u32;
     mutator
         .patch_inode_scratch(&mut cursor, inum, |bytes| {
@@ -202,7 +202,7 @@ fn adjust_links_count_overflow_without_existing_scratch_does_not_patch_inode() {
     set_inode_links_count_in_image(&mut bytes, &ext, inum, u16::MAX);
     let mut cursor = fsmnt_testkit::Cursor::new(bytes);
     let sb_host_block = read_sb_block(&ext, &mut cursor);
-    let mut mutator = Mutator::new(&ext, &sb_host_block);
+    let mut mutator = Mutator::new(&ext, &sb_host_block).expect("the mutator");
     let (inode_block, _inode_offset, _inode_size) =
         Mutator::inode_table_slot_for_test(&ext, inum).expect("locate inode");
     let original_block_count = mutator.blocks.len();

@@ -28,22 +28,23 @@ pub use writable::WritableVolume;
 #[cfg(any(feature = "exfat", feature = "fat"))]
 pub(crate) use writable::{VolumeWriter, WritableFormat, fat_error, open_writable, volume_writer};
 
-#[cfg(any(feature = "btrfs", feature = "ext", feature = "qnx6"))]
+#[cfg(any(feature = "btrfs", feature = "ext", feature = "f2fs", feature = "qnx6"))]
 use alloc::{string::String, vec::Vec};
 
-#[cfg(any(feature = "btrfs", feature = "ext"))]
+#[cfg(any(feature = "btrfs", feature = "ext", feature = "f2fs"))]
 use fsmnt_parser_core::memory::try_path_names;
-#[cfg(any(feature = "btrfs", feature = "ext", feature = "qnx6"))]
+#[cfg(any(feature = "btrfs", feature = "ext", feature = "f2fs", feature = "qnx6"))]
 use fsmnt_parser_core::memory::{OutOfMemory, try_lossy_string};
 #[cfg(any(
     feature = "apfs",
     feature = "btrfs",
     feature = "ext",
+    feature = "f2fs",
     feature = "ntfs",
     feature = "qnx6",
 ))]
 use fsmnt_vfs::FsEntryFlags;
-#[cfg(any(feature = "btrfs", feature = "ext"))]
+#[cfg(any(feature = "btrfs", feature = "ext", feature = "f2fs"))]
 use fsmnt_vfs::{FsMetadata, FsTreeBuilder, TreeMetadata};
 
 /// The flags of an entry that only differ for a symbolic link.
@@ -51,6 +52,7 @@ use fsmnt_vfs::{FsMetadata, FsTreeBuilder, TreeMetadata};
     feature = "apfs",
     feature = "btrfs",
     feature = "ext",
+    feature = "f2fs",
     feature = "ntfs",
     feature = "qnx6",
 ))]
@@ -61,7 +63,7 @@ pub(crate) fn link_flags(is_link: bool) -> FsEntryFlags {
 }
 
 /// Adds an entry whose name is in the bytes of the volume.
-#[cfg(any(feature = "btrfs", feature = "ext"))]
+#[cfg(any(feature = "btrfs", feature = "ext", feature = "f2fs"))]
 pub(crate) fn add_to_tree(
     builder: &mut FsTreeBuilder,
     id: u64,
@@ -79,7 +81,7 @@ pub(crate) fn add_to_tree(
 }
 
 /// What a tree needs from the metadata of the file `file_id`.
-#[cfg(any(feature = "btrfs", feature = "ext"))]
+#[cfg(any(feature = "btrfs", feature = "ext", feature = "f2fs"))]
 pub(crate) fn tree_metadata(
     file_id: u64,
     metadata: &FsMetadata,
@@ -101,7 +103,7 @@ pub(crate) fn tree_metadata(
 /// Unlike [`fsmnt_vfs::normalize_path`], every non-`/` byte is preserved
 /// verbatim: ext and Btrfs permit `\` and `:` in filenames, so rewriting them
 /// would make those entries unopenable.
-#[cfg(any(feature = "btrfs", feature = "ext"))]
+#[cfg(any(feature = "btrfs", feature = "ext", feature = "f2fs"))]
 pub(crate) fn posix_components(path: &str) -> Result<Vec<&str>, OutOfMemory> {
     try_path_names(path, &['/'])
 }
@@ -111,7 +113,7 @@ pub(crate) fn posix_components(path: &str) -> Result<Vec<&str>, OutOfMemory> {
 /// Filesystems that permit arbitrary or damaged names still receive lossy
 /// replacement characters, while conforming UTF-8 names transfer their
 /// existing allocation directly into the returned string.
-#[cfg(any(feature = "btrfs", feature = "ext", feature = "qnx6"))]
+#[cfg(any(feature = "btrfs", feature = "ext", feature = "f2fs", feature = "qnx6"))]
 pub(crate) fn string_from_bytes(bytes: Vec<u8>) -> Result<String, OutOfMemory> {
     String::from_utf8(bytes).or_else(|invalid| try_lossy_string(invalid.as_bytes()))
 }
