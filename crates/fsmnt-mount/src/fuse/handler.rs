@@ -124,6 +124,14 @@ impl Filesystem for FuseFs {
         }
     }
 
+    fn readlink(&self, _req: &Request, i: INodeNo, reply: ReplyData) {
+        trace!(ino = i.0, "read symbolic link");
+        match self.volume().read_link(i.0) {
+            Ok(target) => reply.data(&target),
+            Err(error) => reply.error(errno(&error)),
+        }
+    }
+
     fn setattr(
         &self,
         _req: &Request,

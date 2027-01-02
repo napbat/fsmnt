@@ -1,7 +1,10 @@
 use zerocopy::byteorder::{U16, U32};
 use zerocopy::{FromBytes, Immutable, KnownLayout, LittleEndian as LE, Unaligned};
 
+use crate::checksum::{ChecksumState, verify_dir_block};
 use crate::error::{ExtError, Result};
+use crate::ext::Ext;
+use crate::inode::InodeFlags;
 
 /// On-disk ext4 directory entry with file type byte (`ext4_dir_entry_2`).
 ///
@@ -141,6 +144,38 @@ pub(crate) fn parse_next_entry(
     }
 }
 
+/// The directory that a block belongs to.
+#[derive(Clone, Copy)]
+pub(crate) struct BlockOwner {
+    pub(crate) inode: u32,
+    pub(crate) generation: u32,
+    pub(crate) flags: InodeFlags,
+}
+
+/// Checks the checksum of the block at the byte `offset` of a directory.
+///
+/// An index block of a hash tree holds no names, and has another checksum at
+/// another place. The kernel can leave a part of the old checksum in the first
+/// block when it makes the index, so only the place and the first entry tell
+/// what the block is (`__ext4_read_dirblock`).
+pub(crate) fn verify_block(ext: &Ext, owner: BlockOwner, offset: u64, block: &[u8]) -> Result<()> {
+    let Some(seed) = ext.checksum_seed else {
+        return Ok(());
+    };
+    let is_indexed = ext.has_dir_index() && owner.flags.contains(InodeFlags::INDEX_FL);
+    let first_length = usize::from(u16::from_le_bytes([block[4], block[5]]));
+    if is_indexed && (offset == 0 || first_length == block.len()) {
+        return Ok(());
+    }
+    match verify_dir_block(seed, owner.inode, owner.generation, block) {
+        ChecksumState::Invalid => Err(ExtError::InvalidDirectoryEntry {
+            inode: owner.inode,
+            offset,
+        }),
+        ChecksumState::Valid | ChecksumState::Unknown => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,6 +264,36 @@ mod tests {
         let buf = [0u8; 8];
         let result = parse_next_entry(&buf, 8, true, 2).unwrap();
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn an_index_block_has_no_checksum_of_names() {
+        use crate::feature_flags::CompatFeatures;
+
+        let ext = Ext {
+            checksum_seed: Some(1),
+            compat: CompatFeatures::DIR_INDEX,
+            ..Ext::single_group_for_test()
+        };
+        // The end of the old tail is still there, as in a directory that grew.
+        let mut block = [0u8; 4096];
+        write_entry(&mut block, 0, 12, 12, b".", 2, true);
+        block[4091] = 0xDE;
+        let check = |block: &[u8], offset, flags| {
+            let owner = BlockOwner {
+                inode: 12,
+                generation: 0,
+                flags,
+            };
+            verify_block(&ext, owner, offset, block).is_ok()
+        };
+        assert!(check(&block, 0, InodeFlags::INDEX_FL));
+        assert!(!check(&block, 4096, InodeFlags::INDEX_FL));
+        assert!(!check(&block, 0, InodeFlags::empty()));
+        // The first entry of an index block after the root is empty, and it
+        // covers the block.
+        write_entry(&mut block, 0, 0, 4096, b"", 0, true);
+        assert!(check(&block, 4096, InodeFlags::INDEX_FL));
     }
 
     #[test]

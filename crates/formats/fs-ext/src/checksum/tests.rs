@@ -173,7 +173,6 @@ fn verify_extent_block_round_trip() {
     let mut crc = crc32c_update(seed, &ino.to_le_bytes());
     crc = crc32c_update(crc, &generation.to_le_bytes());
     crc = crc32c_update(crc, &block[..tail_off]);
-    crc = crc32c_update(crc, &[0u8; 4]);
     block[tail_off..tail_off + 4].copy_from_slice(&crc.to_le_bytes());
 
     assert_eq!(
@@ -556,6 +555,31 @@ fn compute_extent_block_csum_round_trips_through_verify() {
 
     assert_eq!(
         verify_extent_block(seed, inum, generation, &block),
+        ChecksumState::Valid
+    );
+}
+
+/// The extent block of a directory that Linux 6 wrote on a volume with 1 KiB
+/// blocks.
+#[test]
+fn an_extent_block_of_linux_has_a_valid_checksum() {
+    let mut block = Vec::new();
+    for field in [0xF30A_u16, 11, 84, 0, 0, 0] {
+        block.extend_from_slice(&field.to_le_bytes());
+    }
+    let starts = [
+        5296_u32, 9904, 13504, 17104, 20704, 24832, 27920, 31520, 34608, 38208, 42832,
+    ];
+    for (start, logical) in starts.into_iter().zip((0_u32..).step_by(16)) {
+        let length: u32 = if logical == 160 { 9 } else { 16 };
+        for field in [logical, length, start] {
+            block.extend_from_slice(&field.to_le_bytes());
+        }
+    }
+    block.resize(1020, 0);
+    block.extend_from_slice(&0x41A3_E01D_u32.to_le_bytes());
+    assert_eq!(
+        verify_extent_block(0xDC44_B3B8, 14, 521_904_415, &block),
         ChecksumState::Valid
     );
 }

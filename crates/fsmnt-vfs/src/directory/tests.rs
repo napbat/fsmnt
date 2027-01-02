@@ -20,6 +20,22 @@ fn reads_file_contents() {
 }
 
 #[test]
+#[cfg(unix)]
+fn the_allocated_size_is_the_one_of_the_host() {
+    use std::os::unix::fs::MetadataExt;
+
+    let (dir, mut fs) = fixture();
+    let sparse = std::fs::File::create(dir.path().join("sparse")).expect("create");
+    sparse.set_len(1 << 30).expect("a hole");
+    let entries = fs.read_dir("").expect("list");
+    assert_eq!(entries.len(), 3);
+    for entry in entries {
+        let host = std::fs::metadata(dir.path().join(&entry.name)).expect("stat");
+        assert_eq!(entry.metadata.allocated, Some(host.blocks() * 512));
+    }
+}
+
+#[test]
 fn reads_bounded_file_ranges() {
     let (_dir, mut fs) = fixture();
     let mut buffer = [0_u8; 8];

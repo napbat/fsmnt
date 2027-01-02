@@ -1,0 +1,445 @@
+//! Changes to the tree: create, remove and move files and directories.
+
+use alloc::vec::Vec;
+
+use zerocopy::{FromZeros, IntoBytes};
+
+use super::directory::{Located, Place};
+use super::file::FatHandle;
+use super::name::NewName;
+use super::slots::Directory;
+use super::{FatWriter, write_at, write_zeros};
+use crate::dir_entry::{DIR_ENTRY_SIZE, DirFileEntryData, FatAttributes};
+use crate::error::{FatError, Result};
+use crate::io::{Read, Seek, Write};
+use crate::time::FatTime;
+
+/// The attributes that [`FatWriter::set_attributes`] changes. `None` and an
+/// empty set keep the values.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FatAttributeChange {
+    /// New creation time.
+    pub created: Option<FatTime>,
+    /// New time of the last content change.
+    pub modified: Option<FatTime>,
+    /// New time of the last access. FAT stores only the date.
+    pub accessed: Option<FatTime>,
+    /// Attributes to set. Only read-only, hidden, system and archive can change.
+    pub set: FatAttributes,
+    /// Attributes to clear, with the same limit.
+    pub clear: FatAttributes,
+}
+
+impl Default for FatAttributeChange {
+    fn default() -> Self {
+        Self {
+            created: None,
+            modified: None,
+            accessed: None,
+            set: FatAttributes::empty(),
+            clear: FatAttributes::empty(),
+        }
+    }
+}
+
+/// Splits a path into names. `..` goes up, and stays at the root.
+pub(super) fn components(path: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    for name in path.split(['/', '\\']) {
+        match name {
+            "" | "." => {}
+            ".." => {
+                names.pop();
+            }
+            name => names.push(name),
+        }
+    }
+    names
+}
+
+/// A move to check and to run.
+struct Move<'n> {
+    source: Located,
+    source_directory: Directory,
+    target: Option<Located>,
+    target_directory: Directory,
+    name: &'n str,
+}
+
+impl FatWriter {
+    /// Creates an empty file and opens it. `time` becomes all its times.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FatError::AlreadyExists`] if the path exists, and another error
+    /// if the name is invalid or the directory has no space.
+    pub fn create_file<T: Read + Write + Seek>(
+        &mut self,
+        fs: &mut T,
+        path: &str,
+        time: FatTime,
+    ) -> Result<FatHandle> {
+        let (_, name, place) = self.prepare_new(fs, path)?;
+        let data = new_entry(FatAttributes::ARCHIVE, time);
+        self.change(fs, |volume, fs| {
+            let offset = volume.add_entry(fs, place, &name, data.clone())?;
+            volume.open_entry(offset, &data)
+        })
+    }
+
+    /// Creates an empty directory. `time` becomes all its times.
+    ///
+    /// # Errors
+    ///
+    /// See [`create_file`](Self::create_file).
+    pub fn create_directory<T: Read + Write + Seek>(
+        &mut self,
+        fs: &mut T,
+        path: &str,
+        time: FatTime,
+    ) -> Result<()> {
+        let (directory, name, place) = self.prepare_new(fs, path)?;
+        self.change(fs, |volume, fs| {
+            // An extension of the parent is useless without the new cluster.
+            if volume.clusters_for(&place)? >= volume.table.free_count() {
+                return Err(FatError::DiskFull);
+            }
+            let (cluster, _) = volume.table.allocate(fs, 1)?;
+            let mut data = new_entry(FatAttributes::DIRECTORY, time);
+            data.set_first_cluster(Some(cluster));
+            let result = volume
+                .fill_directory(fs, cluster, directory, &data)
+                .and_then(|()| volume.add_entry(fs, place, &name, data));
+            if let Err(error) = result {
+                // No entry uses the cluster. Report the first error.
+                let _ = volume.table.free_chain(fs, cluster);
+                return Err(error);
+            }
+            Ok(())
+        })
+    }
+
+    /// Checks that `path` is a new name, and finds its place.
+    fn prepare_new<T: Read + Write + Seek>(
+        &mut self,
+        fs: &mut T,
+        path: &str,
+    ) -> Result<(Directory, NewName, Place)> {
+        let components = components(path);
+        // The root directory exists always.
+        let (name, parent) = components.split_last().ok_or(FatError::AlreadyExists)?;
+        let directory = self.directory(fs, parent, None)?;
+        if self.lookup(fs, directory, name)?.is_some() {
+            return Err(FatError::AlreadyExists);
+        }
+        let name = NewName::parse(name)?;
+        let place = self.find_place(fs, directory, &name, &[])?;
+        Ok((directory, name, place))
+    }
+
+    /// Writes the entry of a new object, and returns its offset.
+    fn add_entry<T: Read + Write + Seek>(
+        &mut self,
+        fs: &mut T,
+        mut place: Place,
+        name: &NewName,
+        data: DirFileEntryData,
+    ) -> Result<u64> {
+        self.reserve(fs, &mut place)?;
+        self.store(fs, &place, name, data)
+    }
+
+    /// Writes the content of a new directory: `.` and `..`.
+    fn fill_directory<T: Read + Write + Seek>(
+        &mut self,
+        fs: &mut T,
+        cluster: u32,
+        parent: Directory,
+        entry: &DirFileEntryData,
+    ) -> Result<()> {
+        let start = self.fat.cluster_offset(cluster)?;
+        write_zeros(fs, start, u64::from(self.fat.cluster_size()))?;
+        let mut dot = entry.clone();
+        dot.name = *b".          ";
+        let mut dot_dot = entry.clone();
+        dot_dot.name = *b"..         ";
+        dot_dot.set_first_cluster(self.parent_cluster(parent));
+        write_at(fs, start, [dot, dot_dot].as_bytes())
+    }
+
+    /// The cluster that `..` states. The root directory is 0, also on FAT32.
+    fn parent_cluster(&self, parent: Directory) -> Option<u32> {
+        match parent {
+            Directory::Chain(cluster) if parent != self.root() => Some(cluster),
+            _ => None,
+        }
+    }
+
+    /// Removes a file. Its open handles can still use the data.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FatError::IsADirectory`] for a directory, and another error if
+    /// the file does not exist or its clusters are damaged.
+    pub fn remove_file<T: Read + Write + Seek>(&mut self, fs: &mut T, path: &str) -> Result<()> {
+        let entry = self.find(fs, path)?.ok_or(FatError::IsADirectory)?;
+        if entry.data.is_directory() {
+            return Err(FatError::IsADirectory);
+        }
+        self.remove(fs, &entry)
+    }
+
+    /// Removes an empty directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FatError::DirectoryNotEmpty`] if it has entries,
+    /// [`FatError::NotADirectory`] for a file, and [`FatError::InvalidName`] for
+    /// the root directory.
+    pub fn remove_directory<T: Read + Write + Seek>(
+        &mut self,
+        fs: &mut T,
+        path: &str,
+    ) -> Result<()> {
+        let entry = self.find(fs, path)?.ok_or(FatError::InvalidName)?;
+        if !entry.data.is_directory() {
+            return Err(FatError::NotADirectory);
+        }
+        self.check_empty(fs, &entry)?;
+        self.remove(fs, &entry)
+    }
+
+    /// Finds the entry of a path. The root directory has none.
+    fn find<T: Read + Write + Seek>(&mut self, fs: &mut T, path: &str) -> Result<Option<Located>> {
+        let components = components(path);
+        let Some((name, parent)) = components.split_last() else {
+            return Ok(None);
+        };
+        let directory = self.directory(fs, parent, None)?;
+        let entry = self.lookup(fs, directory, name)?;
+        entry.ok_or(FatError::NotFound).map(Some)
+    }
+
+    fn check_empty<T: Read + Write + Seek>(&mut self, fs: &mut T, entry: &Located) -> Result<()> {
+        match self.first_cluster(&entry.data)? {
+            Some(cluster) if !self.is_empty(fs, Directory::Chain(cluster))? => {
+                Err(FatError::DirectoryNotEmpty)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn remove<T: Read + Write + Seek>(&mut self, fs: &mut T, entry: &Located) -> Result<()> {
+        self.check_clusters(fs, entry)?;
+        self.change(fs, |volume, fs| {
+            Self::erase(fs, entry)?;
+            volume.release(fs, entry)
+        })
+    }
+
+    /// Changes the times and the attributes of a file or directory.
+    ///
+    /// The root directory has no attributes, so it ignores the change.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the path does not exist or a write fails.
+    pub fn set_attributes<T: Read + Write + Seek>(
+        &mut self,
+        fs: &mut T,
+        path: &str,
+        change: &FatAttributeChange,
+    ) -> Result<()> {
+        const CHANGEABLE: FatAttributes = FatAttributes::READ_ONLY
+            .union(FatAttributes::HIDDEN)
+            .union(FatAttributes::SYSTEM)
+            .union(FatAttributes::ARCHIVE);
+
+        let Some(entry) = self.find(fs, path)? else {
+            return Ok(());
+        };
+        self.change(fs, |_, fs| {
+            Self::edit_entry(fs, entry.offset, |data| {
+                if let Some(created) = change.created {
+                    data.set_created(created);
+                }
+                if let Some(modified) = change.modified {
+                    data.set_modified(modified);
+                }
+                if let Some(accessed) = change.accessed {
+                    data.access_date = accessed.raw_date().into();
+                }
+                data.attributes &= !(change.clear & CHANGEABLE).bits();
+                data.attributes |= (change.set & CHANGEABLE).bits();
+            })
+        })
+    }
+
+    /// Moves a file or directory to a new path. The handles stay valid.
+    ///
+    /// With `replace`, a file can take the place of a file, and a directory the
+    /// place of an empty directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FatError::AlreadyExists`] if `to` exists and `replace` is not
+    /// set, [`FatError::MoveIntoItself`] if `to` is below `from`, and another
+    /// error if the move is not possible.
+    pub fn rename<T: Read + Write + Seek>(
+        &mut self,
+        fs: &mut T,
+        from: &str,
+        to: &str,
+        replace: bool,
+    ) -> Result<()> {
+        let (from, to) = (components(from), components(to));
+        let (from_name, from_parent) = from.split_last().ok_or(FatError::InvalidName)?;
+        let (name, to_parent) = to.split_last().ok_or(FatError::InvalidName)?;
+
+        let source_directory = self.directory(fs, from_parent, None)?;
+        let source = self
+            .lookup(fs, source_directory, from_name)?
+            .ok_or(FatError::NotFound)?;
+        let moving = self
+            .first_cluster(&source.data)?
+            .filter(|_| source.data.is_directory());
+        let target_directory = self.directory(fs, to_parent, moving)?;
+        let mut target = self.lookup(fs, target_directory, name)?;
+        if let Some(found) = target.take_if(|found| found.offset == source.offset)
+            && found.same_case
+        {
+            return Ok(());
+        }
+        if let Some(target) = &target {
+            if !replace {
+                return Err(FatError::AlreadyExists);
+            }
+            match (source.data.is_directory(), target.data.is_directory()) {
+                (true, false) => return Err(FatError::NotADirectory),
+                (false, true) => return Err(FatError::IsADirectory),
+                (true, true) => self.check_empty(fs, target)?,
+                (false, false) => {}
+            }
+            self.check_clusters(fs, target)?;
+        }
+        self.run_move(
+            fs,
+            Move {
+                source,
+                source_directory,
+                target,
+                target_directory,
+                name,
+            },
+        )
+    }
+
+    fn run_move<T: Read + Write + Seek>(&mut self, fs: &mut T, plan: Move<'_>) -> Result<()> {
+        let Move {
+            source,
+            source_directory,
+            target,
+            target_directory,
+            name,
+        } = plan;
+        let parents = (source_directory, target_directory);
+
+        // An entry with the same name can stay, so the name never disappears.
+        if let Some(target) = target.as_ref().filter(|target| target.same_case) {
+            return self.change(fs, |volume, fs| {
+                let mut data = source.data.clone();
+                data.name = target.data.name;
+                data.nt_reserved = target.data.nt_reserved;
+                Self::erase(fs, &source)?;
+                let moved = volume
+                    .set_parent(fs, &source, parents)
+                    .and_then(|()| write_at(fs, target.offset, data.as_bytes()));
+                if let Err(error) = moved {
+                    return Err(volume.undo_move(fs, &[&source, target], parents, error));
+                }
+                volume.release(fs, target)?;
+                volume.move_node(source.offset, target.offset);
+                Ok(())
+            });
+        }
+
+        let name = NewName::parse(name)?;
+        let leaving: Vec<_> = [Some(&source), target.as_ref()]
+            .into_iter()
+            .flatten()
+            .collect();
+        let mut place = self.find_place(fs, target_directory, &name, &leaving)?;
+        self.change(fs, |volume, fs| {
+            volume.reserve(fs, &mut place)?;
+            let moved = leaving
+                .iter()
+                .try_for_each(|entry| Self::erase(fs, entry))
+                .and_then(|()| volume.set_parent(fs, &source, parents))
+                .and_then(|()| volume.store(fs, &place, &name, source.data.clone()));
+            let offset = match moved {
+                Ok(offset) => offset,
+                Err(error) => return Err(volume.undo_move(fs, &leaving, parents, error)),
+            };
+            // The new entry can have the slot of the old target.
+            if let Some(target) = &target {
+                volume.release(fs, target)?;
+            }
+            volume.move_node(source.offset, offset);
+            Ok(())
+        })
+    }
+
+    /// Puts all back after a failed move, and returns its error. The first of
+    /// `entries` is the source, and `parents` are the ones of the move.
+    fn undo_move<T: Read + Write + Seek>(
+        &mut self,
+        fs: &mut T,
+        entries: &[&Located],
+        parents: (Directory, Directory),
+        error: FatError,
+    ) -> FatError {
+        // The volume fails already, so a second error tells nothing new.
+        if let Some(source) = entries.first() {
+            let _ = self.set_parent(fs, source, (parents.1, parents.0));
+        }
+        for entry in entries {
+            let _ = Self::restore(fs, entry);
+        }
+        error
+    }
+
+    /// Stores the parent of a directory that moves from the first of `parents`
+    /// to the second one.
+    fn set_parent<T: Read + Write + Seek>(
+        &mut self,
+        fs: &mut T,
+        entry: &Located,
+        parents: (Directory, Directory),
+    ) -> Result<()> {
+        let (old, parent) = parents;
+        if old == parent || !entry.data.is_directory() {
+            return Ok(());
+        }
+        let Some(cluster) = self.first_cluster(&entry.data)? else {
+            return Ok(());
+        };
+        let parent = self.parent_cluster(parent);
+        // `..` is the second slot.
+        let slot = u64::try_from(DIR_ENTRY_SIZE).map_err(|_| FatError::BpbOverflow)?;
+        Self::edit_entry(fs, self.fat.cluster_offset(cluster)? + slot, |data| {
+            if data.is_dot_or_dotdot() {
+                data.set_first_cluster(parent);
+            }
+        })
+    }
+}
+
+/// An entry without a name and without clusters.
+fn new_entry(attributes: FatAttributes, time: FatTime) -> DirFileEntryData {
+    let mut entry = DirFileEntryData::new_zeroed();
+    entry.attributes = attributes.bits();
+    entry.set_created(time);
+    entry.set_modified(time);
+    entry.access_date = time.raw_date().into();
+    entry
+}

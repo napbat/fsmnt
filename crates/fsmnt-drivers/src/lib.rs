@@ -80,7 +80,7 @@ pub use bitlocker::BitLockerDriver;
 pub use btrfs::{BtrfsDriver, BtrfsFilesystem};
 pub use exfat::{ExFatDriver, ExFatFilesystem};
 pub use ext::{ExtDriver, ExtFilesystem};
-pub use fat::{FatDriver, FatFilesystem};
+pub use fat::{FatDriver, FatFilesystem, WritableFatFilesystem};
 pub use ntfs::{NtfsDriver, NtfsFilesystem};
 pub use patched::PatchedReader;
 pub use qnx6::{Qnx6Driver, Qnx6Filesystem};

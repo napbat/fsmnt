@@ -157,10 +157,6 @@ fn a_partition_of_an_image_can_be_written_and_nothing_else() {
         .partitions()
         .expect("partitions")
         .remove(0);
-    assert!(matches!(
-        partition.open_writable(),
-        Err(DiskError::Filesystem(FsError::Unsupported(_)))
-    ));
     let mut writer = partition.writer().expect("writer");
     writer.seek(SeekFrom::End(-2)).expect("seek");
     assert!(writer.write_all(b"1234").is_err(), "the partition ends");

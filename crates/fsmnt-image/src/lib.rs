@@ -2,6 +2,7 @@
 //! fixed VHD files.
 
 mod container;
+mod copy;
 mod error;
 mod ewf;
 mod format;
@@ -13,6 +14,7 @@ mod vhdx;
 mod writer;
 
 pub use container::ImageContainer;
+pub use copy::{CopyError, CopyReport, copy_media};
 pub use error::ImageOpenError;
 pub use format::ImageFormat;
 pub use reader::ImageReader;

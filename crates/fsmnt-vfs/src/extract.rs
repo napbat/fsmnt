@@ -1,0 +1,357 @@
+//! Copies files and directories out of a filesystem, without a mount.
+
+mod name;
+
+use std::fs::{self, File, FileTimes, OpenOptions};
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+
+use nostdio::Progress;
+
+use crate::filter::filter_entries;
+use crate::time::checked_system_time;
+use crate::tree::MAX_DEPTH;
+use crate::{FsError, FsMetadata, OpenedFile, OpenedTarget, TargetFilesystem, normalize_path};
+
+/// The bytes of one read.
+const BLOCK: usize = 1024 * 1024;
+/// The number of names that are tried for entries with one name.
+const MAX_SAME_NAME: u32 = 1000;
+
+/// What [`extract`] copied.
+#[derive(Debug, Default)]
+pub struct ExtractReport {
+    /// The number of files.
+    pub files: u64,
+    /// The number of directories.
+    pub directories: u64,
+    /// The number of content bytes.
+    pub bytes: u64,
+    /// The symbolic links. The copy does not have them, because a link could
+    /// lead out of the target directory.
+    pub links: Vec<SkippedLink>,
+    /// The devices, pipes and sockets. They have no content to copy.
+    pub special: Vec<String>,
+    /// The entries that have another name in the copy.
+    pub renamed: Vec<RenamedEntry>,
+    /// The entries that are not in the copy, or not with their whole content.
+    pub failures: Vec<ExtractFailure>,
+}
+
+/// A symbolic link that is not in the copy.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SkippedLink {
+    /// The path in the filesystem.
+    pub path: String,
+    /// Where the link leads. It is `None` if the filesystem cannot tell.
+    pub target: Option<String>,
+}
+
+/// An entry whose name the host cannot have, or has already.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RenamedEntry {
+    /// The path in the filesystem.
+    pub path: String,
+    /// The name in the copy.
+    pub name: String,
+}
+
+/// An entry that could not be copied.
+#[derive(Debug)]
+pub struct ExtractFailure {
+    /// The path in the filesystem.
+    pub path: String,
+    /// The reason.
+    pub error: FsError,
+}
+
+/// Why [`extract`] stopped. Damage in the filesystem does not stop it.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ExtractError {
+    /// The target has files already, and the copy never replaces a file.
+    #[error("{} is not an empty directory", .0.display())]
+    NotEmpty(PathBuf),
+    /// The host does not take the copy, for example because its disk is full.
+    #[error("cannot write {}: {source}", path.display())]
+    Write {
+        /// The file or the directory on the host.
+        path: PathBuf,
+        /// The error of the host.
+        source: io::Error,
+    },
+    /// The caller cancelled the copy through its progress function.
+    #[error("the copy was cancelled")]
+    Cancelled,
+}
+
+/// Copies `paths` with all their content to the directory `target`.
+///
+/// Without a path, this copies the whole volume. `target` must be empty, or must
+/// not exist. Each path goes there under its last name.
+///
+/// The content does not need to be trusted. Each name becomes one plain name of
+/// the host, so nothing gets outside `target`. A name that the host cannot have,
+/// such as `a:b` or `NUL` on Windows, gets `%` and a number in the place of the
+/// character. Of two names that are the same to the host, the second gets a
+/// number. [`ExtractReport::renamed`] has both kinds.
+///
+/// A file that cannot be read keeps the bytes before the damage, and is in
+/// [`ExtractReport::failures`]. A file keeps its times of access and change. It
+/// does not keep its owner and its rights.
+///
+/// `progress` gets the number of bytes that are done, without a total. It
+/// returns `false` to cancel.
+///
+/// # Errors
+///
+/// Returns an error if `target` has content or cannot be written, or if
+/// `progress` cancels.
+pub fn extract(
+    filesystem: &mut dyn TargetFilesystem,
+    paths: &[&str],
+    target: &Path,
+    progress: &mut dyn Progress,
+) -> Result<ExtractReport, ExtractError> {
+    let target = empty_directory(target)?;
+    let mut copy = Extraction {
+        progress,
+        report: ExtractReport::default(),
+        waiting: Vec::new(),
+        buffer: vec![0; BLOCK],
+    };
+    if paths.is_empty() {
+        copy.waiting.push(Directory::root(&target));
+    }
+    for path in paths {
+        let path = normalize_path(path);
+        let path = path.trim_end_matches('/');
+        if path.is_empty() {
+            copy.waiting.push(Directory::root(&target));
+            continue;
+        }
+        let name = path.rsplit('/').next().unwrap_or(path);
+        match filesystem.metadata(path) {
+            Ok(metadata) => copy.add(filesystem, path, name, &metadata, &target, 1)?,
+            Err(error) => copy.fail(path, error),
+        }
+    }
+    while let Some(directory) = copy.waiting.pop() {
+        let entries = match filesystem.read_dir(&directory.path) {
+            Ok(entries) => entries,
+            Err(error) => {
+                copy.fail(&directory.path, error);
+                continue;
+            }
+        };
+        for entry in filter_entries(&entries) {
+            let path = if directory.path.is_empty() {
+                entry.name.clone()
+            } else {
+                format!("{}/{}", directory.path, entry.name)
+            };
+            copy.add(
+                filesystem,
+                &path,
+                &entry.name,
+                &entry.metadata,
+                &directory.target,
+                directory.depth + 1,
+            )?;
+        }
+    }
+    Ok(copy.report)
+}
+
+/// Makes the directory if there is none, and returns its absolute path.
+fn empty_directory(path: &Path) -> Result<PathBuf, ExtractError> {
+    let failed = |source| ExtractError::Write {
+        path: path.to_owned(),
+        source,
+    };
+    fs::create_dir_all(path).map_err(failed)?;
+    if fs::read_dir(path).map_err(failed)?.next().is_some() {
+        return Err(ExtractError::NotEmpty(path.to_owned()));
+    }
+    // On Windows, this form of a path can have more than 260 characters.
+    fs::canonicalize(path).map_err(failed)
+}
+
+/// A directory whose content is not copied yet.
+struct Directory {
+    path: String,
+    target: PathBuf,
+    depth: usize,
+}
+
+impl Directory {
+    fn root(target: &Path) -> Self {
+        Self {
+            path: String::new(),
+            target: target.to_owned(),
+            depth: 0,
+        }
+    }
+}
+
+struct Extraction<'p> {
+    progress: &'p mut dyn Progress,
+    report: ExtractReport,
+    waiting: Vec<Directory>,
+    buffer: Vec<u8>,
+}
+
+impl Extraction<'_> {
+    fn fail(&mut self, path: &str, error: FsError) {
+        self.report.failures.push(ExtractFailure {
+            path: path.to_owned(),
+            error,
+        });
+    }
+
+    /// Copies a file, or makes a directory and lets its content wait.
+    fn add(
+        &mut self,
+        filesystem: &mut dyn TargetFilesystem,
+        path: &str,
+        name: &str,
+        metadata: &FsMetadata,
+        parent: &Path,
+        depth: usize,
+    ) -> Result<(), ExtractError> {
+        // Damaged directories can hold each other.
+        if depth > MAX_DEPTH {
+            self.fail(
+                path,
+                FsError::Filesystem("too many directories in each other".to_owned()),
+            );
+            return Ok(());
+        }
+        if metadata.is_dir {
+            match self.create(path, name, parent, |target| fs::create_dir(target)) {
+                Ok((target, ())) => {
+                    self.report.directories += 1;
+                    self.waiting.push(Directory {
+                        path: path.to_owned(),
+                        target,
+                        depth,
+                    });
+                }
+                Err(error) => self.fail(path, error.into()),
+            }
+            return Ok(());
+        }
+        if metadata.is_symlink {
+            let target = filesystem.read_link(path).ok();
+            self.report.links.push(SkippedLink {
+                path: path.to_owned(),
+                target: target.map(|target| String::from_utf8_lossy(&target).into_owned()),
+            });
+            return Ok(());
+        }
+        // An entry that does not open gets no empty file.
+        let opened = match filesystem.open(path).and_then(OpenedTarget::into_file) {
+            Ok(opened) => opened,
+            Err(FsError::NotAFile(_)) => {
+                self.report.special.push(path.to_owned());
+                return Ok(());
+            }
+            Err(error) => {
+                self.fail(path, error);
+                return Ok(());
+            }
+        };
+        let created = self.create(path, name, parent, |target| {
+            OpenOptions::new().write(true).create_new(true).open(target)
+        });
+        match created {
+            Ok((target, file)) => self.copy_file(filesystem, opened, metadata, &target, file),
+            Err(error) => {
+                self.fail(path, error.into());
+                Ok(())
+            }
+        }
+    }
+
+    /// Finds a name that the host accepts and that is free.
+    fn create<T>(
+        &mut self,
+        path: &str,
+        name: &str,
+        parent: &Path,
+        create: impl Fn(&Path) -> io::Result<T>,
+    ) -> io::Result<(PathBuf, T)> {
+        let host_name = name::host_name(name, cfg!(windows));
+        let mut number = 1;
+        loop {
+            let candidate = match number {
+                1 => host_name.to_string(),
+                _ => format!("{host_name} ({number})"),
+            };
+            let target = parent.join(&candidate);
+            match create(&target) {
+                Err(error)
+                    if error.kind() == io::ErrorKind::AlreadyExists && number < MAX_SAME_NAME =>
+                {
+                    number += 1;
+                }
+                Err(error) => return Err(error),
+                Ok(created) => {
+                    if candidate != name {
+                        self.report.renamed.push(RenamedEntry {
+                            path: path.to_owned(),
+                            name: candidate,
+                        });
+                    }
+                    return Ok((target, created));
+                }
+            }
+        }
+    }
+
+    fn copy_file(
+        &mut self,
+        filesystem: &mut dyn TargetFilesystem,
+        mut opened: OpenedFile,
+        metadata: &FsMetadata,
+        target: &Path,
+        mut file: File,
+    ) -> Result<(), ExtractError> {
+        self.report.files += 1;
+        let mut position = 0;
+        loop {
+            if !self.progress.report(self.report.bytes, 0) {
+                return Err(ExtractError::Cancelled);
+            }
+            let count = match filesystem.read_open_file(&mut opened, position, &mut self.buffer) {
+                Ok(0) => break,
+                Ok(count) => count,
+                Err(error) => {
+                    self.fail(opened.path(), error);
+                    break;
+                }
+            };
+            file.write_all(&self.buffer[..count])
+                .map_err(|source| ExtractError::Write {
+                    path: target.to_owned(),
+                    source,
+                })?;
+            let count = u64::try_from(count).expect("a buffer length fits u64");
+            position += count;
+            self.report.bytes += count;
+        }
+        let mut times = FileTimes::new();
+        if let Some(time) = metadata.modified.and_then(checked_system_time) {
+            times = times.set_modified(time);
+        }
+        if let Some(time) = metadata.accessed.and_then(checked_system_time) {
+            times = times.set_accessed(time);
+        }
+        // The content is complete. A host without such a time is no reason to fail.
+        let _ = file.set_times(times);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

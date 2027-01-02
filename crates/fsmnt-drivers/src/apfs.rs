@@ -139,33 +139,51 @@ fn select_volume_index(volumes: &[ApfsSuperblock], selector: &VolumeSelector) ->
     }
 }
 
-/// The logical data-stream size in an inode's extended fields, or zero when
-/// the inode carries no data stream.
-fn data_stream_size(inode: &Inode) -> FsResult<u64> {
-    let fields =
-        ExtendedFields::parse(&inode.xfields).map_err(|e| map_apfs_error(e, "<xfields>"))?;
-    match fields.dstream() {
-        Some(bytes) => Ok(DataStream::parse(bytes)
-            .map_err(|e| map_apfs_error(e, "<dstream>"))?
-            .size),
-        None => Ok(0),
-    }
+/// The BSD flag of a file whose content is compressed in an attribute
+/// (`UF_COMPRESSED`).
+const BSD_COMPRESSED: u32 = 0x20;
+
+/// What the extended fields of an inode tell about its data stream.
+struct StreamSizes {
+    /// The logical size, or zero when the inode carries no data stream.
+    size: u64,
+    /// The bytes on the disk. The inode of a compressed file does not know them.
+    allocated: Option<u64>,
 }
 
-/// The size that the metadata reports: zero for a directory.
-fn logical_size(inode: &Inode) -> FsResult<u64> {
+fn stream_sizes(inode: &Inode) -> FsResult<StreamSizes> {
+    // The content of a directory is in the catalog of the volume.
     if inode.is_directory() {
-        Ok(0)
-    } else {
-        data_stream_size(inode)
+        return Ok(StreamSizes {
+            size: 0,
+            allocated: Some(0),
+        });
     }
+    let fields =
+        ExtendedFields::parse(&inode.xfields).map_err(|e| map_apfs_error(e, "<xfields>"))?;
+    let is_compressed = inode.bsd_flags & BSD_COMPRESSED != 0;
+    let Some(bytes) = fields.dstream() else {
+        return Ok(StreamSizes {
+            size: 0,
+            allocated: (!is_compressed).then_some(0),
+        });
+    };
+    let stream = DataStream::parse(bytes).map_err(|e| map_apfs_error(e, "<dstream>"))?;
+    // APFS counts the holes as allocated.
+    let holes = fields.sparse_byte_count().unwrap_or(0);
+    Ok(StreamSizes {
+        size: stream.size,
+        allocated: (!is_compressed).then(|| stream.alloced_size.saturating_sub(holes)),
+    })
 }
 
 /// Build [`FsMetadata`] from an APFS inode.
-fn metadata_of(inode: &Inode, size: u64) -> FsMetadata {
+fn metadata_of(inode: &Inode, sizes: &StreamSizes) -> FsMetadata {
     FsMetadata {
-        size,
+        size: sizes.size,
+        allocated: sizes.allocated,
         is_dir: inode.is_directory(),
+        is_symlink: inode.file_type() == FileType::Symlink,
         created: ts_to_utc(inode.created()),
         modified: ts_to_utc(inode.modified()),
         accessed: ts_to_utc(inode.accessed()),
@@ -304,7 +322,7 @@ impl<R: Read + Seek + Send> ApfsFilesystem<R> {
         let (file_type, private_id, size) = (
             inode.file_type(),
             inode.private_id,
-            data_stream_size(inode)?,
+            stream_sizes(inode)?.size,
         );
         if file_type != FileType::Regular {
             return Err(FsError::NotAFile(path.to_string()));
@@ -339,7 +357,13 @@ impl<R: Read + Seek + Send> ApfsFilesystem<R> {
         }
 
         let metadata = match self.volume.inode(&mut self.reader, entry.file_id) {
-            Ok(Some(inode)) => metadata_of(&inode, logical_size(&inode).unwrap_or(0)),
+            Ok(Some(inode)) => metadata_of(
+                &inode,
+                &stream_sizes(&inode).unwrap_or(StreamSizes {
+                    size: 0,
+                    allocated: None,
+                }),
+            ),
             _ => FsMetadata {
                 is_dir: entry.file_type == DirEntryType::Directory,
                 ..FsMetadata::default()
@@ -430,7 +454,7 @@ impl<R: Read + Seek + Send> TargetFilesystem for ApfsFilesystem<R> {
             return Ok(metadata);
         }
         let inode = self.inode_at(path)?;
-        let metadata = metadata_of(inode, logical_size(inode)?);
+        let metadata = metadata_of(inode, &stream_sizes(inode)?);
         self.resolved.active(path)?.metadata = Some(metadata.clone());
         Ok(metadata)
     }
@@ -441,6 +465,17 @@ impl<R: Read + Seek + Send> TargetFilesystem for ApfsFilesystem<R> {
         }
         let obj_id = self.navigate(path)?;
         self.read_object_directory(path, obj_id)
+    }
+
+    fn read_link(&mut self, path: &str) -> FsResult<Vec<u8>> {
+        if self.inode_at(path)?.file_type() != FileType::Symlink {
+            return Err(FsError::InvalidPath(path.to_string()));
+        }
+        let obj_id = self.navigate(path)?;
+        self.volume
+            .read_symlink(&mut self.reader, obj_id)
+            .map(String::into_bytes)
+            .map_err(|e| map_apfs_error(e, path))
     }
 
     fn total_size(&self) -> Option<u64> {
@@ -515,6 +550,33 @@ mod tests {
             VolumeRole::Data => 0x0040,
             other => panic!("unsupported test role {other:?}"),
         }
+    }
+
+    /// A regular file with a data stream of 5000 bytes in 12288 allocated ones,
+    /// and with holes of 4096 bytes.
+    fn sparse_file(bsd_flags: u32) -> Inode {
+        let mut record = vec![0_u8; fs_apfs::inode::J_INODE_VAL_SIZE];
+        record[68..72].copy_from_slice(&bsd_flags.to_le_bytes());
+        record[80..82].copy_from_slice(&0o100_644_u16.to_le_bytes());
+        // Two fields with 40 and 8 bytes.
+        for field in [2_u16, 56] {
+            record.extend_from_slice(&field.to_le_bytes());
+        }
+        record.extend_from_slice(&[8, 0, 40, 0, 13, 0, 8, 0]);
+        for value in [5000_u64, 12288, 0, 0, 0, 4096] {
+            record.extend_from_slice(&value.to_le_bytes());
+        }
+        Inode::parse(&record).expect("an inode")
+    }
+
+    #[test]
+    fn the_allocated_size_leaves_out_holes() {
+        let inode = sparse_file(0);
+        let metadata = metadata_of(&inode, &stream_sizes(&inode).expect("sizes"));
+        assert_eq!((metadata.size, metadata.allocated), (5000, Some(8192)));
+        // The attribute with the content of a compressed file also counts.
+        let inode = sparse_file(BSD_COMPRESSED);
+        assert_eq!(stream_sizes(&inode).expect("sizes").allocated, None);
     }
 
     #[test]

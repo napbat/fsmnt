@@ -4,62 +4,62 @@ use super::*;
 
 #[test]
 fn test_ascii_eq_ignore_case_equal() {
-    assert!(ascii_eq_ignore_case("hello", "hello"));
-    assert!(ascii_eq_ignore_case("HELLO", "HELLO"));
-    assert!(ascii_eq_ignore_case("hello", "HELLO"));
-    assert!(ascii_eq_ignore_case("HELLO", "hello"));
-    assert!(ascii_eq_ignore_case("HeLLo", "hEllO"));
+    assert!(eq_ignore_case("hello".chars(), "hello"));
+    assert!(eq_ignore_case("HELLO".chars(), "HELLO"));
+    assert!(eq_ignore_case("hello".chars(), "HELLO"));
+    assert!(eq_ignore_case("HELLO".chars(), "hello"));
+    assert!(eq_ignore_case("HeLLo".chars(), "hEllO"));
 }
 
 #[test]
 fn test_ascii_eq_ignore_case_not_equal() {
-    assert!(!ascii_eq_ignore_case("hello", "world"));
-    assert!(!ascii_eq_ignore_case("hello", "hello!"));
-    assert!(!ascii_eq_ignore_case("hello", "hell"));
+    assert!(!eq_ignore_case("hello".chars(), "world"));
+    assert!(!eq_ignore_case("hello".chars(), "hello!"));
+    assert!(!eq_ignore_case("hello".chars(), "hell"));
 }
 
 #[test]
 fn test_ascii_eq_ignore_case_different_lengths() {
-    assert!(!ascii_eq_ignore_case("short", "longer"));
-    assert!(!ascii_eq_ignore_case("", "notempty"));
-    assert!(ascii_eq_ignore_case("", ""));
+    assert!(!eq_ignore_case("short".chars(), "longer"));
+    assert!(!eq_ignore_case("".chars(), "notempty"));
+    assert!(eq_ignore_case("".chars(), ""));
 }
 
 #[test]
 fn test_ascii_eq_ignore_case_numbers_and_special() {
     // Numbers and special chars should compare exactly
-    assert!(ascii_eq_ignore_case("file123.txt", "FILE123.TXT"));
-    assert!(ascii_eq_ignore_case("test_file", "TEST_FILE"));
-    assert!(!ascii_eq_ignore_case("test1", "test2"));
+    assert!(eq_ignore_case("file123.txt".chars(), "FILE123.TXT"));
+    assert!(eq_ignore_case("test_file".chars(), "TEST_FILE"));
+    assert!(!eq_ignore_case("test1".chars(), "test2"));
 }
 
 #[test]
 fn test_utf16_eq_ignore_case_equal() {
     let utf16: Vec<u16> = "hello".encode_utf16().collect();
-    assert!(utf16_eq_ignore_ascii_case(&utf16, "hello"));
-    assert!(utf16_eq_ignore_ascii_case(&utf16, "HELLO"));
-    assert!(utf16_eq_ignore_ascii_case(&utf16, "HeLLo"));
+    assert!(eq_ignore_case(utf16_chars(&utf16), "hello"));
+    assert!(eq_ignore_case(utf16_chars(&utf16), "HELLO"));
+    assert!(eq_ignore_case(utf16_chars(&utf16), "HeLLo"));
 }
 
 #[test]
 fn test_utf16_eq_ignore_case_not_equal() {
     let utf16: Vec<u16> = "hello".encode_utf16().collect();
-    assert!(!utf16_eq_ignore_ascii_case(&utf16, "world"));
-    assert!(!utf16_eq_ignore_ascii_case(&utf16, "hello!"));
+    assert!(!eq_ignore_case(utf16_chars(&utf16), "world"));
+    assert!(!eq_ignore_case(utf16_chars(&utf16), "hello!"));
 }
 
 #[test]
 fn test_utf16_eq_ignore_case_different_lengths() {
     let utf16: Vec<u16> = "short".encode_utf16().collect();
-    assert!(!utf16_eq_ignore_ascii_case(&utf16, "longer"));
-    assert!(!utf16_eq_ignore_ascii_case(&utf16, "shor"));
+    assert!(!eq_ignore_case(utf16_chars(&utf16), "longer"));
+    assert!(!eq_ignore_case(utf16_chars(&utf16), "shor"));
 }
 
 #[test]
 fn test_utf16_eq_ignore_case_empty() {
     let empty: Vec<u16> = Vec::new();
-    assert!(utf16_eq_ignore_ascii_case(&empty, ""));
-    assert!(!utf16_eq_ignore_ascii_case(&empty, "notempty"));
+    assert!(eq_ignore_case(utf16_chars(&empty), ""));
+    assert!(!eq_ignore_case(utf16_chars(&empty), "notempty"));
 }
 
 #[test]
@@ -85,4 +85,13 @@ fn name_matches_compares_long_name_first_then_short() {
     assert!(no_lfn.name_matches("readme.txt"));
     assert!(no_lfn.name_matches("README.TXT"));
     assert!(!no_lfn.name_matches("other.txt"));
+}
+
+#[test]
+fn letters_outside_ascii_ignore_the_case() {
+    assert!(eq_ignore_case("Ärger.txt".chars(), "äRGER.TXT"));
+    assert!(eq_ignore_case("дом".chars(), "ДОМ"));
+    // These letters have an ASCII letter or two letters as their upper case.
+    assert!(!eq_ignore_case("\u{17F}".chars(), "s"));
+    assert!(!eq_ignore_case("ß".chars(), "ss"));
 }

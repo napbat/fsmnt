@@ -40,6 +40,7 @@ pub(crate) const EXTENT_DATA_KEY: u8 = 108;
 pub(crate) const EXTENT_CHECKSUM_KEY: u8 = 128;
 pub(crate) const MAX_COMPRESSED_EXTENT_BYTES: u64 = 128 * 1024;
 pub(crate) const ROOT_ITEM_KEY: u8 = 132;
+pub(crate) const ROOT_BACKREF_KEY: u8 = 144;
 pub(crate) const EXTENT_CHECKSUM_OBJECT_ID: u64 = u64::MAX - 9;
 
 const INODE_NO_DATA_SUM: u64 = 1;

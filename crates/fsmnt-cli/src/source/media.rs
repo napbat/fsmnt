@@ -1,6 +1,6 @@
 //! Opening the filesystem inside an image or a drive.
 //!
-//! `mount` and `list` take the same options for this ([`MediaOptions`]), so
+//! `mount`, `list` and `extract` take the same options for this ([`MediaOptions`]), so
 //! that a filesystem one of them finds is a filesystem the other one finds.
 
 use std::path::Path;
@@ -9,8 +9,9 @@ use tracing::info;
 
 use crate::args::MediaOptions;
 use crate::size::DEFAULT_SECTOR_SIZE;
+use crate::source::refuse_directory;
 use crate::source::{Source, SourceKind, check_applicability, resolve};
-use crate::warnings::{warn_if_truncated, warn_layout_origin};
+use crate::warnings::{warn_if_truncated, warn_layout_origin, warn_notices};
 
 /// Options that describe a filesystem inside a medium: an image or a drive,
 /// never a host directory that already is one.
@@ -19,6 +20,49 @@ pub(crate) const MEDIA: &[SourceKind] = &[SourceKind::Image, SourceKind::Drive];
 /// Options that only exist because an operating system has its own view of
 /// a drive's partitions.
 const DRIVE_ONLY: &[SourceKind] = &[SourceKind::Drive];
+
+/// A filesystem for a command that reads it at once, without a mount.
+pub(crate) struct OpenedMedia {
+    pub(crate) filesystem: Box<dyn fsmnt::TargetFilesystem>,
+    /// The counter of `--best-effort-reads`.
+    pub(crate) substitutions: Option<std::sync::Arc<fsmnt::device::ReadSubstitutions>>,
+}
+
+/// Opens the filesystem that the options select, and shows its notices.
+///
+/// # Errors
+///
+/// Returns an error if the source is a directory, if an option does not apply to
+/// it, or if the filesystem cannot be opened.
+pub(crate) fn open_media(
+    media: &MediaOptions,
+    source: &Source,
+) -> Result<OpenedMedia, Box<dyn std::error::Error + Send + Sync>> {
+    check_media_options(media, source)?;
+    let opened = match source {
+        Source::Directory(path) => return Err(refuse_directory(path)),
+        Source::Image(_) | Source::Drive(_) if let Some(name) = &media.managed => OpenedMedia {
+            filesystem: open_managed(media, source, name)?.into_filesystem(),
+            substitutions: None,
+        },
+        Source::Image(path) => {
+            let (opened, _) = open_image(media, source, path, None)?;
+            OpenedMedia {
+                filesystem: opened.filesystem,
+                substitutions: opened.substitutions,
+            }
+        }
+        Source::Drive(drive) => {
+            let (opened, _) = open_drive(media, source, drive, None)?;
+            OpenedMedia {
+                filesystem: opened.filesystem,
+                substitutions: opened.substitutions,
+            }
+        }
+    };
+    warn_notices(&opened.filesystem.notices());
+    Ok(opened)
+}
 
 /// Refuse the options that this source kind has no use for.
 ///

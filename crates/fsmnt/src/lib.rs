@@ -158,16 +158,20 @@
 //! ([`ImageLayout::sector_size_auto_detected`]).
 
 pub use fsmnt_vfs::{
-    DirFilesystem, FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, FsTree, FsTreeBuilder,
-    Fstab, FstabEntry, FstabParseError, FstabSource, MetadataChange, MountAccess, MountConfig,
-    MountNamespace, NoProgress, Progress, TargetFilesystem, TreeEntry, TreeMetadata,
-    WritableFilesystem, filter_entries, normalize_path,
+    DirFilesystem, ExtractError, ExtractFailure, ExtractReport, FsEntry, FsEntryFlags, FsError,
+    FsMetadata, FsResult, FsTree, FsTreeBuilder, Fstab, FstabEntry, FstabParseError, FstabSource,
+    MetadataChange, MountAccess, MountConfig, MountNamespace, NoProgress, Progress, RenamedEntry,
+    SkippedLink, TargetFilesystem, TreeEntry, TreeMetadata, WritableFilesystem, extract,
+    filter_entries, normalize_path,
 };
 
 pub use fsmnt_device as device;
 pub use fsmnt_driver_api as driver;
 pub use fsmnt_drivers as drivers;
-pub use fsmnt_image::{ImageContainer, ImageFormat, ImageOpenError, ImageReader, ImageWriter};
+pub use fsmnt_image::{
+    CopyError, CopyReport, ImageContainer, ImageFormat, ImageOpenError, ImageReader, ImageWriter,
+    copy_media,
+};
 pub use fsmnt_proxy as proxy;
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]

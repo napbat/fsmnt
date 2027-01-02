@@ -20,6 +20,8 @@ fn synthetic_bigalloc_ext(
             inode_table: 22 + u64::from(group) * 3,
             free_blocks_count: 10,
             free_inodes_count: 0,
+            itable_unused: 0,
+            used_dirs_count: 0,
             flags: 0,
             checksum: crate::checksum::ChecksumState::Unknown,
         })

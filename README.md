@@ -35,10 +35,11 @@ auto-detected from the format's identifying structures.
 
 ## Read-only guarantees
 
-The `fsmnt` program never writes to an image or a device. It opens them
-read-only, and the volume is presented write-protected (Dokan `WRITE_PROTECT`, FUSE `ro`). The one
-source that can change is a host directory, and only when the mount asks for it
-with `--read-write`. Two points that matter for evidence handling:
+The `fsmnt` program never writes to a drive, and it writes to an image only if the
+mount has `--read-write`. Without that option it opens each source read-only, and
+the volume is presented write-protected (Dokan `WRITE_PROTECT`, FUSE `ro`).
+`--read-write` takes a host directory, or a raw image or a fixed VHD with FAT12,
+FAT16 or FAT32. Two points that matter for evidence handling:
 
 - **Journals are never replayed onto the source.** If an ext volume has a
   dirty journal (`INCOMPAT_RECOVER`) or pending orphans
@@ -232,11 +233,39 @@ Without a disk, `volumes` looks at all drives that it can read. A RAID works wit
 as many missing disks as its level allows, and the command says so. A volume can
 also be on another one, such as LVM on a RAID.
 
+### Copy files out, without a mount
+
+```sh
+fsmnt extract disk.img --partition 2 --to ./copy                  # everything
+fsmnt extract 0 Users/me/notes.txt Windows/Logs --partition 2 --to ./copy
+```
+
+This needs neither Dokan nor FUSE. The target directory must be empty or new. An
+image does not have to be trusted: its names cannot lead out of the target
+directory, and the copy has no symbolic links. The command lists the links, each
+name that this system could not have, and each entry that it could not read
+completely.
+`fsmnt::extract` does the same in a program.
+
+### Copy a disk to an image
+
+```sh
+fsmnt image 2 usb-stick.img --verify      # a whole drive
+fsmnt image 0 efi.vhd --partition 0       # one partition, as a VHD
+fsmnt image evidence.E01 evidence.img     # convert an image
+```
+
+The command prints the SHA-256 of the copy. If the disk has bad sectors, it reads
+everything around them, puts zeros in their place, and lists them. It never
+replaces a file, and the empty parts of a disk need no space in a raw image.
+`fsmnt::copy_media` does the same in a program.
+
 ### Mount
 
 ```sh
 fsmnt mount ./export Z: --volname Evidence               # a host directory
 fsmnt mount ./work Z: --read-write                       # a directory that programs can change
+fsmnt mount stick.img Z: --read-write                    # a FAT image that programs can change
 fsmnt mount disk.img Z:                                  # an image that is one filesystem
 fsmnt mount disk.bin Z: --partition 3                    # one partition of a whole-disk image
 fsmnt mount evidence.E01 /mnt/evidence --partition 2

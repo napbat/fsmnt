@@ -804,6 +804,11 @@ impl Ext {
         self.journal_inum
     }
 
+    /// Whether an inode can count its blocks in more than 32 bits.
+    pub(crate) fn has_huge_files(&self) -> bool {
+        self.ro_compat.contains(RoCompatFeatures::HUGE_FILE)
+    }
+
     /// Whether directory entries include a file type byte.
     pub(crate) fn has_filetype(&self) -> bool {
         self.incompat.contains(IncompatFeatures::FILETYPE)

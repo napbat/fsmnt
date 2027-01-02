@@ -13,6 +13,7 @@ use crate::io::{Read, Seek, SeekFrom};
 use crate::time::{ExtTimestamp, base_timestamp, decode_extended_timestamp};
 
 mod data;
+pub(crate) mod scan;
 
 /// On-disk inode base structure (exactly 128 bytes).
 ///
@@ -266,6 +267,54 @@ impl ExtInode<'_> {
     #[must_use]
     pub fn size(&self) -> u64 {
         self.size
+    }
+
+    /// The bytes that the inode uses on the disk, as `stat` and `du` of Linux
+    /// count them.
+    ///
+    /// Returns `None` if the inode states more bytes than 64 bits can hold.
+    ///
+    /// `i_blocks` counts the data, the blocks of the extent tree and the block
+    /// of extended attributes. Its unit is 512 bytes, or a filesystem block if
+    /// the inode has the `HUGE_FILE` flag.
+    #[must_use]
+    pub fn allocated_bytes(&self) -> Option<u64> {
+        const SECTOR: u64 = 512;
+
+        let mut blocks = u64::from(self.raw.i_blocks_lo.get());
+        let mut unit = SECTOR;
+        if self.ext.has_huge_files() {
+            blocks |= u64::from(le_u16(&self.raw.osd2, 0)) << 32;
+            if self.flags.contains(InodeFlags::HUGE_FILE_FL) {
+                unit = u64::from(self.ext.block_size);
+            }
+        }
+        let allocated = blocks.checked_mul(unit)?;
+        // Linux also counts the sectors that inline data would need
+        // (`ext4_file_getattr`).
+        if self.is_regular_file() && self.flags.contains(InodeFlags::INLINE_DATA_FL) {
+            return self
+                .size
+                .checked_next_multiple_of(SECTOR)
+                .and_then(|inline| allocated.checked_add(inline));
+        }
+        Some(allocated)
+    }
+
+    /// Whether the inode belongs to a file.
+    ///
+    /// A deleted inode has a deletion time and no links, and a record that was
+    /// never in use has only zeros.
+    #[must_use]
+    pub fn is_in_use(&self) -> bool {
+        self.mode() != 0 && self.links_count() > 0 && self.raw_i_dtime() == 0
+    }
+
+    /// Whether the inode holds the value of an extended attribute instead of a
+    /// file. No directory has a name for it.
+    #[must_use]
+    pub fn is_ea_inode(&self) -> bool {
+        self.flags.contains(InodeFlags::EA_INODE_FL)
     }
 
     /// Whether this inode is a directory (`S_IFDIR`).
@@ -523,8 +572,33 @@ fn validate_ea_inode_size(ea_inum: u32, actual_size: u64, expected_size: u32) ->
 }
 
 impl Ext {
+    /// What the filesystem keeps in the inode `number`, if it uses the inode
+    /// for itself. No directory has a name for such an inode.
+    #[must_use]
+    pub fn system_inode_name(&self, number: u32) -> Option<&'static str> {
+        // `EXT4_*_INO` of `fs/ext4/ext4.h`. A volume has the numbers of the
+        // other ones in its superblock.
+        Some(match number {
+            2 => return None,
+            1 => "bad blocks",
+            3 => "user quota",
+            4 => "group quota",
+            5 => "boot loader",
+            6 => "undelete directory",
+            7 => "reserved group descriptors",
+            8 => "journal",
+            0 | 9 | 10 => "reserved",
+            _ if number == self.journal_inum => "journal",
+            _ if number == self.orphan_file_inum => "orphan file",
+            _ if number == self.usr_quota_inum => "user quota",
+            _ if number == self.grp_quota_inum => "group quota",
+            _ if number == self.prj_quota_inum => "project quota",
+            _ => return None,
+        })
+    }
+
     /// Byte offset of the inode record `index` in the inode table of `group`.
-    fn inode_offset(&self, group: u32, index: u32) -> Result<u64> {
+    pub(crate) fn inode_offset(&self, group: u32, index: u32) -> Result<u64> {
         let group_index = usize::try_from(group).map_err(|_| ExtError::InvalidGroupDescriptor {
             group,
             reason: "group index exceeds addressable memory",
@@ -567,7 +641,11 @@ impl Ext {
         fs.seek(SeekFrom::Start(offset))?;
         let mut inode_buf = vec![0u8; usize::from(self.inode_size)];
         fs.read_exact(&mut inode_buf)?;
+        self.parse_inode(ino, &inode_buf)
+    }
 
+    /// Parse the record of the inode `ino`, which has `s_inode_size` bytes.
+    pub(crate) fn parse_inode(&self, ino: u32, inode_buf: &[u8]) -> Result<ExtInode<'_>> {
         let raw =
             *RawInode::ref_from_bytes(&inode_buf[..128]).map_err(|_| ExtError::InvalidInode {
                 inode: ino,
@@ -578,14 +656,14 @@ impl Ext {
 
         let flags = InodeFlags::from_bits_retain(raw.i_flags.get());
 
-        let extra_isize = inode_extra_isize(&inode_buf, self.inode_size);
+        let extra_isize = inode_extra_isize(inode_buf, self.inode_size);
 
-        let ts_extras = parse_timestamp_extras(&inode_buf, self.inode_size);
+        let ts_extras = parse_timestamp_extras(inode_buf, self.inode_size);
 
         let ibody_xattr_data: Option<Box<[u8]>> = {
             let xattr_start = 128 + usize::from(extra_isize);
             if xattr_start + 4 <= inode_buf.len() {
-                let magic = le_u32(&inode_buf, xattr_start);
+                let magic = le_u32(inode_buf, xattr_start);
                 if magic == 0xEA02_0000 {
                     Some(inode_buf[xattr_start..].into())
                 } else {
@@ -623,7 +701,7 @@ impl Ext {
                 seed,
                 ino,
                 raw.i_generation.get(),
-                &inode_buf,
+                inode_buf,
                 has_checksum_hi,
             ),
             None => crate::checksum::ChecksumState::Unknown,
@@ -632,7 +710,7 @@ impl Ext {
         let xattr_block = {
             let lo = u64::from(raw.i_file_acl_lo.get());
             let hi = if inode_buf.len() >= 0x78 {
-                u64::from(le_u16(&inode_buf, 0x76))
+                u64::from(le_u16(inode_buf, 0x76))
             } else {
                 0
             };

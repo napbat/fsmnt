@@ -158,6 +158,19 @@ pub(crate) enum Commands {
     #[command(visible_alias = "ls")]
     List(Box<ListArgs>),
 
+    /// Copy files and directories out of a drive or an image, without a mount.
+    ///
+    /// The names of an image cannot lead out of the target directory, and no
+    /// file is replaced. A name that this system cannot have is changed, and the
+    /// report lists it. The copy has no symbolic links, and the report lists them.
+    Extract(Box<ExtractArgs>),
+
+    /// Copy a drive, a partition or an image to a new image.
+    ///
+    /// Bad sectors become zeros, and the report lists them. It also has the
+    /// SHA-256 of the copy. An empty part of the disk needs no space.
+    Image(ImageArgs),
+
     /// Mount a directory, a disk image, or a drive as a volume.
     ///
     /// Images are raw, EWF (`.E01`/`.Ex01`), VHD or VHDX; drives are read
@@ -276,6 +289,26 @@ pub(crate) struct MediaOptions {
     pub(crate) filesystem: FilesystemMountOptions,
 }
 
+/// Options of `image`.
+#[derive(Args, Clone, Debug)]
+pub(crate) struct ImageArgs {
+    /// The drive, as `fsmnt drives` prints it, or an image to convert.
+    pub(crate) source: String,
+
+    /// The new image. The command never replaces a file. A name that ends with
+    /// `.vhd` makes a fixed VHD, and another name a raw image.
+    pub(crate) output: PathBuf,
+
+    /// Copy only this partition, as `fsmnt partitions SOURCE` counts them. An
+    /// encrypted partition stays encrypted.
+    #[arg(long)]
+    pub(crate) partition: Option<usize>,
+
+    /// Read the new image again, and compare its SHA-256.
+    #[arg(long)]
+    pub(crate) verify: bool,
+}
+
 /// Options of `volumes`.
 #[derive(Args, Clone, Debug)]
 pub(crate) struct VolumesArgs {
@@ -311,6 +344,35 @@ pub(crate) struct ListArgs {
     /// `<orphan>/`.
     #[arg(long)]
     pub(crate) all: bool,
+
+    #[command(flatten)]
+    pub(crate) media: MediaOptions,
+}
+
+/// Everything `fsmnt extract` accepts.
+#[derive(Args, Clone, Debug)]
+#[command(group = ArgGroup::new("source_kind").multiple(false))]
+pub(crate) struct ExtractArgs {
+    /// Drive ID as shown by `fsmnt drives` or its device path, or the path
+    /// to a raw, EWF, VHD, or VHDX image.
+    pub(crate) source: String,
+
+    /// Files and directories in the filesystem. Without one, the command copies
+    /// the whole volume.
+    pub(crate) paths: Vec<String>,
+
+    /// The directory for the copy. It must be empty, or must not exist.
+    #[arg(long, value_name = "DIRECTORY")]
+    pub(crate) to: PathBuf,
+
+    /// Read SOURCE as a disk image path without consulting the filesystem.
+    #[arg(long, group = "source_kind")]
+    pub(crate) image: bool,
+
+    /// Read SOURCE as a physical drive; a device path is normalised to the
+    /// ID `fsmnt drives` prints.
+    #[arg(long, group = "source_kind")]
+    pub(crate) drive: bool,
 
     #[command(flatten)]
     pub(crate) media: MediaOptions,
@@ -368,9 +430,17 @@ pub(crate) struct MountArgs {
     )]
     pub(crate) fstab: Option<String>,
 
-    /// Let programs change the files of SOURCE through the volume.
-    /// Directories only: no driver can write to an image or a drive yet.
-    #[arg(long)]
+    /// Let programs change the files of SOURCE through the volume. SOURCE is
+    /// a directory, or a raw image or a fixed VHD with a FAT filesystem. No
+    /// other program must use the image at the same time.
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "offset", "scan", "sector_size", "managed", "fstab", "fs_root", "no_journal_replay",
+            "backup_superblock", "salvage", "fscrypt_key", "best_effort_reads",
+            "recovery_password", "bek_file",
+        ]
+    )]
     pub(crate) read_write: bool,
 
     /// Volume label shown in the OS file manager. Defaults to the directory
@@ -471,6 +541,13 @@ impl ListArgs {
     }
 }
 
+impl ExtractArgs {
+    /// Which kind of source the command line stated, if it stated one.
+    pub(crate) fn source_kind(&self) -> crate::source::SourceKind {
+        crate::source::SourceKind::from_flags(false, self.image, self.drive)
+    }
+}
+
 impl PartitionsArgs {
     /// Which kind of source the command line stated, if it stated one.
     pub(crate) fn source_kind(&self) -> crate::source::SourceKind {
@@ -495,7 +572,9 @@ impl Commands {
             | Self::Partitions(_)
             | Self::Scan(_)
             | Self::Volumes(_)
+            | Self::Image(_)
             | Self::List(_)
+            | Self::Extract(_)
             | Self::Unmount { .. } => None,
         }
     }

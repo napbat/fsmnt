@@ -202,6 +202,19 @@ pub trait TargetFilesystem: Send {
     /// or cannot be listed.
     fn read_dir(&mut self, path: &str) -> FsResult<Vec<FsEntry>>;
 
+    /// Read where a symbolic link leads, as the filesystem stores it.
+    ///
+    /// The target is text that nobody has checked. It can be absolute, can lead
+    /// out of the volume, and does not have to exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::InvalidPath`] if the entry is no symbolic link, and
+    /// [`FsError::Unsupported`] if the filesystem has none.
+    fn read_link(&mut self, _path: &str) -> FsResult<Vec<u8>> {
+        Err(FsError::Unsupported("read a symbolic link"))
+    }
+
     /// Read all files and directories of the volume.
     ///
     /// # Errors
@@ -218,11 +231,10 @@ pub trait TargetFilesystem: Send {
     /// cancel.
     ///
     /// The default lists each directory. It leaves out the names that
-    /// [`filter_entries`](crate::filter_entries) hides, and it does not know
-    /// the [allocated size](crate::TreeMetadata::allocated). A backend whose
-    /// format has a table of all files should override this, because one scan
-    /// of the table is much faster. NTFS does, and its tree also has the
-    /// system files and the orphans.
+    /// [`filter_entries`](crate::filter_entries) hides. A backend whose format
+    /// has a table of all files should override this, because one scan of the
+    /// table is much faster. NTFS, ext and Btrfs do, and their trees also have
+    /// the orphans. Those of NTFS and ext have the system files too.
     ///
     /// # Errors
     ///

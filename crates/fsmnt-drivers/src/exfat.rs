@@ -48,14 +48,23 @@ fn ts_to_utc(ts: ExFatTimestamp) -> Option<DateTime<Utc>> {
 }
 
 /// Build [`FsMetadata`] from an entry set.
-fn metadata_of(entry: &ExFatEntrySet) -> FsMetadata {
+fn metadata_of(entry: &ExFatEntrySet, cluster_size: u32) -> FsMetadata {
     let attributes = entry.file_attributes();
     let is_dir = entry.is_directory();
     FsMetadata {
         // A directory's data_length covers its dirent blocks, which is not
         // a meaningful file size; report 0 as the other adapters do.
         size: if is_dir { 0 } else { entry.data_length() },
+        // Cluster 0 means that the entry has no clusters.
+        allocated: if entry.first_cluster() == 0 {
+            Some(0)
+        } else {
+            entry
+                .data_length()
+                .checked_next_multiple_of(u64::from(cluster_size))
+        },
         is_dir,
+        is_symlink: false,
         created: ts_to_utc(entry.create_timestamp()),
         modified: ts_to_utc(entry.modify_timestamp()),
         accessed: ts_to_utc(entry.access_timestamp()),
@@ -199,7 +208,7 @@ impl<T: Read + Seek> ExFatFilesystem<T> {
                 // Cluster 0 means "no allocation yet" (an empty file), so
                 // it identifies nothing.
                 file_id: (first_cluster != 0).then(|| u64::from(first_cluster)),
-                metadata: metadata_of(&entry),
+                metadata: metadata_of(&entry, self.exfat.cluster_size()),
             });
         }
         Ok(entries)
@@ -268,12 +277,13 @@ impl<T: Read + Seek + Send> TargetFilesystem for ExFatFilesystem<T> {
         if let Some(metadata) = self.resolved.metadata(path) {
             return Ok(metadata);
         }
+        let cluster_size = self.exfat.cluster_size();
         let metadata = self.entry_at(path)?.map_or_else(
             || FsMetadata {
                 is_dir: true,
                 ..FsMetadata::default()
             },
-            metadata_of,
+            |entry| metadata_of(entry, cluster_size),
         );
         self.resolved.active(path)?.metadata = Some(metadata.clone());
         Ok(metadata)
@@ -423,6 +433,7 @@ mod tests {
         assert_eq!(hello.path, std::path::Path::new("/").join("hello.txt"));
         assert_eq!(hello.file_id, Some(u64::from(image::HELLO_CLUSTER)));
         assert_eq!(hello.metadata.size, image::HELLO_TEXT.len() as u64);
+        assert_eq!(hello.metadata.allocated, Some(image::CLUSTER_SIZE as u64));
         assert!(!hello.metadata.is_dir);
         assert!(hello.metadata.modified.is_some(), "mtime must be populated");
 

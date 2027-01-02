@@ -79,6 +79,7 @@ pub use fscrypt::{
     FscryptKeyUnwrapError, FscryptKeyUnwrapper, FscryptMasterKey, FscryptPolicy, FscryptPolicyKind,
 };
 pub use fsmnt_parser_core::io;
+pub use inode::scan::InodeScan;
 pub use inode::{ExtDeviceId, ExtFileKind, ExtInode};
 pub use journal::JournalInvariantKind;
 pub use journal::JournalReplay;
@@ -93,7 +94,8 @@ pub use quota::{QuotaIter, QuotaKind, QuotaRecord};
 pub use superblock::{ExtSuperblockError, ExtSuperblockForensics};
 pub use time::ExtTimestamp;
 pub use traverse::{
-    ExtDirectory, ExtLookupEntry, ExtRawDirEntry, ExtRawDirectoryIter, ExtTraversalEntry,
+    DirectoryBlocks, DirectoryScan, ExtDirectory, ExtLookupEntry, ExtRawDirEntry,
+    ExtRawDirectoryIter, ExtTraversalEntry, ScannedEntry,
 };
 #[cfg(feature = "verity")]
 pub use verity::{VerityDescriptor, VerityHashAlgorithm};

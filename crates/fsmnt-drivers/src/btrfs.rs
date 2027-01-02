@@ -1,5 +1,7 @@
 //! Read-only Btrfs adapter over the no_std-capable `fs-btrfs` parser.
 
+mod tree;
+
 use std::io::SeekFrom;
 use std::path::Path;
 
@@ -18,13 +20,14 @@ use fsmnt_driver_api::{
     FilesystemRoot, reject_unsupported_recovery,
 };
 use fsmnt_vfs::{
-    FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, OpenedDirectory, OpenedFile,
-    OpenedTarget, TargetFilesystem,
+    FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, FsTree, OpenedDirectory, OpenedFile,
+    OpenedTarget, Progress, TargetFilesystem,
 };
 use tracing::debug;
 
 use crate::adapter::{
-    CachedTarget, TargetCache, found, found_and, posix_components, string_from_bytes,
+    CachedTarget, TargetCache, found, found_and, posix_components, read_link_target,
+    string_from_bytes,
 };
 use crate::identity;
 
@@ -34,6 +37,7 @@ fn map_btrfs_error(error: BtrfsError, path: &str) -> FsError {
         BtrfsError::NotFound => FsError::NotFound(path.to_string()),
         BtrfsError::NotADirectory => FsError::NotADirectory(path.to_string()),
         BtrfsError::NotAFile => FsError::NotAFile(path.to_string()),
+        BtrfsError::Cancelled => FsError::Cancelled,
         other => FsError::Filesystem(other.to_string()),
     }
 }
@@ -161,11 +165,16 @@ fn timestamp_to_utc(timestamp: BtrfsTimestamp) -> Option<DateTime<Utc>> {
     DateTime::from_timestamp(timestamp.seconds(), timestamp.nanoseconds())
 }
 
-fn metadata_of(inode: &BtrfsInode) -> FsMetadata {
+fn metadata_of(inode: &BtrfsInode, sector_size: u32) -> FsMetadata {
     let is_dir = inode.file_type().is_directory();
     FsMetadata {
         size: if is_dir { 0 } else { inode.size() },
+        // The inode counts the exact length of inline data. Linux rounds it up.
+        allocated: inode
+            .allocated_bytes()
+            .checked_next_multiple_of(u64::from(sector_size)),
         is_dir,
+        is_symlink: inode.file_type().is_symbolic_link(),
         created: timestamp_to_utc(inode.created()),
         modified: timestamp_to_utc(inode.modified()),
         accessed: timestamp_to_utc(inode.accessed()),
@@ -398,7 +407,7 @@ impl<R: fs_btrfs::io::Read + fs_btrfs::io::Seek> BtrfsFilesystem<R> {
             name,
             flags: entry_flags(inode.file_type(), &inode),
             file_id: Some(entry.object_id()),
-            metadata: metadata_of(&inode),
+            metadata: metadata_of(&inode, self.volume.superblock().sector_size()),
         })
     }
 
@@ -479,12 +488,35 @@ impl<R: fs_btrfs::io::Read + fs_btrfs::io::Seek + Send> TargetFilesystem for Btr
     }
 
     fn metadata(&mut self, path: &str) -> FsResult<FsMetadata> {
-        self.inode_at(path).map(metadata_of)
+        let sector_size = self.volume.superblock().sector_size();
+        self.inode_at(path)
+            .map(|inode| metadata_of(inode, sector_size))
     }
 
     fn read_dir(&mut self, path: &str) -> FsResult<Vec<FsEntry>> {
         let directory = self.resolve(path)?;
         self.read_directory_entry(path, directory)
+    }
+
+    /// Reads the tree of each subvolume one time. The progress is the number of
+    /// blocks, without a total.
+    ///
+    /// A snapshot has the names of the subvolumes below its source, but not
+    /// their content. Such a directory is empty here, as on Linux. A file
+    /// without a name is an orphan.
+    fn tree_with_progress(&mut self, progress: &mut dyn Progress) -> FsResult<FsTree> {
+        tree::read(&mut self.volume, self.root, progress)
+    }
+
+    fn read_link(&mut self, path: &str) -> FsResult<Vec<u8>> {
+        let entry = self.resolve(path)?;
+        let inode = self.inode_at(path)?;
+        let (is_link, size) = (inode.file_type().is_symbolic_link(), inode.size());
+        read_link_target(path, is_link, size, |offset, buffer| {
+            self.volume
+                .read_file_range(entry, offset, buffer)
+                .map_err(|error| map_btrfs_error(error, path))
+        })
     }
 
     fn total_size(&self) -> Option<u64> {

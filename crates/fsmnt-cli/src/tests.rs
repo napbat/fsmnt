@@ -653,7 +653,7 @@ mod device {
 }
 
 #[test]
-fn only_a_directory_can_be_mounted_read_write() {
+fn a_drive_cannot_be_mounted_read_write() {
     let dir = tempfile::tempdir().expect("temp dir");
     let text = dir.path().to_string_lossy().into_owned();
     let args = mount(&["fsmnt", "mount", &text, "Z:", "--read-write"]);
@@ -662,6 +662,10 @@ fn only_a_directory_can_be_mounted_read_write() {
 
     let args = mount(&["fsmnt", "mount", "disk.bin", "Z:", "--read-write"]);
     let source = resolve(&args.source, args.source_kind()).expect("image");
-    let error = check_options(&args, &source).expect_err("no driver can write to an image");
+    check_options(&args, &source).expect("an image can change");
+
+    let args = mount(&["fsmnt", "mount", "--drive", "0", "Z:", "--read-write"]);
+    let source = resolve(&args.source, args.source_kind()).expect("drive");
+    let error = check_options(&args, &source).expect_err("the library does not write to a drive");
     assert!(error.to_string().contains("--read-write"), "{error}");
 }

@@ -4,7 +4,7 @@ use core::fmt;
 use crate::dir_entry::FatDirEntries;
 use crate::error::{FatError, Result};
 use crate::file::FatFile;
-use crate::io::{Read, Seek};
+use crate::io::{Read, Seek, SeekFrom};
 
 use fsmnt_parser_core::boot_sector::{
     BOOT_SECTOR_SIZE, BOOT_SIGNATURE, DosBpb, Fat16BootSector, Fat32BootSector,
@@ -26,6 +26,52 @@ pub enum FatType {
 }
 
 impl FatType {
+    /// The bits that a table entry uses.
+    pub(crate) const fn mask(self) -> u32 {
+        match self {
+            FatType::Fat12 => 0x0FFF,
+            FatType::Fat16 => 0xFFFF,
+            FatType::Fat32 => 0x0FFF_FFFF,
+        }
+    }
+
+    /// The number of bits from one table entry to the next.
+    pub(crate) const fn entry_bits(self) -> u32 {
+        match self {
+            FatType::Fat12 => 12,
+            FatType::Fat16 => 16,
+            FatType::Fat32 => 32,
+        }
+    }
+
+    /// The offset and the length of the bytes that hold a table entry.
+    pub(crate) fn entry_position(self, cluster: u32) -> (u64, usize) {
+        let offset = u64::from(cluster) * u64::from(self.entry_bits()) / 8;
+        (offset, if self == FatType::Fat32 { 4 } else { 2 })
+    }
+
+    /// Takes the value of an entry from the bytes at its position.
+    pub(crate) fn entry_value(self, cluster: u32, bytes: [u8; 4]) -> u32 {
+        let value = u32::from_le_bytes(bytes);
+        // Two entries of FAT12 share the middle byte.
+        let shift = if self == FatType::Fat12 && cluster & 1 == 1 {
+            4
+        } else {
+            0
+        };
+        (value >> shift) & self.mask()
+    }
+
+    /// Interprets the entry of `cluster`: the next cluster, or `None` at the end.
+    pub(crate) fn link(self, cluster: u32, value: u32) -> Result<Option<u32>> {
+        let bad = self.mask() - 8;
+        match value {
+            value if value > bad => Ok(None),
+            value if value == bad => Err(FatError::BadCluster { cluster }),
+            value => Ok(Some(value)),
+        }
+    }
+
     const FAT16_MIN_CLUSTERS: u32 = 0x0FF5;
     const FAT32_MIN_CLUSTERS: u32 = 0xFFF5;
 
@@ -68,7 +114,7 @@ impl<'a> arbitrary::Arbitrary<'a> for FatType {
 }
 
 /// Root structure describing a FAT filesystem.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 #[expect(
     clippy::struct_field_names,
     reason = "the fields retain canonical FAT specification names such as fat_type, sectors_per_fat, and fat_start_sector"
@@ -86,6 +132,12 @@ pub struct Fat {
     sectors_per_fat: u32,
     /// First sector of the FAT region.
     fat_start_sector: u32,
+    /// Number of copies of the table.
+    fat_count: u8,
+    /// The one copy in use, if the volume does not keep the copies equal.
+    active_fat: Option<u8>,
+    /// Sector of the `FSInfo` structure (FAT32 only, 0 for none).
+    fs_info_sector: u16,
     /// Number of sectors in the root directory (FAT12/16 only, 0 for FAT32).
     root_dir_sectors: u32,
     /// First data sector (where cluster 2 begins).
@@ -114,12 +166,12 @@ pub(crate) struct FatFileGeometry {
 }
 
 impl FatFileGeometry {
-    const fn new(fat: &Fat) -> Self {
+    fn new(fat: &Fat) -> Self {
         Self {
             kind: fat.fat_type,
             cluster_size: fat.cluster_size,
             sector_size: fat.sector_size,
-            table_start_sector: fat.fat_start_sector,
+            table_start_sector: fat.table_start_sector(),
             data_start_sector: fat.first_data_sector,
             cluster_count: fat.total_clusters,
         }
@@ -158,53 +210,12 @@ impl FatFileGeometry {
             return Err(FatError::InvalidCluster { cluster });
         }
 
-        let (fat_offset, entry_len) = match self.kind {
-            FatType::Fat12 => (u64::from(cluster + cluster / 2), 2),
-            FatType::Fat16 => (u64::from(cluster) * 2, 2),
-            FatType::Fat32 => (u64::from(cluster) * 4, 4),
-        };
-        let byte_offset =
-            u64::from(self.table_start_sector) * u64::from(self.sector_size) + fat_offset;
+        let (offset, length) = self.kind.entry_position(cluster);
+        let start = u64::from(self.table_start_sector) * u64::from(self.sector_size);
         let mut bytes = [0_u8; 4];
-        cache.read_exact_at(fs, byte_offset, &mut bytes[..entry_len])?;
-
-        match self.kind {
-            FatType::Fat12 => {
-                let entry = u16::from_le_bytes([bytes[0], bytes[1]]);
-                let value = if cluster & 1 == 1 {
-                    entry >> 4
-                } else {
-                    entry & 0x0fff
-                };
-                if value >= 0x0ff8 {
-                    Ok(None)
-                } else if value == 0x0ff7 {
-                    Err(FatError::BadCluster { cluster })
-                } else {
-                    Ok(Some(u32::from(value)))
-                }
-            }
-            FatType::Fat16 => {
-                let value = u16::from_le_bytes([bytes[0], bytes[1]]);
-                if value >= 0xfff8 {
-                    Ok(None)
-                } else if value == 0xfff7 {
-                    Err(FatError::BadCluster { cluster })
-                } else {
-                    Ok(Some(u32::from(value)))
-                }
-            }
-            FatType::Fat32 => {
-                let value = u32::from_le_bytes(bytes) & 0x0fff_ffff;
-                if value >= 0x0fff_fff8 {
-                    Ok(None)
-                } else if value == 0x0fff_fff7 {
-                    Err(FatError::BadCluster { cluster })
-                } else {
-                    Ok(Some(value))
-                }
-            }
-        }
+        cache.read_exact_at(fs, start + offset, &mut bytes[..length])?;
+        self.kind
+            .link(cluster, self.kind.entry_value(cluster, bytes))
     }
 }
 
@@ -337,14 +348,24 @@ impl Fat {
         let ebpb = &boot_sector.ebpb;
 
         // FAT32 has no fixed root directory
-        Self::from_bpb(
+        let mut fat = Self::from_bpb(
             bpb,
             sector_size,
             ebpb.sectors_per_fat_32.get(),
             0,
             ebpb.root_cluster.get(),
             ebpb.volume_serial_number.get(),
-        )
+        )?;
+        // The layout decides, as in Windows and Linux. Tools also make FAT32
+        // volumes that are smaller than the specification permits.
+        fat.fat_type = FatType::Fat32;
+        let flags = ebpb.ext_flags.get();
+        let active = flags.to_le_bytes()[0] & 0x0F;
+        if flags & 0x80 != 0 && active < bpb.num_fats {
+            fat.active_fat = Some(active);
+        }
+        fat.fs_info_sector = ebpb.fs_info_sector.get();
+        Ok(fat)
     }
 
     /// Parse a FAT12/FAT16 boot sector
@@ -356,14 +377,20 @@ impl Fat {
         // FAT12/16 have a fixed root directory of 32-byte entries. They have no root
         // cluster field.
         let root_dir_bytes = u32::from(bpb.root_entry_count.get()) * 32;
-        Self::from_bpb(
+        let fat = Self::from_bpb(
             bpb,
             sector_size,
             u32::from(bpb.sectors_per_fat_16.get()),
             root_dir_bytes.div_ceil(u32::from(sector_size)),
             0,
             ebpb.volume_serial_number.get(),
-        )
+        )?;
+        if fat.fat_type == FatType::Fat32 {
+            return Err(FatError::InvalidFatType {
+                cluster_count: fat.total_clusters,
+            });
+        }
+        Ok(fat)
     }
 
     /// Calculates the geometry that the FAT types share.
@@ -403,6 +430,9 @@ impl Fat {
             size: u64::from(total_sectors) * u64::from(sector_size),
             sectors_per_fat,
             fat_start_sector,
+            fat_count: bpb.num_fats,
+            active_fat: None,
+            fs_info_sector: 0,
             root_dir_sectors,
             first_data_sector,
             total_clusters,
@@ -447,6 +477,39 @@ impl Fat {
         self.fat_start_sector
     }
 
+    /// Returns the number of copies of the FAT.
+    #[must_use]
+    pub fn fat_count(&self) -> u8 {
+        self.fat_count
+    }
+
+    /// Returns the one copy of the FAT in use, if the volume does not keep the
+    /// copies equal.
+    #[must_use]
+    pub fn active_fat(&self) -> Option<u8> {
+        self.active_fat
+    }
+
+    /// Returns the sector of the `FSInfo` structure, which only FAT32 has.
+    #[must_use]
+    pub fn fs_info_sector(&self) -> Option<u16> {
+        (self.fs_info_sector != 0).then_some(self.fs_info_sector)
+    }
+
+    /// The first sector of the copy to read.
+    fn table_start_sector(&self) -> u32 {
+        match self.active_fat {
+            // `first_data_sector` is beyond all copies, so this fits.
+            Some(copy) => self.fat_start_sector + u32::from(copy) * self.sectors_per_fat,
+            None => self.fat_start_sector,
+        }
+    }
+
+    /// The byte offset of the copy of the FAT to read.
+    pub(crate) fn table_offset(&self) -> u64 {
+        u64::from(self.table_start_sector()) * u64::from(self.sector_size)
+    }
+
     /// Returns the number of sectors in the root directory (FAT12/16 only).
     ///
     /// For FAT32, this returns 0 as the root directory is stored in the data region.
@@ -467,7 +530,7 @@ impl Fat {
         self.total_clusters
     }
 
-    pub(crate) const fn file_geometry(&self) -> FatFileGeometry {
+    pub(crate) fn file_geometry(&self) -> FatFileGeometry {
         FatFileGeometry::new(self)
     }
 
@@ -536,11 +599,12 @@ impl Fat {
             return Err(FatError::InvalidCluster { cluster });
         }
 
-        match self.fat_type {
-            FatType::Fat12 => self.next_cluster_fat12(fs, cluster),
-            FatType::Fat16 => self.next_cluster_fat16(fs, cluster),
-            FatType::Fat32 => self.next_cluster_fat32(fs, cluster),
-        }
+        let (offset, length) = self.fat_type.entry_position(cluster);
+        fs.seek(SeekFrom::Start(self.table_offset() + offset))?;
+        let mut bytes = [0_u8; 4];
+        fs.read_exact(&mut bytes[..length])?;
+        self.fat_type
+            .link(cluster, self.fat_type.entry_value(cluster, bytes))
     }
 
     pub(crate) fn next_cluster_cached<T>(
@@ -567,11 +631,7 @@ impl Fat {
         // Two entries of FAT12 share three bytes, so each block holds whole
         // entries of every type.
         const BLOCK: u16 = 24 * 1024;
-        let bits = match self.fat_type {
-            FatType::Fat12 => 12,
-            FatType::Fat16 => 16,
-            FatType::Fat32 => 32,
-        };
+        let bits = u64::from(self.fat_type.entry_bits());
         // The first two entries do not belong to a cluster.
         let entries = u64::from(self.total_clusters) + 2;
         let mut left = (entries * bits).div_ceil(8);
@@ -580,8 +640,7 @@ impl Fat {
         let mut free = 0;
         let mut block = alloc::vec![0; usize::from(BLOCK)];
 
-        let start = u64::from(self.fat_start_sector) * u64::from(self.sector_size);
-        fs.seek(crate::io::SeekFrom::Start(start))?;
+        fs.seek(SeekFrom::Start(self.table_offset()))?;
         while left > 0 {
             let length = u16::try_from(left).map_or(BLOCK, |left| left.min(BLOCK));
             let bytes = &mut block[..usize::from(length)];
@@ -622,88 +681,6 @@ impl Fat {
             }
         }
         Ok(free)
-    }
-
-    /// Read next cluster for FAT12.
-    fn next_cluster_fat12<T>(&self, fs: &mut T, cluster: u32) -> Result<Option<u32>>
-    where
-        T: Read + Seek,
-    {
-        // FAT12 entries are 12 bits (1.5 bytes) each
-        let fat_offset = cluster + (cluster / 2); // cluster * 1.5
-        let fat_byte_offset =
-            u64::from(self.fat_start_sector) * u64::from(self.sector_size) + u64::from(fat_offset);
-
-        fs.seek(crate::io::SeekFrom::Start(fat_byte_offset))?;
-        let mut buf = [0u8; 2];
-        fs.read_exact(&mut buf)?;
-
-        let entry = u16::from_le_bytes(buf);
-        let value = if cluster & 1 == 1 {
-            entry >> 4 // Odd cluster: high 12 bits
-        } else {
-            entry & 0x0FFF // Even cluster: low 12 bits
-        };
-
-        // FAT12 end-of-chain markers: 0xFF8-0xFFF
-        if value >= 0x0FF8 {
-            Ok(None)
-        } else if value == 0x0FF7 {
-            Err(FatError::BadCluster { cluster })
-        } else {
-            Ok(Some(u32::from(value)))
-        }
-    }
-
-    /// Read next cluster for FAT16.
-    fn next_cluster_fat16<T>(&self, fs: &mut T, cluster: u32) -> Result<Option<u32>>
-    where
-        T: Read + Seek,
-    {
-        let fat_offset = u64::from(cluster) * 2;
-        let fat_byte_offset =
-            u64::from(self.fat_start_sector) * u64::from(self.sector_size) + fat_offset;
-
-        fs.seek(crate::io::SeekFrom::Start(fat_byte_offset))?;
-        let mut buf = [0u8; 2];
-        fs.read_exact(&mut buf)?;
-
-        let value = u16::from_le_bytes(buf);
-
-        // FAT16 end-of-chain markers: 0xFFF8-0xFFFF
-        if value >= 0xFFF8 {
-            Ok(None)
-        } else if value == 0xFFF7 {
-            Err(FatError::BadCluster { cluster })
-        } else {
-            Ok(Some(u32::from(value)))
-        }
-    }
-
-    /// Read next cluster for FAT32.
-    fn next_cluster_fat32<T>(&self, fs: &mut T, cluster: u32) -> Result<Option<u32>>
-    where
-        T: Read + Seek,
-    {
-        let fat_offset = u64::from(cluster) * 4;
-        let fat_byte_offset =
-            u64::from(self.fat_start_sector) * u64::from(self.sector_size) + fat_offset;
-
-        fs.seek(crate::io::SeekFrom::Start(fat_byte_offset))?;
-        let mut buf = [0u8; 4];
-        fs.read_exact(&mut buf)?;
-
-        // FAT32 uses only 28 bits; mask off the high 4 bits
-        let value = u32::from_le_bytes(buf) & 0x0FFF_FFFF;
-
-        // FAT32 end-of-chain markers: 0x0FFFFFF8-0x0FFFFFFF
-        if value >= 0x0FFF_FFF8 {
-            Ok(None)
-        } else if value == 0x0FFF_FFF7 {
-            Err(FatError::BadCluster { cluster })
-        } else {
-            Ok(Some(value))
-        }
     }
 
     /// Returns the volume name (label) from the root directory, if present.

@@ -214,6 +214,10 @@ pub(crate) struct GroupDescriptor {
         expect(dead_code, reason = "parsed for group descriptor accounting")
     )]
     pub free_inodes_count: u32,
+    /// The inodes at the end of the table that were never in use. It only has a
+    /// meaning with descriptor checksums.
+    pub itable_unused: u32,
+    pub used_dirs_count: u32,
     pub flags: u16,
     pub checksum: crate::checksum::ChecksumState,
 }
@@ -532,9 +536,15 @@ pub(crate) fn read_group_descriptors<T: Read + Seek>(
                 }
             })?;
 
-            let (bitmap_hi, inode_bmp_hi, table_hi, free_blk_hi, free_ino_hi) = if is_64bit
-                && desc_size >= 64
-            {
+            let (
+                bitmap_hi,
+                inode_bmp_hi,
+                table_hi,
+                free_blk_hi,
+                free_ino_hi,
+                unused_hi,
+                used_dirs_hi,
+            ) = if is_64bit && desc_size >= 64 {
                 let ext = RawGroupDesc64Ext::ref_from_bytes(&desc_bytes[32..64]).map_err(|_| {
                     ExtError::InvalidGroupDescriptor {
                         group,
@@ -547,9 +557,11 @@ pub(crate) fn read_group_descriptors<T: Read + Seek>(
                     ext.bg_inode_table_hi.get(),
                     ext.bg_free_blocks_count_hi.get(),
                     ext.bg_free_inodes_count_hi.get(),
+                    ext.bg_itable_unused_hi.get(),
+                    ext.bg_used_dirs_count_hi.get(),
                 )
             } else {
-                (0u32, 0u32, 0u32, 0u16, 0u16)
+                (0u32, 0u32, 0u32, 0u16, 0u16, 0u16, 0u16)
             };
 
             let csum = match checksum_seed {
@@ -565,6 +577,10 @@ pub(crate) fn read_group_descriptors<T: Read + Seek>(
                     | (u32::from(free_blk_hi) << 16),
                 free_inodes_count: u32::from(base.bg_free_inodes_count_lo.get())
                     | (u32::from(free_ino_hi) << 16),
+                itable_unused: u32::from(base.bg_itable_unused_lo.get())
+                    | (u32::from(unused_hi) << 16),
+                used_dirs_count: u32::from(base.bg_used_dirs_count_lo.get())
+                    | (u32::from(used_dirs_hi) << 16),
                 flags: base.bg_flags.get(),
                 checksum: csum,
             });

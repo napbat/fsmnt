@@ -53,6 +53,8 @@ fn free_clusters_after_init_subtracts_reserved_gdt_blocks() {
         inode_bitmap: 11,
         free_blocks_count: 0,
         free_inodes_count: 0,
+        itable_unused: 0,
+        used_dirs_count: 0,
         flags: 0,
         checksum: crate::checksum::ChecksumState::Unknown,
     };
@@ -87,6 +89,8 @@ fn free_clusters_after_init_counts_reserved_clusters_relative_to_group() {
         inode_bitmap: 4,
         free_blocks_count: 0,
         free_inodes_count: 0,
+        itable_unused: 0,
+        used_dirs_count: 0,
         flags: 0,
         checksum: crate::checksum::ChecksumState::Unknown,
     };

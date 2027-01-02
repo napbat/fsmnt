@@ -130,7 +130,49 @@ pub enum FatError {
     #[error("Invalid time value")]
     InvalidTime,
 
-    /// Reading or seeking the underlying volume failed.
+    /// No cluster is free for new data.
+    #[error("The volume is full")]
+    DiskFull,
+
+    /// A directory cannot hold more entries.
+    ///
+    /// The root directory of FAT12 and FAT16 has a fixed size, and another
+    /// directory has at most 65,536 slots.
+    #[error("The directory is full")]
+    DirectoryFull,
+
+    /// A file cannot have 4 GiB or more.
+    #[error("The file would be larger than 4 GiB")]
+    FileTooLarge,
+
+    /// The name to create exists already.
+    #[error("File or directory exists already")]
+    AlreadyExists,
+
+    /// The directory to remove or replace has entries.
+    #[error("The directory is not empty")]
+    DirectoryNotEmpty,
+
+    /// FAT cannot store the name, or the path names the root directory.
+    #[error("Invalid file name")]
+    InvalidName,
+
+    /// A directory cannot move into itself.
+    #[error("A directory cannot move into itself")]
+    MoveIntoItself,
+
+    /// The handle belongs to another volume, or the volume was closed.
+    #[error("The file handle does not belong to this volume")]
+    UnknownHandle,
+
+    /// The layout of the volume does not permit changes.
+    #[error("The volume cannot be changed: {reason}")]
+    NotWritable {
+        /// What is wrong with the layout.
+        reason: &'static str,
+    },
+
+    /// Access to the underlying volume failed.
     #[error("I/O error: {0:?}")]
     Io(io::Error),
 }

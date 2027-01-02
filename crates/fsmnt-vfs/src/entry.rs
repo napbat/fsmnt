@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 /// dates outside the Unix epoch range (e.g. NTFS dates back to 1601-01-01).
 /// `DateTime<Utc>` also serializes cleanly for reports and exports.
 ///
-/// If `is_dir` is `false` the entry is implicitly a file.
+/// If `is_dir` and `is_symlink` are `false`, the entry is implicitly a file.
 #[expect(
     clippy::struct_excessive_bools,
     reason = "mirrors independent OS file attributes; not a state machine"
@@ -20,8 +20,20 @@ use chrono::{DateTime, Utc};
 pub struct FsMetadata {
     /// File size in bytes (0 for directories).
     pub size: u64,
+    /// The bytes that the file or directory uses on the disk, or `None` if the
+    /// filesystem does not tell, or only with more reads. It is what `du`
+    /// counts.
+    ///
+    /// It differs from `size` for a compressed or sparse file, and because a
+    /// disk has clusters. Each name of a file with hard links has the same
+    /// value.
+    pub allocated: Option<u64>,
     /// Whether the entry is a directory.
     pub is_dir: bool,
+    /// Whether the entry is a symbolic link.
+    /// [`TargetFilesystem::read_link`](crate::TargetFilesystem::read_link) tells
+    /// where it leads.
+    pub is_symlink: bool,
     /// Creation timestamp, if the filesystem records one.
     pub created: Option<DateTime<Utc>>,
     /// Last-modification timestamp, if the filesystem records one.

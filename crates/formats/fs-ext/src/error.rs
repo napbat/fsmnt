@@ -396,6 +396,10 @@ pub enum ExtError {
         reason: &'static str,
     },
 
+    /// The caller cancelled the operation through its progress callback.
+    #[error("the operation was cancelled")]
+    Cancelled,
+
     // Timestamp conversion
     /// A decoded ext timestamp cannot be represented by the requested type.
     #[error("timestamp out of range for target type")]

@@ -85,13 +85,8 @@ pub(super) fn directory_entry(parent: &str) -> FsEntry {
 ///
 /// Only regular files and directories qualify: a device node or socket has
 /// no bytes to recover, and a symlink without its name is meaningless.
-/// `links_count > 0` with `dtime == 0` is the pair the kernel keeps for a
-/// live inode — a deleted one has its deletion time stamped, and an inode
-/// that was never allocated reads as all zeros and fails both tests.
 fn is_in_use(inode: &ExtInode<'_>) -> bool {
-    (inode.is_regular_file() || inode.is_directory())
-        && inode.links_count() > 0
-        && inode.dtime().seconds == 0
+    (inode.is_regular_file() || inode.is_directory()) && inode.is_in_use()
 }
 
 /// The first inode number of the block group after the one holding `inum`.

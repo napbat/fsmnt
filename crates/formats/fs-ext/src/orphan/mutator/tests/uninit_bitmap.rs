@@ -23,6 +23,8 @@ fn ext_with_uninitialized_block_bitmap() -> Ext {
             inode_bitmap: 6,
             free_blocks_count: 0,
             free_inodes_count: 0,
+            itable_unused: 0,
+            used_dirs_count: 0,
             flags: BLOCK_UNINIT,
             checksum: crate::checksum::ChecksumState::Unknown,
         }],

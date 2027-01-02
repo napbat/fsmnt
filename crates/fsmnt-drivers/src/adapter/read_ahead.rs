@@ -1,5 +1,9 @@
 //! Large sequential reads for the scan of a table.
 
+mod planned;
+
+pub(crate) use planned::with_planned_reads;
+
 use std::io::{self, Read, Seek, SeekFrom};
 use std::mem;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -126,6 +130,23 @@ fn serve<R: Read + Seek>(source: &mut R, requests: Receiver<Request>, answers: &
     }
 }
 
+/// Calls `scan` with the two sides of a second thread that reads `source`.
+fn with_reading_thread<R, T>(
+    source: &mut R,
+    scan: impl FnOnce(Sender<Request>, Receiver<Answer>) -> T,
+) -> T
+where
+    R: Read + Seek + Send,
+{
+    thread::scope(|scope| {
+        let (requests, received) = mpsc::channel();
+        let (sender, answers) = mpsc::channel();
+        scope.spawn(move || serve(source, received, &sender));
+        // The thread ends when `scan` drops its side of the channel.
+        scan(requests, answers)
+    })
+}
+
 /// Calls `scan` with a reader that reads ahead on a second thread, so that the
 /// device works while `scan` looks at the bytes that are already here.
 ///
@@ -138,11 +159,7 @@ pub(crate) fn with_read_ahead<R, T>(
 where
     R: Read + Seek + Send,
 {
-    thread::scope(|scope| {
-        let (requests, received) = mpsc::channel();
-        let (sender, answers) = mpsc::channel();
-        scope.spawn(move || serve(source, received, &sender));
-        // The thread ends when the reader drops its side of the channel.
+    with_reading_thread(source, |requests, answers| {
         scan(&mut ReadAhead {
             requests,
             answers,
@@ -163,6 +180,18 @@ enum Ahead {
     /// The thread still reads it.
     Pending(u64),
     Ready(u64, Answer),
+}
+
+/// The position after a seek to `target`. `None` if the source has to find it.
+fn seek_position(position: u64, target: SeekFrom) -> io::Result<Option<u64>> {
+    match target {
+        SeekFrom::Start(position) => Ok(Some(position)),
+        SeekFrom::Current(offset) => position
+            .checked_add_signed(offset)
+            .map(Some)
+            .ok_or_else(|| io::ErrorKind::InvalidInput.into()),
+        SeekFrom::End(_) => Ok(None),
+    }
 }
 
 /// A reader that reads ahead while the caller reads in sequence.
@@ -309,13 +338,9 @@ impl Read for ReadAhead {
 
 impl Seek for ReadAhead {
     fn seek(&mut self, target: SeekFrom) -> io::Result<u64> {
-        self.position = match target {
-            SeekFrom::Start(position) => position,
-            SeekFrom::Current(offset) => self
-                .position
-                .checked_add_signed(offset)
-                .ok_or(io::ErrorKind::InvalidInput)?,
-            SeekFrom::End(_) => self.read_now(target, 0)?.result?.0,
+        self.position = match seek_position(self.position, target)? {
+            Some(position) => position,
+            None => self.read_now(target, 0)?.result?.0,
         };
         Ok(self.position)
     }
@@ -331,14 +356,14 @@ mod tests {
 
     use super::*;
 
-    const TABLE: usize = 1024 * 1024;
+    pub(super) const TABLE: usize = 1024 * 1024;
 
     /// Counts the reads, and fails each one that includes `bad`.
-    struct Source {
-        inner: Cursor<Vec<u8>>,
-        reads: usize,
+    pub(super) struct Source {
+        pub(super) inner: Cursor<Vec<u8>>,
+        pub(super) reads: usize,
         bytes: u64,
-        bad: Option<u64>,
+        pub(super) bad: Option<u64>,
     }
 
     impl Read for Source {
@@ -360,7 +385,7 @@ mod tests {
         }
     }
 
-    fn source(length: usize) -> Source {
+    pub(super) fn source(length: usize) -> Source {
         let bytes = (0..length).map(|index| (index % 251).to_le_bytes()[0]);
         Source {
             inner: Cursor::new(bytes.collect()),

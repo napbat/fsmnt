@@ -23,6 +23,8 @@ pub enum ChecksumState {
 /// here would be a second thing to get wrong.
 pub(crate) use fsmnt_parser_core::{crc32c_update, ext4_crc16};
 
+use fsmnt_parser_core::bytes::le_u32;
+
 /// Compute the CRC32C checksum seed from the filesystem UUID.
 ///
 /// Standard mode: `seed = crc32c(~0, uuid)`.
@@ -413,80 +415,51 @@ fn inode_crc_prefix(seed: u32, ino: u32, generation: u32) -> u32 {
     crc32c_update(crc, &generation.to_le_bytes())
 }
 
+/// The offset of the checksum of an extent tree block (`ext4_extent_tail`),
+/// which is after the header and room for `eh_max` entries.
+///
+/// Returns `None` if the block does not have this place.
+fn extent_tail_offset(block: &[u8]) -> Option<usize> {
+    let eh_max = u16::from_le_bytes([*block.get(4)?, *block.get(5)?]);
+    let offset = 12 + usize::from(eh_max) * 12;
+    (offset + 4 <= block.len()).then_some(offset)
+}
+
 /// Validate a CRC32C checksum on an extent tree block.
 ///
-/// The `ext4_extent_tail` (4 bytes) sits at offset
-/// `sizeof(header) + eh_max * sizeof(extent)` = `12 + eh_max * 12`.
-/// Input: `seed + le32(ino) + le32(generation) + block_with_tail_zeroed`.
+/// Like `ext4_extent_block_csum` of the kernel, it covers the inode number, the
+/// generation, and the block up to the checksum. The bytes after the checksum
+/// do not count.
 pub(crate) fn verify_extent_block(
     seed: u32,
     ino: u32,
     generation: u32,
     block: &[u8],
 ) -> ChecksumState {
-    if block.len() < 12 {
+    let Some(tail) = extent_tail_offset(block) else {
         return ChecksumState::Unknown;
-    }
-
-    let eh_max = u16::from_le_bytes([block[4], block[5]]) as usize;
-    let tail_off = 12 + eh_max * 12;
-    if tail_off + 4 > block.len() {
-        return ChecksumState::Unknown;
-    }
-
-    let stored = u32::from_le_bytes([
-        block[tail_off],
-        block[tail_off + 1],
-        block[tail_off + 2],
-        block[tail_off + 3],
-    ]);
-
-    let mut crc = inode_crc_prefix(seed, ino, generation);
-    crc = crc32c_update(crc, &block[..tail_off]);
-    crc = crc32c_update(crc, &[0u8; 4]); // zeroed tail checksum
-    if tail_off + 4 < block.len() {
-        crc = crc32c_update(crc, &block[tail_off + 4..]);
-    }
-
-    if crc == stored {
+    };
+    let stored = le_u32(block, tail);
+    if compute_extent_block_csum(seed, ino, generation, block) == stored {
         ChecksumState::Valid
     } else {
         ChecksumState::Invalid
     }
 }
 
-/// Compute the CRC32C tail checksum for an extent-tree block. Inverts
-/// [`verify_extent_block`]. Checksum offset is `12 + eh_max * 12`
-/// (immediately after the extent header and `eh_max` entries, NOT the
-/// block's physical tail). Folded over (seed, inum, generation) via
-/// `inode_crc_prefix`, then over block bytes with the 4-byte checksum
-/// field zeroed.
+/// Compute the checksum that [`verify_extent_block`] expects.
 ///
-/// Returns `0` if the block is too short to contain even the header.
-/// Returns `0` if `eh_max` read from the block claims more space than
-/// the block length can hold (caller must not treat the block as valid).
+/// Returns `0` if the block has no place for it. The caller must not treat
+/// such a block as valid.
 pub(crate) fn compute_extent_block_csum(
     seed: u32,
     inum: u32,
     generation: u32,
     block: &[u8],
 ) -> u32 {
-    if block.len() < 12 {
-        return 0;
-    }
-    let eh_max = u16::from_le_bytes([block[4], block[5]]) as usize;
-    let tail_off = 12 + eh_max * 12;
-    if tail_off + 4 > block.len() {
-        return 0;
-    }
-
-    let mut crc = inode_crc_prefix(seed, inum, generation);
-    crc = crc32c_update(crc, &block[..tail_off]);
-    crc = crc32c_update(crc, &[0u8; 4]);
-    if tail_off + 4 < block.len() {
-        crc = crc32c_update(crc, &block[tail_off + 4..]);
-    }
-    crc
+    extent_tail_offset(block).map_or(0, |tail| {
+        crc32c_update(inode_crc_prefix(seed, inum, generation), &block[..tail])
+    })
 }
 
 /// Validate a CRC32C checksum on a directory leaf block.

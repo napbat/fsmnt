@@ -58,13 +58,25 @@ pub(super) struct LogOverlay {
 }
 
 impl LogOverlay {
-    pub(super) fn directory_index_changed(&self, tree_id: u64, object_id: u64) -> bool {
-        let Some(tree) = self
-            .trees
+    fn tree(&self, tree_id: u64) -> Option<&LoggedTree> {
+        self.trees
             .binary_search_by_key(&tree_id, |tree| tree.tree_id)
             .ok()
             .and_then(|index| self.trees.get(index))
-        else {
+    }
+
+    /// Whether the log replaces or removes the committed item `key`.
+    pub(super) fn replaces(&self, tree_id: u64, key: DiskKey) -> bool {
+        self.tree(tree_id).is_some_and(|tree| tree.replaces(key))
+    }
+
+    /// The items that the log adds to a tree, in the order of the keys.
+    pub(super) fn logged_items(&self, tree_id: u64) -> &[TreeItem] {
+        self.tree(tree_id).map_or(&[], |tree| &tree.items)
+    }
+
+    pub(super) fn directory_index_changed(&self, tree_id: u64, object_id: u64) -> bool {
+        let Some(tree) = self.tree(tree_id) else {
             return false;
         };
         if tree
@@ -87,12 +99,7 @@ impl LogOverlay {
         end: DiskKey,
         mut committed: Vec<TreeItem>,
     ) -> Result<Vec<TreeItem>> {
-        let Some(tree) = self
-            .trees
-            .binary_search_by_key(&tree_id, |tree| tree.tree_id)
-            .ok()
-            .and_then(|index| self.trees.get(index))
-        else {
+        let Some(tree) = self.tree(tree_id) else {
             return Ok(committed);
         };
 
@@ -121,12 +128,7 @@ impl LogOverlay {
         request_start: u64,
         request_end: u64,
     ) -> Vec<TreeItem> {
-        let Some(tree) = self
-            .trees
-            .binary_search_by_key(&tree_id, |tree| tree.tree_id)
-            .ok()
-            .and_then(|index| self.trees.get(index))
-        else {
+        let Some(tree) = self.tree(tree_id) else {
             return Vec::new();
         };
 

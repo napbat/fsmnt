@@ -76,7 +76,7 @@ where
                     file_id: entry.file_id,
                     is_dir: entry.metadata.is_dir,
                     size: entry.metadata.size,
-                    allocated: None,
+                    allocated: entry.metadata.allocated,
                     modified: entry.metadata.modified,
                     flags: links.flags(entry),
                 },

@@ -134,6 +134,27 @@ pub(crate) fn read_available(
     Ok(buffer)
 }
 
+/// The longest target of a symbolic link. Linux permits 4,095 bytes.
+const MAX_LINK_TARGET: u64 = 64 * 1024;
+
+/// Read the target of a symbolic link that is stored like the content of a file.
+pub(crate) fn read_link_target(
+    path: &str,
+    is_link: bool,
+    size: u64,
+    read: impl FnMut(u64, &mut [u8]) -> FsResult<usize>,
+) -> FsResult<Vec<u8>> {
+    if !is_link {
+        return Err(FsError::InvalidPath(path.to_string()));
+    }
+    if size > MAX_LINK_TARGET {
+        return Err(FsError::Filesystem(format!(
+            "the symbolic link {path} states a target of {size} bytes"
+        )));
+    }
+    read_up_to(size, read)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

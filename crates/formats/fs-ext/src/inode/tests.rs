@@ -517,3 +517,34 @@ fn ea_inode_refcount_reads_1_for_fixture_ea_inode_536() {
         "EA inode 536 refcount must be 1 (referenced once by ea_inode_file)"
     );
 }
+
+#[test]
+fn the_unit_of_the_allocated_blocks_depends_on_the_huge_file_flags() {
+    use crate::feature_flags::RoCompatFeatures;
+
+    let record = |flags: InodeFlags| {
+        let mut record = [0_u8; 256];
+        record[..2].copy_from_slice(&0x81A4_u16.to_le_bytes());
+        record[0x04..0x08].copy_from_slice(&5000_u32.to_le_bytes());
+        record[0x1C..0x20].copy_from_slice(&24_u32.to_le_bytes());
+        record[0x20..0x24].copy_from_slice(&flags.bits().to_le_bytes());
+        record[0x74..0x76].copy_from_slice(&1_u16.to_le_bytes());
+        record
+    };
+    let plain = Ext::single_group_for_test();
+    let huge = Ext {
+        ro_compat: RoCompatFeatures::HUGE_FILE,
+        ..Ext::single_group_for_test()
+    };
+    let high = 1_u64 << 32;
+    for (ext, flags, expected) in [
+        (&plain, InodeFlags::HUGE_FILE_FL, 24 * 512),
+        (&huge, InodeFlags::empty(), (high + 24) * 512),
+        (&huge, InodeFlags::HUGE_FILE_FL, (high + 24) * 4096),
+        // Linux adds the sectors of the inline data.
+        (&plain, InodeFlags::INLINE_DATA_FL, 24 * 512 + 5120),
+    ] {
+        let inode = ext.parse_inode(12, &record(flags)).expect("an inode");
+        assert_eq!(inode.allocated_bytes(), Some(expected), "{flags:?}");
+    }
+}
