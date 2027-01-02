@@ -344,16 +344,14 @@ impl<F: Format> TargetFilesystem for FormatFilesystem<F> {
     ) -> FsResult<ListOutcome> {
         let target = directory.context::<TargetOf<F>>()?;
         let path = directory.path();
-        match self
+        let listed = self
             .format
-            .list_from(&target.node, path, from, detail, visit)
-        {
-            Some(outcome) => outcome,
-            None => {
-                let entries = self.opened_directory_entries(directory)?;
-                Ok(list_entries(entries, from, visit))
-            }
+            .list_from(&target.node, path, from, detail, visit);
+        if let Some(outcome) = listed {
+            return outcome;
         }
+        let entries = self.opened_directory_entries(directory)?;
+        Ok(list_entries(entries, from, visit))
     }
 
     fn details(&self, file: FileRef<'_>, want: DetailMask) -> FsResult<FsDetails> {
