@@ -52,24 +52,28 @@ fn write_runs(image: &mut [u8], text: &str) {
     }
 }
 
-fn arrays() -> Vec<Array> {
-    let mut arrays = Vec::new();
-    for line in ARRAYS.lines() {
-        if let Some(name) = line.strip_prefix("array ") {
-            arrays.push(Array {
-                name,
-                ..Array::default()
-            });
-            continue;
-        }
-        let array = arrays.last_mut().expect("an array");
+fn arrays() -> impl Iterator<Item = (&'static str, &'static str)> {
+    ARRAYS
+        .split("array ")
+        .skip(1)
+        .map(|text| text.split_once('\n').expect("the lines of the array"))
+}
+
+fn parse((name, text): (&'static str, &'static str)) -> Array {
+    let mut array = Array {
+        name,
+        ..Array::default()
+    };
+    for line in text.lines() {
         let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
         match word {
             "member" => array.images.push(vec![0; number(rest)]),
             "like" => {
-                let before = array.images.len() - 2;
-                let image = array.images[before].clone();
-                array.images[before + 1] = image;
+                let [.., before, image] = array.images.as_mut_slice() else {
+                    panic!("no member before");
+                };
+                let length = before.len().min(image.len());
+                image[..length].copy_from_slice(&before[..length]);
             }
             "size" => array.size = Some(number(rest)),
             "data" => {
@@ -91,14 +95,11 @@ fn arrays() -> Vec<Array> {
             }
         }
     }
-    arrays
+    array
 }
 
 fn array(name: &str) -> Array {
-    arrays()
-        .into_iter()
-        .find(|array| array.name == name)
-        .expect("the array")
+    parse(arrays().find(|array| array.0 == name).expect("the array"))
 }
 
 fn check_places(array: &Array, map: &BlockMap) {
@@ -125,7 +126,7 @@ fn check_places(array: &Array, map: &BlockMap) {
 #[test]
 fn the_kernel_puts_the_data_where_the_map_says() {
     let mut count = 0;
-    for array in arrays() {
+    for array in arrays().map(parse) {
         let Some(size) = array.size else {
             continue;
         };
@@ -135,7 +136,7 @@ fn the_kernel_puts_the_data_where_the_map_says() {
         check_places(&array, &map);
         count += 1;
     }
-    assert_eq!(count, 30);
+    assert_eq!(count, 31);
 }
 
 #[test]

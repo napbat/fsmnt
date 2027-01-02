@@ -4,7 +4,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use fsmnt_parser_core::io::{Read, Seek};
-use fsmnt_parser_core::partition::{GptHeader, GptPartitionEntry, Mbr};
+use fsmnt_parser_core::partition::{GptHeader, GptPartitionEntry, Mbr, MbrPartitionEntry};
 
 use crate::error::Result;
 use crate::field::{BLOCK, read_at, read_block};
@@ -68,7 +68,11 @@ pub(crate) fn private_headers<R: Read + Seek>(
             .collect(),
             certain: false,
         }
-    } else if mbr.partitions.iter().any(|entry| entry.is_gpt_protective()) {
+    } else if mbr
+        .partitions
+        .iter()
+        .any(MbrPartitionEntry::is_gpt_protective)
+    {
         let Some((first, last)) = metadata_partition(reader, length, sector_size)? else {
             return Ok(None);
         };

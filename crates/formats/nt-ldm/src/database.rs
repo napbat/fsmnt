@@ -143,8 +143,8 @@ impl Header {
         if slots_start < BLOCK || slots_start > slots_end || !fits {
             return Err(malformed(STRUCTURE, "the slots are not in the region"));
         }
-        let slots_length = slots_end - slots_start;
-        if slots_length > MAX_LENGTH || slots_length / slot_length > MAX_SLOTS {
+        let size = slots_end - slots_start;
+        if size > MAX_LENGTH || size / slot_length > MAX_SLOTS {
             return Err(malformed(STRUCTURE, "it is too large"));
         }
         let (sequence, counts) = if state == DatabaseState::Commit {

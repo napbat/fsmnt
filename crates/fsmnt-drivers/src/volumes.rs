@@ -227,6 +227,18 @@ impl Manager for Md {
     }
 
     fn volumes(members: &[Self::Member]) -> Result<Vec<ManagedVolume>, Box<dyn Error>> {
+        for member in members {
+            let name = member.name();
+            if member.has_bad_blocks() {
+                warn!(%name, "a disk of the RAID lists bad blocks; they are read as they are");
+            }
+            if member.has_journal() {
+                warn!(%name, "the RAID has a journal, which is not replayed; the last writes can be missing");
+            }
+            if member.synced().is_some() {
+                warn!(%name, "the RAID was not in sync; data that comes from the parity can be old");
+            }
+        }
         Ok(linux_md::volumes(members)?)
     }
 }

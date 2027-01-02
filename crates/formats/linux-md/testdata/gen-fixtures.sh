@@ -134,7 +134,7 @@ class Array:
             found = self.places(images)
             step = CHUNK // BLOCK
             chunks = range(0, self.size // BLOCK, step)
-            if len(chunks) > 60:
+            if len(chunks) > (60 if parity else 120):
                 chunks = list(chunks[:40]) + list(chunks[-2:])
             if parity or len(images) > 2:
                 places = (f"{n}=" + ",".join(f"{m}:{b}" for m, b in found[n]) for n in chunks)

@@ -10,9 +10,6 @@ license.workspace = true
 fsmnt-parser-core = { workspace = true, default-features = false }
 thiserror = { workspace = true }
 
-[dev-dependencies]
-fsmnt-testkit = { workspace = true }
-
 [features]
 default = []
 std = ["fsmnt-parser-core/std", "thiserror/std"]

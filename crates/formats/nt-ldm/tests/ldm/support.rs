@@ -284,7 +284,13 @@ impl Group {
             }
         }
         slots.sort_by_key(|(from_end, _)| *from_end);
-        for (index, slot) in bytes.chunks_exact_mut(SLOT).skip(4).enumerate() {
+        for (index, slot) in bytes
+            .as_chunks_mut::<SLOT>()
+            .0
+            .iter_mut()
+            .skip(4)
+            .enumerate()
+        {
             slot[..4].copy_from_slice(b"VBLK");
             if let Some((_, content)) = slots.get(index) {
                 slot[..content.len()].copy_from_slice(content);
@@ -412,6 +418,10 @@ pub fn member(disk: Vec<u8>) -> Member {
 }
 
 /// Returns the place at a sector of the public region of an MBR disk.
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "a column of a mapping is an `Option`"
+)]
 pub fn at(member: usize, sector: u64) -> Option<Place> {
     Some(Place {
         member,

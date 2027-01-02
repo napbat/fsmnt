@@ -776,7 +776,9 @@ dependencies = [
  "fsmnt-testkit",
  "fsmnt-vfs",
  "linux-lvm",
+ "linux-md",
  "nt-bitlocker",
+ "nt-ldm",
  "tracing",
 ]
 
@@ -1074,7 +1076,6 @@ name = "linux-md"
 version = "0.5.0"
 dependencies = [
  "fsmnt-parser-core",
- "fsmnt-testkit",
  "thiserror",
 ]
 

@@ -17,7 +17,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 
 commit=1eafb653ac6347a9d4281848c8295f9daffb1613
 sha256=981e7e2c39baf7351faf44b88f0b17941cad3e0255f734ce255295e722d2d7d9
-archive="$(mktemp)"
+archive=ldm-data.tar.xz
 trap 'rm -f "$archive"' EXIT
 
 curl -fsSL -o "$archive" \

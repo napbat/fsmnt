@@ -35,7 +35,10 @@ fn find(disks: &[&PathBuf]) -> ManagedVolumes {
 fn a_volume_on_a_raid_is_read_from_any_two_of_three_disks() {
     let directory = tempfile::tempdir().expect("temp dir");
     let disks = disks(directory.path());
-    let mut numbers = (1..=3000).map(|number| number.to_string()).collect::<Vec<_>>().join("\n");
+    let mut numbers = (1..=3000)
+        .map(|number| number.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
     numbers.push('\n');
     for (present, degraded) in [
         (vec![0, 1, 2], false),
@@ -49,7 +52,11 @@ fn a_volume_on_a_raid_is_read_from_any_two_of_three_disks() {
         assert!(found.unreadable.is_empty(), "{:?}", found.unreadable);
         let managers: Vec<_> = found.volumes.iter().map(ManagedVolume::manager).collect();
         assert_eq!(managers, [VolumeManager::LinuxMd, VolumeManager::LinuxLvm]);
-        let holds: Vec<_> = found.volumes.iter().map(ManagedVolume::holds_volumes).collect();
+        let holds: Vec<_> = found
+            .volumes
+            .iter()
+            .map(ManagedVolume::holds_volumes)
+            .collect();
         assert_eq!(holds, [true, false]);
         assert_eq!(found.volumes[0].is_degraded(), degraded);
 

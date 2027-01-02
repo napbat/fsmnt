@@ -160,7 +160,9 @@ fn impossible_sizes_of_the_database_are_refused() {
 /// matter, but there must be no panic.
 #[test]
 fn a_flipped_bit_does_not_panic() {
-    let clean = group_of(256, 1, Some((128, 1)), PART).mbr_disk(2);
+    let mut clean = group_of(256, 1, Some((128, 1)), PART).mbr_disk(2);
+    // Without the free slots, a read is short.
+    put(&mut clean, MBR_DATABASE + 0x04, &9_u32.to_be_bytes());
     let used = MBR_DATABASE..MBR_DATABASE + SECTOR + 5 * 128;
     let length = clean.len() as u64;
     let mut reader = Cursor::new(clean);
