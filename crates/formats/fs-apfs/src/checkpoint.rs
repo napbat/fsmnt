@@ -10,7 +10,7 @@
 
 use alloc::vec::Vec;
 
-use fsmnt_parser_core::memory::{try_push, try_to_vec, try_zeroed};
+use fsmnt_parser_core::memory::{sort_by_key, try_push, try_to_vec, try_zeroed};
 use fsmnt_parser_core::traverse::{FsId, FsIdSet};
 use zerocopy::{FromBytes, I64, Immutable, KnownLayout, LittleEndian as LE, U32, U64, Unaligned};
 
@@ -379,7 +379,7 @@ fn read_descriptor_tree<R: Read + Seek>(
             }
         }
     }
-    fragments.sort_unstable_by_key(|fragment| fragment.start_index);
+    sort_by_key(&mut fragments, |fragment| fragment.start_index);
     let overlap = fragments.windows(2).any(|pair| {
         pair[0]
             .start_index
@@ -464,7 +464,7 @@ pub fn latest_checkpoint<R: Read + Seek>(
         }
     }
     // Newest transaction first.
-    candidates.sort_unstable_by_key(|sb| core::cmp::Reverse(sb.xid.0));
+    sort_by_key(&mut candidates, |sb| core::cmp::Reverse(sb.xid.0));
 
     for superblock in candidates {
         if let Some(mappings) =

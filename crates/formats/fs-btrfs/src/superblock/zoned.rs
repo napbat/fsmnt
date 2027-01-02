@@ -1,6 +1,6 @@
 use alloc::vec::Vec;
 
-use fsmnt_parser_core::memory::{try_push, try_to_vec};
+use fsmnt_parser_core::memory::{sort_by_key, try_push, try_to_vec};
 
 use crate::{BtrfsError, Result};
 
@@ -148,7 +148,7 @@ impl BtrfsZonedDevice {
         if !zone_size.is_power_of_two() || !(MIN_ZONE_SIZE..=MAX_ZONE_SIZE).contains(&zone_size) {
             return Err(BtrfsError::InvalidZoneSize { actual: zone_size });
         }
-        zones.sort_unstable_by_key(BtrfsZone::start);
+        sort_by_key(&mut zones, BtrfsZone::start);
         let mut previous_end = None;
         for zone in &zones {
             validate_zone(*zone, zone_size)?;

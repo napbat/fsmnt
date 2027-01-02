@@ -3,13 +3,14 @@
 mod backup;
 mod zoned;
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use crate::checksum::ChecksumType;
 use crate::chunk::{MIN_SYSTEM_CHUNK_ARRAY_SIZE, parse_system_chunks};
 use crate::error::{BtrfsError, Result};
 use fsmnt_parser_core::io::ReadAt;
-use fsmnt_parser_core::memory::{try_to_vec, try_zeroed};
+use fsmnt_parser_core::memory::{try_box, try_to_vec, try_zeroed};
 use zerocopy::{
     FromBytes, Immutable, IntoBytes, KnownLayout, LittleEndian as LE, U16, U32, U64, Unaligned,
 };
@@ -162,7 +163,8 @@ pub struct BtrfsSuperblock {
     log_root_level: u8,
     device_id: u64,
     device_uuid: [u8; 16],
-    label: [u8; LABEL_SIZE],
+    /// Without the bytes after the first null byte.
+    label: Vec<u8>,
     system_chunk_array: Vec<u8>,
     root_backups: Vec<BtrfsRootBackup>,
 }
@@ -237,6 +239,7 @@ impl BtrfsSuperblock {
             raw.generation.get(),
         )?;
         validate_device_item(raw, incompat_flags, geometry.sector_size)?;
+        let label = raw.label.split(|byte| *byte == 0).next().unwrap_or(&[]);
         let system_chunk_array = parse_system_chunk_array(raw)?;
         parse_system_chunks(&system_chunk_array, geometry.sector_size, incompat_flags)?;
 
@@ -270,7 +273,7 @@ impl BtrfsSuperblock {
             log_root_level: roots.log_root_level,
             device_id: raw.device.device_id.get(),
             device_uuid: raw.device.uuid,
-            label: raw.label,
+            label: try_to_vec(label)?,
             system_chunk_array,
             root_backups,
         })
@@ -516,12 +519,7 @@ impl BtrfsSuperblock {
     /// Volume label bytes, truncated at the first null byte.
     #[must_use]
     pub fn label_bytes(&self) -> &[u8] {
-        let length = self
-            .label
-            .iter()
-            .position(|byte| *byte == 0)
-            .unwrap_or(self.label.len());
-        &self.label[..length]
+        &self.label
     }
 
     /// UTF-8 volume label, or `None` when the on-disk label is not UTF-8.
@@ -531,7 +529,7 @@ impl BtrfsSuperblock {
     }
 }
 
-pub(crate) fn read_best_superblock<R: ReadAt>(reader: &R) -> Result<BtrfsSuperblock> {
+pub(crate) fn read_best_superblock<R: ReadAt>(reader: &R) -> Result<Box<BtrfsSuperblock>> {
     let locations = SUPERBLOCK_MIRROR_OFFSETS.map(|mirror_address| SuperblockLocation {
         read_offset: mirror_address,
         mirror_address,
@@ -542,7 +540,7 @@ pub(crate) fn read_best_superblock<R: ReadAt>(reader: &R) -> Result<BtrfsSuperbl
 pub(crate) fn read_best_zoned_superblock<R: ReadAt>(
     reader: &R,
     zoned: &BtrfsZonedDevice,
-) -> Result<BtrfsSuperblock> {
+) -> Result<Box<BtrfsSuperblock>> {
     let locations = zoned.superblock_locations()?;
     let superblock = read_best_superblock_at_locations(reader, locations)?;
     if !superblock.is_zoned() {
@@ -582,12 +580,12 @@ pub fn probe_zoned_superblock<R: ReadAt + ?Sized>(
     Ok(false)
 }
 
-fn read_best_superblock_at_locations<R, I>(reader: &R, locations: I) -> Result<BtrfsSuperblock>
+fn read_best_superblock_at_locations<R, I>(reader: &R, locations: I) -> Result<Box<BtrfsSuperblock>>
 where
     R: ReadAt,
     I: IntoIterator<Item = SuperblockLocation>,
 {
-    let mut best: Option<BtrfsSuperblock> = None;
+    let mut best: Option<Box<BtrfsSuperblock>> = None;
     let mut first_error = None;
     for location in locations {
         let candidate = read_superblock_at(reader, location);
@@ -610,13 +608,15 @@ where
     best.ok_or_else(|| first_error.unwrap_or(BtrfsError::ZonedSuperblockNotFound))
 }
 
+#[inline(never)]
 fn read_superblock_at<R: ReadAt>(
     reader: &R,
     location: SuperblockLocation,
-) -> Result<BtrfsSuperblock> {
+) -> Result<Box<BtrfsSuperblock>> {
     let mut data = try_zeroed(SUPERBLOCK_SIZE)?;
     reader.read_exact_at(location.read_offset, &mut data)?;
-    BtrfsSuperblock::from_bytes_at(&data, location.mirror_address)
+    let superblock = BtrfsSuperblock::from_bytes_at(&data, location.mirror_address)?;
+    Ok(try_box(superblock)?)
 }
 
 fn validate_header(

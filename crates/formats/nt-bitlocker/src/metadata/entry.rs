@@ -14,6 +14,7 @@ pub const ENTRY_TYPE_VMK: u16 = 0x0002;
 pub const ENTRY_TYPE_FVEK: u16 = 0x0003;
 
 /// Value type constants.
+pub const VALUE_TYPE_KEY: u16 = 0x0001;
 pub const VALUE_TYPE_STRETCH_KEY: u16 = 0x0003;
 pub const VALUE_TYPE_AES_CCM: u16 = 0x0005;
 pub const VALUE_TYPE_VMK: u16 = 0x0008;

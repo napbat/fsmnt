@@ -20,7 +20,7 @@ use crate::checksum;
 use crate::error::{ApfsError, Result};
 use crate::extent::{FileExtent, J_FILE_EXTENT_LEN_MASK};
 use crate::io::{Read, Seek};
-use fsmnt_parser_core::memory::{try_push, try_to_vec};
+use fsmnt_parser_core::memory::{sort_by_key, try_push, try_to_vec};
 use fsmnt_parser_core::traverse::{FsId, FsIdSet};
 
 /// Size of a `fext_tree_key_t` — `private_id` (8) + `logical_addr` (8).
@@ -114,7 +114,7 @@ impl FextTree {
                 }
             }
         }
-        extents.sort_unstable_by_key(|(id, extent)| (*id, extent.logical_addr));
+        sort_by_key(&mut extents, |(id, extent)| (*id, extent.logical_addr));
         let mut files = Vec::new();
         for file in extents.chunk_by(|(left, _), (right, _)| left == right) {
             let mut runs = Vec::new();

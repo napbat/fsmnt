@@ -25,7 +25,7 @@ zerocopy = { workspace = true, features = ["derive"] }
 zeroize = { workspace = true }
 
 [dev-dependencies]
-fsmnt-testkit = { workspace = true }
+fsmnt-testkit = { workspace = true, features = ["bitlocker"] }
 
 [features]
 default = []

@@ -1,9 +1,10 @@
 //! Btrfs extent decompression with reusable output storage.
 
+use alloc::boxed::Box;
 use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
 
-use fsmnt_parser_core::memory::OutOfMemory;
+use fsmnt_parser_core::memory::{OutOfMemory, try_box_with};
 use miniz_oxide::inflate::TINFLStatus;
 use miniz_oxide::inflate::core::{DecompressorOxide, decompress as inflate, inflate_flags};
 
@@ -17,9 +18,8 @@ mod zstd;
 /// Memory of the decoders that one extent after the other can use.
 #[derive(Default)]
 pub(super) struct DecodeScratch {
-    /// Empty until the first zlib extent. One element then: the state has
-    /// about 10 KiB, which is too much for the stack of a driver.
-    zlib: Vec<DecompressorOxide>,
+    /// The state has about 10 KiB, which is too much for the stack of a driver.
+    zlib: Option<Box<DecompressorOxide>>,
     lzo: Vec<u8>,
     #[cfg(feature = "zstd")]
     zstd: Vec<u8>,
@@ -110,18 +110,18 @@ pub(super) fn decompress_into(
     })
 }
 
+#[inline(never)]
 fn decompress_zlib(
     data: &[u8],
     output_length: usize,
-    state: &mut Vec<DecompressorOxide>,
+    state: &mut Option<Box<DecompressorOxide>>,
     output: &mut Vec<u8>,
 ) -> Result<(), Failure> {
     resize_output(output, output_length)?;
-    if state.is_empty() {
-        state.try_reserve_exact(1)?;
-        state.resize_with(1, DecompressorOxide::new);
-    }
-    let decoder = &mut state[0];
+    let decoder = match state {
+        Some(decoder) => decoder,
+        None => state.insert(try_box_with(DecompressorOxide::new)?),
+    };
     decoder.init();
     let (status, _, decoded_length) = inflate(
         decoder,
@@ -146,6 +146,7 @@ fn decompress_zlib(
 
 /// Decodes the LZO container of Btrfs: the total length, and then a segment with
 /// its length for each sector. No length crosses the end of a sector.
+#[inline(never)]
 fn decompress_lzo(
     data: &[u8],
     output_length: usize,

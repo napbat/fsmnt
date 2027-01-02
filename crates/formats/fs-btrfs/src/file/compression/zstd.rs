@@ -1,7 +1,9 @@
 //! The first zstd frame of an extent, decoded without a heap allocation.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
+use fsmnt_parser_core::memory::try_box;
 use structured_zstd::decoding::workspace::{
     DecodeLimits, LimitExceeded, MalformedInput, WorkBudget, WorkspaceConfigError,
     WorkspaceDecodeError, WorkspaceDecoder, workspace_bytes,
@@ -33,39 +35,48 @@ pub(super) fn decompress(
 ) -> Result<(), Failure> {
     resize_output(output, output_length)?;
     let frame = first_frame(data);
-    let mut decoded = decode_frame(frame, BTRFS_WINDOW, workspace, output)?;
-    if let Err(WorkspaceDecodeError::Limit(LimitExceeded::Window { requested, .. })) = decoded
-        && requested <= MAX_WINDOW
-    {
-        decoded = decode_frame(frame, requested, workspace, output)?;
-    }
-    let decoded_length = decoded.map_err(|error| fault_of(&error))?;
+    let decoded_length = match decode_frame(frame, BTRFS_WINDOW, workspace, output) {
+        Err(Failure::Encoded(DecompressionFault::Window { requested }))
+            if requested <= MAX_WINDOW =>
+        {
+            decode_frame(frame, requested, workspace, output)?
+        }
+        decoded => decoded?,
+    };
     check_decoded_length(decoded_length, output_length)
 }
 
 /// Decodes `frame` until its end or until `output` is full.
-///
-/// The outer error is a failed allocation, the inner one comes from the frame.
 fn decode_frame(
     frame: &[u8],
     max_window: u64,
     workspace: &mut Vec<u8>,
     output: &mut [u8],
-) -> Result<Result<usize, WorkspaceDecodeError>, Failure> {
+) -> Result<usize, Failure> {
     // The window has a fixed upper limit, so only a tiny address space fails.
-    let configured = |_: WorkspaceConfigError| Failure::Memory;
-    let needed = workspace_bytes(max_window).map_err(configured)?;
+    let needed = workspace_bytes(max_window).map_err(|_| Failure::Memory)?;
     if workspace.len() < needed {
         resize_output(workspace, needed)?;
     }
-    let mut decoder =
-        WorkspaceDecoder::new(workspace, DecodeLimits::new(max_window)).map_err(configured)?;
+    let mut decoder = boxed_decoder(workspace, max_window)?;
     // The length of the frame already limits the work: a block has at least
     // three bytes of input and at most 128 KiB of output.
     let mut work = WorkBudget::new(u64::MAX);
-    Ok(decoder
-        .step(frame, true, output, &mut work)
-        .map(|progress| progress.produced))
+    match decoder.step(frame, true, output, &mut work) {
+        Ok(progress) => Ok(progress.produced),
+        Err(error) => Err(fault_of(&error).into()),
+    }
+}
+
+/// Makes the decoder, which has too many fields for the stack of the decoding.
+#[inline(never)]
+fn boxed_decoder(
+    workspace: &mut [u8],
+    max_window: u64,
+) -> Result<Box<WorkspaceDecoder<'_>>, Failure> {
+    let decoder = WorkspaceDecoder::new(workspace, DecodeLimits::new(max_window))
+        .map_err(|_: WorkspaceConfigError| Failure::Memory)?;
+    Ok(try_box(decoder)?)
 }
 
 const fn fault_of(error: &WorkspaceDecodeError) -> DecompressionFault {

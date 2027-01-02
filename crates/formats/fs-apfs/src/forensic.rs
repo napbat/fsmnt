@@ -17,7 +17,7 @@ use crate::inode::{Inode, ROOT_DIR_INO_NUM};
 use crate::io::{Read, Seek};
 use crate::sorted::SortedRecords;
 use crate::time::ApfsTimestamp;
-use fsmnt_parser_core::memory::{try_collect, try_push, try_to_string};
+use fsmnt_parser_core::memory::{sort_by, try_collect, try_push, try_to_string};
 
 /// Maximum directory depth walked while building a timeline.
 const MAX_TIMELINE_DEPTH: u32 = 256;
@@ -122,7 +122,7 @@ pub fn build_timeline<T: Read + Seek>(
         push_events(&mut events, root, ROOT_DIR_INO_NUM, "/")?;
     }
     walk_timeline(&inodes, &children, &mut events)?;
-    events.sort_unstable_by(|a, b| {
+    sort_by(&mut events, |a, b| {
         (a.time, a.obj_id, &a.path, a.kind as u8).cmp(&(b.time, b.obj_id, &b.path, b.kind as u8))
     });
     Ok(events)
@@ -190,7 +190,7 @@ pub fn build_clone_map(files: &[(u64, Vec<ClassifiedExtent>)]) -> Result<Vec<Clo
             try_push(&mut uses, (extent.extent.phys_block_num, *obj_id))?;
         }
     }
-    uses.sort_unstable();
+    sort_by(&mut uses, Ord::cmp);
     uses.dedup();
 
     let mut clone_sets = Vec::new();

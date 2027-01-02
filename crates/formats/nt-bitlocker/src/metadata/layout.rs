@@ -195,20 +195,6 @@ pub struct AesCcmBody {
 
 const _: () = assert!(size_of::<AesCcmBody>() == 28);
 
-/// External key datum body (24-byte fixed prefix, after the datum header).
-///
-/// The remaining bytes after this prefix are nested datum entries.
-#[derive(Debug, Clone, Copy, FromBytes, Immutable, KnownLayout, Unaligned)]
-#[repr(C, packed)]
-pub struct ExternalKeyBody {
-    /// External key identifier GUID.
-    pub guid: [u8; 16],
-    /// Reserved / unknown (8 bytes).
-    pub _reserved: U64,
-}
-
-const _: () = assert!(size_of::<ExternalKeyBody>() == 24);
-
 /// Optional 2-byte algorithm ID prefix on an FVEK blob.
 ///
 /// When the decrypted FVEK is longer than the encryption method requires,

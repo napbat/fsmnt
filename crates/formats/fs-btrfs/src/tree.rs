@@ -7,7 +7,7 @@ use crate::checksum::ChecksumType;
 use crate::item::{CHUNK_TREE_OBJECT_ID, FS_TREE_OBJECT_ID, ROOT_TREE_OBJECT_ID};
 use crate::key::{DiskKey, RawDiskKey};
 use crate::{BtrfsError, Result};
-use fsmnt_parser_core::memory::try_to_vec;
+use fsmnt_parser_core::memory::{try_push, try_to_vec};
 use zerocopy::{
     FromBytes, Immutable, IntoBytes, KnownLayout, LittleEndian as LE, U32, U64, Unaligned,
 };
@@ -135,6 +135,13 @@ pub(crate) struct BlockHeader {
 pub(crate) struct TreeBlock {
     header: BlockHeader,
     data: Vec<u8>,
+}
+
+/// The result of [`TreeBlock::find_predecessor`].
+pub(crate) enum Predecessor {
+    /// The item is below this child.
+    Below(BlockPointer),
+    Found(Option<TreeItem>),
 }
 
 impl BlockHeader {
@@ -335,6 +342,38 @@ impl TreeBlock {
                 },
             ))
         })
+    }
+
+    /// Adds the items from `start` to `end` to `items`, and the children that can
+    /// hold such items to `pending`.
+    // Not inline, so its iterators are not on the stack while a walk reads a block.
+    #[inline(never)]
+    pub(crate) fn collect_range(
+        &self,
+        start: &DiskKey,
+        end: &DiskKey,
+        items: &mut Vec<TreeItem>,
+        pending: &mut Vec<BlockPointer>,
+    ) -> Result<()> {
+        for item in self.items() {
+            if item.key >= *start && item.key <= *end {
+                try_push(items, item.to_item()?)?;
+            }
+        }
+        for child in self.children_in(*start, *end) {
+            try_push(pending, child)?;
+        }
+        Ok(())
+    }
+
+    /// Looks for the item with the largest key that is not after `target`.
+    #[inline(never)]
+    pub(crate) fn find_predecessor(&self, target: &DiskKey) -> Result<Predecessor> {
+        if let Some((_, child)) = self.children().rev().find(|(key, _)| key <= target) {
+            return Ok(Predecessor::Below(child));
+        }
+        let item = self.items().rev().find(|item| item.key <= *target);
+        Ok(Predecessor::Found(item.map(ItemRef::to_item).transpose()?))
     }
 
     /// The children that can hold a key from `start` to `end`.

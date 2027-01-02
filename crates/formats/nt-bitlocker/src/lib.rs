@@ -45,7 +45,7 @@ pub use keys::{Credential, SecretBytes, UnlockMethod};
 pub use metadata::entry::{DatumHeader, DatumIter};
 pub use metadata::fve_block::FveBlock;
 pub use metadata::header::VolumeHeader;
-pub use metadata::vmk::{AesCcmDatum, ExternalKeyDatum, StretchKeyDatum, VmkDatum};
+pub use metadata::vmk::{AesCcmDatum, StretchKeyDatum, VmkDatum};
 pub use metadata::{
     BitLockerMetadata, BitLockerVolume, BlockStatus, EncryptionMethod, EncryptionState,
     KeyProtectorInfo, MetadataDiagnostics, ProtectorType,

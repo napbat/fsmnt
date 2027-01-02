@@ -29,11 +29,12 @@ impl<R: ReadAt> Btrfs<R> {
             return Ok(());
         }
         let root = self.lookup_tree_root(RAID_STRIPE_TREE_OBJECT_ID)?;
-        self.read_tree_block(root.into(), root.tree_id)?;
-        self.raid_stripe_root = Some(root);
+        self.read_tree_block(&root.into(), root.tree_id)?;
+        self.state.raid_stripe_root = Some(root);
         Ok(())
     }
 
+    #[inline(never)]
     pub(super) fn map_raid_stripe(
         &self,
         chunk: &ChunkMapping,
@@ -41,6 +42,7 @@ impl<R: ReadAt> Btrfs<R> {
         requested: usize,
     ) -> Result<MappedSegment> {
         let root = self
+            .state
             .raid_stripe_root
             .ok_or(BtrfsError::RaidStripeMissing { logical })?;
         let target = DiskKey {

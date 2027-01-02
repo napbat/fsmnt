@@ -58,7 +58,7 @@ impl<R: ReadAt> Btrfs<R> {
         mut visit: impl FnMut(BtrfsRecord),
     ) -> Result<u64> {
         let root = self.lookup_tree_root(tree_id)?;
-        let generation = self.active_generation;
+        let generation = self.state.active_generation;
         let mut unreadable = 0;
         let mut done = 0;
         // See `collect_items_raw`: no block can come two times.
@@ -69,7 +69,7 @@ impl<R: ReadAt> Btrfs<R> {
                 return Err(BtrfsError::Cancelled);
             }
             done += 1;
-            let block = match self.read_tree_block(next, tree_id) {
+            let block = match self.read_tree_block(&next, tree_id) {
                 Ok(block) => block,
                 Err(BtrfsError::OutOfMemory) => return Err(BtrfsError::OutOfMemory),
                 Err(_) => {
@@ -78,7 +78,7 @@ impl<R: ReadAt> Btrfs<R> {
                 }
             };
             for item in block.items() {
-                if self.log_overlay.replaces(tree_id, item.key) {
+                if self.state.log_overlay.replaces(tree_id, item.key) {
                     continue;
                 }
                 match visit_item(tree_id, item, generation, &mut visit) {
@@ -90,9 +90,9 @@ impl<R: ReadAt> Btrfs<R> {
             for (_, child) in block.children().rev() {
                 try_push(&mut pending, child)?;
             }
-            self.node_buffers.put(block.into_data());
+            self.state.node_buffers.put(block.into_data());
         }
-        for item in self.log_overlay.logged_items(tree_id) {
+        for item in self.state.log_overlay.logged_items(tree_id) {
             if visit_item(tree_id, item.into(), generation, &mut visit).is_err() {
                 unreadable += 1;
             }
@@ -109,7 +109,7 @@ impl<R: ReadAt> Btrfs<R> {
     ///
     /// Returns an error if the volume cannot be initialized.
     pub fn has_tree_log(&self, tree_id: u64) -> Result<bool> {
-        Ok(!self.log_overlay.logged_items(tree_id).is_empty())
+        Ok(!self.state.log_overlay.logged_items(tree_id).is_empty())
     }
 
     /// Whether the subvolume `tree_id` belongs in the directory `directory` of

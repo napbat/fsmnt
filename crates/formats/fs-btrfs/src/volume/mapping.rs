@@ -3,7 +3,7 @@
 use fsmnt_parser_core::io::ReadAt;
 
 use super::Btrfs;
-use crate::chunk::{MappedSegment, PhysicalLocation};
+use crate::chunk::{MappedSegment, PhysicalLocation, Raid56Segment};
 use crate::{BtrfsError, Result, raid56};
 
 #[derive(Clone, Copy)]
@@ -71,6 +71,7 @@ impl<R: ReadAt> Btrfs<R> {
         Ok(())
     }
 
+    #[inline(never)]
     fn map_segment(
         &self,
         logical: u64,
@@ -78,6 +79,7 @@ impl<R: ReadAt> Btrfs<R> {
         purpose: MappingPurpose,
     ) -> Result<MappedSegment> {
         let source = self
+            .state
             .chunks
             .iter()
             .find(|chunk| chunk.contains(logical))
@@ -104,6 +106,7 @@ impl<R: ReadAt> Btrfs<R> {
             maximum = translation.length;
         }
         let target = self
+            .state
             .chunks
             .iter()
             .find(|chunk| chunk.contains(mapped_logical))
@@ -120,6 +123,7 @@ impl<R: ReadAt> Btrfs<R> {
         }
     }
 
+    #[inline(never)]
     fn read_mapped_segment(
         &self,
         segment: &MappedSegment,
@@ -128,31 +132,7 @@ impl<R: ReadAt> Btrfs<R> {
         logical: u64,
     ) -> Result<()> {
         if let Some(recovery) = &segment.raid56 {
-            if preferred_replica == 0
-                && let Some(location) = segment.locations.first()
-                && self.read_physical_exact(*location, output).is_ok()
-            {
-                return Ok(());
-            }
-            let forced_missing = recovery.forced_missing(preferred_replica);
-            return raid56::reconstruct_data(
-                recovery.data_stripes,
-                recovery.parity_stripes,
-                recovery.target_data,
-                forced_missing,
-                output,
-                |index, stripe_output| {
-                    let location =
-                        recovery
-                            .stripes
-                            .get(index)
-                            .ok_or(BtrfsError::Raid56RecoveryFailed {
-                                failures: recovery.parity_stripes.saturating_add(1),
-                                parity_stripes: recovery.parity_stripes,
-                            })?;
-                    self.read_physical_exact(*location, stripe_output)
-                },
-            );
+            return self.read_raid56_segment(segment, recovery, output, preferred_replica);
         }
 
         let location_count = segment.locations.len();
@@ -172,6 +152,40 @@ impl<R: ReadAt> Btrfs<R> {
             }
         }
         Err(last_error.unwrap_or(BtrfsError::LogicalAddressUnmapped { logical }))
+    }
+
+    #[inline(never)]
+    fn read_raid56_segment(
+        &self,
+        segment: &MappedSegment,
+        recovery: &Raid56Segment,
+        output: &mut [u8],
+        preferred_replica: usize,
+    ) -> Result<()> {
+        if preferred_replica == 0
+            && let Some(location) = segment.locations.first()
+            && self.read_physical_exact(*location, output).is_ok()
+        {
+            return Ok(());
+        }
+        raid56::reconstruct_data(
+            recovery.data_stripes,
+            recovery.parity_stripes,
+            recovery.target_data,
+            recovery.forced_missing(preferred_replica),
+            output,
+            |index, stripe_output| {
+                let location =
+                    recovery
+                        .stripes
+                        .get(index)
+                        .ok_or(BtrfsError::Raid56RecoveryFailed {
+                            failures: recovery.parity_stripes.saturating_add(1),
+                            parity_stripes: recovery.parity_stripes,
+                        })?;
+                self.read_physical_exact(*location, stripe_output)
+            },
+        )
     }
 
     fn read_physical_exact(&self, location: PhysicalLocation, output: &mut [u8]) -> Result<()> {

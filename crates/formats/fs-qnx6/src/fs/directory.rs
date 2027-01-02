@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use fsmnt_parser_core::memory::{try_push, try_to_vec, try_zeroed};
+use fsmnt_parser_core::memory::{sort_by, sort_by_key, try_push, try_to_vec, try_zeroed};
 
 use super::{
     DIRECTORY_ENTRY_BYTES, DIRECTORY_ENTRY_SIZE, DirectoryListing, DirectoryRecord,
@@ -174,17 +174,19 @@ impl<R: ReadAt> Qnx6<R> {
         let mut by_name = Vec::new();
         by_name.try_reserve_exact(entries.len())?;
         by_name.extend(0..entries.len());
-        by_name.sort_unstable_by(|left, right| entries[*left].name.cmp(&entries[*right].name));
+        sort_by(&mut by_name, |left, right| {
+            entries[*left].name.cmp(&entries[*right].name)
+        });
         deleted_entries.retain(|deleted| {
             by_name
                 .binary_search_by(|index| entries[*index].name.cmp(&deleted.name))
                 .is_err()
         });
-        deleted_entries.sort_unstable_by(|left, right| {
+        sort_by(&mut deleted_entries, |left, right| {
             (&left.name, left.record_offset).cmp(&(&right.name, right.record_offset))
         });
         deleted_entries.dedup_by(|later, first| later.name == first.name);
-        deleted_entries.sort_unstable_by_key(|entry| entry.record_offset);
+        sort_by_key(&mut deleted_entries, |entry| entry.record_offset);
         entries.try_reserve(deleted_entries.len())?;
         entries.append(&mut deleted_entries);
         Ok(entries)

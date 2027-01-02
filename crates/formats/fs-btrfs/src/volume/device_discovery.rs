@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use super::{Btrfs, BtrfsMembers, bootstrap_candidates};
 use crate::{BtrfsError, Result};
 use fsmnt_parser_core::io::ReadAt;
-use fsmnt_parser_core::memory::try_push;
+use fsmnt_parser_core::memory::{sort_by, try_push};
 
 /// Identity of one physical member referenced by a Btrfs chunk mapping.
 ///
@@ -73,12 +73,12 @@ impl<R: ReadAt> BtrfsMembers<R> {
 impl<R> Btrfs<R> {
     fn loaded_device_identities(&self) -> Result<Vec<BtrfsDeviceIdentity>> {
         let mut identities = Vec::new();
-        let primary = &self.primary.superblock;
+        let primary = &self.state.primary.superblock;
         try_push(
             &mut identities,
             BtrfsDeviceIdentity::new(primary.device_id(), *primary.device_uuid()),
         )?;
-        for chunk in &self.chunks {
+        for chunk in &self.state.chunks {
             for stripe in &chunk.stripes {
                 let identity = BtrfsDeviceIdentity::new(stripe.device_id, stripe.device_uuid);
                 if !identities.contains(&identity) {
@@ -86,7 +86,7 @@ impl<R> Btrfs<R> {
                 }
             }
         }
-        identities.sort_unstable();
+        sort_by(&mut identities, Ord::cmp);
         Ok(identities)
     }
 }

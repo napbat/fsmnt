@@ -7,15 +7,19 @@ use fsmnt_testkit::{Cursor, FailingAllocator, fail_each_allocation, stack_depth}
 #[global_allocator]
 static ALLOCATOR: FailingAllocator = FailingAllocator;
 
-/// A kernel has 12 to 24 KiB of stack for a complete request. A build without
+/// A kernel has 12 to 24 KiB of stack for all callers together. A build without
 /// optimization needs more.
 const REQUEST_STACK: usize = if cfg!(debug_assertions) {
     96 * 1024
 } else {
-    8 * 1024
+    4 * 1024
 };
-/// A volume is opened one time, and not below another filesystem.
-const OPEN_STACK: usize = 2 * REQUEST_STACK;
+/// A volume is opened one time.
+const OPEN_STACK: usize = if cfg!(debug_assertions) {
+    96 * 1024
+} else {
+    6 * 1024
+};
 
 fn open() -> Qnx6<Cursor<Vec<u8>>> {
     Qnx6::new(Cursor::new(image(FixtureByteOrder::Little, 1, 2))).expect("open the image")

@@ -232,8 +232,8 @@ impl<R: ReadAt> Btrfs<R> {
 
         let block_group_root = self.lookup_tree_root(BLOCK_GROUP_TREE_OBJECT_ID)?;
         let mut block_groups = Vec::new();
-        block_groups.try_reserve_exact(self.chunks.len())?;
-        for chunk in &self.chunks {
+        block_groups.try_reserve_exact(self.state.chunks.len())?;
+        for chunk in &self.state.chunks {
             let chunk = ChunkSpec {
                 logical: chunk.logical,
                 length: chunk.length,
@@ -267,7 +267,7 @@ impl<R: ReadAt> Btrfs<R> {
     }
 
     fn cache_global_root_set(&mut self, tree_id: u64, expected_count: u64) -> Result<()> {
-        let root_tree = self.root_tree.ok_or(BtrfsError::TreeRootNotFound {
+        let root_tree = self.state.root_tree.ok_or(BtrfsError::TreeRootNotFound {
             tree_id: ROOT_TREE_OBJECT_ID,
         })?;
         let items = self.collect_items_raw(
@@ -296,7 +296,10 @@ impl<R: ReadAt> Btrfs<R> {
                 });
             }
             let root_item = RootItem::parse(item.key, &item.data, sector_size, super_generation)?;
-            try_push(&mut self.roots, CachedRoot::from_item(tree_id, &root_item))?;
+            try_push(
+                &mut self.state.roots,
+                CachedRoot::from_item(tree_id, &root_item),
+            )?;
         }
         Ok(())
     }

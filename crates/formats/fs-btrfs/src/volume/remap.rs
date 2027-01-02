@@ -96,12 +96,14 @@ impl RemapRange {
 }
 
 impl<R: ReadAt> Btrfs<R> {
+    #[inline(never)]
     pub(super) fn translate_remap(
         &self,
         logical: u64,
         requested: usize,
     ) -> Result<RemapTranslation> {
         let root = self
+            .state
             .remap_root
             .ok_or(BtrfsError::RemapMissing { logical })?;
         let target = DiskKey {
@@ -118,10 +120,10 @@ impl<R: ReadAt> Btrfs<R> {
     }
 
     pub(super) fn validate_direct_remap_root(&self) -> Result<()> {
-        let Some(root) = self.remap_root else {
+        let Some(root) = self.state.remap_root else {
             return Ok(());
         };
-        self.read_tree_block(root.into(), root.tree_id)?;
+        self.read_tree_block(&root.into(), root.tree_id)?;
         Ok(())
     }
 }

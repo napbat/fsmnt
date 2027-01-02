@@ -9,7 +9,7 @@ use crate::bytes::slice;
 use crate::key::DiskKey;
 use crate::key::{DISK_KEY_SIZE, RawDiskKey};
 use crate::{BtrfsError, Result};
-use fsmnt_parser_core::memory::{try_push, try_to_vec};
+use fsmnt_parser_core::memory::{sort_by_key, try_push, try_to_vec};
 use validation::valid_profile_geometry;
 use zerocopy::{
     FromBytes, Immutable, IntoBytes, KnownLayout, LittleEndian as LE, U16, U32, U64, Unaligned,
@@ -640,9 +640,10 @@ pub(crate) fn parse_system_chunks(
 }
 
 pub(crate) fn merge_chunk(chunks: &mut Vec<ChunkMapping>, candidate: ChunkMapping) -> Result<()> {
-    if let Some(existing) = chunks
-        .iter()
-        .find(|existing| existing.logical == candidate.logical)
+    // The chunks are sorted, and usually the candidate comes after all of them.
+    let place = chunks.partition_point(|chunk| chunk.logical < candidate.logical);
+    if let Some(existing) = chunks.get(place)
+        && existing.logical == candidate.logical
     {
         if existing == &candidate {
             return Ok(());
@@ -651,12 +652,19 @@ pub(crate) fn merge_chunk(chunks: &mut Vec<ChunkMapping>, candidate: ChunkMappin
             logical: candidate.logical,
         });
     }
-    try_push(chunks, candidate)?;
-    sort_and_validate_chunks(chunks)
+    chunks.try_reserve(1)?;
+    chunks.insert(place, candidate);
+    let end = chunks.len().min(place + 2);
+    validate_order(&chunks[place.saturating_sub(1)..end])
 }
 
 fn sort_and_validate_chunks(chunks: &mut [ChunkMapping]) -> Result<()> {
-    chunks.sort_unstable_by_key(|chunk| chunk.logical);
+    sort_by_key(chunks, |chunk| chunk.logical);
+    validate_order(chunks)
+}
+
+/// Checks that no chunk of a sorted slice overlaps the next one.
+fn validate_order(chunks: &[ChunkMapping]) -> Result<()> {
     for pair in chunks.windows(2) {
         let previous_end = pair[0]
             .logical

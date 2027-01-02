@@ -8,7 +8,7 @@
 
 use alloc::vec::Vec;
 
-use fsmnt_parser_core::memory::try_push;
+use fsmnt_parser_core::memory::{sort_by_key, try_push};
 use zerocopy::{FromBytes, Immutable, KnownLayout, LittleEndian as LE, U64, Unaligned};
 
 use crate::catalog::{Catalog, J_KEY_SIZE, JObjType};
@@ -151,7 +151,9 @@ impl File {
     /// `FILE_EXTENT` records.
     #[must_use]
     pub fn from_extents(size: u64, mut extents: Vec<FileExtent>) -> Self {
-        extents.sort_unstable_by_key(|extent| (extent.logical_addr, extent.phys_block_num));
+        sort_by_key(&mut extents, |extent| {
+            (extent.logical_addr, extent.phys_block_num)
+        });
         Self { size, extents }
     }
 

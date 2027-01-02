@@ -10,7 +10,7 @@ use crate::item::{
 use crate::tree::{TreeItem, TreeRoot};
 use crate::{BtrfsError, DiskKey, Result};
 use fsmnt_parser_core::io::ReadAt;
-use fsmnt_parser_core::memory::try_push;
+use fsmnt_parser_core::memory::{sort_by_key, try_push};
 
 use super::Btrfs;
 use super::validation::{malformed_item, validate_checksum_item};
@@ -110,7 +110,7 @@ impl LogOverlay {
                 try_push(&mut committed, item.try_clone()?)?;
             }
         }
-        committed.sort_unstable_by_key(|item| item.key);
+        sort_by_key(&mut committed, |item| item.key);
         if let Some(duplicate) = committed
             .windows(2)
             .find(|items| items[0].key == items[1].key)
@@ -240,7 +240,7 @@ impl LogOverlay {
                 _ => try_push(&mut tree.items, item)?,
             }
         }
-        tree.items.sort_unstable_by_key(|item| item.key);
+        sort_by_key(&mut tree.items, |item| item.key);
         if let Some(duplicate) = tree
             .items
             .windows(2)
@@ -255,7 +255,7 @@ impl LogOverlay {
     }
 
     fn finish(&mut self) -> Result<()> {
-        self.trees.sort_unstable_by_key(|tree| tree.tree_id);
+        sort_by_key(&mut self.trees, |tree| tree.tree_id);
         if let Some(tree_id) = self
             .trees
             .windows(2)
@@ -268,7 +268,7 @@ impl LogOverlay {
                 offset: tree_id,
             }));
         }
-        self.checksum_items.sort_unstable_by_key(|item| item.key);
+        sort_by_key(&mut self.checksum_items, |item| item.key);
         Ok(())
     }
 }
@@ -380,7 +380,9 @@ fn parse_range(item: &TreeItem) -> Result<AuthoritativeRange> {
 }
 
 fn normalize_ranges(ranges: &mut Vec<AuthoritativeRange>) {
-    ranges.sort_unstable_by_key(|range| (range.object_id, range.item_type, range.start, range.end));
+    sort_by_key(ranges, |range| {
+        (range.object_id, range.item_type, range.start, range.end)
+    });
     // Two ranges of one directory that touch become one.
     ranges.dedup_by(|range, previous| {
         let joins = previous.object_id == range.object_id

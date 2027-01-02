@@ -2,12 +2,14 @@
 
 mod directory;
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use fsmnt_parser_core::memory::{Spare, try_to_vec, try_zeroed};
+use fsmnt_parser_core::io_error_kind;
+use fsmnt_parser_core::memory::{Spare, try_box, try_to_vec, try_zeroed};
 
 use crate::inode::QNX6_INODE_SIZE;
-use crate::io::{ReadAt, read_growing};
+use crate::io::{ErrorKind, ReadAt, read_growing};
 use crate::superblock::{
     QNX6_BOOT_AREA_SIZE, QNX6_DATA_AREA_OFFSET, QNX6_MAX_LEVELS, QNX6_SUPERBLOCK_AREA_SIZE,
     QNX6_SUPERBLOCK_SIZE, QNX6_UNUSED_BLOCK,
@@ -196,10 +198,10 @@ impl PointerBlock {
 /// time. No lock is held during a read of the source.
 pub struct Qnx6<R> {
     reader: R,
-    pointer_caches: Spare<PointerCache>,
-    superblock: Qnx6Superblock,
+    pointer_caches: Spare<Box<PointerCache>>,
+    superblock: Box<Qnx6Superblock>,
     active_copy: SuperblockCopy,
-    alternate: Option<(SuperblockCopy, Qnx6Superblock)>,
+    alternate: Option<(SuperblockCopy, Box<Qnx6Superblock>)>,
     primary_valid: bool,
     secondary_valid: bool,
     secondary_offset: u64,
@@ -231,14 +233,14 @@ impl<R: ReadAt> Qnx6<R> {
     /// directory root inode.
     pub fn new(reader: R) -> Result<Self> {
         let source_length = reader.size()?;
-        let primary = read_superblock(&reader, QNX6_BOOT_AREA_SIZE).ok();
+        let primary = read_superblock(&reader, QNX6_BOOT_AREA_SIZE)?;
         let secondary_offset = match &primary {
             Some(superblock) => superblock.secondary_offset()?,
             None => source_length
                 .checked_sub(QNX6_SUPERBLOCK_AREA_SIZE)
                 .ok_or(Qnx6Error::NoValidSuperblock)?,
         };
-        let mut secondary = read_superblock(&reader, secondary_offset).ok();
+        let mut secondary = read_superblock(&reader, secondary_offset)?;
         if primary.is_none()
             && secondary.as_ref().is_some_and(|superblock| {
                 superblock.secondary_offset().ok() != Some(secondary_offset)
@@ -293,7 +295,7 @@ impl<R: ReadAt> Qnx6<R> {
 
     /// Active, newest valid superblock snapshot.
     #[must_use]
-    pub const fn superblock(&self) -> &Qnx6Superblock {
+    pub fn superblock(&self) -> &Qnx6Superblock {
         &self.superblock
     }
 
@@ -310,7 +312,7 @@ impl<R: ReadAt> Qnx6<R> {
         self.alternate
             .as_ref()
             .filter(|(copy, _)| *copy == snapshot)
-            .map(|(_, superblock)| superblock)
+            .map(|(_, superblock)| superblock.as_ref())
             .ok_or(Qnx6Error::SnapshotUnavailable(snapshot))
     }
 
@@ -497,7 +499,10 @@ impl<R: ReadAt> Qnx6<R> {
         let requested = u64::try_from(buffer.len()).unwrap_or(u64::MAX);
         let total = usize::try_from(available.min(requested))
             .map_err(|_| Qnx6Error::ObjectTooLarge(available))?;
-        let mut cache = self.pointer_caches.take().unwrap_or_default();
+        let mut cache = match self.pointer_caches.take() {
+            Some(cache) => cache,
+            None => try_box(PointerCache::default())?,
+        };
         let result = self.read_blocks(descriptor, offset, &mut buffer[..total], &mut cache);
         self.pointer_caches.put(cache);
         result?;
@@ -627,9 +632,20 @@ impl<R: ReadAt> Qnx6<R> {
     }
 }
 
-/// Read and fully validate one superblock record.
-fn read_superblock<R: ReadAt>(reader: &R, offset: u64) -> Result<Qnx6Superblock> {
+/// The superblock at `offset`, or `None` if it is not valid.
+// Not inline, so its buffers are not on the stack while the volume opens.
+#[inline(never)]
+fn read_superblock<R: ReadAt>(reader: &R, offset: u64) -> Result<Option<Box<Qnx6Superblock>>> {
     let mut bytes = [0_u8; QNX6_SUPERBLOCK_SIZE];
-    reader.read_exact_at(offset, &mut bytes)?;
-    Qnx6Superblock::from_bytes(&bytes)
+    if let Err(error) = reader.read_exact_at(offset, &mut bytes) {
+        // This says nothing about the copy.
+        if io_error_kind(&error) == ErrorKind::OutOfMemory {
+            return Err(error.into());
+        }
+        return Ok(None);
+    }
+    match Qnx6Superblock::from_bytes(&bytes) {
+        Ok(superblock) => Ok(Some(try_box(superblock)?)),
+        Err(_) => Ok(None),
+    }
 }

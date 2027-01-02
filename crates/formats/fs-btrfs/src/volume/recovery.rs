@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use crate::item::{CHUNK_TREE_OBJECT_ID, ROOT_TREE_OBJECT_ID};
 use crate::tree::TreeRoot;
 use crate::{BtrfsRootBackup, BtrfsSuperblock, Result};
-use fsmnt_parser_core::memory::{try_push, try_to_vec};
+use fsmnt_parser_core::memory::{sort_by, try_push, try_to_vec};
 
 /// Details of a historical root set selected during initialization recovery.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -74,7 +74,7 @@ pub(super) fn bootstrap_candidates(
     let mut candidates = Vec::new();
     try_push(&mut candidates, live)?;
     let mut backups = try_to_vec(superblock.root_backups())?;
-    backups.sort_unstable_by(|left, right| {
+    sort_by(&mut backups, |left, right| {
         right
             .root_tree()
             .generation()

@@ -1,6 +1,6 @@
 //! Btrfs checksum algorithms shared by superblocks, tree blocks, and data.
 
-use blake2::{Blake2b, Digest as _, digest::consts::U32};
+use blake2::{Blake2b, Digest, digest::consts::U32};
 use fsmnt_parser_core::crc32c;
 use sha2::Sha256;
 
@@ -67,14 +67,20 @@ impl ChecksumType {
                 output[..8].copy_from_slice(&xxhash_rust::xxh64::xxh64(data, 0).to_le_bytes());
             }
             Self::Sha256 => {
-                output.copy_from_slice(&Sha256::digest(data));
+                digest::<Sha256>(data, &mut output);
             }
             Self::Blake2b256 => {
-                output.copy_from_slice(&<Blake2b<U32>>::digest(data));
+                digest::<Blake2b<U32>>(data, &mut output);
             }
         }
         output
     }
+}
+
+/// Keeps the state of a hash function off the stack of the other algorithms.
+#[inline(never)]
+fn digest<D: Digest<OutputSize = U32>>(data: &[u8], output: &mut [u8; 32]) {
+    output.copy_from_slice(&D::digest(data));
 }
 
 #[cfg(test)]

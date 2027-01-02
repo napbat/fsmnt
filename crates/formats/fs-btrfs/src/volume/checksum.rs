@@ -1,15 +1,18 @@
 //! Data-checksum lookup across legacy and extent-tree-v2 checksum roots.
 
+use alloc::vec::Vec;
+
 use fsmnt_parser_core::io::ReadAt;
 
 use super::Btrfs;
 use super::validation::{committed_checksum, validate_checksum_items};
 use crate::item::{CHECKSUM_TREE_OBJECT_ID, EXTENT_CHECKSUM_KEY, EXTENT_CHECKSUM_OBJECT_ID};
 use crate::superblock::EXTENT_TREE_V2_INCOMPAT;
-use crate::tree::TreeRoot;
+use crate::tree::{TreeItem, TreeRoot};
 use crate::{BtrfsError, DiskKey, Result};
 
 impl<R: ReadAt> Btrfs<R> {
+    #[inline(never)]
     pub(crate) fn verify_data_checksums(&self, mut logical: u64, data: &[u8]) -> Result<()> {
         if data.is_empty() {
             return Ok(());
@@ -25,7 +28,7 @@ impl<R: ReadAt> Btrfs<R> {
         let extent_tree_v2 = self.superblock().incompat_flags() & EXTENT_TREE_V2_INCOMPAT != 0;
         let mut remaining = data;
         while !remaining.is_empty() {
-            let scope = self.global_roots.checksum_scope(logical)?;
+            let scope = self.state.global_roots.checksum_scope(logical)?;
             let requested =
                 u64::try_from(remaining.len()).map_err(|_| BtrfsError::IntegerOverflow)?;
             let segment_len = usize::try_from(scope.remaining.min(requested))
@@ -54,12 +57,64 @@ impl<R: ReadAt> Btrfs<R> {
         logical: u64,
         data: &[u8],
     ) -> Result<()> {
+        let checksum_items = self.checksum_items(checksum_root, logical, data.len())?;
+        self.compare_checksums(&checksum_items, logical, data)
+    }
+
+    /// Checks each sector of `data` against its committed or logged checksum.
+    #[inline(never)]
+    fn compare_checksums(
+        &self,
+        checksum_items: &[TreeItem],
+        logical: u64,
+        data: &[u8],
+    ) -> Result<()> {
         let sector_size = usize::try_from(self.superblock().sector_size())
             .map_err(|_| BtrfsError::IntegerOverflow)?;
         let checksum_type = self.superblock().checksum_type();
         let checksum_size = checksum_type.size();
+        for (sector_index, sector) in data.chunks_exact(sector_size).enumerate() {
+            let sector_delta = sector_index
+                .checked_mul(sector_size)
+                .ok_or(BtrfsError::IntegerOverflow)?;
+            let sector_logical = logical
+                .checked_add(u64::try_from(sector_delta).map_err(|_| BtrfsError::IntegerOverflow)?)
+                .ok_or(BtrfsError::IntegerOverflow)?;
+            let logged = self.state.log_overlay.checksum(
+                sector_logical,
+                self.superblock().sector_size(),
+                checksum_size,
+            )?;
+            let expected = if let Some(logged) = logged {
+                logged
+            } else {
+                committed_checksum(
+                    checksum_items,
+                    sector_logical,
+                    self.superblock().sector_size(),
+                    checksum_size,
+                )?
+            };
+            if !checksum_type.verify(expected, sector) {
+                return Err(BtrfsError::InvalidChecksum {
+                    structure: "data sector",
+                    logical: sector_logical,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads the checksum items that cover `length` bytes from `logical`.
+    #[inline(never)]
+    fn checksum_items(
+        &self,
+        checksum_root: TreeRoot,
+        logical: u64,
+        length: usize,
+    ) -> Result<Vec<TreeItem>> {
         let last_byte = logical
-            .checked_add(u64::try_from(data.len()).map_err(|_| BtrfsError::IntegerOverflow)?)
+            .checked_add(u64::try_from(length).map_err(|_| BtrfsError::IntegerOverflow)?)
             .and_then(|end| end.checked_sub(1))
             .ok_or(BtrfsError::IntegerOverflow)?;
         let start_key = DiskKey {
@@ -86,45 +141,15 @@ impl<R: ReadAt> Btrfs<R> {
             }
             items
         } else {
-            alloc::vec::Vec::new()
+            Vec::new()
         };
         if !checksum_items.is_empty() {
             validate_checksum_items(
                 &checksum_items,
                 self.superblock().sector_size(),
-                checksum_size,
+                self.superblock().checksum_type().size(),
             )?;
         }
-
-        for (sector_index, sector) in data.chunks_exact(sector_size).enumerate() {
-            let sector_delta = sector_index
-                .checked_mul(sector_size)
-                .ok_or(BtrfsError::IntegerOverflow)?;
-            let sector_logical = logical
-                .checked_add(u64::try_from(sector_delta).map_err(|_| BtrfsError::IntegerOverflow)?)
-                .ok_or(BtrfsError::IntegerOverflow)?;
-            let logged = self.log_overlay.checksum(
-                sector_logical,
-                self.superblock().sector_size(),
-                checksum_size,
-            )?;
-            let expected = if let Some(logged) = logged {
-                logged
-            } else {
-                committed_checksum(
-                    &checksum_items,
-                    sector_logical,
-                    self.superblock().sector_size(),
-                    checksum_size,
-                )?
-            };
-            if !checksum_type.verify(expected, sector) {
-                return Err(BtrfsError::InvalidChecksum {
-                    structure: "data sector",
-                    logical: sector_logical,
-                });
-            }
-        }
-        Ok(())
+        Ok(checksum_items)
     }
 }

@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use fsmnt_parser_core::memory::{OutOfMemory, try_push};
+use fsmnt_parser_core::memory::{OutOfMemory, sort_by_key, try_push};
 
 /// Values with their keys. It can hold several values for one key, in the order
 /// in which they came.
@@ -30,8 +30,7 @@ impl<K: Copy + Ord, V> SortedRecords<K, V> {
 
     /// Prepares the collection for the other functions.
     pub(crate) fn sort(&mut self) {
-        self.records
-            .sort_unstable_by_key(|(key, number, _)| (*key, *number));
+        sort_by_key(&mut self.records, |(key, number, _)| (*key, *number));
     }
 
     /// The values of `key`, in the order in which they came.

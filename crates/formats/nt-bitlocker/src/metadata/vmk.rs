@@ -4,7 +4,7 @@ use crate::redacted::Redacted;
 use crate::{BitLockerError, MetadataFailure, Result};
 
 use super::entry::{
-    DATUM_HEADER_SIZE, DatumHeader, DatumIter, VALUE_TYPE_AES_CCM, VALUE_TYPE_EXTERNAL_KEY,
+    DATUM_HEADER_SIZE, DatumHeader, DatumIter, VALUE_TYPE_AES_CCM, VALUE_TYPE_KEY,
     VALUE_TYPE_STRETCH_KEY,
 };
 use super::layout::{AesCcmBody, StretchKeyBody, VmkBody};
@@ -72,12 +72,14 @@ impl<'a> VmkDatum<'a> {
             .and_then(|d| AesCcmDatum::from_datum(&d))
     }
 
-    /// Find the external key datum (`value_type` 9) in nested entries.
+    /// Find the key datum (`value_type` 1) in nested entries, and return its
+    /// key. Only a clear-key protector has one.
     #[must_use]
-    pub fn find_external_key(&self) -> Option<ExternalKeyDatum<'a>> {
+    pub fn find_key(&self) -> Option<&'a [u8]> {
         DatumIter::new(self.nested_data.0)
-            .find(|d| d.value_type() == VALUE_TYPE_EXTERNAL_KEY)
-            .and_then(|d| ExternalKeyDatum::from_datum(&d))
+            .find(|d| d.value_type() == VALUE_TYPE_KEY)
+            // The encryption method and a gap come before the key.
+            .and_then(|d| d.payload().get(4..))
     }
 
     /// Iterate over all nested datum entries.
@@ -159,38 +161,6 @@ impl<'a> AesCcmDatum<'a> {
     }
 }
 
-/// Parsed external key datum (`value_type` 9).
-///
-/// Contains a GUID and nested key data (used for BEK/startup key).
-#[derive(Debug)]
-pub struct ExternalKeyDatum<'a> {
-    body: super::layout::ExternalKeyBody,
-    nested_data: Redacted<&'a [u8]>,
-}
-
-impl<'a> ExternalKeyDatum<'a> {
-    fn from_datum(header: &DatumHeader<'a>) -> Option<Self> {
-        let payload = header.payload();
-        let (body, rest) = super::layout::ExternalKeyBody::read_from_prefix(payload).ok()?;
-        Some(Self {
-            body,
-            nested_data: Redacted(rest),
-        })
-    }
-
-    #[must_use]
-    /// Returns the identifier of the referenced external startup key.
-    pub fn guid(&self) -> &[u8; 16] {
-        &self.body.guid
-    }
-
-    #[must_use]
-    /// Returns the encoded datum sequence carried by the external key.
-    pub fn nested_data(&self) -> &[u8] {
-        self.nested_data.0
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use alloc::format;
@@ -253,25 +223,20 @@ mod tests {
 
     #[test]
     fn debug_output_holds_no_datum_bytes() {
-        // VMK datum: header(8) + body(28), then an external-key datum:
-        // header(8) + GUID(16) + timestamp(8) + key(16).
+        // VMK datum: header(8) + body(28), then a key datum:
+        // header(8) + method(4) + key(36).
         let mut buf = vec![0xA5_u8; 84];
         buf[..36].fill(0);
         buf[0..2].copy_from_slice(&84u16.to_le_bytes());
         buf[4..6].copy_from_slice(&8u16.to_le_bytes());
-        buf[36..68].fill(0);
+        buf[36..48].fill(0);
         buf[36..38].copy_from_slice(&48u16.to_le_bytes());
-        buf[40..42].copy_from_slice(&VALUE_TYPE_EXTERNAL_KEY.to_le_bytes());
+        buf[40..42].copy_from_slice(&VALUE_TYPE_KEY.to_le_bytes());
 
         let vmk = VmkDatum::from_bytes(&buf).unwrap();
-        let external = vmk.find_external_key().unwrap();
-        assert_eq!(external.nested_data(), [0xA5; 16]);
+        assert_eq!(vmk.find_key().unwrap(), [0xA5; 36]);
         let datum = DatumHeader::from_bytes(&buf).unwrap();
-        for output in [
-            format!("{vmk:?}"),
-            format!("{external:?}"),
-            format!("{datum:?}"),
-        ] {
+        for output in [format!("{vmk:?}"), format!("{datum:?}")] {
             assert!(!output.contains("165"), "{output}");
         }
     }

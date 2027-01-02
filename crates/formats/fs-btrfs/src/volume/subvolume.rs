@@ -17,7 +17,7 @@ impl<R: ReadAt> Btrfs<R> {
     /// Returns an error if volume initialization or default-root validation
     /// fails.
     pub fn default_subvolume_id(&self) -> Result<u64> {
-        Ok(self.default_tree_id)
+        Ok(self.state.default_tree_id)
     }
 
     /// Return the root of Btrfs's top-level filesystem tree (tree ID 5).

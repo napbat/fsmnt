@@ -19,7 +19,7 @@ use crate::keys::stretch::stretch_key;
 use crate::metadata::entry::{
     DatumIter, ENTRY_TYPE_FVEK, ENTRY_TYPE_VMK, VALUE_TYPE_AES_CCM, VALUE_TYPE_VMK,
 };
-use crate::metadata::layout::{DatumHeaderRaw, FvekAlgoPrefix};
+use crate::metadata::layout::FvekAlgoPrefix;
 use crate::metadata::vmk::{AesCcmDatum, VmkDatum};
 use crate::metadata::{BitLockerMetadata, BitLockerVolume, EncryptionMethod, ProtectorType};
 use crate::{BitLockerError, Credential, Result, UnlockMethod};
@@ -322,9 +322,10 @@ fn derive_vmk_from_credential(
 }
 
 /// Extract VMK from a clear key protector (type 0x0000).
+///
+/// The protector holds the key that encrypts the VMK.
 fn extract_clear_key_vmk(metadata: &BitLockerMetadata) -> Result<Zeroizing<Vec<u8>>> {
-    let datum_data = metadata.datum_data();
-    for datum in DatumIter::new(datum_data) {
+    for datum in DatumIter::new(metadata.datum_data()) {
         if datum.entry_type() != ENTRY_TYPE_VMK || datum.value_type() != VALUE_TYPE_VMK {
             continue;
         }
@@ -332,39 +333,11 @@ fn extract_clear_key_vmk(metadata: &BitLockerMetadata) -> Result<Zeroizing<Vec<u
         if ProtectorType::from_raw(vmk.protection_type()) != ProtectorType::ClearKey {
             continue;
         }
-        let Some(ext_key) = vmk.find_external_key() else {
+        let (Some(key), Some(aes_ccm)) = (vmk.find_key(), vmk.find_aes_ccm()) else {
             continue;
         };
-        let Some(aes_ccm) = vmk.find_aes_ccm() else {
-            continue;
-        };
-        // The nested data inside an external key datum contains a key datum
-        // with a standard 8-byte datum header followed by the raw key bytes.
-        let nested = ext_key.nested_data();
-        let kek = if let Ok((inner_hdr, _)) = DatumHeaderRaw::read_from_prefix(nested) {
-            let inner_size = usize::from(inner_hdr.size.get());
-            let hdr_size = size_of::<DatumHeaderRaw>();
-            if inner_size <= nested.len() && inner_size >= hdr_size {
-                &nested[hdr_size..inner_size]
-            } else {
-                nested
-            }
-        } else {
-            nested
-        };
-        let wrapped = build_ccm_payload(&aes_ccm)?;
-
-        // Try SHA-256 hashed key first
-        let hash = Sha256::digest(kek);
-        let kek_sized = &hash[..kek.len().min(32)];
-        if let Ok(decrypted) = unwrap_aes_ccm(kek_sized, aes_ccm.nonce(), &wrapped) {
-            return strip_datum_key_header(&decrypted);
-        }
-        // Try raw key if hash didn't work
-        if (kek.len() == 16 || kek.len() == 32)
-            && let Ok(decrypted) = unwrap_aes_ccm(kek, aes_ccm.nonce(), &wrapped)
-        {
-            return strip_datum_key_header(&decrypted);
+        if let Some(vmk) = unwrap_key(key, &aes_ccm)? {
+            return Ok(vmk);
         }
     }
     Err(BitLockerError::AuthenticationFailed)
@@ -422,21 +395,16 @@ fn recover_vmk_from_bek(
             },
         })?;
 
-        let wrapped = build_ccm_payload(&aes_ccm)?;
-
         // BEK key is hashed with SHA-256 to derive the KEK
         let hash = Sha256::digest(key);
         let kek = &hash[..key.len().min(32)];
-
-        if let Ok(decrypted) = unwrap_aes_ccm(kek, aes_ccm.nonce(), &wrapped) {
-            return strip_datum_key_header(&decrypted);
+        if let Some(vmk) = unwrap_key(kek, &aes_ccm)? {
+            return Ok(vmk);
         }
 
         // Try raw key if hash didn't work
-        if (key.len() == 16 || key.len() == 32)
-            && let Ok(decrypted) = unwrap_aes_ccm(key, aes_ccm.nonce(), &wrapped)
-        {
-            return strip_datum_key_header(&decrypted);
+        if let Some(vmk) = unwrap_key(key, &aes_ccm)? {
+            return Ok(vmk);
         }
     }
 
@@ -487,11 +455,7 @@ fn unwrap_vmk_with_hash(
             },
         })?;
 
-        let wrapped = build_ccm_payload(&aes_ccm)?;
-
-        let decrypted = unwrap_aes_ccm(&*stretched, aes_ccm.nonce(), &wrapped)
-            .map_err(|_| BitLockerError::AuthenticationFailed)?;
-        return strip_datum_key_header(&decrypted);
+        return unwrap_key(&*stretched, &aes_ccm)?.ok_or(BitLockerError::AuthenticationFailed);
     }
 
     Err(BitLockerError::AuthenticationFailed)
@@ -515,6 +479,18 @@ fn strip_datum_key_header(decrypted: &Zeroizing<Vec<u8>>) -> Result<Zeroizing<Ve
     Ok(Zeroizing::new(try_to_vec(
         &decrypted[DATUM_KEY_HEADER_SIZE..],
     )?))
+}
+
+/// Decrypts the key in `aes_ccm` with `kek`. `None` means that `kek` is the wrong
+/// key.
+fn unwrap_key(kek: &[u8], aes_ccm: &AesCcmDatum<'_>) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    let wrapped = build_ccm_payload(aes_ccm)?;
+    match unwrap_aes_ccm(kek, aes_ccm.nonce(), &wrapped) {
+        Ok(decrypted) => strip_datum_key_header(&decrypted).map(Some),
+        // This says nothing about the key.
+        Err(BitLockerError::OutOfMemory) => Err(BitLockerError::OutOfMemory),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Build the CCM crate's expected `ciphertext || mac` payload from a parsed
@@ -555,14 +531,10 @@ fn unwrap_fvek_with_vmk(
             },
         })?;
 
-        let wrapped = build_ccm_payload(&aes_ccm)?;
-
         let kek_len = if vmk_key.len() >= 32 { 32 } else { 16 };
         let kek = &vmk_key[..kek_len.min(vmk_key.len())];
 
-        let decrypted = unwrap_aes_ccm(kek, aes_ccm.nonce(), &wrapped)
-            .map_err(|_| BitLockerError::AuthenticationFailed)?;
-        return strip_datum_key_header(&decrypted);
+        return unwrap_key(kek, &aes_ccm)?.ok_or(BitLockerError::AuthenticationFailed);
     }
 
     Err(BitLockerError::InvalidMetadata {

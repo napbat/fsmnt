@@ -1,7 +1,9 @@
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt;
 
 use aes::cipher::KeyInit;
+use fsmnt_parser_core::memory::try_box_with;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use super::SectorDecryptor;
@@ -18,13 +20,9 @@ pub struct AesXtsDecryptor {
     raw_key: Redacted<Vec<u8>>,
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "expanded XTS schedules remain inline to avoid heap allocation in sector decryption"
-)]
 enum XtsInner {
-    Aes128(xts_mode::Xts128<aes::Aes128>),
-    Aes256(xts_mode::Xts128<aes::Aes256>),
+    Aes128(Box<xts_mode::Xts128<aes::Aes128>>),
+    Aes256(Box<xts_mode::Xts128<aes::Aes256>>),
 }
 
 impl fmt::Debug for XtsInner {
@@ -61,14 +59,22 @@ impl AesXtsDecryptor {
     pub fn new(key: Vec<u8>) -> crate::Result<Self> {
         let inner = match key.len() {
             32 => {
-                let c1 = aes::Aes128::new(key[..16].into());
-                let c2 = aes::Aes128::new(key[16..32].into());
-                XtsInner::Aes128(xts_mode::Xts128::new(c1, c2))
+                let [data, tweak] = [&key[..16], &key[16..]];
+                XtsInner::Aes128(try_box_with(|| {
+                    xts_mode::Xts128::new(
+                        aes::Aes128::new(data.into()),
+                        aes::Aes128::new(tweak.into()),
+                    )
+                })?)
             }
             64 => {
-                let c1 = aes::Aes256::new(key[..32].into());
-                let c2 = aes::Aes256::new(key[32..64].into());
-                XtsInner::Aes256(xts_mode::Xts128::new(c1, c2))
+                let [data, tweak] = [&key[..32], &key[32..]];
+                XtsInner::Aes256(try_box_with(|| {
+                    xts_mode::Xts128::new(
+                        aes::Aes256::new(data.into()),
+                        aes::Aes256::new(tweak.into()),
+                    )
+                })?)
             }
             _ => {
                 return Err(crate::BitLockerError::SectorLayoutError {
