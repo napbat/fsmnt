@@ -17,7 +17,6 @@ use fsmnt_device::{
     HostDriveBusType, HostDriveEnumerator, HostDriveError, HostDriveId, HostDriveInfo,
     HostDriveResult,
 };
-use fsmnt_hostfile::HostFile;
 
 use super::{device_length, sysfs};
 use crate::common::{DriveProperties, log_drives, open_device, open_reader, set_access_error};
