@@ -43,6 +43,7 @@ fn describe<R: Read + Seek>(
         }
         let metadata = FsMetadata {
             is_dir: file_type == EXT4_FT_DIR,
+            is_symlink: file_type == EXT4_FT_SYMLINK,
             ..FsMetadata::default()
         };
         return (metadata, flags);

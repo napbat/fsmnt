@@ -84,6 +84,7 @@ fn metadata_of(entry: &fs_fat::FatDirEntry) -> FsMetadata {
         },
         allocated: None,
         is_dir,
+        is_symlink: false,
         created: fat_time_to_datetime(entry.creation_time()),
         modified: fat_time_to_datetime(entry.modification_time()),
         accessed: fat_time_to_datetime(entry.access_date()),

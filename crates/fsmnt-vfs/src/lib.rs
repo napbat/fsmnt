@@ -22,7 +22,9 @@ mod tree;
 pub use directory::DirFilesystem;
 pub use entry::{FsEntry, FsEntryFlags, FsMetadata};
 pub use error::{FsError, FsResult};
-pub use extract::{ExtractError, ExtractFailure, ExtractReport, RenamedEntry, extract};
+pub use extract::{
+    ExtractError, ExtractFailure, ExtractReport, RenamedEntry, SkippedLink, extract,
+};
 pub use filesystem::{MetadataChange, TargetFilesystem, WritableFilesystem};
 pub use filter::filter_entries;
 pub use fstab::{Fstab, FstabEntry, FstabParseError, FstabSource};

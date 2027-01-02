@@ -269,6 +269,8 @@ impl<T: Read + Seek> NtfsFilesystem<T> {
                     size: file_name.data_size(),
                     allocated: Some(file_name.allocated_size()),
                     is_dir: file_name.is_directory(),
+                    // The reparse data of NTFS has the links. The driver does not read it.
+                    is_symlink: false,
                     created: ntfs_time_to_datetime(file_name.creation_time()),
                     modified: ntfs_time_to_datetime(file_name.modification_time()),
                     accessed: ntfs_time_to_datetime(file_name.access_time()),
@@ -359,6 +361,8 @@ impl<T: Read + Seek + Send> TargetFilesystem for NtfsFilesystem<T> {
             size: 0,
             allocated: None,
             is_dir,
+            // The reparse data of NTFS has the links. The driver does not read it.
+            is_symlink: false,
             created: ntfs_time_to_datetime(info.creation_time()),
             modified: ntfs_time_to_datetime(info.modification_time()),
             accessed: ntfs_time_to_datetime(info.access_time()),

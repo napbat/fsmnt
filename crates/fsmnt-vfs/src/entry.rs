@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 /// dates outside the Unix epoch range (e.g. NTFS dates back to 1601-01-01).
 /// `DateTime<Utc>` also serializes cleanly for reports and exports.
 ///
-/// If `is_dir` is `false` the entry is implicitly a file.
+/// If `is_dir` and `is_symlink` are `false`, the entry is implicitly a file.
 #[expect(
     clippy::struct_excessive_bools,
     reason = "mirrors independent OS file attributes; not a state machine"
@@ -30,6 +30,10 @@ pub struct FsMetadata {
     pub allocated: Option<u64>,
     /// Whether the entry is a directory.
     pub is_dir: bool,
+    /// Whether the entry is a symbolic link.
+    /// [`TargetFilesystem::read_link`](crate::TargetFilesystem::read_link) tells
+    /// where it leads.
+    pub is_symlink: bool,
     /// Creation timestamp, if the filesystem records one.
     pub created: Option<DateTime<Utc>>,
     /// Last-modification timestamp, if the filesystem records one.

@@ -57,6 +57,8 @@ fn metadata_from_std(meta: &std::fs::Metadata) -> FsMetadata {
         size: meta.len(),
         allocated: allocated_bytes(meta),
         is_dir: meta.is_dir(),
+        // The host follows its links.
+        is_symlink: false,
         created: meta.created().ok().map(system_time_to_datetime),
         modified: meta.modified().ok().map(system_time_to_datetime),
         accessed: meta.accessed().ok().map(system_time_to_datetime),

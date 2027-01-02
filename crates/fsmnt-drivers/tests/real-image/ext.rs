@@ -224,3 +224,25 @@ fn the_tree_takes_few_reads() {
     let reads = source.stats().read_calls();
     assert!(reads < 60, "{reads} reads for {} files", tree.len());
 }
+
+#[test]
+fn a_symbolic_link_tells_its_target_and_is_no_file() {
+    let Some(image) = image("ext4.img") else {
+        return;
+    };
+    let mut filesystem = ExtFilesystem::new(Cursor::new(image)).expect("open the image");
+    for name in ["short_link", "long_link"] {
+        let metadata = filesystem.metadata(name).expect("metadata");
+        assert!(metadata.is_symlink && !metadata.is_dir, "{name}");
+        let target = filesystem.read_link(name).expect("target");
+        assert_eq!(
+            u64::try_from(target.len()).ok(),
+            Some(metadata.size),
+            "{name}"
+        );
+    }
+    assert!(matches!(
+        filesystem.read_link("lost+found"),
+        Err(FsError::InvalidPath(_))
+    ));
+}

@@ -183,6 +183,7 @@ fn metadata_of(inode: &Inode, sizes: &StreamSizes) -> FsMetadata {
         size: sizes.size,
         allocated: sizes.allocated,
         is_dir: inode.is_directory(),
+        is_symlink: inode.file_type() == FileType::Symlink,
         created: ts_to_utc(inode.created()),
         modified: ts_to_utc(inode.modified()),
         accessed: ts_to_utc(inode.accessed()),
@@ -464,6 +465,17 @@ impl<R: Read + Seek + Send> TargetFilesystem for ApfsFilesystem<R> {
         }
         let obj_id = self.navigate(path)?;
         self.read_object_directory(path, obj_id)
+    }
+
+    fn read_link(&mut self, path: &str) -> FsResult<Vec<u8>> {
+        if self.inode_at(path)?.file_type() != FileType::Symlink {
+            return Err(FsError::InvalidPath(path.to_string()));
+        }
+        let obj_id = self.navigate(path)?;
+        self.volume
+            .read_symlink(&mut self.reader, obj_id)
+            .map(String::into_bytes)
+            .map_err(|e| map_apfs_error(e, path))
     }
 
     fn total_size(&self) -> Option<u64> {

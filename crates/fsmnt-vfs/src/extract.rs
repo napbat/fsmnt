@@ -11,9 +11,7 @@ use nostdio::Progress;
 use crate::filter::filter_entries;
 use crate::time::checked_system_time;
 use crate::tree::MAX_DEPTH;
-use crate::{
-    FsEntryFlags, FsError, FsMetadata, OpenedFile, OpenedTarget, TargetFilesystem, normalize_path,
-};
+use crate::{FsError, FsMetadata, OpenedFile, OpenedTarget, TargetFilesystem, normalize_path};
 
 /// The bytes of one read.
 const BLOCK: usize = 1024 * 1024;
@@ -31,11 +29,22 @@ pub struct ExtractReport {
     pub bytes: u64,
     /// The symbolic links. The copy does not have them, because a link could
     /// lead out of the target directory.
-    pub links: Vec<String>,
+    pub links: Vec<SkippedLink>,
+    /// The devices, pipes and sockets. They have no content to copy.
+    pub special: Vec<String>,
     /// The entries that have another name in the copy.
     pub renamed: Vec<RenamedEntry>,
     /// The entries that are not in the copy, or not with their whole content.
     pub failures: Vec<ExtractFailure>,
+}
+
+/// A symbolic link that is not in the copy.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SkippedLink {
+    /// The path in the filesystem.
+    pub path: String,
+    /// Where the link leads. It is `None` if the filesystem cannot tell.
+    pub target: Option<String>,
 }
 
 /// An entry whose name the host cannot have, or has already.
@@ -141,15 +150,6 @@ pub fn extract(
             } else {
                 format!("{}/{}", directory.path, entry.name)
             };
-            // Another kind of reparse point, such as a compressed file of Windows,
-            // opens as a file.
-            if entry.flags.contains(FsEntryFlags::REPARSE_POINT)
-                && !entry.metadata.is_dir
-                && matches!(filesystem.open(&path), Err(FsError::NotAFile(_)))
-            {
-                copy.report.links.push(path);
-                continue;
-            }
             copy.add(
                 filesystem,
                 &path,
@@ -241,9 +241,21 @@ impl Extraction<'_> {
             }
             return Ok(());
         }
+        if metadata.is_symlink {
+            let target = filesystem.read_link(path).ok();
+            self.report.links.push(SkippedLink {
+                path: path.to_owned(),
+                target: target.map(|target| String::from_utf8_lossy(&target).into_owned()),
+            });
+            return Ok(());
+        }
         // An entry that does not open gets no empty file.
         let opened = match filesystem.open(path).and_then(OpenedTarget::into_file) {
             Ok(opened) => opened,
+            Err(FsError::NotAFile(_)) => {
+                self.report.special.push(path.to_owned());
+                return Ok(());
+            }
             Err(error) => {
                 self.fail(path, error);
                 return Ok(());

@@ -153,6 +153,7 @@ impl Volume {
         // Only a file shows its read-only state. On many formats the state of
         // a directory does not protect the entries in it.
         let perm = match (metadata.is_dir, self.writable && !metadata.readonly) {
+            _ if metadata.is_symlink => 0o777,
             (true, _) if self.writable => 0o755,
             (true, _) => 0o555,
             (false, true) => 0o644,
@@ -161,7 +162,7 @@ impl Volume {
         FileAttr {
             ino: INodeNo(ino),
             size: metadata.size,
-            blocks: metadata.size.div_ceil(512),
+            blocks: metadata.allocated.unwrap_or(metadata.size).div_ceil(512),
             atime: to_system_time(metadata.accessed),
             mtime: to_system_time(metadata.modified),
             ctime: to_system_time(metadata.modified),
@@ -179,6 +180,11 @@ impl Volume {
             blksize: 512,
             flags: 0,
         }
+    }
+
+    pub(super) fn read_link(&mut self, ino: u64) -> FsResult<Vec<u8>> {
+        let path = self.path(ino)?;
+        self.fs.read_link(&path)
     }
 
     pub(super) fn set_attributes(
@@ -550,6 +556,8 @@ fn checked_time(time: SystemTime) -> FsResult<chrono::DateTime<chrono::Utc>> {
 fn file_type(metadata: &FsMetadata) -> FileType {
     if metadata.is_dir {
         FileType::Directory
+    } else if metadata.is_symlink {
+        FileType::Symlink
     } else {
         FileType::RegularFile
     }

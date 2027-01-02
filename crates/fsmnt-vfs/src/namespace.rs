@@ -319,6 +319,13 @@ impl TargetFilesystem for MountNamespace {
             .read(&route.relative)
     }
 
+    fn read_link(&mut self, path: &str) -> FsResult<Vec<u8>> {
+        let path = canonical_path(path)?;
+        let route = self.route(&path);
+        self.filesystem_mut(route.mount_point.as_deref())
+            .read_link(&route.relative)
+    }
+
     fn read_at(&mut self, path: &str, offset: u64, buffer: &mut [u8]) -> FsResult<usize> {
         let path = canonical_path(path)?;
         let route = self.route(&path);

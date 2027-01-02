@@ -161,8 +161,8 @@ pub use fsmnt_vfs::{
     DirFilesystem, ExtractError, ExtractFailure, ExtractReport, FsEntry, FsEntryFlags, FsError,
     FsMetadata, FsResult, FsTree, FsTreeBuilder, Fstab, FstabEntry, FstabParseError, FstabSource,
     MetadataChange, MountAccess, MountConfig, MountNamespace, NoProgress, Progress, RenamedEntry,
-    TargetFilesystem, TreeEntry, TreeMetadata, WritableFilesystem, extract, filter_entries,
-    normalize_path,
+    SkippedLink, TargetFilesystem, TreeEntry, TreeMetadata, WritableFilesystem, extract,
+    filter_entries, normalize_path,
 };
 
 pub use fsmnt_device as device;

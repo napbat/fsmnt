@@ -13,7 +13,7 @@ use fsmnt_vfs::{
 };
 use tracing::debug;
 
-use crate::adapter::{PathCache, found, found_and, string_from_bytes};
+use crate::adapter::{PathCache, found, found_and, read_link_target, string_from_bytes};
 use crate::identity;
 
 /// Map a parser error onto the mount abstraction's semantic error variants.
@@ -56,6 +56,7 @@ fn metadata_of(inode: &Qnx6Inode, block_size: u32) -> FsMetadata {
         size: if is_dir { 0 } else { inode.size() },
         allocated: allocated_bytes(inode.size(), inode.levels(), block_size),
         is_dir,
+        is_symlink: inode.file_type().is_symbolic_link(),
         created: timestamp(inode.created_time()),
         modified: timestamp(inode.modified_time()),
         accessed: timestamp(inode.accessed_time()),
@@ -253,6 +254,16 @@ impl<R: Read + Seek + Send> TargetFilesystem for Qnx6Filesystem<R> {
     fn read_dir(&mut self, path: &str) -> FsResult<Vec<FsEntry>> {
         let directory = self.resolve(path)?;
         self.read_inode_directory(path, &directory)
+    }
+
+    fn read_link(&mut self, path: &str) -> FsResult<Vec<u8>> {
+        let inode = self.resolve(path)?;
+        let is_link = inode.file_type().is_symbolic_link();
+        read_link_target(path, is_link, inode.size(), |offset, buffer| {
+            self.volume
+                .read_file_range(&inode, offset, buffer)
+                .map_err(|error| map_qnx6_error(error, path))
+        })
     }
 
     fn total_size(&self) -> Option<u64> {

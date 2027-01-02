@@ -155,6 +155,7 @@ fn metadata_of(inode: &ExtInode<'_>) -> FsMetadata {
         size: if is_dir { 0 } else { inode.size() },
         allocated: inode.allocated_bytes(),
         is_dir,
+        is_symlink: inode.is_symlink(),
         created: inode.crtime().and_then(ts_to_utc),
         modified: ts_to_utc(inode.mtime()),
         accessed: ts_to_utc(inode.atime()),
@@ -770,6 +771,24 @@ impl<R: Read + Seek + Send> TargetFilesystem for ExtFilesystem<R> {
             self.salvage,
             progress,
         )
+    }
+
+    fn read_link(&mut self, path: &str) -> FsResult<Vec<u8>> {
+        let inum = self
+            .resolve(path)?
+            .inode()
+            .ok_or_else(|| FsError::InvalidPath(path.to_string()))?;
+        self.with_reader(|ext, reader| {
+            let inode = ext
+                .inode(reader, inum)
+                .map_err(|error| map_ext_error(error, path))?;
+            if !inode.is_symlink() {
+                return Err(FsError::InvalidPath(path.to_string()));
+            }
+            inode
+                .read_symlink(reader)
+                .map_err(|error| map_ext_error(error, path))
+        })
     }
 
     fn total_size(&self) -> Option<u64> {

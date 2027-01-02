@@ -97,6 +97,10 @@ fn adapter_lists_nested_entries_and_marks_symlinks() {
         filesystem.read("note-link").expect("symlink bytes"),
         b"nested/deeper/note.txt"
     );
+    assert_eq!(
+        filesystem.read_link("note-link").expect("target"),
+        b"nested/deeper/note.txt"
+    );
 }
 
 #[test]

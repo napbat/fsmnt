@@ -64,6 +64,7 @@ fn metadata_of(entry: &ExFatEntrySet, cluster_size: u32) -> FsMetadata {
                 .checked_next_multiple_of(u64::from(cluster_size))
         },
         is_dir,
+        is_symlink: false,
         created: ts_to_utc(entry.create_timestamp()),
         modified: ts_to_utc(entry.modify_timestamp()),
         accessed: ts_to_utc(entry.access_timestamp()),

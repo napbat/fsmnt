@@ -26,7 +26,8 @@ use fsmnt_vfs::{
 use tracing::debug;
 
 use crate::adapter::{
-    CachedTarget, TargetCache, found, found_and, posix_components, string_from_bytes,
+    CachedTarget, TargetCache, found, found_and, posix_components, read_link_target,
+    string_from_bytes,
 };
 use crate::identity;
 
@@ -173,6 +174,7 @@ fn metadata_of(inode: &BtrfsInode, sector_size: u32) -> FsMetadata {
             .allocated_bytes()
             .checked_next_multiple_of(u64::from(sector_size)),
         is_dir,
+        is_symlink: inode.file_type().is_symbolic_link(),
         created: timestamp_to_utc(inode.created()),
         modified: timestamp_to_utc(inode.modified()),
         accessed: timestamp_to_utc(inode.accessed()),
@@ -504,6 +506,17 @@ impl<R: fs_btrfs::io::Read + fs_btrfs::io::Seek + Send> TargetFilesystem for Btr
     /// without a name is an orphan.
     fn tree_with_progress(&mut self, progress: &mut dyn Progress) -> FsResult<FsTree> {
         tree::read(&mut self.volume, self.root, progress)
+    }
+
+    fn read_link(&mut self, path: &str) -> FsResult<Vec<u8>> {
+        let entry = self.resolve(path)?;
+        let inode = self.inode_at(path)?;
+        let (is_link, size) = (inode.file_type().is_symbolic_link(), inode.size());
+        read_link_target(path, is_link, size, |offset, buffer| {
+            self.volume
+                .read_file_range(entry, offset, buffer)
+                .map_err(|error| map_btrfs_error(error, path))
+        })
     }
 
     fn total_size(&self) -> Option<u64> {

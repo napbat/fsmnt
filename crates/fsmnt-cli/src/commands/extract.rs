@@ -60,9 +60,18 @@ struct ExtractDocument {
     directories: u64,
     size_bytes: u64,
     /// The symbolic links, which the copy does not have.
-    links: Vec<String>,
+    links: Vec<Link>,
+    /// The devices, pipes and sockets.
+    special: Vec<String>,
     renamed: Vec<Renamed>,
     failures: Vec<Failure>,
+}
+
+/// A symbolic link.
+#[derive(Debug, Serialize)]
+struct Link {
+    path: String,
+    target: Option<String>,
 }
 
 /// An entry with another name in the copy.
@@ -89,7 +98,15 @@ impl ExtractDocument {
             files: report.files,
             directories: report.directories,
             size_bytes: report.bytes,
-            links: report.links.clone(),
+            links: report
+                .links
+                .iter()
+                .map(|link| Link {
+                    path: link.path.clone(),
+                    target: link.target.clone(),
+                })
+                .collect(),
+            special: report.special.clone(),
             renamed: report
                 .renamed
                 .iter()
@@ -125,7 +142,14 @@ impl Report for ExtractDocument {
         write_list(
             out,
             "are symbolic links, which the copy does not have",
-            self.links.iter().cloned(),
+            self.links
+                .iter()
+                .map(|link| format!("{} -> {}", link.path, link.target.as_deref().unwrap_or("?"))),
+        )?;
+        write_list(
+            out,
+            "are devices, pipes or sockets, which have no content",
+            self.special.iter().cloned(),
         )?;
         write_list(
             out,

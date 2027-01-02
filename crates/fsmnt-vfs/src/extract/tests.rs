@@ -16,18 +16,23 @@ struct Image {
     directories: BTreeMap<&'static str, Vec<(&'static str, bool)>>,
 }
 
-/// The names of the symbolic links.
+/// The name of a symbolic link, and the name of a device.
 const LINK: &str = "link";
+const DEVICE: &str = "device";
 
 const CONTENT: &[u8] = b"content";
 
 impl TargetFilesystem for Image {
     fn open(&mut self, path: &str) -> FsResult<OpenedTarget> {
-        if path == LINK {
+        if path == DEVICE {
             return Err(FsError::NotAFile(path.to_owned()));
         }
         let metadata = self.metadata(path)?;
         Ok(OpenedTarget::file(path, metadata, ()))
+    }
+
+    fn read_link(&mut self, _path: &str) -> FsResult<Vec<u8>> {
+        Ok(b"/etc/passwd".to_vec())
     }
 
     fn read(&mut self, path: &str) -> FsResult<Vec<u8>> {
@@ -76,14 +81,11 @@ impl TargetFilesystem for Image {
             .map(|(name, is_dir)| FsEntry {
                 name: name.to_owned(),
                 path: name.into(),
-                flags: if name == LINK {
-                    FsEntryFlags::REPARSE_POINT
-                } else {
-                    FsEntryFlags::empty()
-                },
+                flags: FsEntryFlags::empty(),
                 file_id: None,
                 metadata: FsMetadata {
                     is_dir,
+                    is_symlink: name == LINK,
                     modified: Some(DateTime::<Utc>::MAX_UTC),
                     ..FsMetadata::default()
                 },
@@ -172,7 +174,7 @@ fn a_hostile_name_stays_in_the_target() {
 }
 
 #[test]
-fn damage_and_links_cost_only_their_entry() {
+fn damage_links_and_devices_cost_only_their_entry() {
     let target = tempfile::tempdir().expect("target");
     let mut image = Image {
         directories: BTreeMap::from([(
@@ -181,6 +183,7 @@ fn damage_and_links_cost_only_their_entry() {
                 ("damaged", false),
                 ("lost", true),
                 (LINK, false),
+                (DEVICE, false),
                 ("good", false),
             ],
         )]),
@@ -200,7 +203,10 @@ fn damage_and_links_cost_only_their_entry() {
         "the bytes before the damage"
     );
     assert_eq!(read("good"), b"contentgood");
-    assert_eq!(report.links, [LINK]);
+    assert_eq!(report.links.len(), 1);
+    assert_eq!(report.links[0].path, LINK);
+    assert_eq!(report.links[0].target.as_deref(), Some("/etc/passwd"));
+    assert_eq!(report.special, [DEVICE]);
     assert_eq!(names(target.path()), ["damaged", "good", "lost"]);
 }
 
