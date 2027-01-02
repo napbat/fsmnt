@@ -39,7 +39,7 @@ fn a_file_that_opens_during_a_rename_of_its_directory_gets_the_new_path() {
 fn only_one_of_two_requests_creates_a_file() {
     let (_directory, volume, gate) = volume();
     let request = CreateRequest {
-        disposition: CreateDisposition::OpenIf,
+        disposition: CreateDisposition::OverwriteIf,
         ..WRITE
     };
     let create = || {

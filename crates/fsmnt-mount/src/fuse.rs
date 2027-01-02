@@ -24,6 +24,7 @@ use tracing::{debug, warn};
 use self::handler::FuseFs;
 use self::workers::Pool;
 use crate::MountError;
+use crate::changes::{FLUSH_INTERVAL, Flusher};
 
 /// The number of termination signals that the process got. A mount ends when the
 /// number grows, so one signal ends each mount of the process.
@@ -77,7 +78,13 @@ pub(crate) fn mount(
         .transpose()
         .map_err(|error| MountError::Backend(error.into()))?;
 
-    let session = fuser::spawn_mount2(FuseFs::new(fs, config, pool), mountpoint, &options)
+    let handler = FuseFs::new(fs, config, pool);
+    let flusher = config
+        .is_writable()
+        .then(|| Flusher::start(handler.changes(), FLUSH_INTERVAL))
+        .transpose()
+        .map_err(|error| MountError::Backend(error.into()))?;
+    let session = fuser::spawn_mount2(handler, mountpoint, &options)
         .map_err(|error| mount_error(mountpoint, error))?;
 
     on_mount();
@@ -107,13 +114,14 @@ pub(crate) fn mount(
         }
         std::thread::sleep(END_POLL);
     }
-    Ok(())
+    flusher
+        .map_or(Ok(()), Flusher::finish)
+        .map_err(MountError::Flush)
 }
 
 /// Unmounts the volume of this process, unless something else did that before.
 ///
-/// Returns the thread that ends after the last request. It also drops the filesystem,
-/// which can have changes to finish.
+/// Returns the thread that ends after the last request.
 fn unmount_session(session: BackgroundSession) -> JoinHandle<io::Result<()>> {
     // The drop of the other fields unmounts the volume.
     session.guard

@@ -1,6 +1,8 @@
 //! Shows a [`TargetFilesystem`] as a volume of the system: with FUSE on Linux
 //! and macOS, and with Dokan on Windows.
 
+#[cfg(any(unix, windows))]
+mod changes;
 mod error;
 #[cfg(any(unix, windows))]
 mod paths;
@@ -43,11 +45,16 @@ pub use error::MountError;
 /// unmounted from elsewhere, by [`unmount`], `fusermount -u`, or `umount`.
 /// The volume is unmounted by the time the function returns.
 ///
+/// A writable volume stores its changes (see
+/// [`WritableFilesystem::sync`](fsmnt_vfs::WritableFilesystem::sync)) five seconds after
+/// the first one, when a program flushes a file, and at the end of the mount.
+///
 /// # Errors
 ///
 /// Returns an error if the system does not create the volume. [`MountError`] tells
 /// apart a missing driver, a mount point that cannot be used or that another
-/// volume uses, and a `config` that `fs` or the system cannot follow.
+/// volume uses, and a `config` that `fs` or the system cannot follow. Returns
+/// [`MountError::Flush`] after the end of the mount if the last changes are not stored.
 pub fn mount(
     fs: Box<dyn TargetFilesystem>,
     mountpoint: &str,

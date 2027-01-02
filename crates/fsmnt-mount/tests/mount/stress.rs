@@ -4,8 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Barrier, Mutex};
-use std::thread;
+use std::thread::{self, ScopedJoinHandle};
 use std::time::{Duration, Instant};
 
 use fsmnt_testkit::{Random, stress};
@@ -149,7 +150,7 @@ impl Program {
         let error = again.expect_err("the file exists").kind();
         assert_eq!(error, ErrorKind::AlreadyExists);
         let mut content = Vec::new();
-        for _ in 0..1 + random.below(3) {
+        for _ in 0..=random.below(3) {
             let data = bytes(random, 6_000);
             file.write_all(&data).expect("write a new file");
             content.extend(data);
@@ -218,7 +219,11 @@ impl Program {
                 let path = self.path(name);
                 let length = path.metadata().expect("read the metadata").len();
                 assert_eq!(length, content.len() as u64, "{}", path.display());
-                assert!(fs::read(&path).expect("read") == content, "{path:?}");
+                assert!(
+                    fs::read(&path).expect("read") == content,
+                    "{}",
+                    path.display()
+                );
                 self.files.insert(name, content);
             }
         }
@@ -391,7 +396,7 @@ fn only_one_program_creates_a_path() {
                     let threads: Vec<_> = (0..THREADS)
                         .map(|thread| scope.spawn(move || create(thread)))
                         .collect();
-                    let results = threads.into_iter().map(|thread| thread.join());
+                    let results = threads.into_iter().map(ScopedJoinHandle::join);
                     results
                         .map(|result| result.expect("a thread"))
                         .filter(|result| match result {
@@ -419,7 +424,7 @@ fn a_replaced_file_is_always_there() {
             let path = root.join("current");
             fs::write(&path, [0; 1_000]).expect("write a file");
             let writers = Barrier::new(3);
-            let are_done = std::sync::atomic::AtomicBool::new(false);
+            let are_done = AtomicBool::new(false);
             thread::scope(|scope| {
                 for writer in 0..2_u8 {
                     let (path, writers) = (&path, &writers);
@@ -436,7 +441,7 @@ fn a_replaced_file_is_always_there() {
                 }
                 for _ in 0..THREADS - 2 {
                     scope.spawn(|| {
-                        while !are_done.load(std::sync::atomic::Ordering::Relaxed) {
+                        while !are_done.load(Ordering::Relaxed) {
                             let content = fs::read(&path).expect("read the file");
                             let byte = content[0];
                             assert_eq!(content, vec![byte; 1_000 + usize::from(byte)]);
@@ -446,7 +451,7 @@ fn a_replaced_file_is_always_there() {
                     });
                 }
                 writers.wait();
-                are_done.store(true, std::sync::atomic::Ordering::Relaxed);
+                are_done.store(true, Ordering::Relaxed);
             });
         },
         |(), source| {

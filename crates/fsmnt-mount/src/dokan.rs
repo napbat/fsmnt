@@ -33,6 +33,7 @@ use windows_sys::Win32::{
 
 use self::volume::DokanFs;
 use crate::MountError;
+use crate::changes::{FLUSH_INTERVAL, Flusher};
 
 /// The number of requests to stop that the console control handler got. A mount
 /// ends when the number grows, so one request ends each mount of the process.
@@ -143,6 +144,11 @@ pub(crate) fn mount(
     on_mount: impl FnOnce(),
 ) -> Result<(), MountError> {
     let handler = DokanFs::new(fs, config);
+    let flusher = config
+        .is_writable()
+        .then(|| Flusher::start(handler.changes(), FLUSH_INTERVAL))
+        .transpose()
+        .map_err(|error| MountError::Backend(error.into()))?;
     // Dokany has one thread for each processor, but at least 2 and at most 16, and a request
     // keeps its thread while it waits for the source. `ALLOW_IPC_BATCHING` promises more
     // threads, but Dokany 2.3.1 then loses requests until they time out.
@@ -176,9 +182,11 @@ pub(crate) fn mount(
 
     // Leave a directory mountpoint reusable rather than dangling.
     clear_dangling_directory_mountpoint(mountpoint);
+    // The process can end as soon as the volume does not count any more.
+    let stored = flusher.map_or(Ok(()), Flusher::finish);
     MOUNTED.fetch_sub(1, Ordering::SeqCst);
     set_ctrl_handler(false);
-    Ok(())
+    stored.map_err(MountError::Flush)
 }
 
 /// Waits until programs reach the volume.

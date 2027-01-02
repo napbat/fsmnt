@@ -3,6 +3,8 @@
 use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Result, Seek as _, SeekFrom, Write as _};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,10 +23,19 @@ const FILE_SIZE: u64 = 64 * STEP;
 const DELAY: Duration = Duration::from_millis(100);
 
 /// A filesystem whose device needs some time for each read and for each write.
-struct Slow {
+pub(crate) struct Slow {
     delay: Duration,
     /// The files, one after the other.
     device: BlockingSource<Device>,
+    pub(crate) flushes: Arc<Flushes>,
+}
+
+/// The calls of [`WritableFilesystem::sync`].
+#[derive(Default)]
+pub(crate) struct Flushes {
+    pub(crate) count: AtomicUsize,
+    /// Whether they fail.
+    pub(crate) fail: AtomicBool,
 }
 
 /// Returns the number of a step as the content, and ignores each write.
@@ -52,9 +63,14 @@ impl WriteAt for Device {
 }
 
 impl Slow {
-    fn new(delay: Duration) -> (Self, Gate) {
+    pub(crate) fn new(delay: Duration) -> (Self, Gate) {
         let (device, gate) = BlockingSource::new(Device);
-        (Self { delay, device }, gate)
+        let slow = Self {
+            delay,
+            device,
+            flushes: Arc::default(),
+        };
+        (slow, gate)
     }
 
     fn number(path: &str) -> Option<u64> {
@@ -132,6 +148,18 @@ impl WritableFilesystem for Slow {
         thread::sleep(self.delay);
         self.device.write_at(place, data).map_err(FsError::Io)
     }
+
+    fn sync_open_file(&self, _file: &OpenedFile) -> FsResult<()> {
+        Ok(())
+    }
+
+    fn sync(&self) -> FsResult<()> {
+        self.flushes.count.fetch_add(1, Ordering::SeqCst);
+        if self.flushes.fail.load(Ordering::SeqCst) {
+            return Err(FsError::NoSpace);
+        }
+        Ok(())
+    }
 }
 
 /// Opens a file, and moves to the start of a step.
@@ -185,25 +213,27 @@ fn check(name: &str, is_one_file: bool, run: impl Fn(&[(u64, u64)]) -> Duration)
     assert!(time < DELAY * 2, "one file: {is_one_file}: {time:?}");
 }
 
-/// Returns the options to write one file at several places at the same time, if the
-/// system can do that.
+/// Returns whether the system can write one file at several places at the same time.
 ///
-/// Linux can since 6.9, and only without its cache.
-fn parallel_writes() -> Option<OpenOptions> {
+/// Linux can since 6.9.
+fn has_parallel_writes() -> bool {
+    if cfg!(not(target_os = "linux")) {
+        return true;
+    }
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").expect("the release");
+    let mut numbers = release
+        .split(['.', '-'])
+        .map(|number| number.parse::<u32>().expect("a number"));
+    (numbers.next(), numbers.next()) >= (Some(6), Some(9))
+}
+
+/// Returns the options to do that. Linux needs a file that bypasses its cache.
+fn parallel_writes() -> OpenOptions {
     let mut options = File::options();
     options.write(true);
     #[cfg(target_os = "linux")]
-    {
-        let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").expect("the release");
-        let mut numbers = release
-            .split(['.', '-'])
-            .map(|number| number.parse::<u32>().ok());
-        if (numbers.next(), numbers.next()) < (Some(Some(6)), Some(Some(9))) {
-            return None;
-        }
-        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_DIRECT);
-    }
-    Some(options)
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_DIRECT);
+    options
 }
 
 #[test]
@@ -226,13 +256,13 @@ fn reads_run_at_the_same_time() {
 #[test]
 fn writes_run_at_the_same_time() {
     for (is_one_file, options) in [
-        (false, Some(File::options().write(true).clone())),
+        (false, File::options().write(true).clone()),
         (true, parallel_writes()),
     ] {
-        let Some(options) = options else {
+        if is_one_file && !has_parallel_writes() {
             eprintln!("skipped: the kernel runs the writes to one file one after the other");
             continue;
-        };
+        }
         with_mount(
             Box::new(Slow::new(DELAY).0),
             MountAccess::ReadWrite,

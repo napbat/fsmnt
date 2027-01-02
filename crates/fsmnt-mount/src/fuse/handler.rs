@@ -21,6 +21,7 @@ use tracing::trace;
 use super::errno::errno;
 use super::volume::{AttributeChange, Volume, current_gid, current_uid};
 use super::workers::Pool;
+use crate::changes::Changes;
 use crate::volume::log_failure;
 
 /// How long the kernel can keep the attributes of a read-only volume.  Nothing
@@ -102,6 +103,11 @@ impl FuseFs {
             allows_direct_io: false,
             pool,
         }
+    }
+
+    /// Returns what the volume must store at some time.
+    pub(super) fn changes(&self) -> Arc<Changes> {
+        self.volume.changes()
     }
 
     /// Answers a request at the same time as others.
@@ -553,13 +559,14 @@ impl Filesystem for FuseFs {
     fn fsyncdir(
         &self,
         _req: &Request,
-        _i: INodeNo,
+        i: INodeNo,
         _fh: FileHandle,
         _datasync: bool,
         reply: ReplyEmpty,
     ) {
-        // The filesystem interface cannot make a directory durable.
-        reply.error(Errno::EINVAL);
+        self.serve(move |volume| {
+            reply_empty(reply, volume.sync_all().map_err(failed("flush", i)));
+        });
     }
 
     fn opendir(&self, _req: &Request, _i: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {

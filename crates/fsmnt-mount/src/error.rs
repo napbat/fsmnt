@@ -49,6 +49,9 @@ pub enum MountError {
     /// another part of it does.
     #[error("cannot handle the signals that end the mount: {0}")]
     Signals(#[source] BackendError),
+    /// The volume was there and is unmounted now, but its last changes are not stored.
+    #[error("failed to store the last changes of the volume: {0}")]
+    Flush(#[source] FsError),
     /// Nothing is mounted at the mount point.
     #[error("nothing is mounted at {mountpoint}")]
     NotMounted {

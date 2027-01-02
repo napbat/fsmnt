@@ -13,6 +13,7 @@ use fsmnt_vfs::{
 use tracing::warn;
 
 use super::{DokanFs, FileHandle, Node, entry_kind};
+use crate::changes::Change;
 use crate::dokan::convert::attribute_change;
 use crate::dokan::status::{failed, failed_to_make, status};
 use crate::paths::{PathLock, rest_below};
@@ -150,6 +151,7 @@ impl DokanFs {
             return Ok(self.register(path, metadata, Some(file), false));
         }
 
+        let writer = self.change()?;
         // Other programs can have the file open. Their requests wait, so none of them
         // writes at the old end of the file.
         let node = self.nodes().get(&path);
@@ -157,7 +159,7 @@ impl DokanFs {
         writer
             .set_open_file_size(&file, 0)
             .map_err(failed("resize", &path))?;
-        set_new_attributes(writer, &path, request.attributes, &metadata);
+        set_new_attributes(&*writer, &path, request.attributes, &metadata);
         let metadata = fs.metadata(&path).map_err(failed("open", &path))?;
         drop(alone);
         Ok(self.register(path, metadata, Some(file), false))
@@ -176,7 +178,7 @@ impl DokanFs {
         if directory && request.disposition.replaces_existing() {
             return Err(NtStatus::INVALID_PARAMETER);
         }
-        let writer = self.writer()?;
+        let writer = self.change()?;
         let failed_to_create = failed_to_make("create", &path);
         let file = if directory {
             writer.create_directory(&path).map_err(failed_to_create)?;
@@ -184,12 +186,18 @@ impl DokanFs {
         } else {
             Some(writer.create_file(&path).map_err(failed_to_create)?)
         };
-        set_new_attributes(writer, &path, request.attributes, &FsMetadata::default());
+        set_new_attributes(&*writer, &path, request.attributes, &FsMetadata::default());
         let metadata = self.fs.metadata(&path).map_err(failed("open", &path))?;
         Ok(self.register(path, metadata, file, true))
     }
 
-    /// Returns the write side of a writable volume.
+    /// Returns the write side for a change.
+    fn change(&self) -> OperationResult<Change<'_>> {
+        self.writer()?;
+        self.changes.begin().map_err(|error| status(&error))
+    }
+
+    /// Returns the write side of a writable volume, for a request without a change.
     fn writer(&self) -> OperationResult<&dyn WritableFilesystem> {
         if !self.writable {
             return Err(NtStatus::ACCESS_DENIED);
@@ -224,12 +232,12 @@ impl DokanFs {
         data: &[u8],
         paging: bool,
     ) -> OperationResult<usize> {
-        let writer = self.writer()?;
+        let writer = self.change()?;
         let node = &handle.node;
         let _shared = node.share();
         let Some(offset) = offset else {
             let _end = node.keep_end();
-            return self.write_at(writer, node, self.size(node)?, data);
+            return write_at(&*writer, node, self.size(node)?, data);
         };
         let _end = node.share_end();
         let data = if paging {
@@ -239,22 +247,7 @@ impl DokanFs {
         } else {
             data
         };
-        self.write_at(writer, node, offset, data)
-    }
-
-    fn write_at(
-        &self,
-        writer: &dyn WritableFilesystem,
-        node: &Node,
-        offset: u64,
-        data: &[u8],
-    ) -> OperationResult<usize> {
-        if data.is_empty() {
-            return Ok(0);
-        }
-        let target = writable_target(writer, node)?;
-        let file = opened_file(&target)?;
-        write_all(writer, file, offset, data).map_err(failed("write", file.path()))
+        write_at(&*writer, node, offset, data)
     }
 
     /// Returns the current size of a file. The caller shares the node.
@@ -264,29 +257,31 @@ impl DokanFs {
         Ok(metadata.size)
     }
 
-    /// Make the written data of a file durable.
+    /// Make the written data of a file durable, and the other changes of the volume.
     pub(crate) fn flush(&self, handle: &FileHandle) -> OperationResult<()> {
         let writer = self.writer()?;
-        let _shared = handle.node.share();
-        let target = {
-            let state = handle.node.lock();
-            // Without a write through this node, there is nothing to store.
-            state.target.clone().filter(|_| state.writable)
-        };
-        match target.as_deref() {
-            Some(OpenedTarget::File(file)) => writer
-                .sync_open_file(file)
-                .map_err(failed("flush", file.path())),
-            _ => Ok(()),
+        {
+            let _shared = handle.node.share();
+            let target = {
+                let state = handle.node.lock();
+                // Without a write through this node, the file has nothing to store.
+                state.target.clone().filter(|_| state.writable)
+            };
+            if let Some(OpenedTarget::File(file)) = target.as_deref() {
+                writer
+                    .sync_open_file(file)
+                    .map_err(failed("flush", file.path()))?;
+            }
         }
+        self.changes.sync().map_err(failed("flush", "the volume"))
     }
 
     /// Cut a file to `size` bytes, or extend it.
     pub(crate) fn set_size(&self, handle: &FileHandle, size: u64) -> OperationResult<()> {
-        let writer = self.writer()?;
+        let writer = self.change()?;
         let _shared = handle.node.share();
         let _end = handle.node.keep_end();
-        resize(writer, &handle.node, size)
+        resize(&*writer, &handle.node, size)
     }
 
     /// Take the allocation size that a program expects for a file.
@@ -298,11 +293,11 @@ impl DokanFs {
         handle: &FileHandle,
         size: u64,
     ) -> OperationResult<()> {
-        let writer = self.writer()?;
+        self.writer()?;
         let _shared = handle.node.share();
         let _end = handle.node.keep_end();
         if size < self.size(&handle.node)? {
-            resize(writer, &handle.node, size)?;
+            resize(&*self.change()?, &handle.node, size)?;
         }
         Ok(())
     }
@@ -312,7 +307,7 @@ impl DokanFs {
         handle: &FileHandle,
         attributes: FileAttributes,
     ) -> OperationResult<()> {
-        let writer = self.writer()?;
+        self.writer()?;
         if attributes.is_empty() {
             // Windows sends zero to keep the attributes.
             return Ok(());
@@ -320,11 +315,7 @@ impl DokanFs {
         // The change depends on the attributes that another program can change.
         let _alone = handle.node.alone();
         let current = self.refreshed(&handle.node);
-        self.set_metadata(
-            writer,
-            &handle.node,
-            &attribute_change(attributes, &current),
-        )
+        self.set_metadata(&handle.node, &attribute_change(attributes, &current))
     }
 
     pub(crate) fn set_times(
@@ -332,7 +323,7 @@ impl DokanFs {
         handle: &FileHandle,
         change: &MetadataChange,
     ) -> OperationResult<()> {
-        let writer = self.writer()?;
+        self.writer()?;
         if *change == MetadataChange::default() {
             return Ok(());
         }
@@ -340,23 +331,18 @@ impl DokanFs {
         // So close it before the change.
         let _alone = handle.node.alone();
         handle.node.close();
-        self.set_metadata(writer, &handle.node, change)
+        self.set_metadata(&handle.node, change)
     }
 
     /// Changes the attributes of a node that the caller has alone.
-    fn set_metadata(
-        &self,
-        writer: &dyn WritableFilesystem,
-        node: &Node,
-        change: &MetadataChange,
-    ) -> OperationResult<()> {
+    fn set_metadata(&self, node: &Node, change: &MetadataChange) -> OperationResult<()> {
         let Some(path) = node.path() else {
             return Ok(());
         };
         if *change == MetadataChange::default() {
             return Ok(());
         }
-        writer
+        self.change()?
             .set_metadata(&path, change)
             .map_err(failed("change the attributes", &path))?;
         self.refreshed(node);
@@ -377,7 +363,7 @@ impl DokanFs {
 
     /// Remove the object of a handle.
     pub(crate) fn remove(&self, handle: &FileHandle) -> OperationResult<()> {
-        let writer = self.writer()?;
+        let writer = self.change()?;
         let node = &handle.node;
         let Some((_name, path)) = self.change_path(node, None) else {
             return Ok(());
@@ -403,7 +389,7 @@ impl DokanFs {
         to: &str,
         replace: bool,
     ) -> OperationResult<()> {
-        let writer = self.writer()?;
+        let writer = self.change()?;
         let (_names, from) = self
             .change_path(&handle.node, Some(to))
             .ok_or(NtStatus::OBJECT_NAME_NOT_FOUND)?;
@@ -574,6 +560,21 @@ fn writable_target(
     let file = writer.open_writable(&path).map_err(failed("open", &path))?;
     // Another request can open it at the same time.
     Ok(node.keep_writable(Arc::new(OpenedTarget::File(file))))
+}
+
+/// Writes to a file. The caller keeps or shares its end.
+fn write_at(
+    writer: &dyn WritableFilesystem,
+    node: &Node,
+    offset: u64,
+    data: &[u8],
+) -> OperationResult<usize> {
+    if data.is_empty() {
+        return Ok(0);
+    }
+    let target = writable_target(writer, node)?;
+    let file = opened_file(&target)?;
+    write_all(writer, file, offset, data).map_err(failed("write", file.path()))
 }
 
 /// Changes the size of a file. The caller keeps its end.

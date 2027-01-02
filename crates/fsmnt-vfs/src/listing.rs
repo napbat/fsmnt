@@ -1,5 +1,7 @@
 //! The entries of a directory, one after the other.
 
+use core::ops::ControlFlow;
+
 use crate::{FileKind, FsEntry, FsEntryFlags, FsMetadata};
 
 /// A place between two entries of a directory.
@@ -129,4 +131,23 @@ impl<'a> ListEntry<'a> {
             .flags
             .intersects(FsEntryFlags::SHORT_ALIAS.union(FsEntryFlags::SYSTEM_FILE))
     }
+}
+
+/// Gives entries that are in memory to `visit`, from a position on. The position of an
+/// entry is its place in the list. This is how
+/// [`list_open_directory`](crate::TargetFilesystem::list_open_directory) works for a
+/// filesystem that reads only whole directories.
+pub fn list_entries(
+    entries: &[FsEntry],
+    from: ListPosition,
+    visit: &mut dyn FnMut(&ListEntry<'_>) -> ControlFlow<()>,
+) -> ListOutcome {
+    let start = usize::try_from(from.to_raw()).unwrap_or(usize::MAX);
+    for (entry, next) in entries.iter().zip(1_u64..).skip(start) {
+        let entry = ListEntry::from_entry(entry, ListPosition::from_raw(next));
+        if visit(&entry).is_break() {
+            return ListOutcome::Stopped;
+        }
+    }
+    ListOutcome::End
 }

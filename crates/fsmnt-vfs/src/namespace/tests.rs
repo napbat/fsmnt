@@ -176,6 +176,65 @@ fn changes_go_to_the_filesystem_that_holds_the_path() {
     assert!(!home_dir.path().join("a.txt").exists());
 }
 
+/// Returns an error for each flush.
+struct Unstored(DirFilesystem);
+
+impl TargetFilesystem for Unstored {
+    fn writer(&self) -> Option<&dyn WritableFilesystem> {
+        Some(self)
+    }
+
+    fn read(&self, path: &str) -> FsResult<Vec<u8>> {
+        self.0.read(path)
+    }
+
+    fn try_exists(&self, path: &str) -> FsResult<bool> {
+        self.0.try_exists(path)
+    }
+
+    fn try_is_dir(&self, path: &str) -> FsResult<bool> {
+        self.0.try_is_dir(path)
+    }
+
+    fn try_is_file(&self, path: &str) -> FsResult<bool> {
+        self.0.try_is_file(path)
+    }
+
+    fn metadata(&self, path: &str) -> FsResult<FsMetadata> {
+        self.0.metadata(path)
+    }
+
+    fn read_dir(&self, path: &str) -> FsResult<Vec<FsEntry>> {
+        self.0.read_dir(path)
+    }
+}
+
+impl WritableFilesystem for Unstored {
+    fn sync(&self) -> FsResult<()> {
+        Err(FsError::NoSpace)
+    }
+}
+
+#[test]
+fn a_flush_goes_to_each_writable_filesystem() {
+    let root_dir = tempfile::tempdir().expect("root");
+    for directory in ["home", "boot"] {
+        fs::create_dir(root_dir.path().join(directory)).expect("mount point");
+    }
+    let mut namespace = MountNamespace::new(Box::new(DirFilesystem::new_writable(root_dir.path())));
+    let (_boot_dir, boot) = create_directory_fs(&[]);
+    namespace.attach("boot", boot).expect("attach boot");
+    let sync = |namespace: &MountNamespace| namespace.writer().expect("a writable root").sync();
+    sync(&namespace).expect("nothing to store");
+
+    let (home_dir, _) = create_directory_fs(&[]);
+    let home = Unstored(DirFilesystem::new(home_dir.path()));
+    namespace
+        .attach("home", Box::new(home))
+        .expect("attach home");
+    assert!(matches!(sync(&namespace), Err(FsError::NoSpace)));
+}
+
 #[test]
 fn a_namespace_of_read_only_filesystems_has_no_writer() {
     let (_dir, root) = create_directory_fs(&[("a", "a")]);

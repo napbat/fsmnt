@@ -55,7 +55,7 @@ pub use filesystem::{MetadataChange, TargetFilesystem, WritableFilesystem};
 pub use filter::filter_entries;
 pub use fstab::{Fstab, FstabEntry, FstabParseError, FstabSource};
 pub use handle::{OpenedDirectory, OpenedFile, OpenedTarget};
-pub use listing::{ListDetail, ListEntry, ListOutcome, ListPosition};
+pub use listing::{ListDetail, ListEntry, ListOutcome, ListPosition, list_entries};
 pub use mount::{MountAccess, MountConfig};
 pub use namespace::MountNamespace;
 pub use nostdio::{NoProgress, Progress};

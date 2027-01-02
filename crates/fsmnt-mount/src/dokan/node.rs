@@ -114,13 +114,8 @@ impl Node {
     }
 
     /// Uses `target` for reads, unless the node has a target. Returns what it uses.
-    pub(super) fn keep_target(&self, target: Arc<OpenedTarget>) -> Arc<OpenedTarget> {
-        // `target` drops after the lock.
-        Arc::clone(
-            self.lock()
-                .target
-                .get_or_insert_with(|| Arc::clone(&target)),
-        )
+    pub(super) fn keep_target(&self, target: &Arc<OpenedTarget>) -> Arc<OpenedTarget> {
+        Arc::clone(self.lock().target.get_or_insert_with(|| Arc::clone(target)))
     }
 
     /// Uses `target` for reads and writes, unless the node has such a target. Returns

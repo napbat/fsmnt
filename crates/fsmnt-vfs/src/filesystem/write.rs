@@ -101,6 +101,21 @@ pub trait WritableFilesystem: TargetFilesystem {
         Err(FsError::Unsupported("flush a file"))
     }
 
+    /// Make all complete changes of the volume durable.
+    ///
+    /// A filesystem that holds changes in memory must implement this. A mount calls it
+    /// some seconds after a change, when the system asks for it, and at the end. Other
+    /// requests can run during the call. Their changes can wait for the next one.
+    ///
+    /// The default does nothing, for a filesystem that holds nothing back.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a change is not durable. A later call tries again.
+    fn sync(&self) -> FsResult<()> {
+        Ok(())
+    }
+
     /// Cut a regular file to `size` bytes, or extend it with zeros.
     ///
     /// # Errors

@@ -2,6 +2,7 @@
 //! right to mount, the tests check nothing.
 #![cfg(any(unix, windows))]
 
+mod flush;
 mod git;
 mod slow;
 mod stress;

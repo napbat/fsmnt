@@ -19,6 +19,7 @@ use nostdio::{NoProgress, Progress};
 use fsmnt_parser_core::memory::try_box;
 
 use crate::filter::mark_aliases;
+use crate::listing::list_entries;
 use crate::tree::{FsTree, read_directories};
 use crate::{
     AttributeEntry, DeletedFile, Detail, DetailMask, FileKind, FileRef, FsDetails, FsEntry,
@@ -164,14 +165,7 @@ pub trait TargetFilesystem: Send + Sync {
         visit: &mut dyn FnMut(&ListEntry<'_>) -> ControlFlow<()>,
     ) -> FsResult<ListOutcome> {
         let entries = self.opened_directory_entries(directory)?;
-        let start = usize::try_from(from.to_raw()).unwrap_or(usize::MAX);
-        for (entry, next) in entries.iter().zip(1_u64..).skip(start) {
-            let entry = ListEntry::from_entry(entry, ListPosition::from_raw(next));
-            if visit(&entry).is_break() {
-                return Ok(ListOutcome::Stopped);
-            }
-        }
-        Ok(ListOutcome::End)
+        Ok(list_entries(entries, from, visit))
     }
 
     /// Read the facts about a file that [`metadata`](Self::metadata) does not have.

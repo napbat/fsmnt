@@ -95,7 +95,7 @@ impl Paths {
     }
 
     fn lock(&self, names: impl FnOnce() -> Names) -> PathLock<'_> {
-        if !self.is_writable || true {
+        if !self.is_writable {
             return PathLock { request: None };
         }
         let names = names();
@@ -166,50 +166,32 @@ pub(crate) fn rest_below<'a>(path: &'a str, top: &str) -> Option<&'a str> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc::{RecvTimeoutError, channel};
     use std::thread;
-    use std::time::Duration;
 
     use super::*;
 
-    /// Asks for a lock on another thread, and returns whether it waits for `held`.
-    fn waits<'a>(held: PathLock<'a>, ask: impl FnOnce() -> PathLock<'a> + Send) -> bool {
-        let (sender, receiver) = channel();
-        thread::scope(|scope| {
-            scope.spawn(move || {
-                let _lock = ask();
-                sender.send(()).expect("the test waits");
-            });
-            let result = receiver.recv_timeout(Duration::from_millis(50));
-            drop(held);
-            if result.is_err() {
-                receiver.recv().expect("the thread gets its turn");
-            }
-            result == Err(RecvTimeoutError::Timeout)
-        })
-    }
-
     #[test]
-    fn only_requests_for_the_same_names_wait() {
-        let paths = Paths::new(true);
-        let share = |path| {
-            let paths = &paths;
-            move || paths.share(path)
-        };
-        let change = |path| {
-            let paths = &paths;
-            move || paths.change(path)
-        };
-        assert!(!waits(paths.share("a/b"), share("a/b")));
-        assert!(waits(paths.share("a/b"), change("a/b")));
-        assert!(waits(paths.share("a/b"), change("A")), "the case");
-        assert!(!waits(paths.share("a"), change("a/b")), "a listing");
-        assert!(!waits(paths.share("ab"), change("a")));
-        assert!(waits(paths.change("a/b"), change("a")));
-        assert!(waits(paths.change("a"), change("a/b")));
-        assert!(!waits(paths.change("a/b"), change("a/c")));
-        assert!(waits(paths.change_both("from", "to"), share("to/file")));
-        assert!(waits(paths.change_both("from", "to"), change("from")));
+    fn only_requests_for_the_same_names_conflict() {
+        let share = |path: &str| Names::Shared(path.into());
+        let change = |path: &str| Names::Changed(path.into(), None);
+        let both = || Names::Changed("from".into(), Some("to".into()));
+        for (first, second, conflicts) in [
+            (share("a/b"), share("a/b"), false),
+            (share("a/b"), change("a/b"), true),
+            // The case does not count.
+            (share("a/b"), change("A"), true),
+            // A listing of a directory, and a change in it.
+            (share("a"), change("a/b"), false),
+            (share("ab"), change("a"), false),
+            (change("a/b"), change("a"), true),
+            (change("a/b"), change("a/c"), false),
+            (both(), share("to/file"), true),
+            (both(), change("from"), true),
+            (both(), change("other"), false),
+        ] {
+            assert_eq!(first.conflicts(&second), conflicts);
+            assert_eq!(second.conflicts(&first), conflicts);
+        }
     }
 
     /// Without this, programs that always open files would stop a rename of their

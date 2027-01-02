@@ -15,7 +15,8 @@
 //!
 //! A request keeps the locks of the steps 1 and 2 while the filesystem works. They stop
 //! only requests for the same names or the same file. It holds the state only to copy or
-//! to change a value, and closes a file after it.
+//! to change a value, and closes a file after it. A flush of the volume holds none of
+//! these locks, so the other requests go on.
 //!
 //! A read, a write and a flush use the open file and not its path, so they never wait for
 //! a rename. The kernel itself knows the end of a file for an append, and runs the
@@ -33,6 +34,7 @@ use fuser::{FileAttr, FileType, INodeNo};
 use tracing::warn;
 
 use super::inodes::{Inodes, ROOT_INO};
+use crate::changes::{Change, Changes};
 use crate::paths::{PathLock, Paths};
 use crate::volume::{advance, read_all, total_bytes, write_all, writer};
 
@@ -94,7 +96,8 @@ impl OpenFile {
 
 /// What the FUSE callbacks share. The module documentation tells the order of the locks.
 pub(super) struct Volume {
-    fs: Box<dyn TargetFilesystem>,
+    fs: Arc<dyn TargetFilesystem>,
+    changes: Arc<Changes>,
     paths: Paths,
     state: Mutex<State>,
     writable: bool,
@@ -204,7 +207,9 @@ impl State {
 impl Volume {
     pub(super) fn new(fs: Box<dyn TargetFilesystem>, config: &MountConfig) -> Self {
         let total_bytes = total_bytes(&*fs, config);
+        let fs = Arc::from(fs);
         Self {
+            changes: Changes::new(Arc::clone(&fs)),
             fs,
             paths: Paths::new(config.is_writable()),
             state: Mutex::new(State {
@@ -228,7 +233,18 @@ impl Volume {
         self.state.lock().unwrap()
     }
 
+    /// Return what the volume must store at some time.
+    pub(super) fn changes(&self) -> Arc<Changes> {
+        Arc::clone(&self.changes)
+    }
+
     /// Return the write side, for a change to `ino` or to an entry in it.
+    fn change(&self, ino: u64) -> FsResult<Change<'_>> {
+        self.writer(ino)?;
+        self.changes.begin()
+    }
+
+    /// Return the write side, for a request that changes nothing.
     fn writer(&self, ino: u64) -> FsResult<&dyn WritableFilesystem> {
         if self.writable {
             writer(&*self.fs)
@@ -361,9 +377,9 @@ impl Volume {
     }
 
     pub(super) fn set_attributes(&self, ino: u64, change: &AttributeChange) -> FsResult<FileAttr> {
-        let fs = self.writer(ino)?;
+        let fs = self.change(ino)?;
         if let Some(size) = change.size {
-            self.set_size(fs, ino, size)?;
+            self.set_size(&*fs, ino, size)?;
         }
 
         let mut update = MetadataChange {
@@ -456,11 +472,11 @@ impl Volume {
     ///
     /// The count is short only if an error follows the bytes that it counts.
     pub(super) fn write(&self, ino: u64, offset: u64, data: &[u8]) -> FsResult<usize> {
-        let fs = self.writer(ino)?;
+        let fs = self.change(ino)?;
         let open = self.state().writable_file(ino);
         let (file, end) = open.ok_or_else(|| unknown_inode(ino))?;
         let _end = end.read().unwrap_or_else(PoisonError::into_inner);
-        let written = write_all(fs, &file, offset, data)?;
+        let written = write_all(&*fs, &file, offset, data)?;
         let end = advance(offset, written)?;
         if let Some(open) = self.state().open_files.get_mut(&ino) {
             open.metadata.size = open.metadata.size.max(end);
@@ -468,13 +484,19 @@ impl Volume {
         Ok(written)
     }
 
-    /// Make the written data of a file durable.
+    /// Make the written data of a file durable, and the other changes of the volume.
     pub(super) fn sync(&self, ino: u64) -> FsResult<()> {
-        // Without such a file, nothing was written through this mount.
-        let Some((file, _)) = self.state().writable_file(ino) else {
-            return Ok(());
-        };
-        self.writer(ino)?.sync_open_file(&file)
+        // Without such a file, no program wrote to it through this mount.
+        let open = self.state().writable_file(ino);
+        if let Some((file, _)) = open {
+            self.writer(ino)?.sync_open_file(&file)?;
+        }
+        self.sync_all()
+    }
+
+    /// Make all changes of the volume durable.
+    pub(super) fn sync_all(&self) -> FsResult<()> {
+        self.changes.sync()
     }
 
     // ── Changes to the tree ────────────────────────────────────
@@ -491,7 +513,7 @@ impl Volume {
         exclusive: bool,
         direct: bool,
     ) -> FsResult<(FileAttr, bool)> {
-        let fs = self.writer(parent)?;
+        let fs = self.change(parent)?;
         let (_name, path) = self.change_child(parent, name)?;
         let (file, created) = match fs.create_file(&path) {
             Ok(file) => (file, true),
@@ -524,7 +546,7 @@ impl Volume {
     }
 
     pub(super) fn create_directory(&self, parent: u64, name: &str) -> FsResult<FileAttr> {
-        let fs = self.writer(parent)?;
+        let fs = self.change(parent)?;
         let (_name, path) = self.change_child(parent, name)?;
         fs.create_directory(&path)?;
         let metadata = self.fs.metadata(&path)?;
@@ -534,7 +556,7 @@ impl Volume {
     }
 
     pub(super) fn remove_file(&self, parent: u64, name: &str) -> FsResult<()> {
-        let fs = self.writer(parent)?;
+        let fs = self.change(parent)?;
         let (_name, path) = self.change_child(parent, name)?;
         self.refresh_open(parent, name, &path);
         fs.remove_file(&path)?;
@@ -543,7 +565,7 @@ impl Volume {
     }
 
     pub(super) fn remove_directory(&self, parent: u64, name: &str) -> FsResult<()> {
-        let fs = self.writer(parent)?;
+        let fs = self.change(parent)?;
         let (_name, path) = self.change_child(parent, name)?;
         fs.remove_directory(&path)?;
         self.state().inodes.remove(parent, name);
@@ -551,7 +573,7 @@ impl Volume {
     }
 
     pub(super) fn rename(&self, from: (u64, &str), to: (u64, &str), replace: bool) -> FsResult<()> {
-        let fs = self.writer(from.0)?;
+        let fs = self.change(from.0)?;
         let (_names, (source, target)) = self.locked(
             |state| {
                 let source = state.child_path(from.0, from.1)?;
@@ -562,7 +584,7 @@ impl Volume {
         if from == to {
             return fs.rename(&source, &target, replace);
         }
-        let replaced = self.keep_replaced(fs, to.0, to.1, &target);
+        let replaced = self.keep_replaced(&*fs, to.0, to.1, &target);
         self.refresh_open(to.0, to.1, &target);
         let result = fs.rename(&source, &target, replace);
         let unused = {

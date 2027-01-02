@@ -102,6 +102,18 @@ impl WritableFilesystem for MountNamespace {
             .sync_open_file(&context.file)
     }
 
+    /// Each filesystem gets its turn, also after an error. Returns the first error.
+    fn sync(&self) -> FsResult<()> {
+        let mut stored = Ok(());
+        for fs in core::iter::once(&self.root).chain(self.mounts.values()) {
+            if let Some(writer) = fs.writer() {
+                let result = writer.sync();
+                stored = stored.and(result);
+            }
+        }
+        stored
+    }
+
     fn set_file_size(&self, path: &str, size: u64) -> FsResult<()> {
         self.change(path, |fs, path| fs.set_file_size(path, size))
     }

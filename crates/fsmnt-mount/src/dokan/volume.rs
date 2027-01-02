@@ -19,6 +19,8 @@
 //! A request keeps the locks of the steps 1 to 3 while the filesystem works. They stop
 //! only requests for the same names or the same file. It holds a lock of step 4 only to
 //! copy or to change a value, and closes a file after it.
+//!
+//! A flush of the volume holds none of these locks, so the other requests go on.
 
 mod write;
 
@@ -30,6 +32,7 @@ use fsmnt_vfs::{FsEntry, FsError, FsMetadata, MountConfig, OpenedTarget, TargetF
 use super::convert::meta_to_file_info;
 use super::node::{FileHandle, Node, Nodes};
 use super::status::failed;
+use crate::changes::Changes;
 use crate::dokan::cache::{CachedMetadata, MetadataCache};
 use crate::paths::Paths;
 use crate::volume::{read_all, total_bytes};
@@ -39,7 +42,8 @@ pub(super) use write::CreateRequest;
 /// Answers the callbacks that Dokan makes on several threads. The module
 /// documentation tells the order of the locks.
 pub(super) struct DokanFs {
-    fs: Box<dyn TargetFilesystem>,
+    fs: Arc<dyn TargetFilesystem>,
+    changes: Arc<Changes>,
     paths: Paths,
     /// The metadata of recent paths. Only a read-only volume uses it: there a
     /// path never changes.
@@ -62,7 +66,9 @@ impl DokanFs {
         // allocation bitmap). Falls back to the full volume size.
         let free_bytes = fs.free_space().unwrap_or(total_bytes);
 
+        let fs = Arc::from(fs);
         Self {
+            changes: Changes::new(Arc::clone(&fs)),
             fs,
             paths: Paths::new(config.is_writable()),
             metadata: MetadataCache::new(),
@@ -73,6 +79,11 @@ impl DokanFs {
             total_bytes,
             free_bytes,
         }
+    }
+
+    /// Returns what the volume must store at some time.
+    pub(super) fn changes(&self) -> Arc<Changes> {
+        Arc::clone(&self.changes)
     }
 
     fn nodes(&self) -> MutexGuard<'_, Nodes> {
@@ -123,7 +134,7 @@ impl DokanFs {
         }
         let path = node.path().ok_or(NtStatus::OBJECT_NAME_NOT_FOUND)?;
         // Another request can open it at the same time.
-        Ok(node.keep_target(Arc::new(self.resolve_target(&path)?)))
+        Ok(node.keep_target(&Arc::new(self.resolve_target(&path)?)))
     }
 
     /// Seed child metadata from the listing that already supplied it.

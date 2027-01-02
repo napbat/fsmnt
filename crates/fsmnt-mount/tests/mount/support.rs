@@ -19,6 +19,17 @@ pub(crate) fn with_mount<R>(
     access: MountAccess,
     check: impl FnOnce(&Path) -> R,
 ) -> Option<R> {
+    let (result, end) = try_mount(fs, access, check)?;
+    end.unwrap_or_else(|error| panic!("{error}"));
+    Some(result)
+}
+
+/// Does the same as [`with_mount`], and returns also how the mount ended.
+pub(crate) fn try_mount<R>(
+    fs: Box<dyn TargetFilesystem>,
+    access: MountAccess,
+    check: impl FnOnce(&Path) -> R,
+) -> Option<(R, Result<(), MountError>)> {
     let directory = tempfile::tempdir().expect("temporary directory");
     let mountpoint = directory.path().to_str().expect("a UTF-8 path").to_string();
     let (ready, is_ready) = channel();
@@ -36,14 +47,17 @@ pub(crate) fn with_mount<R>(
         let _unmount = Unmount(&mountpoint);
         check(directory.path())
     });
-    match volume.join().expect("the mount thread") {
-        Ok(()) => {}
-        Err(error @ (MountError::DriverMissing(_) | MountError::PermissionDenied(_))) => {
-            eprintln!("skipped: {error}");
+    let end = volume.join().expect("the mount thread");
+    let Some(result) = result else {
+        match end {
+            Err(error @ (MountError::DriverMissing(_) | MountError::PermissionDenied(_))) => {
+                eprintln!("skipped: {error}");
+                return None;
+            }
+            end => panic!("there was no volume: {end:?}"),
         }
-        Err(error) => panic!("{error}"),
-    }
-    result
+    };
+    Some((result, end))
 }
 
 struct Unmount<'a>(&'a str);
