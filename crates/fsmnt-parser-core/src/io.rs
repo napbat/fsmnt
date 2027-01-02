@@ -1,6 +1,6 @@
 //! The I/O traits of the parsers.
 //!
-//! [`Read`], [`Seek`], [`SeekFrom`], [`Error`], [`Cursor`] and [`Progress`] come
+//! [`Read`], [`Write`], [`Seek`], [`SeekFrom`], [`Error`], [`Cursor`] and [`Progress`] come
 //! from the crate `nostdio`. With the `std` feature, the ones that `std::io` also
 //! has are the types of `std::io`.
 //!
@@ -8,7 +8,7 @@
 //! crate of the same build turns on `nostdio/std`, turn on `std` here too.
 
 pub use crate::error::ErrorKind;
-pub use nostdio::{Cursor, IoError as Error, NoProgress, Progress, Read, Seek, SeekFrom};
+pub use nostdio::{Cursor, IoError as Error, NoProgress, Progress, Read, Seek, SeekFrom, Write};
 
 /// The result of an I/O operation.
 pub type Result<T> = core::result::Result<T, Error>;

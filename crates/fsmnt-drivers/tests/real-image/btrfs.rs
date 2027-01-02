@@ -1,5 +1,6 @@
 //! Cross-crate Btrfs parser-to-`TargetFilesystem` integration coverage.
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::SeekFrom;
 use std::path::Path;
@@ -8,7 +9,7 @@ use fsmnt_device::{DetectedBootSector, DeviceMember, DeviceSet, SourceMemberId};
 use fsmnt_driver_api::{FilesystemDriver, FilesystemOpenOptions, FilesystemRoot};
 use fsmnt_drivers::{BtrfsDriver, BtrfsFilesystem};
 use fsmnt_testkit::{Cursor, fixture_path, read_optional_fixture};
-use fsmnt_vfs::{FsEntryFlags, TargetFilesystem};
+use fsmnt_vfs::{FsEntryFlags, FsError, TargetFilesystem};
 
 const FIXTURE: &str = "../formats/fs-btrfs/testdata/btrfs-basic.img";
 const SUBVOLUME_FIXTURE: &str = "../formats/fs-btrfs/testdata/btrfs-subvolumes.img";
@@ -196,4 +197,61 @@ fn driver_discovers_real_multi_device_identities_and_restores_position() {
             .expect("member position"),
         123
     );
+}
+
+/// The path, the file number, the size and the allocated size of each file.
+type Files = BTreeSet<(String, Option<u64>, u64, Option<u64>)>;
+
+fn files_of_listings(filesystem: &mut dyn TargetFilesystem) -> Files {
+    let mut files = Files::new();
+    let mut waiting = vec![String::new()];
+    while let Some(directory) = waiting.pop() {
+        for entry in filesystem.read_dir(&directory).expect("a listing") {
+            let path = format!("{directory}/{}", entry.name);
+            if entry.metadata.is_dir {
+                waiting.push(path.clone());
+            }
+            let metadata = entry.metadata;
+            files.insert((path, entry.file_id, metadata.size, metadata.allocated));
+        }
+    }
+    files
+}
+
+#[test]
+fn the_tree_has_the_same_files_as_the_listings() {
+    for name in [
+        "basic",
+        "extent-tree-v2",
+        "log-replay",
+        "remap-tree",
+        "subvolumes",
+    ] {
+        let fixture = format!("../formats/fs-btrfs/testdata/btrfs-{name}.img");
+        let Some(bytes) = read_optional_fixture(env!("CARGO_MANIFEST_DIR"), &fixture) else {
+            continue;
+        };
+        let mut source = Cursor::new(bytes);
+        let mut filesystem = BtrfsFilesystem::new(&mut source).expect("open");
+        let expected = files_of_listings(&mut filesystem);
+        let tree = filesystem.tree().expect("a tree");
+        let files: Files = tree
+            .entries()
+            .map(|entry| {
+                let metadata = entry.metadata();
+                assert!(!entry.is_orphan(), "{name}: {}", entry.path());
+                (
+                    format!("/{}", entry.path()),
+                    metadata.file_id,
+                    metadata.size,
+                    metadata.allocated,
+                )
+            })
+            .collect();
+        assert_eq!(files, expected, "{name}");
+        assert_eq!(tree.unreadable(), 0, "{name}");
+
+        let cancelled = filesystem.tree_with_progress(&mut |_: u64, _: u64| false);
+        assert!(matches!(cancelled, Err(FsError::Cancelled)), "{name}");
+    }
 }

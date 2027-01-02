@@ -10,7 +10,7 @@ use fsmnt_parser_core::iter::{FsTryIterator, FsTryIteratorType};
 use fsmnt_parser_core::traverse::{EntryKind, FsDirEntry, FsDirectory, FsId};
 
 use crate::block_map::resolve_block_map;
-use crate::directory::{DirEntryInfo, parse_next_entry};
+use crate::directory::{BlockOwner, DirEntryInfo, parse_next_entry, verify_block};
 use crate::error::{ExtError, Result};
 use crate::ext::Ext;
 use crate::extent::resolve_extent;
@@ -19,11 +19,13 @@ use crate::io::{Read, Seek, SeekFrom};
 
 mod entry;
 mod raw;
+mod scan;
 
 use raw::RawDirIterVariant;
 
 pub use entry::ExtTraversalEntry;
 pub use raw::{ExtRawDirEntry, ExtRawDirectoryIter};
+pub use scan::{DirectoryBlocks, DirectoryScan, ScannedEntry};
 
 /// Result of a directory name lookup.
 ///
@@ -61,7 +63,7 @@ impl core::fmt::Debug for ExtDirectory<'_> {
 ///
 /// Resolved once at iterator construction time so every entry gets the
 /// same decryption treatment without re-deriving the filenames key.
-struct DirIterCrypto {
+pub(crate) struct DirIterCrypto {
     /// `true` when the directory inode has `ENCRYPT_FL`. Drives
     /// [`ExtRawDirEntry::is_encrypted_name`] for raw entries.
     is_encrypted: bool,
@@ -652,24 +654,12 @@ impl<'e> BlockDirectoryIter<'e> {
                     self.block_buf[to_read..].fill(0);
                 }
 
-                // Validate directory block checksum. Sequential scans
-                // walk both leaf blocks and htree metadata blocks;
-                // dx_root/dx_node blocks legitimately return Unknown
-                // here because they do not carry a dir_entry_tail.
-                if let Some(seed) = self.ext.checksum_seed {
-                    let state = crate::checksum::verify_dir_block(
-                        seed,
-                        self.dir_inode,
-                        self.generation,
-                        &self.block_buf,
-                    );
-                    if state == crate::checksum::ChecksumState::Invalid {
-                        return Err(ExtError::InvalidDirectoryEntry {
-                            inode: self.dir_inode,
-                            offset: self.stream_pos,
-                        });
-                    }
-                }
+                let owner = BlockOwner {
+                    inode: self.dir_inode,
+                    generation: self.generation,
+                    flags: self.i_flags,
+                };
+                verify_block(self.ext, owner, self.stream_pos, &self.block_buf)?;
             }
         }
 

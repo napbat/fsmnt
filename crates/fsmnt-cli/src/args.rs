@@ -430,9 +430,17 @@ pub(crate) struct MountArgs {
     )]
     pub(crate) fstab: Option<String>,
 
-    /// Let programs change the files of SOURCE through the volume.
-    /// Directories only: no driver can write to an image or a drive yet.
-    #[arg(long)]
+    /// Let programs change the files of SOURCE through the volume. SOURCE is
+    /// a directory, or a raw image or a fixed VHD with a FAT filesystem. No
+    /// other program must use the image at the same time.
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "offset", "scan", "sector_size", "managed", "fstab", "fs_root", "no_journal_replay",
+            "backup_superblock", "salvage", "fscrypt_key", "best_effort_reads",
+            "recovery_password", "bek_file",
+        ]
+    )]
     pub(crate) read_write: bool,
 
     /// Volume label shown in the OS file manager. Defaults to the directory

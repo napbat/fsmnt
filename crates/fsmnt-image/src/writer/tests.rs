@@ -82,3 +82,14 @@ fn only_a_raw_image_is_a_sparse_file() {
         );
     }
 }
+
+#[test]
+fn an_image_has_one_writer_at_a_time() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = directory.path().join("disk.img");
+    let first = ImageWriter::create(&path, ImageFormat::Raw, 1 << 20).expect("new image");
+    let error = ImageWriter::open(&path).expect_err("the image is in use");
+    assert_eq!(io_kind(&error), Some(ErrorKind::ResourceBusy));
+    drop(first);
+    ImageWriter::open(&path).expect("the image is free");
+}

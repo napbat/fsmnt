@@ -20,6 +20,7 @@ mod fscrypt;
 mod salvage;
 #[cfg(test)]
 mod tests;
+mod tree;
 
 use std::io;
 
@@ -33,8 +34,8 @@ use fsmnt_device::{DetectedBootSector, DeviceReader};
 use fsmnt_driver_api::{FilesystemDriver, FilesystemOpenOptions, FilesystemRoot, FscryptKeySpec};
 use fsmnt_parser_core::traverse::EntryKind;
 use fsmnt_vfs::{
-    FsEntry, FsError, FsMetadata, FsResult, OpenedDirectory, OpenedFile, OpenedTarget,
-    TargetFilesystem,
+    FsEntry, FsError, FsMetadata, FsResult, FsTree, OpenedDirectory, OpenedFile, OpenedTarget,
+    Progress, TargetFilesystem,
 };
 use tracing::debug;
 
@@ -152,6 +153,7 @@ fn metadata_of(inode: &ExtInode<'_>) -> FsMetadata {
     let is_dir = inode.is_directory();
     FsMetadata {
         size: if is_dir { 0 } else { inode.size() },
+        allocated: inode.allocated_bytes(),
         is_dir,
         created: inode.crtime().and_then(ts_to_utc),
         modified: ts_to_utc(inode.mtime()),
@@ -175,6 +177,7 @@ fn map_ext_error(e: ExtError, path: &str) -> FsError {
         ExtError::NotADirectory { .. } => FsError::NotADirectory(path.to_string()),
         ExtError::IsADirectory { .. } => FsError::NotAFile(path.to_string()),
         ExtError::Io(io_err) => FsError::Io(io_err),
+        ExtError::Cancelled => FsError::Cancelled,
         ExtError::JournalExpectedButAbsent => FsError::Filesystem(
             "filesystem requires recovery but no journal is available".to_string(),
         ),
@@ -751,6 +754,22 @@ impl<R: Read + Seek + Send> TargetFilesystem for ExtFilesystem<R> {
     fn read_dir(&mut self, path: &str) -> FsResult<Vec<FsEntry>> {
         let target = self.resolve(path)?;
         self.read_target_directory(path, target)
+    }
+
+    /// Reads the inode tables and then the blocks of all directories, each in
+    /// the order of the disk. The progress is an estimate in bytes.
+    ///
+    /// The reserved inodes, such as the journal, are system files in the root
+    /// with a name in angle brackets. A file without a name is an orphan, or an
+    /// entry of the salvage directory if the volume has one.
+    fn tree_with_progress(&mut self, progress: &mut dyn Progress) -> FsResult<FsTree> {
+        tree::read(
+            &self.ext,
+            &self.overlay,
+            &mut self.reader,
+            self.salvage,
+            progress,
+        )
     }
 
     fn total_size(&self) -> Option<u64> {

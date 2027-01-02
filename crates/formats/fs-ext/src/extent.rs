@@ -118,6 +118,40 @@ pub(crate) fn index_child_block(idx: &RawExtentIndex) -> u64 {
     (u64::from(idx.ei_leaf_hi.get()) << 32) | u64::from(idx.ei_leaf_lo.get())
 }
 
+/// Read the node that an index entry of a node with `parent_depth` refers to.
+///
+/// The depth of the node must be one less, as the kernel checks in
+/// `__ext4_ext_check`. A damaged tree can otherwise refer to itself.
+pub(crate) fn read_child_node<T: Read + Seek>(
+    ext: &Ext,
+    fs: &mut T,
+    inode: u32,
+    generation: u32,
+    block: u64,
+    parent_depth: u16,
+) -> Result<alloc::vec::Vec<u8>> {
+    if block >= ext.blocks_count {
+        return Err(ExtError::BlockOutOfRange { block });
+    }
+    fs.seek(SeekFrom::Start(block * u64::from(ext.block_size)))?;
+    let mut node = vec![0u8; ext.block_size as usize];
+    fs.read_exact(&mut node)?;
+
+    // On METADATA_CSUM filesystems, external extent blocks must have a valid
+    // tail — Unknown (bad eh_max) is corruption, not "checksum not applicable".
+    if let Some(seed) = ext.checksum_seed {
+        let state = crate::checksum::verify_extent_block(seed, inode, generation, &node);
+        if state != crate::checksum::ChecksumState::Valid {
+            return Err(ExtError::InvalidExtentHeader { inode });
+        }
+    }
+    let depth = parse_header(&node, inode)?.eh_depth.get();
+    if depth.checked_add(1) != Some(parent_depth) {
+        return Err(ExtError::InvalidExtentHeader { inode });
+    }
+    Ok(node)
+}
+
 /// A tagged allocation from the extent tree, distinguishing leaf data runs
 /// from internal index blocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,7 +214,7 @@ fn collect_tagged_node<T: Read + Seek>(
     if depth == 0 {
         collect_tagged_leaf_blocks(ext, entry_data, entries, out)?;
     } else {
-        collect_tagged_index_blocks(ext, fs, inode, generation, entry_data, entries, out)?;
+        collect_tagged_index_blocks(ext, fs, inode, generation, entry_data, &hdr, out)?;
     }
 
     Ok(())
@@ -239,10 +273,10 @@ fn collect_tagged_index_blocks<T: Read + Seek>(
     inode: u32,
     generation: u32,
     entry_data: &[u8],
-    entries: u16,
+    hdr: &RawExtentHeader,
     out: &mut alloc::vec::Vec<ExtentAllocation>,
 ) -> Result<()> {
-    for i in 0..u32::from(entries) {
+    for i in 0..u32::from(hdr.eh_entries.get()) {
         let off = (i as usize) * 12;
         let end = off + 12;
         if end > entry_data.len() {
@@ -259,18 +293,8 @@ fn collect_tagged_index_blocks<T: Read + Seek>(
         // The index block itself is metadata — tag it accordingly.
         out.push(ExtentAllocation::IndexBlock(child_block));
 
-        let byte_offset = child_block * u64::from(ext.block_size);
-        fs.seek(SeekFrom::Start(byte_offset))?;
-        let mut buf = vec![0u8; ext.block_size as usize];
-        fs.read_exact(&mut buf)?;
-
-        if let Some(seed) = ext.checksum_seed {
-            let state = crate::checksum::verify_extent_block(seed, inode, generation, &buf);
-            if state != crate::checksum::ChecksumState::Valid {
-                return Err(ExtError::InvalidExtentHeader { inode });
-            }
-        }
-
+        let depth = hdr.eh_depth.get();
+        let buf = read_child_node(ext, fs, inode, generation, child_block, depth)?;
         collect_tagged_node(ext, fs, inode, generation, &buf, out)?;
     }
     Ok(())
@@ -322,7 +346,7 @@ pub(crate) fn resolve_extent<T: Read + Seek>(
 ///
 /// The first call uses the 60-byte in-inode root. Subsequent calls
 /// read child blocks from disk. Recursion is bounded by `eh_depth`
-/// (max 5).
+/// (max 5), because [`read_child_node`] makes sure that it decreases.
 fn resolve_node<T: Read + Seek>(
     ext: &Ext,
     fs: &mut T,
@@ -344,15 +368,7 @@ fn resolve_node<T: Read + Seek>(
     if depth == 0 {
         Ok(search_leaf(entry_data, entries, logical_block))
     } else {
-        search_index(
-            ext,
-            fs,
-            inode,
-            generation,
-            entry_data,
-            entries,
-            logical_block,
-        )
+        search_index(ext, fs, inode, generation, entry_data, &hdr, logical_block)
     }
 }
 
@@ -386,12 +402,12 @@ fn search_index<T: Read + Seek>(
     inode: u32,
     generation: u32,
     entry_data: &[u8],
-    entries: u16,
+    hdr: &RawExtentHeader,
     logical_block: u32,
 ) -> Result<Option<Extent>> {
     let mut best: Option<&RawExtentIndex> = None;
 
-    for i in 0..u32::from(entries) {
+    for i in 0..u32::from(hdr.eh_entries.get()) {
         let off = (i as usize) * 12;
         let end = off + 12;
         if end > entry_data.len() {
@@ -414,26 +430,8 @@ fn search_index<T: Read + Seek>(
     };
 
     let child_block = index_child_block(idx);
-    if child_block >= ext.blocks_count {
-        return Err(ExtError::BlockOutOfRange { block: child_block });
-    }
-
-    let byte_offset = child_block * u64::from(ext.block_size);
-    fs.seek(SeekFrom::Start(byte_offset))?;
-
-    let mut buf = vec![0u8; ext.block_size as usize];
-    fs.read_exact(&mut buf)?;
-
-    // Validate extent block checksum. On METADATA_CSUM filesystems,
-    // external extent blocks must have a valid tail — Unknown (bad
-    // eh_max) is corruption, not "checksum not applicable".
-    if let Some(seed) = ext.checksum_seed {
-        let state = crate::checksum::verify_extent_block(seed, inode, generation, &buf);
-        if state != crate::checksum::ChecksumState::Valid {
-            return Err(ExtError::InvalidExtentHeader { inode });
-        }
-    }
-
+    let depth = hdr.eh_depth.get();
+    let buf = read_child_node(ext, fs, inode, generation, child_block, depth)?;
     resolve_node(ext, fs, inode, generation, &buf, logical_block)
 }
 
@@ -669,6 +667,29 @@ mod tests {
         let result =
             resolve_extent(&ext, &mut cursor, 1, 0, &iblock, 10).expect("should not error");
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn a_node_that_refers_to_itself_is_an_error() {
+        let ext = Ext::single_group_for_test();
+        let mut node = [0u8; 60];
+        node[0..2].copy_from_slice(&EXTENT_MAGIC.to_le_bytes());
+        node[2..4].copy_from_slice(&1u16.to_le_bytes()); // entries
+        node[4..6].copy_from_slice(&4u16.to_le_bytes()); // max
+        node[6..8].copy_from_slice(&1u16.to_le_bytes()); // depth
+        node[16..20].copy_from_slice(&1u32.to_le_bytes()); // ei_leaf_lo
+        let mut disk = vec![0u8; 2 * 4096];
+        disk[4096..4096 + 60].copy_from_slice(&node);
+        let mut cursor = fsmnt_testkit::Cursor::new(disk);
+
+        assert!(matches!(
+            resolve_extent(&ext, &mut cursor, 1, 0, &node, 0),
+            Err(ExtError::InvalidExtentHeader { inode: 1 })
+        ));
+        assert!(matches!(
+            collect_extents_into(&ext, &mut cursor, 1, 0, &node, &mut Vec::new()),
+            Err(ExtError::InvalidExtentHeader { inode: 1 })
+        ));
     }
 
     #[test]

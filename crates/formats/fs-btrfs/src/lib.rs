@@ -46,7 +46,9 @@ pub use superblock::{
     PRIMARY_SUPERBLOCK_OFFSET, SUPERBLOCK_MAGIC, SUPERBLOCK_MIRROR_OFFSETS, SUPERBLOCK_SIZE,
     ZONED_SUPERBLOCK_LOG_OFFSETS, probe_zoned_superblock,
 };
-pub use volume::{Btrfs, BtrfsDeviceIdentity, BtrfsDirEntry, BtrfsEntry, BtrfsRecovery};
+pub use volume::{
+    Btrfs, BtrfsDeviceIdentity, BtrfsDirEntry, BtrfsEntry, BtrfsRecord, BtrfsRecovery,
+};
 
 #[cfg(test)]
 mod tests;

@@ -35,10 +35,27 @@ fn io_error(path: &str, e: io::Error) -> FsError {
     }
 }
 
+/// The bytes that the file uses on the disk.
+#[cfg(unix)]
+fn allocated_bytes(meta: &std::fs::Metadata) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+
+    /// The unit of `st_blocks`, whatever the block size of the filesystem is.
+    const UNIT: u64 = 512;
+    meta.blocks().checked_mul(UNIT)
+}
+
+/// Windows only tells the size on the disk through a call for each file.
+#[cfg(not(unix))]
+fn allocated_bytes(_meta: &std::fs::Metadata) -> Option<u64> {
+    None
+}
+
 /// Build [`FsMetadata`] from std filesystem metadata.
 fn metadata_from_std(meta: &std::fs::Metadata) -> FsMetadata {
     FsMetadata {
         size: meta.len(),
+        allocated: allocated_bytes(meta),
         is_dir: meta.is_dir(),
         created: meta.created().ok().map(system_time_to_datetime),
         modified: meta.modified().ok().map(system_time_to_datetime),

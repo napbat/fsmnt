@@ -3,15 +3,20 @@
 //! [`FatFilesystem`] exposes a raw FAT volume through
 //! [`TargetFilesystem`]; [`FatDriver`] registers it for the
 //! [`DetectedBootSector::Fat12`] / [`Fat16`](DetectedBootSector::Fat16) /
-//! [`Fat32`](DetectedBootSector::Fat32) variants.
+//! [`Fat32`](DetectedBootSector::Fat32) variants. [`WritableFatFilesystem`] is
+//! the same volume over a source that can change.
 
-use std::io::{Read, Seek};
+mod write;
+
+use std::io::{ErrorKind, Read, Seek};
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
-use fs_fat::{Fat, FatAttributes, FatFileValue, FatTime};
-use fsmnt_device::{DetectedBootSector, DeviceReader};
-use fsmnt_driver_api::FilesystemDriver;
+use fs_fat::{Fat, FatAttributes, FatDirEntries, FatFileValue, FatTime};
+use fsmnt_device::{DetectedBootSector, DeviceReader, DeviceWriter};
+use fsmnt_driver_api::{
+    FilesystemDriver, FilesystemOpenOptions, FilesystemRoot, reject_unsupported_recovery,
+};
 use fsmnt_parser_core::iter::FsTryIterator;
 use fsmnt_vfs::{
     FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, OpenedDirectory, OpenedFile,
@@ -25,6 +30,8 @@ use crate::adapter::{
 use crate::boot_backup;
 use crate::identity;
 
+pub use write::WritableFatFilesystem;
+
 /// Map a [`fs_fat::FatError`] onto the closest [`FsError`] variant.
 ///
 /// The semantic variants are preserved rather than collapsed into
@@ -36,6 +43,16 @@ fn map_fat_error(e: fs_fat::FatError, path: &str) -> FsError {
         fs_fat::FatError::NotADirectory => FsError::NotADirectory(path.to_string()),
         fs_fat::FatError::IsADirectory => FsError::NotAFile(path.to_string()),
         fs_fat::FatError::Io(io_err) => FsError::Io(io_err),
+        fs_fat::FatError::AlreadyExists => FsError::AlreadyExists(path.to_string()),
+        fs_fat::FatError::DirectoryNotEmpty => FsError::DirectoryNotEmpty(path.to_string()),
+        fs_fat::FatError::InvalidName | fs_fat::FatError::MoveIntoItself => {
+            FsError::InvalidPath(path.to_string())
+        }
+        // A program knows both as a volume without space.
+        fs_fat::FatError::DiskFull | fs_fat::FatError::DirectoryFull => {
+            FsError::Io(ErrorKind::StorageFull.into())
+        }
+        fs_fat::FatError::FileTooLarge => FsError::Io(ErrorKind::FileTooLarge.into()),
         other => FsError::Filesystem(format!("FAT error: {other}")),
     }
 }
@@ -65,6 +82,7 @@ fn metadata_of(entry: &fs_fat::FatDirEntry) -> FsMetadata {
         } else {
             u64::from(entry.file_size())
         },
+        allocated: None,
         is_dir,
         created: fat_time_to_datetime(entry.creation_time()),
         modified: fat_time_to_datetime(entry.modification_time()),
@@ -73,6 +91,48 @@ fn metadata_of(entry: &fs_fat::FatDirEntry) -> FsMetadata {
         hidden: attributes.contains(FatAttributes::HIDDEN),
         system: attributes.contains(FatAttributes::SYSTEM),
     }
+}
+
+/// Read all entries of the directory at `path`.
+fn list<T: Read + Seek>(
+    mut entries: FatDirEntries<'_>,
+    reader: &mut T,
+    path: &str,
+) -> FsResult<Vec<FsEntry>> {
+    let normalized = normalize_path(path);
+    let parent = Path::new(if normalized.is_empty() {
+        "/"
+    } else {
+        normalized.as_ref()
+    });
+
+    let mut listing = Vec::new();
+    while let Some(entry) = entries
+        .try_next(reader)
+        .map_err(|e| map_fat_error(e, path))?
+    {
+        let name = entry.name();
+
+        // `.`/`..` are real on-disk entries in FAT, and the volume
+        // label is filesystem metadata rather than a child.
+        if name == "." || name == ".." || entry.is_volume_id() {
+            continue;
+        }
+
+        let first_cluster = entry.first_cluster();
+
+        listing.push(FsEntry {
+            path: parent.join(&name),
+            name,
+            flags: FsEntryFlags::empty(),
+            // Cluster 0 means "no allocation yet" (an empty file), so
+            // it identifies nothing.
+            file_id: (first_cluster != 0).then(|| u64::from(first_cluster)),
+            metadata: metadata_of(&entry),
+        });
+    }
+
+    Ok(listing)
 }
 
 /// A raw FAT12/16/32 volume exposed as a [`TargetFilesystem`].
@@ -163,7 +223,7 @@ impl<T: Read + Seek> FatFilesystem<T> {
         };
 
         while let Some(entry) = entries.try_next(&mut self.reader).unwrap_or(None) {
-            if entry.name_matches(filename) {
+            if !entry.is_volume_id() && entry.name_matches(filename) {
                 return metadata_of(&entry);
             }
         }
@@ -282,40 +342,8 @@ impl<T: Read + Seek + Send> TargetFilesystem for FatFilesystem<T> {
             return Err(FsError::NotADirectory(path.to_string()));
         }
 
-        let mut dir_entries = dir.dir_entries().map_err(|e| map_fat_error(e, path))?;
-        let parent = Path::new(if normalized.is_empty() {
-            "/"
-        } else {
-            normalized.as_ref()
-        });
-
-        let mut entries = Vec::new();
-        while let Some(entry) = dir_entries
-            .try_next(&mut self.reader)
-            .map_err(|e| map_fat_error(e, path))?
-        {
-            let name = entry.name();
-
-            // `.`/`..` are real on-disk entries in FAT, and the volume
-            // label is filesystem metadata rather than a child.
-            if name == "." || name == ".." || entry.is_volume_id() {
-                continue;
-            }
-
-            let first_cluster = entry.first_cluster();
-
-            entries.push(FsEntry {
-                path: parent.join(&name),
-                name,
-                flags: FsEntryFlags::empty(),
-                // Cluster 0 means "no allocation yet" (an empty file), so
-                // it identifies nothing.
-                file_id: (first_cluster != 0).then(|| u64::from(first_cluster)),
-                metadata: metadata_of(&entry),
-            });
-        }
-
-        Ok(entries)
+        let entries = dir.dir_entries().map_err(|e| map_fat_error(e, path))?;
+        list(entries, &mut self.reader, path)
     }
 
     fn total_size(&self) -> Option<u64> {
@@ -369,6 +397,29 @@ impl FilesystemDriver for FatDriver {
             }
             None => Ok(Box::new(FatFilesystem::new(reader)?)),
         }
+    }
+
+    /// A volume with a damaged boot sector only opens for reads, because a
+    /// checker must repair it first.
+    fn open_writable(
+        &self,
+        mut device: Box<dyn DeviceWriter>,
+        _detected: DetectedBootSector,
+        options: &FilesystemOpenOptions,
+    ) -> FsResult<Box<dyn TargetFilesystem>> {
+        if options.root() != &FilesystemRoot::Default {
+            return Err(FsError::Unsupported("another root of a FAT volume"));
+        }
+        reject_unsupported_recovery(self.name(), options)?;
+        if let Some(backup) =
+            boot_backup::find_if_primary_damaged(&mut device, boot_backup::Family::Fat)?
+        {
+            return Err(FsError::Filesystem(format!(
+                "cannot write to a damaged FAT volume: {}",
+                backup.notice()
+            )));
+        }
+        Ok(Box::new(WritableFatFilesystem::new(device)?))
     }
 }
 

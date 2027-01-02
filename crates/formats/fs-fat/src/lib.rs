@@ -41,6 +41,18 @@
 //! let bytes_read = data.read(&mut fs, &mut buffer)?;
 //! ```
 //!
+//! # Changing a volume
+//! [`FatWriter`] is the write side. It needs a source that also implements
+//! [`io::Write`].
+//! ```ignore
+//! use fs_fat::{FatTime, FatWriter};
+//!
+//! let mut volume = FatWriter::new(&mut fs)?;
+//! let file = volume.create_file(&mut fs, "/Documents/new.txt", FatTime::default())?;
+//! volume.write(&mut fs, &file, 0, b"hello", FatTime::default())?;
+//! volume.finish(&mut fs)?;
+//! ```
+//!
 
 #![cfg_attr(all(not(feature = "std"), not(test)), no_std)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
@@ -55,6 +67,7 @@ mod file;
 mod time;
 mod traverse;
 mod value;
+mod write;
 
 pub use dir_entry::{
     DIR_ENTRY_SIZE, DirFileEntryData, FatAttributes, FatDirEntries, FatDirEntry, LfnEntryData,
@@ -65,5 +78,6 @@ pub use file::FatFile;
 pub use time::FatTime;
 pub use traverse::{FatDirectory, FatDirectoryEntry, FatDirectoryIter};
 pub use value::FatFileValue;
+pub use write::{FatAttributeChange, FatHandle, FatWriter};
 
 pub use fsmnt_parser_core::io;

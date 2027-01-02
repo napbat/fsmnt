@@ -599,6 +599,8 @@ fn depth_one_bigalloc_ext() -> &'static Ext {
             inode_table: 3,
             free_blocks_count: 0,
             free_inodes_count: 0,
+            itable_unused: 0,
+            used_dirs_count: 0,
             flags: 0,
             checksum: ChecksumState::Unknown,
         }],

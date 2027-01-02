@@ -32,11 +32,29 @@ fn timestamp(seconds: u32) -> Option<DateTime<Utc>> {
     DateTime::from_timestamp(i64::from(seconds), 0)
 }
 
+/// The bytes of the data blocks, and of the blocks that hold their addresses.
+///
+/// The inode does not count its blocks, so the result is too large for a file
+/// with holes.
+fn allocated_bytes(size: u64, levels: u8, block_size: u32) -> Option<u64> {
+    let block_size = u64::from(block_size);
+    // An address has four bytes.
+    let addresses = (block_size / 4).max(2);
+    let mut blocks = size.div_ceil(block_size);
+    let mut total = blocks;
+    for _ in 0..levels {
+        blocks = blocks.div_ceil(addresses);
+        total = total.checked_add(blocks)?;
+    }
+    total.checked_mul(block_size)
+}
+
 /// Metadata shared by direct queries and directory-listing entries.
-fn metadata_of(inode: &Qnx6Inode) -> FsMetadata {
+fn metadata_of(inode: &Qnx6Inode, block_size: u32) -> FsMetadata {
     let is_dir = inode.file_type().is_directory();
     FsMetadata {
         size: if is_dir { 0 } else { inode.size() },
+        allocated: allocated_bytes(inode.size(), inode.levels(), block_size),
         is_dir,
         created: timestamp(inode.created_time()),
         modified: timestamp(inode.modified_time()),
@@ -164,7 +182,7 @@ impl<R: Read + Seek> Qnx6Filesystem<R> {
                 name,
                 flags: entry_flags(&inode, recovered_deleted_name),
                 file_id: Some(u64::from(inode.number())),
-                metadata: metadata_of(&inode),
+                metadata: metadata_of(&inode, self.volume.superblock().block_size()),
             });
         }
         Ok(entries)
@@ -173,8 +191,8 @@ impl<R: Read + Seek> Qnx6Filesystem<R> {
 
 impl<R: Read + Seek + Send> TargetFilesystem for Qnx6Filesystem<R> {
     fn open(&mut self, path: &str) -> FsResult<OpenedTarget> {
+        let metadata = self.metadata(path)?;
         let inode = self.resolve(path)?;
-        let metadata = metadata_of(&inode);
         if metadata.is_dir {
             Ok(OpenedTarget::directory(path, metadata, inode))
         } else {
@@ -228,7 +246,8 @@ impl<R: Read + Seek + Send> TargetFilesystem for Qnx6Filesystem<R> {
     }
 
     fn metadata(&mut self, path: &str) -> FsResult<FsMetadata> {
-        self.resolve(path).map(|inode| metadata_of(&inode))
+        let inode = self.resolve(path)?;
+        Ok(metadata_of(&inode, self.volume.superblock().block_size()))
     }
 
     fn read_dir(&mut self, path: &str) -> FsResult<Vec<FsEntry>> {
@@ -297,6 +316,22 @@ mod tests {
                 DetectedBootSector::Qnx6,
             )
             .expect("open synthetic QNX6 through the driver")
+    }
+
+    #[test]
+    fn the_allocated_size_has_the_blocks_of_the_addresses() {
+        for (size, levels, blocks) in [
+            (0, 0, 0),
+            (1, 0, 1),
+            (1025, 0, 2),
+            // 17 data blocks need one block of 256 addresses.
+            (17 * 1024, 1, 18),
+            // 300 data blocks need two of them, and a block above these.
+            (300 * 1024, 2, 303),
+        ] {
+            assert_eq!(allocated_bytes(size, levels, 1024), Some(blocks * 1024));
+        }
+        assert_eq!(allocated_bytes(u64::MAX, 5, 1024), None);
     }
 
     #[test]

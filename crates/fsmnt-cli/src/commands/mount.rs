@@ -23,8 +23,8 @@ use crate::source::media::{MEDIA, check_media_options, open_drive, open_image, o
 use crate::source::{Source, SourceKind, check_applicability, resolve};
 use crate::warnings::{report_substitutions, warn_notices};
 
-/// Options that change the source. No format driver can write yet.
-const DIRECTORY: &[SourceKind] = &[SourceKind::Directory];
+/// The sources that can change. The library does not write to a drive.
+const WRITABLE: &[SourceKind] = &[SourceKind::Directory, SourceKind::Image];
 
 /// Mount whatever `SOURCE` names, and block until the volume is released.
 ///
@@ -44,6 +44,7 @@ pub(crate) fn handle_mount(
     }
     match &source {
         Source::Directory(path) => mount_directory(args, &source, path, output),
+        Source::Image(path) if args.read_write => mount_writable_image(args, &source, path, output),
         Source::Image(path) => mount_image(args, &source, path, output),
         Source::Drive(drive) => mount_drive(args, &source, drive, output),
     }
@@ -62,7 +63,7 @@ pub(crate) fn check_options(
     check_applicability(
         source,
         &[
-            ("--read-write", args.read_write, DIRECTORY),
+            ("--read-write", args.read_write, WRITABLE),
             ("--fstab", args.fstab.is_some(), MEDIA),
         ],
     )?;
@@ -156,18 +157,12 @@ fn mount_image(
     let (opened, location) = open_image(&args.media, source, path, args.fstab.as_deref())?;
     ensure_unix_mountpoint(&args.mountpoint)?;
 
-    let volname = args.volname.clone().unwrap_or_else(|| {
-        path.file_stem().map_or_else(
-            || "fsmnt-image".to_string(),
-            |stem| stem.to_string_lossy().into_owned(),
-        )
-    });
     let label = fs_label(opened.detected);
 
     let report = MountReport {
         source: SourceRef::new(source),
         filesystem: label,
-        volname,
+        volname: image_name(args, path),
         fsname: args.fsname.clone().unwrap_or_else(|| label.to_string()),
         offset: Some(opened.offset),
         partition: args.media.partition,
@@ -184,6 +179,76 @@ fn mount_image(
         opened.substitutions,
         output,
     )
+}
+
+/// The label of a volume from an image.
+fn image_name(args: &MountArgs, path: &Path) -> String {
+    args.volname.clone().unwrap_or_else(|| {
+        path.file_stem().map_or_else(
+            || "fsmnt-image".to_string(),
+            |stem| stem.to_string_lossy().into_owned(),
+        )
+    })
+}
+
+/// Mount a filesystem inside an image so that programs can change it.
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn mount_writable_image(
+    args: &MountArgs,
+    source: &Source,
+    path: &Path,
+    output: Output,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let partitions = source.disk()?.partitions()?;
+    let partition = match (args.media.partition, partitions.as_slice()) {
+        (None, [only]) => only,
+        (None, _) => {
+            return Err(format!(
+                "{} has {} partitions; choose one with --partition",
+                path.display(),
+                partitions.len()
+            )
+            .into());
+        }
+        (Some(index), all) => all
+            .get(index)
+            .ok_or_else(|| format!("{} has no partition {index}", path.display()))?,
+    };
+    let volume = partition.open_writable()?;
+    ensure_unix_mountpoint(&args.mountpoint)?;
+    let label = volume.format().map_or("unknown", fs_label);
+    let layout = partition.layout();
+    let report = MountReport {
+        source: SourceRef::new(source),
+        filesystem: label,
+        volname: image_name(args, path),
+        fsname: args.fsname.clone().unwrap_or_else(|| label.to_string()),
+        offset: Some(layout.offset),
+        partition: args.media.partition,
+        size_bytes: volume.size_bytes(),
+        access: MountAccess::ReadWrite,
+        layout_origin: None,
+        truncated_by: None,
+        head_absent: None,
+    };
+    block_on_mount(
+        volume.into_filesystem(),
+        &args.mountpoint,
+        &report,
+        None,
+        output,
+    )
+}
+
+/// The library needs a supported system for its disks.
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn mount_writable_image(
+    _args: &MountArgs,
+    _source: &Source,
+    _path: &Path,
+    _output: Output,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    Err(crate::source::NO_DRIVE_SUPPORT.into())
 }
 
 /// Mount a filesystem on a physical drive.

@@ -218,11 +218,10 @@ pub trait TargetFilesystem: Send {
     /// cancel.
     ///
     /// The default lists each directory. It leaves out the names that
-    /// [`filter_entries`](crate::filter_entries) hides, and it does not know
-    /// the [allocated size](crate::TreeMetadata::allocated). A backend whose
-    /// format has a table of all files should override this, because one scan
-    /// of the table is much faster. NTFS does, and its tree also has the
-    /// system files and the orphans.
+    /// [`filter_entries`](crate::filter_entries) hides. A backend whose format
+    /// has a table of all files should override this, because one scan of the
+    /// table is much faster. NTFS, ext and Btrfs do, and their trees also have
+    /// the orphans. Those of NTFS and ext have the system files too.
     ///
     /// # Errors
     ///

@@ -22,7 +22,7 @@ use crate::adapter::string_from_bytes;
 /// the kind must come from the child inode instead.
 pub(super) const EXT4_FT_DIR: u8 = 2;
 /// Directory-entry `file_type` byte for a symlink (`EXT4_FT_SYMLINK`).
-const EXT4_FT_SYMLINK: u8 = 7;
+pub(super) const EXT4_FT_SYMLINK: u8 = 7;
 
 /// Build the metadata and flags for one child inode, degrading gracefully.
 ///

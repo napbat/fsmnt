@@ -3,12 +3,15 @@ use alloc::vec::Vec;
 
 use bitflags::bitflags;
 use fsmnt_parser_core::io::BlockCache;
-use zerocopy::{FromBytes, Immutable, KnownLayout, LittleEndian, U16, U32, Unaligned};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, LittleEndian, U16, U32, Unaligned};
 
 use crate::error::{FatError, Result};
 use crate::fat::Fat;
 use crate::io::{Read, Seek, SeekFrom};
 use crate::time::FatTime;
+
+mod long_name;
+pub(crate) use long_name::LongNameCollector;
 
 bitflags! {
     /// FAT file attributes.
@@ -49,6 +52,15 @@ pub const DIR_ENTRY_DELETED: u8 = 0xE5;
 /// First byte value indicating end of directory.
 pub const DIR_ENTRY_END: u8 = 0x00;
 
+/// The largest number of slots of one directory, which makes 2 MiB.
+pub(crate) const DIR_MAX_SLOTS: u32 = 0x1_0000;
+
+/// Flag of `nt_reserved`: the base of the short name is in lower case.
+pub(crate) const NT_LOWER_BASE: u8 = 0x08;
+
+/// Flag of `nt_reserved`: the extension of the short name is in lower case.
+pub(crate) const NT_LOWER_EXTENSION: u8 = 0x10;
+
 /// Short file name field size in bytes (8 + 3).
 pub const SFN_SIZE: usize = 11;
 
@@ -68,7 +80,7 @@ pub const LFN_SEQ_MASK: u8 = 0x1F;
 pub const LFN_LAST_ENTRY: u8 = 0x40;
 
 /// On-disk FAT directory entry structure (32 bytes).
-#[derive(Clone, Debug, FromBytes, Immutable, KnownLayout, Unaligned)]
+#[derive(Clone, Debug, FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
 #[repr(C, packed)]
 pub struct DirFileEntryData {
     /// Short name (8 chars for name + 3 chars for extension).
@@ -109,7 +121,7 @@ impl<'a> arbitrary::Arbitrary<'a> for DirFileEntryData {
 ///
 /// LFN entries are stored in reverse order (last fragment first) immediately
 /// preceding the short name entry they belong to.
-#[derive(Clone, Debug, FromBytes, Immutable, KnownLayout, Unaligned)]
+#[derive(Clone, Debug, FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
 #[repr(C, packed)]
 pub struct LfnEntryData {
     /// Sequence number (1-20, with 0x40 bit set on last entry).
@@ -195,6 +207,7 @@ pub struct FatDirEntry {
 
 impl FatDirEntry {
     /// Creates a new `FatDirEntry` with only a short name.
+    #[cfg(test)]
     pub(crate) fn new(data: DirFileEntryData) -> Self {
         Self {
             data,
@@ -297,56 +310,7 @@ impl FatDirEntry {
     /// ```
     #[must_use]
     pub fn short_name_string(&self) -> String {
-        let name = self.short_name();
-        let nt_reserved = self.data.nt_reserved;
-
-        // NT extension: bit 3 = lowercase base name, bit 4 = lowercase extension
-        let lowercase_name = (nt_reserved & 0x08) != 0;
-        let lowercase_ext = (nt_reserved & 0x10) != 0;
-
-        // Extract base name (first 8 bytes)
-        let mut base = [0u8; 8];
-        base.copy_from_slice(&name[0..8]);
-
-        // Handle 0x05 -> 0xE5 substitution (first byte)
-        if base[0] == 0x05 {
-            base[0] = 0xE5;
-        }
-
-        // Find end of base name (trim trailing spaces)
-        let base_end = base.iter().rposition(|&b| b != b' ').map_or(0, |i| i + 1);
-
-        // Extract extension (last 3 bytes)
-        let ext = &name[8..11];
-        let ext_end = ext.iter().rposition(|&b| b != b' ').map_or(0, |i| i + 1);
-
-        // Build the result string
-        let mut result = String::with_capacity(12);
-
-        // Add base name
-        for &b in &base[..base_end] {
-            let c = if lowercase_name {
-                b.to_ascii_lowercase() as char
-            } else {
-                b as char
-            };
-            result.push(c);
-        }
-
-        // Add extension if present
-        if ext_end > 0 {
-            result.push('.');
-            for &b in &ext[..ext_end] {
-                let c = if lowercase_ext {
-                    b.to_ascii_lowercase() as char
-                } else {
-                    b as char
-                };
-                result.push(c);
-            }
-        }
-
-        result
+        self.data.short_name_chars().collect()
     }
 
     /// Returns the long file name as a String, if present.
@@ -406,6 +370,65 @@ impl FatDirEntry {
 }
 
 impl DirFileEntryData {
+    /// Returns the characters of the short name in its readable form.
+    pub(crate) fn short_name_chars(&self) -> impl Iterator<Item = char> + '_ {
+        let part = |bytes: &'_ [u8], flag: u8| {
+            let end = bytes.iter().rposition(|&b| b != b' ').map_or(0, |i| i + 1);
+            (end, self.nt_reserved & flag != 0)
+        };
+        let (base, extension) = self.name.split_at(8);
+        let (base_end, lower_base) = part(base, NT_LOWER_BASE);
+        let (extension_end, lower_extension) = part(extension, NT_LOWER_EXTENSION);
+        let letter = |byte: u8, lower: bool| {
+            char::from(if lower {
+                byte.to_ascii_lowercase()
+            } else {
+                byte
+            })
+        };
+
+        base[..base_end]
+            .iter()
+            .enumerate()
+            .map(move |(index, &byte)| match (index, byte) {
+                // The first byte 0xE5 marks a deleted entry, so 0x05 stands for it.
+                (0, 0x05) => '\u{E5}',
+                _ => letter(byte, lower_base),
+            })
+            .chain((extension_end > 0).then_some('.'))
+            .chain(
+                extension[..extension_end]
+                    .iter()
+                    .map(move |&byte| letter(byte, lower_extension)),
+            )
+    }
+
+    /// Checks the name of this entry, which has the long name `long` or none.
+    pub(crate) fn name_matches(&self, long: &[u16], name: &str) -> bool {
+        (!long.is_empty() && eq_ignore_case(utf16_chars(long), name))
+            || eq_ignore_case(self.short_name_chars(), name)
+    }
+
+    /// Stores the first cluster, or 0 for an object without data.
+    pub(crate) fn set_first_cluster(&mut self, cluster: Option<u32>) {
+        let [low0, low1, high0, high1] = cluster.unwrap_or(0).to_le_bytes();
+        self.first_cluster_low = U16::from_bytes([low0, low1]);
+        self.first_cluster_high = U16::from_bytes([high0, high1]);
+    }
+
+    /// Stores the time of the last change.
+    pub(crate) fn set_modified(&mut self, time: FatTime) {
+        self.modify_date = time.raw_date().into();
+        self.modify_time = time.raw_time().into();
+    }
+
+    /// Stores the time of the creation.
+    pub(crate) fn set_created(&mut self, time: FatTime) {
+        self.create_date = time.raw_date().into();
+        self.create_time = time.raw_time().into();
+        self.create_time_tenths = time.raw_tenths();
+    }
+
     /// Returns `true` if this entry marks the end of the directory.
     #[inline]
     #[must_use]
@@ -517,13 +540,8 @@ pub struct FatDirEntries<'n> {
     buffer_offset: usize,
     /// Whether we've reached the end of the directory.
     finished: bool,
-    /// Buffer for collecting LFN characters.
-    /// Heap-allocated to avoid large stack usage (up to 520 bytes for max LFN).
-    lfn_buffer: Vec<u16>,
-    /// Expected checksum from LFN entries (validated against short name).
-    lfn_checksum: u8,
-    /// Whether we're currently collecting LFN entries.
-    lfn_collecting: bool,
+    /// The long name of the next short entry.
+    long_name: LongNameCollector,
     /// Number of clusters traversed (for loop detection in cluster chain mode).
     clusters_traversed: u32,
     /// Absolute byte offset where the current buffer starts on disk.
@@ -545,9 +563,7 @@ impl<'n> FatDirEntries<'n> {
             buffer: Vec::new(),
             buffer_offset: 0,
             finished: false,
-            lfn_buffer: Vec::new(),
-            lfn_checksum: 0,
-            lfn_collecting: false,
+            long_name: LongNameCollector::default(),
             clusters_traversed: 0,
             base_offset: 0, // overwritten by fill_buffer() before any entry is parsed
             fat_cache: BlockCache::new(usize::from(fat.sector_size())),
@@ -564,9 +580,7 @@ impl<'n> FatDirEntries<'n> {
             buffer: Vec::new(),
             buffer_offset: 0,
             finished: false,
-            lfn_buffer: Vec::new(),
-            lfn_checksum: 0,
-            lfn_collecting: false,
+            long_name: LongNameCollector::default(),
             clusters_traversed: 0,
             base_offset: 0, // overwritten by fill_buffer() before any entry is parsed
             fat_cache: BlockCache::new(usize::from(fat.sector_size())),
@@ -612,8 +626,7 @@ impl<'n> FatDirEntries<'n> {
                 // Skip deleted entries
                 if entry.is_deleted() {
                     // Reset LFN state when we hit a deleted entry
-                    self.lfn_collecting = false;
-                    self.lfn_buffer.clear();
+                    self.long_name.reset();
                     continue;
                 }
 
@@ -626,74 +639,12 @@ impl<'n> FatDirEntries<'n> {
                         return Some(Err(self.malformed_at_current_entry()));
                     };
 
-                    let seq = lfn_entry.sequence;
-                    let seq_num = seq & LFN_SEQ_MASK;
-
-                    // Validate sequence number: must be 1-20 (0 is invalid, >20 exceeds max LFN entries)
-                    // Skip invalid LFN entries from corrupted filesystems
-                    if seq_num == 0 || usize::from(seq_num) > LFN_MAX_ENTRIES {
-                        // Invalid sequence number, reset LFN state and skip
-                        self.lfn_collecting = false;
-                        self.lfn_buffer.clear();
-                        continue;
-                    }
-
-                    // Check if this is the first (last physically) LFN entry
-                    if seq & LFN_LAST_ENTRY != 0 {
-                        // Start collecting a new LFN
-                        self.lfn_collecting = true;
-                        self.lfn_checksum = lfn_entry.checksum;
-                        self.lfn_buffer.clear();
-                    }
-
-                    if self.lfn_collecting && lfn_entry.checksum == self.lfn_checksum {
-                        // Extract characters from this LFN entry
-                        let mut chars = [0u16; LFN_PART_LEN];
-                        let char_count = lfn_entry.extract_chars(&mut chars);
-
-                        // Calculate where in the final name these characters go
-                        // seq_num is 1-based and validated above, each entry holds 13 chars
-                        let start_pos = usize::from(seq_num - 1) * LFN_PART_LEN;
-                        let end_pos = start_pos + char_count;
-
-                        // Ensure buffer is large enough (capped at LFN_MAX_LEN)
-                        let required_len = end_pos.min(LFN_MAX_LEN);
-                        if self.lfn_buffer.len() < required_len {
-                            self.lfn_buffer.resize(required_len, 0);
-                        }
-
-                        // Copy chars into lfn_buffer at the correct position
-                        for (i, &ch) in chars[..char_count].iter().enumerate() {
-                            let pos = start_pos + i;
-                            if pos < LFN_MAX_LEN && ch != 0x0000 && ch != 0xFFFF {
-                                self.lfn_buffer[pos] = ch;
-                            }
-                        }
-                    }
-
+                    self.long_name.push(&lfn_entry);
                     continue;
                 }
 
-                // This is a short name entry - create the result
-                let result = if self.lfn_collecting {
-                    // Validate checksum
-                    let computed_checksum = sfn_checksum(&entry.name);
-                    if computed_checksum == self.lfn_checksum && !self.lfn_buffer.is_empty() {
-                        let lfn_len = self.lfn_buffer.len();
-                        FatDirEntry::with_lfn(entry, &self.lfn_buffer, lfn_len)
-                    } else {
-                        // Checksum mismatch, use short name only
-                        FatDirEntry::new(entry)
-                    }
-                } else {
-                    FatDirEntry::new(entry)
-                };
-
-                // Reset LFN state for next entry
-                self.lfn_collecting = false;
-                self.lfn_buffer.clear();
-
-                return Some(Ok(result));
+                let long_name = self.long_name.finish(&entry.name);
+                return Some(Ok(FatDirEntry::with_lfn(entry, long_name, long_name.len())));
             }
 
             // Need to read more data
@@ -766,8 +717,12 @@ impl<'n> FatDirEntries<'n> {
                     return Ok(());
                 };
 
-                // Check for cluster chain loop
-                let max_clusters = self.fat.total_clusters();
+                // A directory has at most 2 MiB, so a loop ends early.
+                let max_size = DIR_MAX_SLOTS * 32;
+                let max_clusters = self
+                    .fat
+                    .total_clusters()
+                    .min(max_size.div_ceil(self.fat.cluster_size()));
                 if self.clusters_traversed >= max_clusters {
                     return Err(FatError::ClusterChainLoop { max_clusters });
                 }
@@ -835,7 +790,8 @@ impl<'n> FatDirEntries<'n> {
     ///
     /// This method searches for an entry matching the given name, comparing
     /// against both the long file name (if present) and the short name.
-    /// The comparison is case-insensitive for ASCII characters.
+    /// The comparison ignores the case. The volume label is not a file, so it
+    /// does not match.
     ///
     /// # Example
     ///
@@ -849,7 +805,9 @@ impl<'n> FatDirEntries<'n> {
     where
         T: Read + Seek,
     {
-        self.find(fs, |entry| entry.name_matches(name))
+        self.find(fs, |entry| {
+            !entry.is_volume_id() && entry.name_matches(name)
+        })
     }
 }
 
@@ -864,33 +822,27 @@ impl<R: Read + Seek> fsmnt_parser_core::iter::FsTryIterator<R> for FatDirEntries
     }
 }
 
-/// Helper function for case-insensitive ASCII comparison.
-fn ascii_eq_ignore_case(a: &str, b: &str) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    a.bytes()
-        .zip(b.bytes())
-        .all(|(a, b)| a.eq_ignore_ascii_case(&b))
+/// The characters of a long name. A broken surrogate pair becomes U+FFFD.
+fn utf16_chars(units: &[u16]) -> impl Iterator<Item = char> + '_ {
+    core::char::decode_utf16(units.iter().copied())
+        .map(|unit| unit.unwrap_or(core::char::REPLACEMENT_CHARACTER))
 }
 
-/// Helper function for case-insensitive comparison of UTF-16 slice against a str.
-/// Avoids allocation by iterating through both sequences.
-fn utf16_eq_ignore_ascii_case(utf16: &[u16], s: &str) -> bool {
-    let mut utf16_chars = core::char::decode_utf16(utf16.iter().copied())
-        .map(|r| r.unwrap_or(core::char::REPLACEMENT_CHARACTER));
-    let mut str_chars = s.chars();
+/// Compares two names without the case of their letters.
+fn eq_ignore_case(a: impl Iterator<Item = char>, b: &str) -> bool {
+    a.map(upper_case).eq(b.chars().map(upper_case))
+}
 
-    loop {
-        match (utf16_chars.next(), str_chars.next()) {
-            (Some(a), Some(b)) => {
-                if !a.eq_ignore_ascii_case(&b) {
-                    return false;
-                }
-            }
-            (None, None) => return true,
-            _ => return false, // Different lengths
-        }
+/// Folds a letter as Windows does: one character for one character, and no
+/// ASCII result for another letter.
+fn upper_case(letter: char) -> char {
+    if letter.is_ascii() {
+        return letter.to_ascii_uppercase();
+    }
+    let mut upper = letter.to_uppercase();
+    match (upper.next(), upper.next()) {
+        (Some(upper), None) if !upper.is_ascii() => upper,
+        _ => letter,
     }
 }
 
@@ -900,14 +852,7 @@ impl FatDirEntry {
     /// Compares against both the long file name (if present) and the short name.
     #[must_use]
     pub fn name_matches(&self, name: &str) -> bool {
-        // Check long name first if present (using allocation-free comparison)
-        if self.has_long_name() && utf16_eq_ignore_ascii_case(self.long_name_utf16(), name) {
-            return true;
-        }
-
-        // Check short name
-        let short_name = self.short_name_string();
-        ascii_eq_ignore_case(&short_name, name)
+        self.data.name_matches(&self.lfn_buffer, name)
     }
 }
 

@@ -248,6 +248,9 @@ pub enum BtrfsError {
         /// Key offset.
         offset: u64,
     },
+    /// The caller cancelled the operation through its progress callback.
+    #[error("the operation was cancelled")]
+    Cancelled,
     /// A required root-tree item was absent.
     #[error("Btrfs tree root {tree_id} was not found")]
     TreeRootNotFound {

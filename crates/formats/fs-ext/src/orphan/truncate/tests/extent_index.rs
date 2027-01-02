@@ -86,6 +86,8 @@ fn ext_for_extent_tests(blocks_count: u64, checksum_seed: Option<u32>) -> &'stat
             inode_table: 3,
             free_blocks_count: 0,
             free_inodes_count: 0,
+            itable_unused: 0,
+            used_dirs_count: 0,
             flags: 0,
             checksum: ChecksumState::Unknown,
         }],

@@ -6,7 +6,7 @@ mod read_ahead;
 
 pub(crate) use cache::{CachedTarget, PathCache, TargetCache};
 pub(crate) use read::{read_all_through, read_at_through, read_available, read_up_to};
-pub(crate) use read_ahead::with_read_ahead;
+pub(crate) use read_ahead::{with_planned_reads, with_read_ahead};
 
 use fsmnt_vfs::{FsError, FsResult};
 

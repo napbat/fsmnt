@@ -20,6 +20,14 @@ use chrono::{DateTime, Utc};
 pub struct FsMetadata {
     /// File size in bytes (0 for directories).
     pub size: u64,
+    /// The bytes that the file or directory uses on the disk, or `None` if the
+    /// filesystem does not tell, or only with more reads. It is what `du`
+    /// counts.
+    ///
+    /// It differs from `size` for a compressed or sparse file, and because a
+    /// disk has clusters. Each name of a file with hard links has the same
+    /// value.
+    pub allocated: Option<u64>,
     /// Whether the entry is a directory.
     pub is_dir: bool,
     /// Creation timestamp, if the filesystem records one.

@@ -8,6 +8,7 @@ mod mapping;
 mod raid_stripe;
 mod recovery;
 mod remap;
+mod scan;
 mod subvolume;
 mod validation;
 
@@ -27,6 +28,7 @@ use global_roots::{CachedRoot, GlobalRootState};
 use log::LogOverlay;
 pub use recovery::BtrfsRecovery;
 use recovery::{BootstrapCandidate, bootstrap_candidates};
+pub use scan::BtrfsRecord;
 use validation::{
     should_replace_root, should_select_primary, validate_devices, validate_tree_identity,
 };
