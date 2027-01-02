@@ -1,7 +1,9 @@
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Component, Path, PathBuf, Prefix};
 
 use fsmnt_device::{HostDriveError, HostDriveId, LogicalVolume};
+use tracing::warn;
 
 use super::{Disk, DiskError, Partition, Volume};
 
@@ -19,47 +21,23 @@ pub struct SystemVolume {
 impl SystemVolume {
     /// Lists the volumes on the physical drives that this process can read.
     /// Each volume is in the list one time. [`Disk::drives`] tells which drives
-    /// it cannot read.
+    /// it must not read, and a warning names a drive that gives an error.
     ///
     /// # Errors
     ///
-    /// Returns an error if the system does not list its drives, or if this
-    /// process must not read any of them.
+    /// Returns an error if the system does not list its drives, or if no drive
+    /// could be read.
     pub fn list() -> Result<Vec<Self>, DiskError> {
-        let (volumes, is_denied) = Self::list_readable()?;
-        if volumes.is_empty() && is_denied {
-            return Err(HostDriveError::AccessDenied.into());
-        }
-        Ok(volumes)
-    }
-
-    /// Also returns whether there is a drive that this process must not read.
-    fn list_readable() -> Result<(Vec<Self>, bool), DiskError> {
-        let mut volumes: Vec<Self> = Vec::new();
-        let mut is_denied = false;
-        let drives = Disk::drives()?;
-        for info in &drives {
-            if !info.accessible {
-                is_denied = true;
-                continue;
+        let found = Found::on_all_drives()?;
+        if found.volumes.is_empty() {
+            if let Some((_, error)) = found.unread.into_iter().next() {
+                return Err(error);
             }
-            // One damaged drive must not hide the volumes of the others.
-            for partition in Disk::drive(info.id.clone())
-                .partitions()
-                .into_iter()
-                .flatten()
-            {
-                for volume in partition.system_volumes().into_iter().flatten() {
-                    if volumes.iter().all(|known| known.volume.id() != volume.id()) {
-                        volumes.push(Self {
-                            partition: partition.clone(),
-                            volume,
-                        });
-                    }
-                }
+            if found.is_denied {
+                return Err(HostDriveError::AccessDenied.into());
             }
         }
-        Ok((volumes, is_denied))
+        Ok(found.volumes)
     }
 
     /// Finds the volume that holds `path`.
@@ -74,10 +52,11 @@ impl SystemVolume {
     /// read, [`DiskError::is_access_denied`] is true for the error.
     pub fn containing(path: impl AsRef<Path>) -> Result<Self, DiskError> {
         let path = plain_path(path.as_ref())?;
-        let (volumes, is_denied) = Self::list_readable()?;
+        let found = Found::on_all_drives()?;
         // A volume can be mounted below another one, so the longest mount point
         // is the right one.
-        volumes
+        found
+            .volumes
             .into_iter()
             .filter_map(|volume| {
                 let depth = volume.mount_point_above(&path)?.components().count();
@@ -85,10 +64,14 @@ impl SystemVolume {
             })
             .max_by_key(|(depth, _)| *depth)
             .map(|(_, volume)| volume)
-            .ok_or(if is_denied {
+            .ok_or(if found.is_denied {
                 HostDriveError::AccessDenied.into()
             } else {
-                DiskError::NoVolume { path }
+                let unread = found.unread.into_iter().map(|(drive, _)| drive);
+                DiskError::NoVolume {
+                    path,
+                    unread: unread.collect(),
+                }
             })
     }
 
@@ -159,18 +142,69 @@ impl SystemVolume {
     }
 }
 
+/// What a look at all drives gave.
+#[derive(Debug, Default)]
+struct Found {
+    volumes: Vec<SystemVolume>,
+    /// Whether there is a drive that this process must not read.
+    is_denied: bool,
+    /// The drives whose partitions could not be read, and why.
+    unread: Vec<(HostDriveId, DiskError)>,
+}
+
+impl Found {
+    fn on_all_drives() -> Result<Self, DiskError> {
+        let mut found = Self::default();
+        for info in Disk::drives()? {
+            if !info.accessible {
+                found.is_denied = true;
+                continue;
+            }
+            // One damaged drive must not hide the volumes of the others.
+            match Disk::drive(info.id.clone()).partitions() {
+                Ok(partitions) => partitions.iter().for_each(|each| found.add(each)),
+                Err(error) => {
+                    warn!(drive = %info.id, %error, "skipped a drive");
+                    found.unread.push((info.id, error));
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    fn add(&mut self, partition: &Partition) {
+        for volume in partition.system_volumes().into_iter().flatten() {
+            if self
+                .volumes
+                .iter()
+                .all(|known| known.volume.id() != volume.id())
+            {
+                self.volumes.push(SystemVolume {
+                    partition: partition.clone(),
+                    volume,
+                });
+            }
+        }
+    }
+}
+
 /// Makes a path complete, in the form of the mount points. Windows also has the
-/// form `\\?\C:\`, for example from [`canonicalize`](Path::canonicalize).
+/// forms `\\?\C:\` and `\\?\UNC\server\share\`, for example from [`canonicalize`](Path::canonicalize).
 pub(super) fn plain_path(path: &Path) -> io::Result<PathBuf> {
     let path = std::path::absolute(path)?;
     let mut components = path.components();
     let Some(Component::Prefix(prefix)) = components.next() else {
         return Ok(path);
     };
-    let Prefix::VerbatimDisk(letter) = prefix.kind() else {
-        return Ok(path);
+    let mut plain = match prefix.kind() {
+        Prefix::VerbatimDisk(letter) => PathBuf::from(format!("{}:\\", char::from(letter))),
+        Prefix::VerbatimUNC(server, share) => {
+            let mut root = OsString::from(r"\\");
+            root.extend([server, OsStr::new("\\"), share, OsStr::new("\\")]);
+            PathBuf::from(root)
+        }
+        _ => return Ok(path),
     };
-    let mut plain = PathBuf::from(format!("{}:\\", char::from(letter)));
     plain.extend(components.filter(|component| *component != Component::RootDir));
     Ok(plain)
 }

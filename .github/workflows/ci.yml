@@ -124,6 +124,20 @@ jobs:
         shell: pwsh
         timeout-minutes: 5
         run: python scripts/check_windows_mount.py target/debug/fsmnt.exe
+      # A raw drive refuses requests that a file or an image takes, and only an
+      # administrator can read one. The user of the runner is one.
+      - name: Read the drive of the runner
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $Partition = Get-Partition -DriveLetter C
+          target/debug/fsmnt.exe partitions $Partition.DiskNumber
+          if ($LASTEXITCODE) { throw 'fsmnt cannot read the partition table' }
+          $Paths = target/debug/fsmnt.exe list $Partition.DiskNumber --offset $Partition.Offset
+          if ($LASTEXITCODE) { throw 'fsmnt cannot list drive C' }
+          if ($Paths -notcontains 'Windows/System32/ntdll.dll') { throw 'the list is not complete' }
+          "$($Paths.Count) paths"
 
   macos:
     # The mount backend needs macFUSE, whose cask install is not reliable on

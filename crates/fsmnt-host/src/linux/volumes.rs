@@ -15,7 +15,7 @@ use crate::HostDrives;
 use crate::common::{log_volumes, open_volume, with_sizes};
 
 impl HostVolumeResolver for HostDrives {
-    type VolumeReader = fsmnt_hostfile::HostFile;
+    type VolumeReader = crate::HostDevice;
 
     fn logical_volumes(extent: &PhysicalExtent) -> HostDriveResult<Vec<LogicalVolume>> {
         let Some(partition) = find_partition_for_extent(extent)? else {

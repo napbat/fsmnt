@@ -22,11 +22,11 @@ use windows::Win32::System::Ioctl::{
 };
 
 use super::{ioctl, volumes};
-use crate::HostDrives;
 use crate::common::{
-    DriveProperties, log_drives, log_volumes, open_device, open_volume, set_access_error,
-    with_sizes,
+    DriveProperties, log_drives, log_volumes, open_device, open_reader, open_volume,
+    set_access_error, with_sizes,
 };
+use crate::{HostDevice, HostDrives};
 
 /// Maximum number of physical drives to probe during enumeration.
 const MAX_PHYSICAL_DRIVES: u32 = 16;
@@ -59,7 +59,7 @@ impl HostDrives {
     /// Returns an error if `letter` is not a single ASCII drive letter,
     /// the volume does not exist, or it cannot be opened (e.g.
     /// insufficient privileges and no privileged proxy is available).
-    pub fn open_raw_volume(letter: &str) -> HostDriveResult<HostFile> {
+    pub fn open_raw_volume(letter: &str) -> HostDriveResult<HostDevice> {
         let letter = letter
             .trim_end_matches([':', '\\', '/'])
             .chars()
@@ -72,12 +72,12 @@ impl HostDrives {
 
         let letter = letter.to_ascii_uppercase();
         let path = format!("\\\\.\\{letter}:");
-        open_device(&path)
+        open_reader(&path)
     }
 }
 
 impl HostDriveEnumerator for HostDrives {
-    type Reader = HostFile;
+    type Reader = HostDevice;
 
     fn enumerate_drives() -> HostDriveResult<Vec<HostDriveInfo>> {
         let mut drives = Vec::new();
@@ -101,12 +101,12 @@ impl HostDriveEnumerator for HostDrives {
 
     fn open_drive(id: &HostDriveId) -> HostDriveResult<Self::Reader> {
         let path = physical_drive_path(id)?;
-        open_device(&path)
+        open_reader(&path)
     }
 }
 
 impl HostVolumeResolver for HostDrives {
-    type VolumeReader = HostFile;
+    type VolumeReader = HostDevice;
 
     fn logical_volumes(extent: &PhysicalExtent) -> HostDriveResult<Vec<LogicalVolume>> {
         let volumes: Vec<_> = volumes::find_volumes_for_extent(extent)

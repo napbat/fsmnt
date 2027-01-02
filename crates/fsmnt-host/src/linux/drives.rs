@@ -20,11 +20,11 @@ use fsmnt_device::{
 use fsmnt_hostfile::HostFile;
 
 use super::{device_length, sysfs};
-use crate::HostDrives;
-use crate::common::{DriveProperties, log_drives, open_device, set_access_error};
+use crate::common::{DriveProperties, log_drives, open_device, open_reader, set_access_error};
+use crate::{HostDevice, HostDrives};
 
 impl HostDriveEnumerator for HostDrives {
-    type Reader = HostFile;
+    type Reader = HostDevice;
 
     fn enumerate_drives() -> HostDriveResult<Vec<HostDriveInfo>> {
         let block_dir = Path::new("/sys/block");
@@ -81,8 +81,8 @@ impl HostDriveEnumerator for HostDrives {
         Ok(info)
     }
 
-    fn open_drive(id: &HostDriveId) -> HostDriveResult<HostFile> {
-        open_device(&format!("/dev/{id}"))
+    fn open_drive(id: &HostDriveId) -> HostDriveResult<Self::Reader> {
+        open_reader(&format!("/dev/{id}"))
     }
 }
 

@@ -22,6 +22,6 @@ mod macos;
 mod windows;
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub use common::HostDrives;
+pub use common::{HostDevice, HostDrives};
 #[cfg(windows)]
 pub use windows::{VolumeInfo, enumerate_volumes, find_volumes_for_extent};

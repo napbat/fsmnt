@@ -1,12 +1,60 @@
 //! Questions to a device through `DeviceIoControl`.
 
 use std::mem::offset_of;
+use std::os::windows::io::AsRawHandle as _;
 
 use fsmnt_hostfile::HostFile;
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Storage::FileSystem::{
+    FILE_ALIGNMENT_INFO, FileAlignmentInfo, GetFileInformationByHandleEx,
+};
 use windows::Win32::System::Ioctl::{
     DISK_GEOMETRY, GET_LENGTH_INFORMATION, IOCTL_DISK_GET_DRIVE_GEOMETRY,
     IOCTL_DISK_GET_LENGTH_INFO,
 };
+
+use crate::common::RequestRules;
+
+/// The largest sector of a common drive.
+const LARGE_SECTOR: u32 = 4096;
+
+/// Returns what Windows demands of a request to a raw disk or volume.
+pub(crate) fn request_rules(device: &HostFile) -> RequestRules {
+    // A request for large sectors is also right for a drive with small ones.
+    let sector_size = sector_size(device)
+        .filter(|size| size.is_power_of_two())
+        .unwrap_or(LARGE_SECTOR);
+    let strictest = sector_size as usize;
+    let alignment = buffer_alignment(device)
+        .filter(|alignment| alignment.is_power_of_two() && *alignment <= strictest)
+        .unwrap_or(strictest);
+    RequestRules {
+        sector_size,
+        alignment,
+    }
+}
+
+/// Returns the number that the address of each buffer must be a multiple of.
+#[expect(unsafe_code, reason = "std has no API for the alignment of a device")]
+fn buffer_alignment(device: &HostFile) -> Option<usize> {
+    let mut answer = FILE_ALIGNMENT_INFO::default();
+    let size = u32::try_from(size_of_val(&answer)).ok()?;
+    // SAFETY: The handle is open, and the function writes at most `size` bytes to
+    // `answer`.
+    unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(device.file().as_raw_handle()),
+            FileAlignmentInfo,
+            (&raw mut answer).cast(),
+            size,
+        )
+    }
+    .ok()?;
+    // The answer is a mask of the address bits that must be zero.
+    usize::try_from(answer.AlignmentRequirement)
+        .ok()?
+        .checked_add(1)
+}
 
 /// Sends a request that only reads, and returns the part of `output` that the
 /// device filled. `None` stands for a device that does not answer.

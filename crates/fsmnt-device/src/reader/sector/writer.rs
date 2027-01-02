@@ -187,8 +187,8 @@ impl<S: WriteAt> SectorWriter<S> {
     fn write_part(&self, sector: u64, start: usize, data: &[u8]) -> io::Result<()> {
         let mut buffer = self.reader.load(sector)?;
         buffer.content = None;
-        buffer.bytes[start..start + data.len()].copy_from_slice(data);
-        let result = self.write_sectors(sector, &buffer.bytes);
+        buffer.sector_mut()[start..start + data.len()].copy_from_slice(data);
+        let result = self.write_sectors(sector, buffer.sector());
         self.reader.buffers.put(buffer);
         result
     }
