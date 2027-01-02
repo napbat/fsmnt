@@ -13,7 +13,7 @@ pub use build::FsTreeBuilder;
 pub(crate) use walk::read_directories;
 
 /// The largest number of directories above an entry.
-const MAX_DEPTH: usize = 4096;
+pub(crate) const MAX_DEPTH: usize = 4096;
 /// The parent of an entry that no directory holds.
 const NO_PARENT: u32 = u32::MAX;
 

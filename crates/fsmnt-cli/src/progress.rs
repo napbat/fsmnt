@@ -30,18 +30,25 @@ impl ByteProgress {
     /// The form of a progress function of the library. It never cancels.
     pub(crate) fn report(&mut self, done: u64, total: u64) -> bool {
         let is_due = self.last.is_none_or(|last| last.elapsed() >= INTERVAL);
-        if self.is_terminal && is_due && total > 0 {
+        if self.is_terminal && is_due {
             self.last = Some(Instant::now());
             let elapsed = self.start.elapsed().as_millis().max(1);
             let speed = u128::from(done) * 1000 / elapsed;
-            let percent = u128::from(done) * 100 / u128::from(total);
+            let amount = if total == 0 {
+                format_size(done)
+            } else {
+                let percent = u128::from(done) * 100 / u128::from(total);
+                format!(
+                    "{percent}%  {} of {}",
+                    format_size(done),
+                    format_size(total)
+                )
+            };
             // A lost progress line is no reason to stop the work.
             let _ = write!(
                 io::stderr(),
-                "\r\x1b[K{} {percent}%  {} of {}  {}/s",
+                "\r\x1b[K{} {amount}  {}/s",
                 self.label,
-                format_size(done),
-                format_size(total),
                 format_size(u64::try_from(speed).unwrap_or(u64::MAX - 1)),
             );
         }

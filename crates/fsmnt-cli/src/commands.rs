@@ -5,6 +5,7 @@
 //! Nothing here writes to stdout itself. How a command got there is a `tracing`
 //! event, so `-q`, `-v` and `--log-file` do not change what a pipeline reads.
 
+pub(crate) mod extract;
 pub(crate) mod image;
 pub(crate) mod list;
 pub(crate) mod mount;
@@ -13,6 +14,7 @@ pub(crate) mod scan;
 pub(crate) mod unmount;
 pub(crate) mod volumes;
 
+pub(crate) use extract::handle_extract;
 pub(crate) use image::handle_image;
 pub(crate) use list::handle_list;
 pub(crate) use mount::handle_mount;
