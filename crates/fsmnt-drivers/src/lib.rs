@@ -26,8 +26,8 @@
 //! # Cargo features
 //!
 //! Each format has a feature: `ntfs`, `fat`, `exfat`, `ext`, `apfs`, `btrfs`,
-//! `f2fs`, `qnx6`, `bitlocker`, and `lvm`, `md` and `ldm` for the volume managers
-//! of [`find_volumes`]. `zstd` reads the files of Btrfs and F2FS with that
+//! `f2fs`, `qnx6`, `bitlocker`, and `lvm`, `md`, `ldm` and `storage-spaces` for the
+//! volume managers of [`find_volumes`]. `zstd` reads the files of Btrfs and F2FS with that
 //! compression, with a decoder whose license is Apache-2.0 only. `all` turns on all of them. None
 //! is on by default, so a driver for one filesystem does not compile the others.
 //!
@@ -123,6 +123,14 @@ mod identity;
 #[cfg(feature = "ntfs")]
 mod ntfs;
 mod patched;
+#[cfg(any(
+    feature = "apfs",
+    feature = "ext",
+    feature = "f2fs",
+    feature = "ntfs",
+    feature = "qnx6",
+))]
+mod posix;
 #[cfg(feature = "qnx6")]
 mod qnx6;
 #[cfg(all(test, feature = "all"))]
@@ -162,7 +170,7 @@ pub use fat::{FatDriver, FatFilesystem, WritableFatFilesystem};
 pub use ntfs::{NtfsDriver, NtfsFilesystem};
 pub use patched::PatchedReader;
 #[cfg(feature = "qnx6")]
-pub use qnx6::{Qnx6Driver, Qnx6Filesystem};
+pub use qnx6::{Qnx6Driver, Qnx6Filesystem, WritableQnx6Filesystem};
 pub use volumes::{
     FoundVolume, FoundVolumes, SourceKind, UnreadableVolume, VolumeError, VolumeManager,
     VolumeSource, find_volumes,

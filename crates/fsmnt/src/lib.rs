@@ -36,8 +36,8 @@
 //! - `mount` (default): the mount backends, which need FUSE or Dokan. A program
 //!   that only reads can turn it off with `default-features = false`.
 //! - `ntfs`, `fat`, `exfat`, `ext`, `apfs`, `btrfs`, `f2fs`, `qnx6`, `bitlocker`,
-//!   `lvm`, `md` and `ldm` (all default): the formats. Without the default features, a
-//!   program turns on the ones that it needs.
+//!   `lvm`, `md`, `ldm` and `storage-spaces` (all default): the formats. Without the
+//!   default features, a program turns on the ones that it needs.
 //!
 //! # Mounting
 //!
@@ -174,8 +174,8 @@ pub use fsmnt_driver_api as driver;
 pub use fsmnt_drivers as drivers;
 pub use fsmnt_hostfile::HostFile;
 pub use fsmnt_image::{
-    CopyError, CopyReport, ImageContainer, ImageFormat, ImageOpenError, ImageReader, ImageWriter, NewImage,
-    copy_media,
+    CopyError, CopyReport, ImageContainer, ImageFormat, ImageOpenError, ImageReader, ImageWriter,
+    NewImage, copy_media,
 };
 pub use fsmnt_proxy as proxy;
 

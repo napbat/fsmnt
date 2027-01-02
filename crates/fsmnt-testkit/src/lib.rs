@@ -11,6 +11,7 @@ pub mod bitlocker;
 mod blocking;
 #[cfg(feature = "compression")]
 pub mod compression;
+mod crash;
 mod disk;
 pub mod exfat;
 pub mod ext;
@@ -29,6 +30,7 @@ mod vfs;
 
 pub use allocation::{FailingAllocator, count_allocations, fail_each_allocation, is_out_of_memory};
 pub use blocking::{BlockingSource, Gate};
+pub use crash::CrashDrive;
 #[cfg(feature = "device")]
 pub use disk::memory_device_member;
 pub use disk::{single_partition_mbr, write_mbr_partition_entry, write_ntfs_boot_sector};

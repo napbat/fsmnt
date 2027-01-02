@@ -39,6 +39,7 @@ linux-lvm = { workspace = true, optional = true }
 linux-md = { workspace = true, optional = true }
 nt-bitlocker = { workspace = true, optional = true }
 nt-ldm = { workspace = true, optional = true }
+nt-storage-spaces = { workspace = true, optional = true }
 
 [features]
 default = []
@@ -63,6 +64,7 @@ std = [
     "linux-md?/std",
     "nt-bitlocker?/std",
     "nt-ldm?/std",
+    "nt-storage-spaces?/std",
     "thiserror/std",
     "tracing/std",
 ]
@@ -81,6 +83,7 @@ all = [
     "md",
     "ntfs",
     "qnx6",
+    "storage-spaces",
     "zstd",
 ]
 apfs = ["dep:fs-apfs"]
@@ -96,6 +99,7 @@ lvm = ["dep:linux-lvm"]
 md = ["dep:linux-md"]
 ntfs = ["dep:fs-ntfs"]
 qnx6 = ["dep:fs-qnx6"]
+storage-spaces = ["dep:nt-storage-spaces"]
 # Files of Btrfs and F2FS with Zstandard compression. The decoder has the license
 # Apache-2.0 only.
 zstd = ["fs-btrfs?/zstd", "fs-f2fs?/zstd"]
@@ -105,7 +109,7 @@ workspace = true
 
 [dev-dependencies]
 flate2 = { workspace = true }
-fsmnt-testkit = { workspace = true, features = ["bitlocker", "zstd"] }
+fsmnt-testkit = { workspace = true, features = ["bitlocker", "vfs", "zstd"] }
 sha2 = { workspace = true }
 
 [[test]]

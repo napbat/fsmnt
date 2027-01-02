@@ -1,24 +1,16 @@
 //! Builds storage pools from the description of the format, and reads their virtual
 //! disks.
 
-pub mod disk;
 pub mod fixture;
-pub mod log;
-pub mod pool;
-pub mod record;
 
 use std::sync::Arc;
 
 use fsmnt_device::{AssembledVolume, DeviceMember, ManagedVolume, SourceMemberId};
 use fsmnt_parser_core::io::ReadAt;
-use nt_storage_spaces::{Disk, Member, SpacesError, UnsupportedVolume};
+pub use fsmnt_testkit::storage_spaces::{disk, log, pool, record, size};
+use nt_storage_spaces::{Disk, Member, SpacesError, UnsupportedVolume, VirtualDisk};
 
 use disk::Sparse;
-
-/// Changes a small number to a length in memory.
-pub fn size(number: impl Into<u64>) -> usize {
-    usize::try_from(number.into()).expect("a small number")
-}
 
 /// The disks of a pool, with their metadata.
 pub struct Opened {
@@ -55,7 +47,7 @@ impl Opened {
             .collect()
     }
 
-    pub fn volumes(&self) -> Result<Vec<ManagedVolume>, SpacesError> {
+    pub fn volumes(&self) -> Result<Vec<VirtualDisk>, SpacesError> {
         nt_storage_spaces::volumes(&self.without(&[]))
     }
 
@@ -63,7 +55,7 @@ impl Opened {
     pub fn volume(&self) -> ManagedVolume {
         let mut volumes = self.volumes().expect("a virtual disk with a map");
         assert_eq!(volumes.len(), 1);
-        volumes.remove(0)
+        volumes.remove(0).volume
     }
 
     /// The one virtual disk that has no map.
@@ -80,7 +72,8 @@ impl Opened {
         let disks = self.without(missing);
         let volume = nt_storage_spaces::volumes(&disks)
             .expect("a virtual disk with a map")
-            .remove(index);
+            .remove(index)
+            .volume;
         let there = (0..self.disks.len()).filter(|index| !missing.contains(index));
         let members = there.map(|index| Some(device(&self.disks[index])));
         AssembledVolume::new_incomplete(volume.map, members.collect())

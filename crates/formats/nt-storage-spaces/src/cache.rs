@@ -167,6 +167,13 @@ impl Cache {
         })
     }
 
+    /// Returns the bytes of all valid sectors.
+    pub(crate) fn valid_bytes(&self) -> u64 {
+        let ranges = self.lines.iter().flat_map(|(_, line)| &line.sectors);
+        let sectors: u64 = ranges.map(|(first, after)| u64::from(after - first)).sum();
+        sectors * u64::from(self.sector)
+    }
+
     /// Copies the virtual disk from `source`, with the bytes of the cache in place of
     /// the older ones.
     pub(crate) fn apply(

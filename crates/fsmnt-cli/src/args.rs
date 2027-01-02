@@ -136,8 +136,8 @@ pub(crate) enum Commands {
     /// List the partitions of a drive or a disk image.
     Partitions(PartitionsArgs),
 
-    /// List the volumes of LVM, of Linux software RAID and of Windows dynamic
-    /// disks, also the ones over several disks.
+    /// List the volumes of LVM, of Linux software RAID, of Windows dynamic disks
+    /// and of Storage Spaces, also the ones over several disks.
     Volumes(VolumesArgs),
 
     /// Search a drive or a disk image for filesystems, wherever they sit.
@@ -269,10 +269,10 @@ pub(crate) struct MediaOptions {
     #[arg(long, value_name = "DRIVE:PARTITION", requires = "raw")]
     pub(crate) member: Vec<String>,
 
-    /// Open this volume of LVM, of a RAID or of dynamic disks instead of a
-    /// partition: the name or the
-    /// identifier that `fsmnt volumes` prints. Name the other disks of the
-    /// volume with `--with`.
+    /// Open this volume of LVM, of a RAID, of dynamic disks or of Storage Spaces
+    /// instead of a partition: the name or the identifier that `fsmnt volumes`
+    /// prints. `NAME/0` is the first partition of a volume with a partition
+    /// table. Name the other disks of the volume with `--with`.
     #[arg(
         long,
         value_name = "NAME",
@@ -479,8 +479,8 @@ pub(crate) struct MountArgs {
     pub(crate) fstab: Option<String>,
 
     /// Let programs change the files of SOURCE through the volume. SOURCE is
-    /// a directory, or a raw image or a fixed VHD with FAT or exFAT. No
-    /// other program must use the image at the same time.
+    /// a directory, or a raw image or a fixed VHD with a filesystem that fsmnt
+    /// can write. No other program must use the image at the same time.
     #[arg(
         long,
         conflicts_with_all = [
@@ -490,6 +490,12 @@ pub(crate) struct MountArgs {
         ]
     )]
     pub(crate) read_write: bool,
+
+    /// Repair the filesystem before the first change, if it needs that: replay its
+    /// journal, or replace a damaged superblock with its copy. This changes the
+    /// image. Without the option, such a volume does not mount with --read-write.
+    #[arg(long, requires = "read_write")]
+    pub(crate) repair: bool,
 
     /// Volume label shown in the OS file manager. Defaults to the directory
     /// name, the image file stem, or the drive model.

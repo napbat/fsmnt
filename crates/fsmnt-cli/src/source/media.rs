@@ -267,7 +267,9 @@ pub(crate) fn open_managed(
         }
     };
     if volume.is_degraded() {
-        tracing::warn!("a disk of {name} is missing; its bytes come from the other disks");
+        tracing::warn!(
+            "a disk of {name} is missing or has old data; its bytes come from the other disks"
+        );
     }
     Ok(volume.open_with_options(&media.filesystem.open_options())?)
 }

@@ -2,7 +2,7 @@
 
 use fsmnt_parser_core::block_map::{Mapping, ParityLayout};
 use fsmnt_parser_core::io::ReadAt;
-use nt_storage_spaces::{Feature, SpacesError, Structure};
+use nt_storage_spaces::{Copies, Feature, SpacesError, Structure};
 
 use crate::support::log::{checkpoint, lengths, line, marker, slot, stripes};
 use crate::support::pool::{Builder, KIB, MIB, content, guid, mirror, parity, simple};
@@ -187,6 +187,28 @@ fn valid_stripes_in_each_encoding() {
 
 /// The bytes of a line of a cache over a parity of three columns.
 const LINE: u32 = 128 * KIB;
+
+/// A mirror tells whether its copies can be different after a crash.
+#[test]
+fn written_regions_of_a_mirror() {
+    let copies = |regions: Option<&[u64]>, damage: bool| {
+        let (mut pool, id, data) = full(2, mirror(2, 1, 64 * KIB), 4 * MIB);
+        if let Some(regions) = regions {
+            let hidden = pool.add_dirty_regions(id, 7, regions);
+            if damage {
+                // The other table is good, but it is older.
+                pool.write(hidden, 2 * MIB - 0x2000 + 0x10, &[9]);
+            }
+        }
+        let opened = open(&pool.finish());
+        check_content(&opened.assemble(0, &[]), &data);
+        opened.volumes().expect("a good pool")[0].copies
+    };
+    assert_eq!(copies(Some(&[]), false), Copies::Same);
+    assert_eq!(copies(Some(&[0, 3]), false), Copies::Written { regions: 2 });
+    assert_eq!(copies(Some(&[0, 3]), true), Copies::Unknown);
+    assert_eq!(copies(None, false), Copies::Unknown);
+}
 
 fn cached(sectors: u32) -> Vec<bool> {
     // The start of the second chunk is not in the cache.
@@ -619,7 +641,7 @@ fn features_without_proof_are_refused() {
 #[test]
 fn old_records_count_in_other_units() {
     const UNIT: u64 = 1 << 28;
-    let mut pool = Builder::with_sectors(4, 4096);
+    let mut pool = Builder::with_space(4, 4096, 4 * UNIT);
     let geometry = Geometry {
         allocation: UNIT,
         ..mirror(2, 2, 256 * KIB)

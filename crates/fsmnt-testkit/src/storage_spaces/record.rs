@@ -27,18 +27,26 @@ fn log2(out: &mut Vec<u8>, value: u32) {
     out.push(u8::try_from(value.trailing_zeros()).expect("below 32"));
 }
 
+/// The resiliency without copies.
 pub const SIMPLE: u8 = 1;
+/// The resiliency of a mirror.
 pub const MIRROR: u8 = 2;
+/// The resiliency of a parity.
 pub const PARITY: u8 = 3;
 
+/// The number for a value that is not there.
 pub const NONE: u32 = u32::MAX;
 
 /// A record of a database.
 #[derive(Clone, Debug)]
 pub struct Record {
+    /// What the record describes.
     pub kind: u8,
+    /// The version of the fields.
     pub version: u8,
+    /// The flags.
     pub flags: u16,
+    /// The bytes of all fields.
     pub fields: Vec<u8>,
 }
 
@@ -53,18 +61,28 @@ impl Record {
     }
 }
 
+/// How the data of a virtual disk is on the columns.
 #[derive(Clone, Debug)]
 pub struct Geometry {
+    /// One of [`SIMPLE`], [`MIRROR`] and [`PARITY`].
     pub resiliency: u8,
+    /// Whether a part gets its extents with the first write.
     pub thin: bool,
+    /// The number of columns.
     pub columns: u32,
+    /// The number of copies.
     pub copies: u32,
+    /// How many disks can be missing.
     pub tolerance: u32,
+    /// The number of groups of a parity.
     pub groups: u32,
+    /// The bytes of a chunk.
     pub chunk: u32,
     /// The bytes of an extent.
     pub allocation: u64,
+    /// The unit of failure, where 1 is a physical disk.
     pub fault_domain: u8,
+    /// The unit of failure inside the other one, for a nested mirror.
     pub nested_fault_domain: u8,
 }
 
@@ -82,6 +100,8 @@ impl Geometry {
         log2(out, self.chunk);
     }
 
+    /// Returns the number of columns without the ones for the parity.
+    #[must_use]
     pub fn data_columns(&self) -> u32 {
         if self.resiliency == PARITY {
             self.columns - self.tolerance
@@ -91,23 +111,36 @@ impl Geometry {
     }
 }
 
+/// A virtual disk.
 #[derive(Clone, Debug)]
 pub struct Space {
+    /// The id that other records use.
     pub id: u32,
+    /// The GUID.
     pub guid: [u8; 16],
+    /// The name.
     pub name: String,
+    /// What the virtual disk is for.
     pub usage: u8,
+    /// The length.
     pub length: u64,
+    /// The position of its state database, or [`NONE`].
     pub state_slot: u32,
+    /// How the data is on the columns.
     pub geometry: Geometry,
+    /// The bytes of the write-back cache.
     pub write_cache: u64,
+    /// The bytes of the read cache.
     pub read_cache: u64,
+    /// The id of the virtual disk that a hidden disk belongs to, or 0.
     pub parent: u32,
+    /// The id of the virtual disk that this one is a copy of, or 0.
     pub source: u32,
 }
 
 impl Space {
     /// The version of Windows 11.
+    #[must_use]
     pub fn record(&self) -> Record {
         let mut out = Vec::new();
         number(&mut out, u64::from(self.id));
@@ -132,6 +165,7 @@ impl Space {
 
     /// The version 5, which counts in units of 256 MiB and counts the copies as
     /// columns.
+    #[must_use]
     pub fn old_record(&self) -> Record {
         let geometry = &self.geometry;
         let mut out = Vec::new();
@@ -165,15 +199,26 @@ impl Space {
     }
 }
 
+/// A part of a virtual disk with its own layout.
 #[derive(Clone, Debug)]
 pub struct Tier {
+    /// The id that other records use.
     pub id: u32,
+    /// The id of the virtual disk.
     pub space: u32,
+    /// How the data is on the columns.
     pub geometry: Geometry,
+    /// The start and the length of each part of the virtual disk.
     pub ranges: Vec<(u64, u64)>,
 }
 
 impl Tier {
+    /// Returns the record of a database.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a value does not fit its field.
+    #[must_use]
     pub fn record(&self) -> Record {
         let mut out = Vec::new();
         number(&mut out, u64::from(self.id));
@@ -197,21 +242,34 @@ impl Tier {
 /// The positions and the length count in slabs.
 #[derive(Clone, Copy, Debug)]
 pub struct Extent {
+    /// The flags.
     pub flags: u16,
+    /// The length.
     pub length: u64,
+    /// The id of the virtual disk, tier or pool that it belongs to.
     pub owner: u32,
+    /// The position in the virtual disk.
     pub offset: u64,
+    /// The index of the column.
     pub column: u32,
+    /// The index of the copy.
     pub copy: u32,
+    /// The copy that this one replaces, or [`NONE`].
     pub replacement: u32,
+    /// The id of the physical disk.
     pub disk: u32,
+    /// The position in the data area of the physical disk.
     pub place: u64,
 }
 
 impl Extent {
+    /// The flag of an extent whose data is not there yet.
     pub const NOT_COMPLETE: u16 = 1;
+    /// The flag of an extent that belongs to a tier.
     pub const OF_TIER: u16 = 4;
 
+    /// Returns the record of a database.
+    #[must_use]
     pub fn record(&self) -> Record {
         let mut out = Vec::new();
         number(&mut out, 0);
@@ -228,16 +286,24 @@ impl Extent {
     }
 }
 
+/// A physical disk.
 #[derive(Clone, Debug)]
 pub struct DiskRecord {
+    /// The id that other records use.
     pub id: u32,
+    /// The GUID.
     pub guid: [u8; 16],
+    /// Whether the disk has a copy of the pool database.
     pub has_database: bool,
+    /// The bytes of the data area.
     pub data_length: u64,
+    /// The start of the data area, or the largest number for the usual place.
     pub data_offset: u64,
 }
 
 impl DiskRecord {
+    /// Returns the record of a database.
+    #[must_use]
     pub fn record(&self) -> Record {
         let mut out = Vec::new();
         number(&mut out, u64::from(self.id));
@@ -262,6 +328,7 @@ impl DiskRecord {
     }
 
     /// The version 5, which counts in units of 256 MiB.
+    #[must_use]
     pub fn old_record(&self) -> Record {
         let mut out = Vec::new();
         number(&mut out, u64::from(self.id));
@@ -276,6 +343,8 @@ impl DiskRecord {
     }
 }
 
+/// Returns the record of a pool, as Windows 11 writes it.
+#[must_use]
 pub fn pool_record(guid: [u8; 16], sector_size: u32, slab: u64) -> Record {
     let mut out = Vec::new();
     number(&mut out, 0);
@@ -306,6 +375,7 @@ pub fn pool_record(guid: [u8; 16], sector_size: u32, slab: u64) -> Record {
 }
 
 /// The version 5 of the pool, without a slab size.
+#[must_use]
 pub fn old_pool_record(guid: [u8; 16]) -> Record {
     let mut out = Vec::new();
     number(&mut out, 0);
@@ -334,13 +404,19 @@ pub fn old_pool_record(guid: [u8; 16]) -> Record {
 /// The state of a column. 1 is good, and 3 is out of date.
 #[derive(Clone, Copy, Debug)]
 pub struct Column {
+    /// The position in the virtual disk.
     pub offset: u64,
+    /// The index of the column.
     pub number: u32,
+    /// The index of the copy.
     pub copy: u32,
+    /// The state. Some tell that the data is old.
     pub state: u8,
 }
 
 impl Column {
+    /// Returns the record of a database.
+    #[must_use]
     pub fn record(&self) -> Record {
         let mut out = Vec::new();
         number(&mut out, 0);
@@ -354,6 +430,8 @@ impl Column {
     }
 }
 
+/// Returns the record of the disks that hold a state database.
+#[must_use]
 pub fn holders(disks: &[[u8; 16]]) -> Record {
     let mut out = Vec::new();
     number(&mut out, 0);
@@ -371,6 +449,7 @@ pub fn seal(header: &mut [u8]) {
 }
 
 /// The CRC-32 of zlib, one bit after the other.
+#[must_use]
 pub fn crc32(bytes: &[u8]) -> u32 {
     !bytes.iter().fold(u32::MAX, |state, byte| {
         (0..8).fold(state ^ u32::from(*byte), |state, _| {
@@ -382,15 +461,25 @@ pub fn crc32(bytes: &[u8]) -> u32 {
 /// A database with a status and a sequence.
 #[derive(Clone, Debug)]
 pub struct Store {
+    /// The id of the virtual disk, tier or pool that it belongs to.
     pub owner: [u8; 16],
     /// The blocks that the region has space for.
     pub blocks: u32,
+    /// Whether the last change is complete.
     pub status: u16,
+    /// The sequence before the last change, and the one of the change.
     pub sequences: [u64; 2],
+    /// The records in their order.
     pub records: Vec<Record>,
 }
 
 impl Store {
+    /// Returns the header and the blocks.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the region is too small for the records.
+    #[must_use]
     pub fn bytes(&self) -> Vec<u8> {
         let mut blocks = Vec::new();
         let mut number = 8_u32;

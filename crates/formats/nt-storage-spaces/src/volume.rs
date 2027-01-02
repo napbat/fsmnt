@@ -7,7 +7,8 @@ use fsmnt_parser_core::block_map::{BlockMap, ManagedVolume};
 use fsmnt_parser_core::memory::{try_push, try_string};
 
 use crate::cache::Cache;
-use crate::error::{Feature, Result, SpacesError, Structure, malformed};
+use crate::dirty_regions;
+use crate::error::{Feature, Result, SpacesError, Structure, malformed, of_copy};
 use crate::guid;
 use crate::hidden::{HiddenDisk, StateDatabases};
 use crate::layout::{Region, map_regions, regions};
@@ -15,6 +16,36 @@ use crate::pool::{Disk, Pool, newest_database};
 use crate::record::{Resiliency, SpaceRecord, usage};
 use crate::segments::Segments;
 use crate::valid_data::ValidData;
+
+/// A virtual disk with a map.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct VirtualDisk {
+    /// The name of the pool and of the virtual disk, the GUID, and the map.
+    pub volume: ManagedVolume,
+    /// The bytes that are only in the write-back cache. The map has them in place of the
+    /// older ones in the extents.
+    pub cached_bytes: u64,
+    /// Whether the copies of a mirror are equal.
+    pub copies: Copies,
+}
+
+/// What the metadata tells about the copies of a mirror.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum Copies {
+    /// The copies are equal, or there is only one.
+    Same,
+    /// Windows wrote to some regions, and did not detach the virtual disk after that. This
+    /// is also normal after a shutdown. After a crash, the copies can be different in these
+    /// regions, and each of them is a possible result of the last writes.
+    Written {
+        /// The number of regions.
+        regions: u32,
+    },
+    /// No table of the regions can be read, so each part can be different after a crash.
+    Unknown,
+}
 
 /// A virtual disk that [`volumes`] leaves out.
 #[derive(Debug)]
@@ -47,12 +78,23 @@ pub struct UnsupportedVolume {
 /// Returns an error if the disks are not from one pool, if no disk has a good copy of
 /// the newest database, if so many disks are missing that a newer database can exist,
 /// if there are virtual disks but none of them has a map, or if there is no memory.
-pub fn volumes(disks: &[Disk<'_>]) -> Result<Vec<ManagedVolume>> {
+pub fn volumes(disks: &[Disk<'_>]) -> Result<Vec<VirtualDisk>> {
     let mut mapped = Vec::new();
     let mut failure = None;
     map_volumes(disks, |Label { id, name }, result| {
         match result {
-            Ok(map) => try_push(&mut mapped, ManagedVolume { id, name, map })?,
+            Ok(content) => {
+                let disk = VirtualDisk {
+                    volume: ManagedVolume {
+                        id,
+                        name,
+                        map: content.map,
+                    },
+                    cached_bytes: content.cached_bytes,
+                    copies: content.copies,
+                };
+                try_push(&mut mapped, disk)?;
+            }
             Err(error) => {
                 failure.get_or_insert(error);
             }
@@ -100,10 +142,17 @@ struct Label {
     name: String,
 }
 
+/// What a read of a virtual disk returns, as in [`VirtualDisk`].
+struct Content {
+    map: BlockMap,
+    cached_bytes: u64,
+    copies: Copies,
+}
+
 /// Calls `found` for each virtual disk of the pool.
 fn map_volumes(
     disks: &[Disk<'_>],
-    mut found: impl FnMut(Label, Result<BlockMap>) -> Result<()>,
+    mut found: impl FnMut(Label, Result<Content>) -> Result<()>,
 ) -> Result<()> {
     let Some(pool) = Pool::new(disks)? else {
         return Ok(());
@@ -128,11 +177,12 @@ fn map_volumes(
     Ok(())
 }
 
-/// The hidden disks of a virtual disk that change what a read returns.
+/// The hidden disks that tell more about a virtual disk.
 #[derive(Default)]
 struct HiddenParts<'a> {
     valid_data: Option<&'a SpaceRecord>,
     cache: Option<&'a SpaceRecord>,
+    dirty_regions: Option<&'a SpaceRecord>,
 }
 
 impl<'a> HiddenParts<'a> {
@@ -150,9 +200,7 @@ impl<'a> HiddenParts<'a> {
             let part = match hidden.usage {
                 usage::VALID_DATA => &mut parts.valid_data,
                 usage::CACHE => &mut parts.cache,
-                // The regions where copies can be different. Each copy is a correct
-                // result of the writes before a crash.
-                usage::DIRTY_REGIONS => continue,
+                usage::DIRTY_REGIONS => &mut parts.dirty_regions,
                 // Without a write cache, only the table of these regions is there.
                 usage::OLD_JOURNAL if space.write_cache == 0 => continue,
                 usage::OLD_JOURNAL | usage::JOURNAL => return unsupported(Feature::Journal),
@@ -174,7 +222,7 @@ impl<'a> HiddenParts<'a> {
     }
 }
 
-fn map(pool: &Pool<'_>, databases: &StateDatabases<'_>, space: &SpaceRecord) -> Result<BlockMap> {
+fn map(pool: &Pool<'_>, databases: &StateDatabases<'_>, space: &SpaceRecord) -> Result<Content> {
     let parts = HiddenParts::find(pool, space)?;
     let regions = regions(pool, space)?;
     let mut segments = map_regions(pool, &regions, &databases.read(space)?)?;
@@ -184,19 +232,44 @@ fn map(pool: &Pool<'_>, databases: &StateDatabases<'_>, space: &SpaceRecord) -> 
         let hidden = hidden.ok_or(SpacesError::Unsupported(Feature::ParityWithoutValidData))?;
         segments = with_valid_data(pool, databases, space, hidden, &regions, &segments)?;
     }
+    let has_mirror = regions
+        .iter()
+        .any(|region| region.geometry.resiliency == Resiliency::Mirror);
+    let mut cached_bytes = 0;
     if let Some(hidden) = parts.cache {
         let disk = hidden_disk(pool, databases, hidden, Structure::Cache)?;
         // The cache of a mirror or of a parity starts with a slot that tells whether
         // the cache is in use.
-        let has_start = has_parity
-            || regions
-                .iter()
-                .any(|region| region.geometry.resiliency == Resiliency::Mirror);
+        let has_start = has_parity || has_mirror;
         let sector_size = pool.database.pool.sector_size;
         let cache = Cache::read(&disk, space.guid, space.length, sector_size, has_start)?;
         segments = cache.apply(&disk, space.length, &segments)?;
+        cached_bytes = cache.valid_bytes();
     }
-    Ok(BlockMap::new(segments.into_segments()?)?)
+    let copies = if has_mirror {
+        copies(pool, databases, parts.dirty_regions)?
+    } else {
+        Copies::Same
+    };
+    Ok(Content {
+        map: BlockMap::new(segments.into_segments()?)?,
+        cached_bytes,
+        copies,
+    })
+}
+
+/// Returns whether the copies of a mirror are equal. `hidden` has the table that tells it.
+fn copies(
+    pool: &Pool<'_>,
+    databases: &StateDatabases<'_>,
+    hidden: Option<&SpaceRecord>,
+) -> Result<Copies> {
+    let Some(hidden) = hidden else {
+        return Ok(Copies::Unknown);
+    };
+    let copies = hidden_disk(pool, databases, hidden, Structure::DirtyRegions)
+        .and_then(|disk| dirty_regions::read(&disk));
+    Ok(of_copy(copies)?.unwrap_or(Copies::Unknown))
 }
 
 fn has_parity(region: &Region) -> bool {

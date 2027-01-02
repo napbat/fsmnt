@@ -38,8 +38,8 @@
 //! - A part of a thin virtual disk without extents reads as zeros.
 //! - A column with old data has no place in the map, also if no other copy is there.
 //! - After a crash, the copies of a mirror can be different in the regions of the last
-//!   writes. Each of them is a possible result of the crash. This crate does not read
-//!   the table of these regions.
+//!   writes. Each of them is a possible result of the crash. [`Copies`] tells whether
+//!   Windows listed such regions. Windows lists them also after a normal shutdown.
 //!
 //! If a log is damaged or if a part of it is missing, the virtual disk has no map.
 //!
@@ -81,6 +81,7 @@ extern crate alloc;
 
 mod cache;
 mod checksum;
+mod dirty_regions;
 mod disk_header;
 mod error;
 mod field;
@@ -101,4 +102,6 @@ pub use error::{Feature, Result, SpacesError, Structure};
 pub use member::{DiskInfo, Member, SpaceInfo};
 pub use pool::Disk;
 pub use record::Resiliency;
-pub use volume::{UnsupportedVolume, sector_size, unsupported_volumes, volumes};
+pub use volume::{
+    Copies, UnsupportedVolume, VirtualDisk, sector_size, unsupported_volumes, volumes,
+};

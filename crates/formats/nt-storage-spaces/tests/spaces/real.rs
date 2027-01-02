@@ -7,7 +7,9 @@ use std::path::Path;
 use fsmnt_device::ManagedVolume;
 use fsmnt_parser_core::block_map::{Mapping, Segment};
 use fsmnt_parser_core::io::ReadAt;
-use nt_storage_spaces::{Feature, SpacesError, UnsupportedVolume, unsupported_volumes, volumes};
+use nt_storage_spaces::{
+    Copies, Feature, SpacesError, UnsupportedVolume, VirtualDisk, unsupported_volumes, volumes,
+};
 use serde_json::Value;
 
 use crate::support::Opened;
@@ -78,7 +80,7 @@ fn check_refused(name: &str, refused: &[UnsupportedVolume]) {
     }
 }
 
-fn all(opened: &Opened, name: &str) -> (Vec<ManagedVolume>, Vec<UnsupportedVolume>) {
+fn all(opened: &Opened, name: &str) -> (Vec<VirtualDisk>, Vec<UnsupportedVolume>) {
     let disks = opened.without(&[]);
     let refused = unsupported_volumes(&disks).unwrap_or_else(|error| panic!("{name}: {error}"));
     check_refused(name, &refused);
@@ -125,7 +127,8 @@ fn the_extents_are_the_ones_of_windows() {
         let (found, refused) = all(&opened, &name);
         for (space, windows, length, is_alone) in spaces {
             let end = format!("/{}", space.as_str().expect("a name"));
-            let Some(volume) = found.iter().find(|volume| volume.name.ends_with(&end)) else {
+            let mut volumes = found.iter().map(|disk| &disk.volume);
+            let Some(volume) = volumes.find(|volume| volume.name.ends_with(&end)) else {
                 let is_refused = refused.iter().any(|volume| volume.name.ends_with(&end));
                 assert!(is_refused, "{name}: {end}");
                 continue;
@@ -205,9 +208,10 @@ fn the_logs_tell_where_all_written_bytes_are() {
         let wanted = fixture.manifest["space"]["guid"].clone();
         let (opened, _) = fixture.open();
         let (found, _) = all(&opened, name);
-        let volume = found.iter().find(|volume| volume.id == wanted);
-        let volume = volume.expect("the first virtual disk");
-        assert_eq!(cached_and_zero(volume), expected, "{part} {name}");
+        let disk = found.iter().find(|disk| disk.volume.id == wanted);
+        let disk = disk.expect("the first virtual disk");
+        assert_eq!(cached_and_zero(&disk.volume), expected, "{part} {name}");
+        assert_eq!(disk.cached_bytes, expected.0, "{part} {name}");
     }
 }
 
@@ -230,7 +234,7 @@ fn the_data_of_a_parity_is_the_one_of_windows() {
         let wanted = fixture.manifest["space"]["guid"].clone();
         let (opened, _) = fixture.open();
         let (found, _) = all(&opened, name);
-        let index = found.iter().position(|volume| volume.id == wanted);
+        let index = found.iter().position(|disk| disk.volume.id == wanted);
         let index = index.expect("the parity");
         let count = opened.members.len();
         for missing in std::iter::once(None).chain((0..count).map(Some)) {
@@ -281,7 +285,7 @@ fn each_step_of_a_change_has_a_map() {
         let (found, refused) = all(&opened, &name);
         assert!(refused.is_empty(), "{name}");
         for volume in &found {
-            let places = volume.map.segments().iter();
+            let places = volume.volume.map.segments().iter();
             let mut places = places.flat_map(|segment| segment.mapping.columns());
             // In these two steps, a disk was away.
             let is_degraded = ["s2 of m5stale", "s3 of m5stale"].contains(&name.as_str());
@@ -304,5 +308,29 @@ fn a_dual_parity_is_refused() {
         let (opened, _) = fixture.open();
         let (found, refused) = all(&opened, &name);
         assert_eq!((found.len(), refused.len()), (0, 1), "{name}");
+    }
+}
+
+/// How many regions Windows listed after it stopped in different ways. Only a virtual
+/// disk that it detached has none.
+#[test]
+fn the_written_regions_are_the_ones_of_windows() {
+    let Some(pools) = pools("fixtures") else {
+        return;
+    };
+    for (name, expected) in [
+        ("drtnowrite", Copies::Same),
+        ("drtdisc", Copies::Same),
+        ("drtdism", Copies::Written { regions: 1 }),
+        ("drtidle15", Copies::Written { regions: 1 }),
+        ("drtkeep", Copies::Written { regions: 1 }),
+        ("m4kn", Copies::Written { regions: 4 }),
+    ] {
+        let directory = pools.iter().find(|path| path.ends_with(name));
+        let mut fixture = Fixture::read(directory.expect("a pool"));
+        fixture.add_states();
+        let (opened, _) = fixture.open();
+        let (found, _) = all(&opened, name);
+        assert_eq!(found[0].copies, expected, "{name}");
     }
 }

@@ -34,6 +34,8 @@ pub enum Structure {
     ValidData,
     /// The write-back cache (`SPCACHE`) and its log.
     Cache,
+    /// The table of the regions where copies can be different (`SPACEDRT`).
+    DirtyRegions,
 }
 
 impl core::fmt::Display for Structure {
@@ -51,6 +53,7 @@ impl core::fmt::Display for Structure {
             Self::Holders => "database holders record",
             Self::ValidData => "valid data table",
             Self::Cache => "write-back cache",
+            Self::DirtyRegions => "table of the dirty regions",
         })
     }
 }

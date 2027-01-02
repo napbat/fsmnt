@@ -24,6 +24,7 @@ default = [
     "md",
     "ntfs",
     "qnx6",
+    "storage-spaces",
     "zstd",
 ]
 # A program that only reads drives, images and filesystems does not need FUSE or
@@ -42,6 +43,7 @@ lvm = ["fsmnt-drivers/lvm"]
 md = ["fsmnt-drivers/md"]
 ntfs = ["fsmnt-drivers/ntfs"]
 qnx6 = ["fsmnt-drivers/qnx6"]
+storage-spaces = ["fsmnt-drivers/storage-spaces"]
 # Files of Btrfs and F2FS with Zstandard compression. The decoder has the license
 # Apache-2.0 only.
 zstd = ["fsmnt-drivers/zstd"]

@@ -3,18 +3,28 @@
 use std::io;
 use std::sync::Arc;
 
-use fsmnt_device::{AssembledVolume, BlockMap, DeviceMember, ReadAt, SourceMemberId};
+use fsmnt_device::{
+    AssembledVolume, BlockMap, DeviceMember, DiskReader, Mapping, Place, ReadAt, Segment,
+    SourceMemberId,
+};
 use fsmnt_driver_api::{DriverRegistry, FilesystemOpenOptions};
 use fsmnt_drivers::{SourceKind, UnreadableVolume, VolumeManager, VolumeSource, find_volumes};
+use tracing::warn;
 
 use super::{Disk, DiskError, Partition, Volume};
+use crate::layout::media::{MediaEntries, media_layout};
+use crate::layout::{LayoutKind, LayoutPartition};
 
 /// A volume can be on other volumes, such as LVM on a RAID. No real system has
 /// more layers than this.
 const MAX_LAYERS: usize = 4;
 
-/// A volume of LVM, of Linux software RAID or of Windows dynamic disks. It can
-/// be on several drives and images.
+/// A volume of LVM, of Linux software RAID, of Windows dynamic disks or of Windows
+/// Storage Spaces. It can be on several drives and images.
+///
+/// A volume can have a partition table, as a disk does. A virtual disk of Storage Spaces
+/// usually has one. Each of its partitions is a `ManagedVolume` too, with the name and the
+/// identifier of its volume, `/`, and the number of the partition: `pool/data/0`.
 ///
 /// It works without the volume manager of the system, so it also reads the
 /// disks of another computer. If a disk of a RAID is missing, the bytes come
@@ -36,7 +46,9 @@ pub struct ManagedVolume {
     id: String,
     name: String,
     map: BlockMap,
+    sector_size: u32,
     holds_volumes: bool,
+    is_degraded: bool,
     /// The sources that the map counts.
     sources: Arc<[Source]>,
     drivers: Arc<DriverRegistry>,
@@ -73,7 +85,8 @@ impl Source {
 impl ManagedVolume {
     /// Finds the volumes on `disks`. Give it all disks that can belong together.
     ///
-    /// A volume on another volume, such as LVM on a RAID, is in the list too.
+    /// A volume on another volume, such as LVM on a RAID or a partition of a virtual disk,
+    /// is in the list too. It comes after the other one.
     ///
     /// # Errors
     ///
@@ -109,10 +122,6 @@ impl ManagedVolume {
                 break;
             }
             let layer = Self::find_layer(sources, &drivers, &mut found.unreadable)?;
-            sources = layer
-                .iter()
-                .map(|volume| (Source::Volume(volume.clone()), SourceKind::Plain))
-                .collect();
             for holder in layer.iter().flat_map(Self::used_sources) {
                 let Source::Volume(holder) = holder else {
                     continue;
@@ -121,7 +130,28 @@ impl ManagedVolume {
                     volume.holds_volumes |= volume.id == holder.id;
                 }
             }
-            found.volumes.extend(layer);
+            sources = Vec::new();
+            for mut volume in layer {
+                let partitions = volume.partitions().unwrap_or_else(|error| {
+                    // A volume with too many missing disks is in the list without them.
+                    if !matches!(error, DiskError::Assembly(_)) {
+                        warn!(name = volume.name, %error, "cannot read the partition table of a volume");
+                    }
+                    Vec::new()
+                });
+                volume.holds_volumes = !partitions.is_empty();
+                let kind = if volume.holds_volumes {
+                    SourceKind::PartitionedDisk
+                } else {
+                    SourceKind::Plain
+                };
+                sources.push((Source::Volume(volume.clone()), kind));
+                found.volumes.push(volume);
+                for partition in partitions {
+                    sources.push((Source::Volume(partition.clone()), SourceKind::Plain));
+                    found.volumes.push(partition);
+                }
+            }
         }
         Ok(found)
     }
@@ -160,16 +190,86 @@ impl ManagedVolume {
         Ok(found
             .volumes
             .into_iter()
-            .map(|found| Self {
-                manager: found.manager,
-                id: found.volume.id,
-                name: found.volume.name,
-                map: found.volume.map,
-                holds_volumes: false,
-                sources: Arc::clone(&sources),
-                drivers: Arc::clone(drivers),
+            .map(|found| {
+                let mut volume = Self {
+                    manager: found.manager,
+                    id: found.volume.id,
+                    name: found.volume.name,
+                    map: found.volume.map,
+                    sector_size: found.sector_size,
+                    holds_volumes: false,
+                    is_degraded: false,
+                    sources: Arc::clone(&sources),
+                    drivers: Arc::clone(drivers),
+                };
+                volume.is_degraded = volume.misses_a_disk();
+                volume
             })
             .collect())
+    }
+
+    /// Returns the partitions, as [`find`](Self::find) does. A volume without a partition
+    /// table has none.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the partition table cannot be read, or if so many disks are
+    /// missing that a part of the volume is lost.
+    pub fn partitions(&self) -> Result<Vec<Self>, DiskError> {
+        let disk = DiskReader::with_sector_size(self.assemble()?, self.sector_size)?;
+        let MediaEntries {
+            kind, partitions, ..
+        } = media_layout(&disk, Some(self.size_bytes()));
+        if !matches!(kind, LayoutKind::Gpt | LayoutKind::Mbr) {
+            return Ok(Vec::new());
+        }
+        let sources: Arc<[Source]> = Arc::new([Source::Volume(self.clone())]);
+        partitions
+            .iter()
+            .filter(|partition| !partition.is_beyond_end())
+            .filter_map(|partition| Some((partition.ordinal?, partition)))
+            .map(|(number, partition)| self.partition(number, partition, &sources))
+            .collect()
+    }
+
+    fn partition(
+        &self,
+        number: usize,
+        partition: &LayoutPartition,
+        sources: &Arc<[Source]>,
+    ) -> Result<Self, DiskError> {
+        let place = Place {
+            member: 0,
+            offset: partition.offset,
+        };
+        let segment = Segment {
+            start: 0,
+            length: partition.available_bytes(),
+            mapping: Mapping::Linear(Some(place)),
+        };
+        let name = if self.name.is_empty() {
+            String::new()
+        } else {
+            format!("{}/{number}", self.name)
+        };
+        Ok(Self {
+            id: format!("{}/{number}", self.id),
+            name,
+            map: BlockMap::new(vec![segment]).map_err(io::Error::other)?,
+            holds_volumes: false,
+            sources: Arc::clone(sources),
+            drivers: Arc::clone(&self.drivers),
+            ..*self
+        })
+    }
+
+    fn misses_a_disk(&self) -> bool {
+        let segments = self.map.segments().iter();
+        let mut places = segments.flat_map(|segment| segment.mapping.columns());
+        places.any(Option::is_none)
+            || self
+                .used_sources()
+                .any(|source| matches!(source, Source::Volume(volume) if volume.is_degraded))
     }
 
     /// Returns the volume manager.
@@ -184,7 +284,8 @@ impl ManagedVolume {
         &self.id
     }
 
-    /// Returns the name, such as `group/root`. It can be empty.
+    /// Returns the name, such as `group/root`, or `pool/data/0` for a partition. It can be
+    /// empty.
     #[must_use]
     pub fn name(&self) -> &str {
         &self.name
@@ -206,20 +307,18 @@ impl ManagedVolume {
     }
 
     /// Returns whether the volume holds other volumes, such as a RAID with LVM
-    /// on it. It then has no filesystem of its own.
+    /// on it, or a virtual disk with partitions. It then has no filesystem of its own.
     #[must_use]
     pub const fn holds_volumes(&self) -> bool {
         self.holds_volumes
     }
 
-    /// Returns whether a disk of the volume is missing. Another disk can have
-    /// the same bytes, so [`open`](Self::open) can still work.
+    /// Returns whether a disk of the volume, or of the volume below it, is missing or has
+    /// old data. Another disk can have the same bytes, so [`open`](Self::open) can still
+    /// work.
     #[must_use]
-    pub fn is_degraded(&self) -> bool {
-        self.map
-            .segments()
-            .iter()
-            .any(|segment| segment.mapping.columns().contains(&None))
+    pub const fn is_degraded(&self) -> bool {
+        self.is_degraded
     }
 
     /// Opens the bytes of the volume for reading.
@@ -266,12 +365,12 @@ impl ManagedVolume {
 
     fn member(&self) -> Result<DeviceMember, DiskError> {
         let volume = self.assemble()?;
-        let (length, sector_size) = (volume.length(), volume.sector_size());
+        let length = volume.length();
         Ok(DeviceMember::new(
             SourceMemberId::Synthetic(self.id.clone()),
             Box::new(volume),
             length,
-            sector_size,
+            self.sector_size,
         )?)
     }
 }

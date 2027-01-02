@@ -25,7 +25,7 @@
 
 mod drive;
 mod image;
-mod media;
+pub(crate) mod media;
 
 pub use drive::{DriveLayout, DriveLayoutError, DriveLayoutOptions, drive_layout};
 pub(crate) use drive::{drive_length, scanned_extent};

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use flate2::read::GzDecoder;
 use fsmnt_testkit::exfat::EmptyExFat;
 use fsmnt_testkit::fat::EmptyFat;
-use fsmnt_testkit::qnx6::FixtureByteOrder;
+use fsmnt_testkit::qnx6::{EmptyQnx6, FixtureByteOrder};
 use fsmnt_testkit::storage_spaces::pool::cached_parity;
 use fsmnt_testkit::{apfs, bitlocker, qnx6, read_zstd_fixture};
 
@@ -41,6 +41,13 @@ fn main() {
         sectors_per_cluster: 1,
         clusters: 1000,
     };
+    let qnx6 = EmptyQnx6 {
+        byte_order: FixtureByteOrder::Little,
+        block_size: 1024,
+        blocks: 2000,
+        inodes: 256,
+        reserve: 3,
+    };
     let ntfs = unpack("fsmnt/testdata/ntfs/deleted.img.gz");
     save("apfs", &apfs::image(numbers.as_bytes()));
     save("bitlocker", &bitlocker::encrypt(&ntfs));
@@ -61,6 +68,7 @@ fn main() {
     save("fat-empty", &fat.build());
     save("ntfs", &ntfs);
     save("qnx6", &qnx6::image(FixtureByteOrder::Little, 1, 2));
+    save("qnx6-empty", &qnx6.build());
     for number in 1..=3 {
         let disk = unpack(&format!("fsmnt/testdata/lvm-on-raid5/disk{number}.img.gz"));
         save(&format!("raid-{number}"), &disk);

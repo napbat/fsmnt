@@ -118,8 +118,7 @@ impl Partition {
     /// Opens the filesystem for changes, through
     /// [`FilesystemDriver::open_writable`](crate::driver::FilesystemDriver::open_writable).
     ///
-    /// The drivers for FAT and exFAT can write. For another format, add a driver with
-    /// [`Disk::with_drivers`]. Drop the volume when the changes are complete,
+    /// Not each driver can write. Drop the volume when the changes are complete,
     /// because some formats mark the filesystem as clean then.
     ///
     /// # Errors
@@ -127,12 +126,25 @@ impl Partition {
     /// Returns an error if the image cannot be written, or if no driver can
     /// write the filesystem.
     pub fn open_writable(&self) -> Result<Volume, DiskError> {
+        self.open_writable_with_options(&FilesystemOpenOptions::new())
+    }
+
+    /// Opens the filesystem for changes with filesystem options, for example for
+    /// [a repair](FilesystemOpenOptions::with_repair) before the first change.
+    ///
+    /// # Errors
+    ///
+    /// See [`open_writable`](Self::open_writable). Also returns an error if the driver
+    /// does not support the options.
+    pub fn open_writable_with_options(
+        &self,
+        options: &FilesystemOpenOptions,
+    ) -> Result<Volume, DiskError> {
         let detected = self.layout.detected.unwrap_or(DetectedBootSector::Unknown);
-        let filesystem = self.disk.registry().open_writable(
-            self.writer()?,
-            detected,
-            &FilesystemOpenOptions::new(),
-        )?;
+        let filesystem = self
+            .disk
+            .registry()
+            .open_writable(self.writer()?, detected, options)?;
         Ok(Volume::opened(
             filesystem,
             detected,

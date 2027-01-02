@@ -21,6 +21,8 @@ pub enum VolumeManager {
     LinuxMd,
     /// The dynamic disks of Windows.
     WindowsLdm,
+    /// The storage pools of Windows (Storage Spaces).
+    WindowsStorageSpaces,
 }
 
 impl fmt::Display for VolumeManager {
@@ -29,6 +31,7 @@ impl fmt::Display for VolumeManager {
             Self::LinuxLvm => "LVM",
             Self::LinuxMd => "md",
             Self::WindowsLdm => "LDM",
+            Self::WindowsStorageSpaces => "Spaces",
         })
     }
 }
@@ -71,7 +74,12 @@ pub struct FoundVolume {
     /// The volume manager.
     pub manager: VolumeManager,
     /// The volume. The members of its map are indexes of the sources.
+    ///
+    /// It can have a partition table, as a disk does. A virtual disk of Storage Spaces
+    /// usually has one.
     pub volume: ManagedVolume,
+    /// The size of a logical sector, in which a partition table on the volume counts.
+    pub sector_size: u32,
 }
 
 /// Why a volume cannot be read: the error of the parser of its volume manager.
@@ -81,7 +89,12 @@ pub struct FoundVolume {
 pub struct VolumeError(Shared<Box<dyn Error + Send + Sync>>);
 
 impl VolumeError {
-    #[cfg(any(feature = "ldm", feature = "lvm", feature = "md"))]
+    #[cfg(any(
+        feature = "ldm",
+        feature = "lvm",
+        feature = "md",
+        feature = "storage-spaces"
+    ))]
     fn try_new(error: impl Error + Send + Sync + 'static) -> Result<Self, OutOfMemory> {
         let error: Box<dyn Error + Send + Sync> = fsmnt_parser_core::memory::try_box(error)?;
         Shared::try_new(error).map(Self)
@@ -130,7 +143,9 @@ pub struct FoundVolumes {
 ///
 /// A source without metadata is normal. Damaged metadata gives an entry in
 /// [`FoundVolumes::unreadable`] and does not hide the other volumes. The cargo
-/// features `md`, `lvm` and `ldm` select the volume managers.
+/// features `md`, `lvm`, `ldm` and `storage-spaces` select the volume managers.
+///
+/// A volume whose newest data can be missing or uncertain gives a warning in the log.
 ///
 /// # Errors
 ///
@@ -158,7 +173,14 @@ const MANAGERS: &[Find] = &[
     managers::find::<managers::Lvm>,
     #[cfg(feature = "ldm")]
     managers::find::<managers::Ldm>,
+    #[cfg(feature = "storage-spaces")]
+    managers::find::<managers::StorageSpaces>,
 ];
 
-#[cfg(any(feature = "ldm", feature = "lvm", feature = "md"))]
+#[cfg(any(
+    feature = "ldm",
+    feature = "lvm",
+    feature = "md",
+    feature = "storage-spaces"
+))]
 mod managers;

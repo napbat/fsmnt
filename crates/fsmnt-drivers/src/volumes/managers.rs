@@ -6,6 +6,8 @@ use core::error::Error;
 use core::fmt;
 
 use fsmnt_device::ManagedVolume;
+#[cfg(feature = "storage-spaces")]
+use fsmnt_parser_core::memory::try_collect;
 use fsmnt_parser_core::memory::{OutOfMemory, try_format, try_push};
 use tracing::warn;
 
@@ -25,17 +27,33 @@ pub(super) trait Manager {
 
     fn read(source: &VolumeSource<'_>) -> Result<Option<Self::Member>, Self::Error>;
     fn is_same_group(left: &Self::Member, right: &Self::Member) -> bool;
-    fn volumes(members: &[Self::Member]) -> Result<Vec<ManagedVolume>, Self::Error>;
+    /// The volumes of a group. Each member has its source at the same index.
+    fn volumes(
+        members: &[Self::Member],
+        sources: &[VolumeSource<'_>],
+    ) -> Result<Vec<ManagedVolume>, Self::Error>;
+    /// The size of a logical sector of the volumes of a group.
+    fn sector_size(
+        _members: &[Self::Member],
+        sources: &[VolumeSource<'_>],
+    ) -> Result<u32, Self::Error> {
+        // Each write to a volume must be a write that each source can do.
+        let sizes = sources.iter().map(|source| source.sector_size);
+        Ok(sizes.max().unwrap_or(512))
+    }
     fn is_short_of_memory(error: &Self::Error) -> bool;
     /// The names of the volumes without a map, and the reasons.
-    fn unsupported(_members: &[Self::Member]) -> Result<Vec<(String, VolumeError)>, OutOfMemory> {
+    fn unsupported(
+        _members: &[Self::Member],
+        _sources: &[VolumeSource<'_>],
+    ) -> Result<Vec<(String, VolumeError)>, OutOfMemory> {
         Ok(Vec::new())
     }
 }
 
 /// Gives each volume of `volumes` its name and its error. An error of the whole
 /// group comes from [`Manager::volumes`] too, so this function leaves it out.
-#[cfg(any(feature = "ldm", feature = "lvm"))]
+#[cfg(any(feature = "ldm", feature = "lvm", feature = "storage-spaces"))]
 fn named_errors<M: Manager, V, E: Error + Send + Sync + 'static>(
     volumes: Result<Vec<V>, M::Error>,
     name_and_error: impl Fn(V) -> (String, E),
@@ -102,15 +120,22 @@ pub(super) fn find<M: Manager>(
     for group in groups {
         let mut indexes = Vec::new();
         let mut members = Vec::new();
+        let mut group_sources = Vec::new();
         for (index, member) in group {
             try_push(&mut indexes, index)?;
             try_push(&mut members, member)?;
+            try_push(&mut group_sources, sources[index])?;
         }
-        for (name, reason) in M::unsupported(&members)? {
+        for (name, reason) in M::unsupported(&members, &group_sources)? {
             add_unreadable::<M>(found, name, reason)?;
         }
-        match M::volumes(&members) {
-            Ok(volumes) => {
+        let volumes = M::volumes(&members, &group_sources);
+        let volumes = volumes.and_then(|volumes| {
+            let sector_size = M::sector_size(&members, &group_sources)?;
+            Ok((volumes, sector_size))
+        });
+        match volumes {
+            Ok((volumes, sector_size)) => {
                 for volume in volumes {
                     let volume = FoundVolume {
                         manager: M::KIND,
@@ -118,6 +143,7 @@ pub(super) fn find<M: Manager>(
                             map: volume.map.with_members(|member| indexes[member]),
                             ..volume
                         },
+                        sector_size,
                     };
                     try_push(&mut found.volumes, volume)?;
                 }
@@ -182,11 +208,17 @@ impl Manager for Lvm {
             || right.lists(left)
     }
 
-    fn volumes(members: &[Self::Member]) -> Result<Vec<ManagedVolume>, Self::Error> {
+    fn volumes(
+        members: &[Self::Member],
+        _sources: &[VolumeSource<'_>],
+    ) -> Result<Vec<ManagedVolume>, Self::Error> {
         linux_lvm::volumes(members)
     }
 
-    fn unsupported(members: &[Self::Member]) -> Result<Vec<(String, VolumeError)>, OutOfMemory> {
+    fn unsupported(
+        members: &[Self::Member],
+        _sources: &[VolumeSource<'_>],
+    ) -> Result<Vec<(String, VolumeError)>, OutOfMemory> {
         let volumes = linux_lvm::unsupported_volumes(members);
         named_errors::<Self, _, _>(volumes, |volume| (volume.name, volume.reason))
     }
@@ -213,7 +245,10 @@ impl Manager for Md {
         left.group() == right.group()
     }
 
-    fn volumes(members: &[Self::Member]) -> Result<Vec<ManagedVolume>, Self::Error> {
+    fn volumes(
+        members: &[Self::Member],
+        _sources: &[VolumeSource<'_>],
+    ) -> Result<Vec<ManagedVolume>, Self::Error> {
         for member in members {
             let name = member.name();
             if member.has_bad_blocks() {
@@ -252,12 +287,96 @@ impl Manager for Ldm {
         left.group() == right.group()
     }
 
-    fn volumes(members: &[Self::Member]) -> Result<Vec<ManagedVolume>, Self::Error> {
+    fn volumes(
+        members: &[Self::Member],
+        _sources: &[VolumeSource<'_>],
+    ) -> Result<Vec<ManagedVolume>, Self::Error> {
         nt_ldm::volumes(members)
     }
 
-    fn unsupported(members: &[Self::Member]) -> Result<Vec<(String, VolumeError)>, OutOfMemory> {
+    fn unsupported(
+        members: &[Self::Member],
+        _sources: &[VolumeSource<'_>],
+    ) -> Result<Vec<(String, VolumeError)>, OutOfMemory> {
         let volumes = nt_ldm::unsupported_volumes(members);
+        named_errors::<Self, _, _>(volumes, |volume| (volume.name, volume.error))
+    }
+}
+
+#[cfg(feature = "storage-spaces")]
+pub(super) struct StorageSpaces;
+
+/// The disks of a pool, with their bytes: the logs of a virtual disk are on several disks.
+#[cfg(feature = "storage-spaces")]
+fn pool_disks<'a>(
+    members: &'a [nt_storage_spaces::Member],
+    sources: &[VolumeSource<'a>],
+) -> Result<Vec<nt_storage_spaces::Disk<'a>>, OutOfMemory> {
+    let disks = members.iter().zip(sources);
+    try_collect(disks.map(|(member, source)| nt_storage_spaces::Disk {
+        member,
+        reader: source.reader,
+    }))
+}
+
+#[cfg(feature = "storage-spaces")]
+impl Manager for StorageSpaces {
+    const KIND: VolumeManager = VolumeManager::WindowsStorageSpaces;
+    const WHOLE_DISKS: bool = true;
+    type Member = nt_storage_spaces::Member;
+    type Error = nt_storage_spaces::SpacesError;
+
+    fn is_short_of_memory(error: &Self::Error) -> bool {
+        matches!(error, nt_storage_spaces::SpacesError::OutOfMemory(_))
+    }
+
+    fn read(source: &VolumeSource<'_>) -> Result<Option<Self::Member>, Self::Error> {
+        nt_storage_spaces::Member::read(source.reader, source.length, source.sector_size)
+    }
+
+    fn is_same_group(left: &Self::Member, right: &Self::Member) -> bool {
+        left.pool() == right.pool()
+    }
+
+    fn volumes(
+        members: &[Self::Member],
+        sources: &[VolumeSource<'_>],
+    ) -> Result<Vec<ManagedVolume>, Self::Error> {
+        use nt_storage_spaces::Copies;
+
+        let disks = nt_storage_spaces::volumes(&pool_disks(members, sources)?)?;
+        for disk in &disks {
+            let name = &disk.volume.name;
+            if disk.cached_bytes != 0 {
+                warn!(%name, bytes = disk.cached_bytes, "the write-back cache has newer data than the virtual disk; it is read from the cache");
+            }
+            match disk.copies {
+                Copies::Same => {}
+                Copies::Written { regions } => {
+                    warn!(%name, regions, "Windows did not detach the mirror after its last writes; if it crashed, the copies can be different there");
+                }
+                _ => {
+                    warn!(%name, "the pool does not tell whether the copies of the mirror are equal; after a crash, they can be different");
+                }
+            }
+        }
+        Ok(try_collect(disks.into_iter().map(|disk| disk.volume))?)
+    }
+
+    /// A virtual disk can have larger sectors than the disks of its pool.
+    fn sector_size(
+        members: &[Self::Member],
+        sources: &[VolumeSource<'_>],
+    ) -> Result<u32, Self::Error> {
+        let sector_size = nt_storage_spaces::sector_size(&pool_disks(members, sources)?)?;
+        Ok(sector_size.expect("a group has a member"))
+    }
+
+    fn unsupported(
+        members: &[Self::Member],
+        sources: &[VolumeSource<'_>],
+    ) -> Result<Vec<(String, VolumeError)>, OutOfMemory> {
+        let volumes = nt_storage_spaces::unsupported_volumes(&pool_disks(members, sources)?);
         named_errors::<Self, _, _>(volumes, |volume| (volume.name, volume.error))
     }
 }

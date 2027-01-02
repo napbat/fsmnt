@@ -91,7 +91,7 @@ fn check_pool(directory: &Path) {
             })
             .collect();
         let volume = match volumes(&disks) {
-            Ok(mut volumes) => volumes.remove(0),
+            Ok(mut volumes) => volumes.remove(0).volume,
             Err(SpacesError::Unsupported(Feature::DoubleParity)) => {
                 eprintln!("{name}: a dual parity has no map");
                 return;

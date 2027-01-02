@@ -5,7 +5,7 @@ use std::sync::Arc;
 use fsmnt_testkit::write_mbr_partition_entry;
 use nt_storage_spaces::{Disk, Feature, Member, SpacesError, Structure, volumes};
 
-use crate::support::disk::Sparse;
+use crate::support::disk::{POOL_TYPE, Sparse};
 use crate::support::pool::{Builder, DATABASE, KIB, MIB, PARTITION, content, mirror, simple};
 use crate::support::record::{Column, Record, Store};
 use crate::support::{check_content, open, read_member};
@@ -87,7 +87,7 @@ fn a_pool_partition_needs_a_good_header() {
         }
     ));
     assert!(matches!(
-        changed(&|disk| disk.write_gpt(PARTITION, 1 << 40)),
+        changed(&|disk| disk.write_gpt(&POOL_TYPE, PARTITION, 1 << 40)),
         SpacesError::Malformed {
             structure: Structure::DiskHeader,
             ..
@@ -106,7 +106,9 @@ fn the_newest_database_counts() {
     check_content(&opened.assemble(0, &[]), &data);
     // An old copy alone can be wrong. Two of three copies are enough.
     assert_eq!(
-        volumes(&opened.without(&[0])).expect("two copies")[0].name,
+        volumes(&opened.without(&[0])).expect("two copies")[0]
+            .volume
+            .name,
         "Pöol/name 6"
     );
     assert!(matches!(

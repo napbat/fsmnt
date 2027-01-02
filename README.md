@@ -222,8 +222,8 @@ scan. The footer says how to mount one of the entries.
 
 ### Volumes over several disks
 
-LVM, Linux software RAID and Windows dynamic disks put a volume together from
-several disks. fsmnt reads their metadata itself, so it also works for the disks
+LVM, Linux software RAID, Windows dynamic disks and Storage Spaces put a volume
+together from several disks. fsmnt reads their metadata itself, so it also works for the disks
 of another computer and on another system:
 
 ```sh
@@ -235,6 +235,19 @@ fsmnt mount disk1.img Z: --with disk2.img --with disk3.img --managed vg/root
 Without a disk, `volumes` looks at all drives that it can read. A RAID works with
 as many missing disks as its level allows, and the command says so. A volume can
 also be on another one, such as LVM on a RAID.
+
+A volume can have a partition table, as a disk does. A virtual disk of Storage Spaces
+usually has one. `volumes` lists its partitions after it. The name of a partition is the
+name of the volume and the number of the partition:
+
+```sh
+fsmnt list disk1.vhdx --with disk2.vhdx --managed Pool/Data/0
+```
+
+Storage Spaces can have newer data in a write-back cache. fsmnt reads it from there, and
+says so. It also says when the copies of a mirror can be different after a crash. It
+does not read dual parity, and not a parity of Windows 10 or Windows Server 2022 and
+older ones.
 
 ### Copy files out, without a mount
 
@@ -1037,14 +1050,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - `Volume::from_members` opens a filesystem on several partitions, in any mix of
   drives and images. `Volume::from_reader` opens one in any bytes, such as a
   RAID that `device::AssembledVolume` puts together.
-- `ManagedVolume::find` finds the volumes of LVM, Linux software RAID and
-  Windows dynamic disks on any mix of drives and images.
+- `ManagedVolume::find` finds the volumes of LVM, Linux software RAID, Windows
+  dynamic disks and Storage Spaces on any mix of drives and images, and the
+  partitions of these volumes.
 - `FsTree` holds all files of a volume. `crates/fsmnt/examples/largest-files.rs` is a disk
   usage program in a few lines.
 - `default-features = false` leaves out the mount backends, so that the program
   needs neither FUSE nor Dokan. It also leaves out the formats. Turn on the ones
   that the program needs: `ntfs`, `fat`, `exfat`, `ext`, `apfs`, `btrfs`,
-  `f2fs`, `qnx6`, `bitlocker`, `lvm`, `md` and `ldm`.
+  `f2fs`, `qnx6`, `bitlocker`, `lvm`, `md`, `ldm` and `storage-spaces`.
 
 `fsmnt_vfs::TargetFilesystem` is the trait a mountable filesystem implements,
 and `fsmnt_driver_api::DriverRegistry` is the plug-in point — register your own
