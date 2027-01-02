@@ -517,7 +517,7 @@ impl<S: WriteAt> WritableFilesystem for WritableApfsFilesystem<S> {
         value: &[u8],
         write: AttributeWrite,
     ) -> FsResult<bool> {
-        let is_allowed = |exists| match write {
+        let is_allowed = |exists: bool| match write {
             AttributeWrite::CreateOrReplace => true,
             AttributeWrite::Create => !exists,
             AttributeWrite::Replace => exists,
