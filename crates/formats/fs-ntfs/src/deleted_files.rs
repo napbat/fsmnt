@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use bitflags::bitflags;
 
 use crate::Ntfs;
-use crate::cluster::bitmap::NtfsClusterBitmap;
+use crate::cluster::bitmap::{ClusterRangeStatus, NtfsClusterBitmap};
 use crate::error::Result;
 use crate::file::NtfsFileFlags;
 use crate::mft::NtfsMftEntries;
@@ -31,6 +31,18 @@ pub enum ClusterStatus {
     Mixed,
     /// Status could not be determined (bitmap read error).
     Unknown,
+}
+
+impl From<ClusterRangeStatus> for ClusterStatus {
+    fn from(range: ClusterRangeStatus) -> Self {
+        match (range.free, range.allocated) {
+            // The run is not on the volume.
+            (0, 0) => Self::Unknown,
+            (_, 0) => Self::AllFree,
+            (0, _) => Self::AllAllocated,
+            _ => Self::Mixed,
+        }
+    }
 }
 
 /// A single contiguous run of clusters from a deleted file's `$DATA`
@@ -194,6 +206,14 @@ pub struct DeletedFileScanConfig {
     pub skip_system_records: bool,
     /// Only return deleted files, not directories. Default: `false`.
     pub skip_directories: bool,
+    /// Look up the clusters of each file in the bitmap. Default: `true`.
+    ///
+    /// Each lookup can read another place of the disk. A caller that scans a
+    /// large volume can turn this off, and check the
+    /// [runs](NtfsDeletedFile::data_runs) in the order of their clusters with
+    /// [`NtfsClusterBitmap::range_status`]. Each run that is no hole has
+    /// [`ClusterStatus::Unknown`] then.
+    pub check_clusters: bool,
 }
 
 impl Default for DeletedFileScanConfig {
@@ -202,6 +222,7 @@ impl Default for DeletedFileScanConfig {
             timestamp_bounds: TimestampBounds::default(),
             skip_system_records: true,
             skip_directories: false,
+            check_clusters: true,
         }
     }
 }
@@ -360,21 +381,14 @@ impl NtfsDeletedFileScanner {
             let cluster_offset = byte_offset / u64::from(self.cluster_size);
             let cluster_count = run.allocated_size() / u64::from(self.cluster_size);
 
-            let status =
-                if let Ok(range) = self.bitmap.range_status(fs, cluster_offset, cluster_count) {
-                    if range.free == cluster_count {
-                        ClusterStatus::AllFree
-                    } else if range.allocated == cluster_count {
-                        all_free = false;
-                        ClusterStatus::AllAllocated
-                    } else {
-                        all_free = false;
-                        ClusterStatus::Mixed
-                    }
-                } else {
-                    all_free = false;
-                    ClusterStatus::Unknown
-                };
+            let status = if self.config.check_clusters {
+                self.bitmap
+                    .range_status(fs, cluster_offset, cluster_count)
+                    .map_or(ClusterStatus::Unknown, ClusterStatus::from)
+            } else {
+                ClusterStatus::Unknown
+            };
+            all_free &= status == ClusterStatus::AllFree;
 
             runs.push(DeletedDataRun {
                 cluster_offset,

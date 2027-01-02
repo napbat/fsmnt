@@ -38,7 +38,10 @@ pub(super) fn find<R: Read + Seek + Send>(
     let length = records * u64::from(ntfs.file_record_size());
     let mut found = Vec::new();
     with_read_ahead(reader, length, |reader| -> FsResult<()> {
-        let config = DeletedFileScanConfig::default();
+        let config = DeletedFileScanConfig {
+            check_clusters: false,
+            ..DeletedFileScanConfig::default()
+        };
         let mut scanner = NtfsDeletedFileScanner::with_config(ntfs, reader, config)
             .map_err(failed_to("find the deleted files"))?;
         let mut reported = None;
@@ -58,6 +61,7 @@ pub(super) fn find<R: Read + Seek + Send>(
         }
         Ok(())
     })?;
+    check_clusters(ntfs, reader, &mut found)?;
     progress.report(records, records);
 
     let mut directories = Directories {
@@ -68,6 +72,32 @@ pub(super) fn find<R: Read + Seek + Send>(
         .into_iter()
         .map(|file| describe(file, &mut directories, reader))
         .collect())
+}
+
+/// Look up the clusters of all files, in the order of the disk.
+fn check_clusters<R: Read + Seek + Send>(
+    ntfs: &Ntfs,
+    reader: &mut R,
+    files: &mut [NtfsDeletedFile],
+) -> FsResult<()> {
+    let mut runs: Vec<_> = files
+        .iter_mut()
+        .flat_map(|file| &mut file.data_runs)
+        .filter(|run| run.status == ClusterStatus::Unknown)
+        .collect();
+    runs.sort_unstable_by_key(|run| run.cluster_offset);
+    let mut bitmap = ntfs
+        .cluster_bitmap(reader)
+        .map_err(failed_to("find the cluster bitmap"))?;
+    let length = bitmap.total_clusters().div_ceil(8);
+    with_read_ahead(reader, length, |reader| {
+        for run in runs {
+            if let Ok(range) = bitmap.range_status(reader, run.cluster_offset, run.cluster_count) {
+                run.status = range.into();
+            }
+        }
+    });
+    Ok(())
 }
 
 fn describe<R: Read + Seek>(
