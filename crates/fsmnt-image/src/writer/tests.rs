@@ -90,6 +90,12 @@ fn an_image_has_one_writer_at_a_time() {
     let first = ImageWriter::create(&path, ImageFormat::Raw, 1 << 20).expect("new image");
     let error = ImageWriter::open(&path).expect_err("the image is in use");
     assert_eq!(io_kind(&error), Some(ErrorKind::ResourceBusy));
-    drop(first);
+    // A program that reads waits for the one that is about to finish.
+    let finish = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        first.finish().expect("finish");
+    });
+    ImageReader::open(&path).expect("the writer finished");
     ImageWriter::open(&path).expect("the image is free");
+    finish.join().expect("the other program");
 }

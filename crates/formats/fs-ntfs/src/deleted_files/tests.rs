@@ -440,11 +440,11 @@ fn synthetic_extract_data_runs_sparse() {
     let result = scanner.next(&ntfs, &mut fs).expect("a record").expect("ok");
     assert_eq!(result.data_runs.len(), 1);
     let run = &result.data_runs[0];
-    assert_eq!(run.status, ClusterStatus::Unknown);
+    assert_eq!(run.status, ClusterStatus::Sparse);
     assert_eq!(run.cluster_offset, 0);
     assert_eq!(run.cluster_count, 3);
-    // A sparse run cannot be confirmed free.
-    assert!(!result.assessment.clusters_free());
+    // No other file can use the clusters of a hole.
+    assert!(result.assessment.clusters_free());
 }
 
 #[test]
@@ -595,6 +595,7 @@ fn test_deleted_file_default_state() {
         is_directory: false,
         name: None,
         parent_record_number: None,
+        parent_sequence_number: None,
         created: None,
         modified: None,
         accessed: None,

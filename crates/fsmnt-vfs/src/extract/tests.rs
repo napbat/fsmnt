@@ -5,10 +5,10 @@ use std::path::Path;
 use chrono::{DateTime, Utc};
 use nostdio::NoProgress;
 
-use super::{ExtractError, ExtractReport, extract};
+use super::{ExtractError, ExtractReport, extract, recover};
 use crate::{
-    DirFilesystem, FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, OpenedTarget,
-    TargetFilesystem,
+    DeletedContent, DeletedFile, DirFilesystem, FsEntry, FsEntryFlags, FsError, FsMetadata,
+    FsResult, OpenedFile, OpenedTarget, TargetFilesystem,
 };
 
 /// A filesystem of a hostile image. A directory lists its names as they are.
@@ -238,4 +238,61 @@ fn names(directory: &Path) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+#[test]
+fn deleted_files_get_their_old_place_and_stay_in_the_target() {
+    struct Trash;
+    impl TargetFilesystem for Trash {
+        fn open_deleted(&mut self, file: &DeletedFile) -> FsResult<OpenedFile> {
+            if file.id == 0 {
+                return Err(FsError::NotFound(file.path.clone()));
+            }
+            Ok(OpenedFile::new(file.path.as_str(), file.metadata(), ()))
+        }
+        fn read(&mut self, path: &str) -> FsResult<Vec<u8>> {
+            Ok(path.as_bytes().to_vec())
+        }
+        fn try_exists(&mut self, _path: &str) -> FsResult<bool> {
+            Ok(false)
+        }
+        fn try_is_dir(&mut self, _path: &str) -> FsResult<bool> {
+            Ok(false)
+        }
+        fn try_is_file(&mut self, _path: &str) -> FsResult<bool> {
+            Ok(false)
+        }
+        fn metadata(&mut self, path: &str) -> FsResult<FsMetadata> {
+            Err(FsError::NotFound(path.to_owned()))
+        }
+        fn read_dir(&mut self, path: &str) -> FsResult<Vec<FsEntry>> {
+            Err(FsError::NotFound(path.to_owned()))
+        }
+    }
+
+    let files: Vec<_> = ["gone", "a/b/file", "a/b/file", "a/other", "../../up", "a"]
+        .iter()
+        .zip(0..)
+        .map(|(path, id)| DeletedFile {
+            id,
+            path: (*path).to_owned(),
+            is_orphan: false,
+            is_dir: false,
+            size: 0,
+            modified: None,
+            content: DeletedContent::Free,
+        })
+        .collect();
+    let outside = tempfile::tempdir().expect("directory");
+    let target = outside.path().join("target");
+    let report = recover(&mut Trash, &files, &target, &mut NoProgress).expect("recover");
+
+    assert_eq!((report.files, report.failures.len()), (5, 1));
+    assert_eq!(names(outside.path()), ["target"]);
+    assert_eq!(names(&target), ["%2E%2E", "a", "a (2)"]);
+    assert_eq!(names(&target.join("a/b")), ["file", "file (2)"]);
+    assert_eq!(
+        fs::read(target.join("%2E%2E/%2E%2E/up")).expect("copy"),
+        b"../../up"
+    );
 }

@@ -5,6 +5,7 @@
 //! host-directory backend, and platform-neutral helpers shared by the mount
 //! backends.  This crate has no platform-specific dependencies.
 
+mod deleted;
 mod directory;
 mod entry;
 mod error;
@@ -19,11 +20,12 @@ mod path;
 mod time;
 mod tree;
 
+pub use deleted::{DeletedContent, DeletedFile};
 pub use directory::DirFilesystem;
 pub use entry::{FsEntry, FsEntryFlags, FsMetadata};
 pub use error::{FsError, FsResult};
 pub use extract::{
-    ExtractError, ExtractFailure, ExtractReport, RenamedEntry, SkippedLink, extract,
+    ExtractError, ExtractFailure, ExtractReport, RenamedEntry, SkippedLink, extract, recover,
 };
 pub use filesystem::{MetadataChange, TargetFilesystem, WritableFilesystem};
 pub use filter::filter_entries;

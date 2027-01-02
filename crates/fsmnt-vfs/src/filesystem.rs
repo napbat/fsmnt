@@ -13,7 +13,9 @@ pub use write::{MetadataChange, WritableFilesystem};
 use nostdio::{NoProgress, Progress};
 
 use crate::tree::{FsTree, read_directories};
-use crate::{FsEntry, FsError, FsMetadata, FsResult, OpenedDirectory, OpenedFile, OpenedTarget};
+use crate::{
+    DeletedFile, FsEntry, FsError, FsMetadata, FsResult, OpenedDirectory, OpenedFile, OpenedTarget,
+};
 
 /// Unified filesystem interface.
 ///
@@ -243,6 +245,33 @@ pub trait TargetFilesystem: Send {
     /// [`FsTree::unreadable`].
     fn tree_with_progress(&mut self, progress: &mut dyn Progress) -> FsResult<FsTree> {
         read_directories(self, progress)
+    }
+
+    /// Find the files that are deleted, but that the filesystem still describes.
+    ///
+    /// `progress` works as for [`tree_with_progress`](Self::tree_with_progress).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::Unsupported`] if this cannot find deleted files,
+    /// [`FsError::Cancelled`] if `progress` cancels, and another error if the
+    /// tables of the filesystem cannot be read.
+    fn deleted_files(&mut self, _progress: &mut dyn Progress) -> FsResult<Vec<DeletedFile>> {
+        Err(FsError::Unsupported("find deleted files"))
+    }
+
+    /// Open the content of a deleted file, for
+    /// [`read_open_file`](Self::read_open_file).
+    ///
+    /// The bytes are what its space has now. See [`DeletedFile::content`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::NotFound`] if the file is not there any more,
+    /// [`FsError::NotAFile`] for a directory, and another error if the place of
+    /// the content cannot be read.
+    fn open_deleted(&mut self, _file: &DeletedFile) -> FsResult<OpenedFile> {
+        Err(FsError::Unsupported("read deleted files"))
     }
 
     /// Read a file as a UTF-8 string.

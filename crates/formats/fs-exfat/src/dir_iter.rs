@@ -20,7 +20,7 @@ use crate::dir_entry::{
 use crate::entry_set::{ExFatDirItem, ExFatEntrySet, decode_volume_label, update_set_checksum};
 use crate::error::{ExFatError, Result};
 use crate::exfat::ExFat;
-use crate::fat::ExFatClusterIterator;
+use crate::fat::{ClusterSpan, ExFatClusterIterator};
 use crate::io::{Read, Seek, SeekFrom};
 
 /// A cluster-buffered iterator over directory entries in an exFAT
@@ -54,12 +54,11 @@ impl core::fmt::Debug for ExFatDirEntries<'_> {
 }
 
 impl<'e> ExFatDirEntries<'e> {
-    /// Creates a new directory entry iterator starting at the given
-    /// cluster.
-    pub(crate) fn new(exfat: &'e ExFat, start_cluster: u32) -> Self {
+    /// Creates a new directory entry iterator over the given clusters.
+    pub(crate) fn new(exfat: &'e ExFat, clusters: ClusterSpan) -> Self {
         Self {
             exfat,
-            cluster_iter: exfat.cluster_iter(start_cluster),
+            cluster_iter: ExFatClusterIterator::over(exfat, clusters),
             buffer: Vec::new(),
             buffer_offset: 0,
             buffer_valid: 0,
@@ -161,7 +160,9 @@ impl<'e> ExFatDirEntries<'e> {
                         }
                         continue;
                     }
-                    if !info.in_use {
+                    // A secondary entry without its primary entry. An
+                    // interrupted change leaves it, and it means nothing.
+                    if !info.is_primary() {
                         continue;
                     }
                     // Unknown critical entry.
@@ -321,6 +322,8 @@ impl<'e> ExFatDirEntries<'e> {
                 })?;
                 name_chars = Vec::with_capacity(usize::from(stream.name_length));
                 stream_entry = Some(stream);
+            } else if EntryTypeInfo::from_byte(sec_bytes[0]).is_benign_secondary() {
+                // The specification permits vendor entries after the name.
             } else {
                 // Remaining secondaries must be FileName (0xC1).
                 if sec_bytes[0] != ENTRY_TYPE_NAME {

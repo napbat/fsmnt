@@ -4,6 +4,9 @@
 //! [`TargetFilesystem`]; [`NtfsDriver`] registers it for
 //! [`DetectedBootSector::Ntfs`].
 
+mod deleted;
+mod link;
+
 use std::io::{self, Read, Seek};
 use std::path::Path;
 
@@ -16,8 +19,9 @@ use fsmnt_device::{DetectedBootSector, DeviceReader};
 use fsmnt_driver_api::FilesystemDriver;
 use fsmnt_parser_core::iter::FsTryIterator;
 use fsmnt_vfs::{
-    FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, FsTree, FsTreeBuilder, OpenedDirectory,
-    OpenedFile, OpenedTarget, Progress, TargetFilesystem, TreeMetadata, normalize_path,
+    DeletedFile, FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, FsTree, FsTreeBuilder,
+    OpenedDirectory, OpenedFile, OpenedTarget, Progress, TargetFilesystem, TreeMetadata,
+    normalize_path,
 };
 use tracing::debug;
 
@@ -259,6 +263,9 @@ impl<T: Read + Seek> NtfsFilesystem<T> {
             }
 
             let file_attrs = file_name.file_attributes();
+            if file_attrs.contains(NtfsFileAttributeFlags::REPARSE_POINT) {
+                flags |= FsEntryFlags::REPARSE_POINT;
+            }
 
             entries.push(FsEntry {
                 path: Path::new(path).join(&name),
@@ -269,8 +276,8 @@ impl<T: Read + Seek> NtfsFilesystem<T> {
                     size: file_name.data_size(),
                     allocated: Some(file_name.allocated_size()),
                     is_dir: file_name.is_directory(),
-                    // The reparse data of NTFS has the links. The driver does not read it.
-                    is_symlink: false,
+                    is_symlink: file_attrs.contains(NtfsFileAttributeFlags::REPARSE_POINT)
+                        && link::is_link(file_name.reparse_point_tag()),
                     created: ntfs_time_to_datetime(file_name.creation_time()),
                     modified: ntfs_time_to_datetime(file_name.modification_time()),
                     accessed: ntfs_time_to_datetime(file_name.access_time()),
@@ -357,12 +364,14 @@ impl<T: Read + Seek + Send> TargetFilesystem for NtfsFilesystem<T> {
         let is_dir = file.is_directory();
         let info = file.info().map_err(failed_to("get file info"))?;
         let flags = info.file_attributes();
+        // A damaged reparse point is no link.
+        let is_symlink = flags.contains(NtfsFileAttributeFlags::REPARSE_POINT)
+            && matches!(file.reparse_point(&mut self.reader), Some(Ok(point)) if link::is_link(point.tag()));
         let mut metadata = FsMetadata {
             size: 0,
             allocated: None,
             is_dir,
-            // The reparse data of NTFS has the links. The driver does not read it.
-            is_symlink: false,
+            is_symlink,
             created: ntfs_time_to_datetime(info.creation_time()),
             modified: ntfs_time_to_datetime(info.modification_time()),
             accessed: ntfs_time_to_datetime(info.access_time()),
@@ -388,6 +397,30 @@ impl<T: Read + Seek + Send> TargetFilesystem for NtfsFilesystem<T> {
     fn read_dir(&mut self, path: &str) -> FsResult<Vec<FsEntry>> {
         let record = self.navigate_to_record(path)?;
         self.read_record_directory(path, record)
+    }
+
+    /// The progress is the number of file records. A file with more than one
+    /// record can miss a part of its content.
+    fn deleted_files(&mut self, progress: &mut dyn Progress) -> FsResult<Vec<DeletedFile>> {
+        deleted::find(&self.ntfs, &mut self.reader, progress)
+    }
+
+    fn open_deleted(&mut self, file: &DeletedFile) -> FsResult<OpenedFile> {
+        deleted::open(&self.ntfs, &mut self.reader, file)
+    }
+
+    fn read_link(&mut self, path: &str) -> FsResult<Vec<u8>> {
+        let record = self.navigate_to_record(path)?;
+        let point = self
+            .ntfs
+            .file(&mut self.reader, record)
+            .map_err(failed_to("get file"))?
+            .reparse_point(&mut self.reader)
+            .ok_or_else(|| FsError::InvalidPath(path.to_string()))?
+            .map_err(failed_to("read the reparse point"))?;
+        link::target(&point)
+            .map_err(failed_to("read the link"))?
+            .ok_or_else(|| FsError::InvalidPath(path.to_string()))
     }
 
     /// Reads the Master File Table in one pass instead of each directory. The

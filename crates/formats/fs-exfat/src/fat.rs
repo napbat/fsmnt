@@ -84,6 +84,27 @@ impl ExFat {
     }
 }
 
+/// The clusters of a stream.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ClusterSpan {
+    pub(crate) first: u32,
+    /// The number of clusters, or `None` up to the end of the FAT chain.
+    pub(crate) count: Option<u32>,
+    /// Whether the clusters follow each other. The FAT does not describe them.
+    pub(crate) contiguous: bool,
+}
+
+impl ClusterSpan {
+    /// The whole FAT chain from `first` on.
+    pub(crate) const fn chain(first: u32) -> Self {
+        Self {
+            first,
+            count: None,
+            contiguous: false,
+        }
+    }
+}
+
 /// A lazy iterator over a cluster chain in an exFAT volume.
 ///
 /// Yields one cluster index per [`next`](ExFatClusterIterator::next)
@@ -94,6 +115,9 @@ pub struct ExFatClusterIterator<'e> {
     exfat: &'e ExFat,
     current_cluster: Option<u32>,
     clusters_traversed: u32,
+    /// The clusters to return in total, if the stream states them.
+    limit: Option<u32>,
+    contiguous: bool,
     fat_cache: BlockCache,
 }
 
@@ -115,10 +139,17 @@ impl<'e> ExFatClusterIterator<'e> {
     /// exFAT sector size.
     #[must_use]
     pub fn new(exfat: &'e ExFat, start_cluster: u32) -> Self {
+        Self::over(exfat, ClusterSpan::chain(start_cluster))
+    }
+
+    /// Creates an iterator over the clusters of a stream.
+    pub(crate) fn over(exfat: &'e ExFat, span: ClusterSpan) -> Self {
         Self {
             exfat,
-            current_cluster: Some(start_cluster),
+            current_cluster: Some(span.first),
             clusters_traversed: 0,
+            limit: span.count,
+            contiguous: span.contiguous,
             fat_cache: BlockCache::new(
                 usize::try_from(exfat.bytes_per_sector())
                     .expect("a supported exFAT sector size fits usize"),
@@ -144,6 +175,15 @@ impl<'e> ExFatClusterIterator<'e> {
             return Some(Err(ExFatError::ChainLoop {
                 max_clusters: self.exfat.cluster_count(),
             }));
+        }
+
+        if self.limit == Some(self.clusters_traversed) {
+            self.current_cluster = None;
+            return Some(Ok(cluster));
+        }
+        if self.contiguous {
+            self.current_cluster = cluster.checked_add(1);
+            return Some(Ok(cluster));
         }
 
         match self

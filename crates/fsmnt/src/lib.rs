@@ -158,11 +158,11 @@
 //! ([`ImageLayout::sector_size_auto_detected`]).
 
 pub use fsmnt_vfs::{
-    DirFilesystem, ExtractError, ExtractFailure, ExtractReport, FsEntry, FsEntryFlags, FsError,
-    FsMetadata, FsResult, FsTree, FsTreeBuilder, Fstab, FstabEntry, FstabParseError, FstabSource,
-    MetadataChange, MountAccess, MountConfig, MountNamespace, NoProgress, Progress, RenamedEntry,
-    SkippedLink, TargetFilesystem, TreeEntry, TreeMetadata, WritableFilesystem, extract,
-    filter_entries, normalize_path,
+    DeletedContent, DeletedFile, DirFilesystem, ExtractError, ExtractFailure, ExtractReport,
+    FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, FsTree, FsTreeBuilder, Fstab, FstabEntry,
+    FstabParseError, FstabSource, MetadataChange, MountAccess, MountConfig, MountNamespace,
+    NoProgress, Progress, RenamedEntry, SkippedLink, TargetFilesystem, TreeEntry, TreeMetadata,
+    WritableFilesystem, extract, filter_entries, normalize_path, recover,
 };
 
 pub use fsmnt_device as device;

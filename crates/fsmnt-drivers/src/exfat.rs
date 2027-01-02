@@ -2,21 +2,27 @@
 //!
 //! [`ExFatFilesystem`] exposes a raw `exFAT` volume through
 //! [`TargetFilesystem`]; [`ExFatDriver`] registers it for
-//! [`DetectedBootSector::ExFat`].
+//! [`DetectedBootSector::ExFat`]. [`WritableExFatFilesystem`] is the same volume
+//! over a source that can change.
 //!
 //! The up-case table and allocation bitmap are loaded at open time: the
 //! former is required for `exFAT`'s case-insensitive name lookups, the
 //! latter backs [`free_space`](TargetFilesystem::free_space).
 
-use std::io::{Read, Seek};
+mod write;
+
+use std::io::{ErrorKind, Read, Seek};
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use fs_exfat::{
-    ExFat, ExFatDirItem, ExFatEntrySet, ExFatError, ExFatFile, ExFatFileAttributes, ExFatTimestamp,
+    ExFat, ExFatDirEntries, ExFatDirItem, ExFatEntrySet, ExFatError, ExFatFile,
+    ExFatFileAttributes, ExFatTimestamp,
 };
-use fsmnt_device::{DetectedBootSector, DeviceReader};
-use fsmnt_driver_api::FilesystemDriver;
+use fsmnt_device::{DetectedBootSector, DeviceReader, DeviceWriter};
+use fsmnt_driver_api::{
+    FilesystemDriver, FilesystemOpenOptions, FilesystemRoot, reject_unsupported_recovery,
+};
 use fsmnt_vfs::{
     FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, OpenedDirectory, OpenedFile,
     OpenedTarget, TargetFilesystem, normalize_path,
@@ -29,12 +35,25 @@ use crate::adapter::{
 use crate::boot_backup;
 use crate::identity;
 
+pub use write::WritableExFatFilesystem;
+
 /// Map an [`ExFatError`] onto the closest [`FsError`] variant.
 fn map_exfat_error(e: ExFatError, path: &str) -> FsError {
     match e {
         ExFatError::NotFound => FsError::NotFound(path.to_string()),
         ExFatError::NotADirectory => FsError::NotADirectory(path.to_string()),
+        ExFatError::IsADirectory => FsError::NotAFile(path.to_string()),
         ExFatError::Io(io_err) => FsError::Io(io_err),
+        ExFatError::AlreadyExists => FsError::AlreadyExists(path.to_string()),
+        ExFatError::DirectoryNotEmpty => FsError::DirectoryNotEmpty(path.to_string()),
+        ExFatError::InvalidName | ExFatError::MoveIntoItself => {
+            FsError::InvalidPath(path.to_string())
+        }
+        // A program knows both as a volume without space.
+        ExFatError::DiskFull | ExFatError::DirectoryFull => {
+            FsError::Io(ErrorKind::StorageFull.into())
+        }
+        ExFatError::FileTooLarge => FsError::Io(ErrorKind::FileTooLarge.into()),
         other => FsError::Filesystem(format!("exFAT error: {other}")),
     }
 }
@@ -150,19 +169,6 @@ impl<T: Read + Seek> ExFatFilesystem<T> {
         Ok(self.resolved.active(path)?.node.as_ref())
     }
 
-    /// The first cluster of the directory at `path`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FsError::NotADirectory`] if `path` is a file.
-    fn directory_cluster(&mut self, path: &str) -> FsResult<u32> {
-        match self.entry_at(path)? {
-            None => Ok(self.exfat.root_directory_cluster()),
-            Some(entry) if entry.is_directory() => Ok(entry.first_cluster()),
-            Some(_) => Err(FsError::NotADirectory(path.to_string())),
-        }
-    }
-
     /// Opens `path` as the bounded active file handle.
     fn cache_file(&mut self, path: &str) -> FsResult<()> {
         if self.resolved.has_file(path) {
@@ -171,48 +177,56 @@ impl<T: Read + Seek> ExFatFilesystem<T> {
         let Some(entry) = self.entry_at(path)?.filter(|entry| !entry.is_directory()) else {
             return Err(FsError::NotAFile(path.to_string()));
         };
-        let (first_cluster, data_length, no_fat_chain) = (
-            entry.first_cluster(),
-            entry.data_length(),
-            entry.no_fat_chain(),
-        );
-        let file = ExFatFile::new(
-            &self.exfat,
-            &mut self.reader,
-            first_cluster,
-            data_length,
-            no_fat_chain,
-        )
-        .map_err(|e| map_exfat_error(e, path))?;
+        let entry = entry.clone();
+        let file = ExFatFile::from_entry(&self.exfat, &mut self.reader, &entry)
+            .map_err(|e| map_exfat_error(e, path))?;
         self.resolved.active(path)?.file = Some(file);
         Ok(())
     }
 
-    fn read_cluster_directory(&mut self, path: &str, cluster: u32) -> FsResult<Vec<FsEntry>> {
-        let parent = Path::new(path);
-
-        let mut entries = Vec::new();
-        let mut iter = self.exfat.dir_entries(cluster);
-        while let Some(item) = iter.next(&mut self.reader) {
-            // Volume labels, benign and deleted entries are filtered by the
-            // iterator's default options; only file entry sets arrive here.
-            let ExFatDirItem::FileEntry(entry) = item.map_err(|e| map_exfat_error(e, path))? else {
-                continue;
-            };
-            let name = entry.name_string();
-            let first_cluster = entry.first_cluster();
-            entries.push(FsEntry {
-                path: parent.join(&name),
-                name,
-                flags: FsEntryFlags::empty(),
-                // Cluster 0 means "no allocation yet" (an empty file), so
-                // it identifies nothing.
-                file_id: (first_cluster != 0).then(|| u64::from(first_cluster)),
-                metadata: metadata_of(&entry, self.exfat.cluster_size()),
-            });
-        }
-        Ok(entries)
+    /// Reads the directory with this entry set, or the root directory.
+    fn read_directory(
+        &mut self,
+        path: &str,
+        entry: Option<&ExFatEntrySet>,
+    ) -> FsResult<Vec<FsEntry>> {
+        let entries = entry.map_or_else(
+            || self.exfat.root_dir_entries(),
+            |entry| self.exfat.dir_entries_of(entry),
+        );
+        list(entries, &mut self.reader, path, self.exfat.cluster_size())
     }
+}
+
+/// Read all entries of the directory at `path`.
+fn list<T: Read + Seek>(
+    mut items: ExFatDirEntries<'_>,
+    reader: &mut T,
+    path: &str,
+    cluster_size: u32,
+) -> FsResult<Vec<FsEntry>> {
+    let parent = Path::new(path);
+
+    let mut entries = Vec::new();
+    while let Some(item) = items.next(reader) {
+        // Volume labels, benign and deleted entries are filtered by the
+        // iterator's default options; only file entry sets arrive here.
+        let ExFatDirItem::FileEntry(entry) = item.map_err(|e| map_exfat_error(e, path))? else {
+            continue;
+        };
+        let name = entry.name_string();
+        let first_cluster = entry.first_cluster();
+        entries.push(FsEntry {
+            path: parent.join(&name),
+            name,
+            flags: FsEntryFlags::empty(),
+            // Cluster 0 means "no allocation yet" (an empty file), so
+            // it identifies nothing.
+            file_id: (first_cluster != 0).then(|| u64::from(first_cluster)),
+            metadata: metadata_of(&entry, cluster_size),
+        });
+    }
+    Ok(entries)
 }
 
 impl<T: Read + Seek + Send> TargetFilesystem for ExFatFilesystem<T> {
@@ -236,12 +250,8 @@ impl<T: Read + Seek + Send> TargetFilesystem for ExFatFilesystem<T> {
     }
 
     fn load_open_directory(&mut self, directory: &mut OpenedDirectory) -> FsResult<Vec<FsEntry>> {
-        let entry = &self.resolved.directory_context(directory)?.node;
-        let cluster = entry.as_ref().map_or_else(
-            || self.exfat.root_directory_cluster(),
-            ExFatEntrySet::first_cluster,
-        );
-        self.read_cluster_directory(directory.path(), cluster)
+        let entry = self.resolved.directory_context(directory)?.node.clone();
+        self.read_directory(directory.path(), entry.as_ref())
     }
 
     fn read(&mut self, path: &str) -> FsResult<Vec<u8>> {
@@ -290,8 +300,11 @@ impl<T: Read + Seek + Send> TargetFilesystem for ExFatFilesystem<T> {
     }
 
     fn read_dir(&mut self, path: &str) -> FsResult<Vec<FsEntry>> {
-        let cluster = self.directory_cluster(path)?;
-        self.read_cluster_directory(path, cluster)
+        let entry = self.entry_at(path)?.cloned();
+        if entry.as_ref().is_some_and(|entry| !entry.is_directory()) {
+            return Err(FsError::NotADirectory(path.to_string()));
+        }
+        self.read_directory(path, entry.as_ref())
     }
 
     fn total_size(&self) -> Option<u64> {
@@ -348,6 +361,29 @@ impl FilesystemDriver for ExFatDriver {
             }
             None => Ok(Box::new(ExFatFilesystem::new(reader)?)),
         }
+    }
+
+    /// A volume with a damaged boot sector only opens for reads, because a
+    /// checker must repair it first.
+    fn open_writable(
+        &self,
+        mut device: Box<dyn DeviceWriter>,
+        _detected: DetectedBootSector,
+        options: &FilesystemOpenOptions,
+    ) -> FsResult<Box<dyn TargetFilesystem>> {
+        if options.root() != &FilesystemRoot::Default {
+            return Err(FsError::Unsupported("another root of an exFAT volume"));
+        }
+        reject_unsupported_recovery(self.name(), options)?;
+        if let Some(backup) =
+            boot_backup::find_if_primary_damaged(&mut device, boot_backup::Family::ExFat)?
+        {
+            return Err(FsError::Filesystem(format!(
+                "cannot write to a damaged exFAT volume: {}",
+                backup.notice()
+            )));
+        }
+        Ok(Box::new(WritableExFatFilesystem::new(device)?))
     }
 }
 

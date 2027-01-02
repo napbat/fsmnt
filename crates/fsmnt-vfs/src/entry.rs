@@ -30,7 +30,8 @@ pub struct FsMetadata {
     pub allocated: Option<u64>,
     /// Whether the entry is a directory.
     pub is_dir: bool,
-    /// Whether the entry is a symbolic link.
+    /// Whether the entry is a symbolic link. A link to a directory on NTFS is
+    /// also a directory.
     /// [`TargetFilesystem::read_link`](crate::TargetFilesystem::read_link) tells
     /// where it leads.
     pub is_symlink: bool,

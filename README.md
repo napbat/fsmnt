@@ -39,7 +39,7 @@ The `fsmnt` program never writes to a drive, and it writes to an image only if t
 mount has `--read-write`. Without that option it opens each source read-only, and
 the volume is presented write-protected (Dokan `WRITE_PROTECT`, FUSE `ro`).
 `--read-write` takes a host directory, or a raw image or a fixed VHD with FAT12,
-FAT16 or FAT32. Two points that matter for evidence handling:
+FAT16, FAT32 or exFAT. Two points that matter for evidence handling:
 
 - **Journals are never replayed onto the source.** If an ext volume has a
   dirty journal (`INCOMPAT_RECOVER`) or pending orphans
@@ -247,6 +247,20 @@ name that this system could not have, and each entry that it could not read
 completely.
 `fsmnt::extract` does the same in a program.
 
+### Find deleted files
+
+```sh
+fsmnt deleted 0 --partition 2 --find report                 # list them
+fsmnt deleted disk.img --find report --to ./recovered       # copy them
+```
+
+On NTFS, the record of a deleted file stays until another file needs it. The
+command lists the files whose space no other file uses now; `--all` adds the
+rest. Free space does not prove that the content is still there: another file
+could have had the space for some time, and an SSD erases it. Look at each copy
+before you trust it. `TargetFilesystem::deleted_files` and `fsmnt::recover` do the
+same in a program.
+
 ### Copy a disk to an image
 
 ```sh
@@ -265,7 +279,7 @@ replaces a file, and the empty parts of a disk need no space in a raw image.
 ```sh
 fsmnt mount ./export Z: --volname Evidence               # a host directory
 fsmnt mount ./work Z: --read-write                       # a directory that programs can change
-fsmnt mount stick.img Z: --read-write                    # a FAT image that programs can change
+fsmnt mount stick.img Z: --read-write                    # a FAT or exFAT image that programs can change
 fsmnt mount disk.img Z:                                  # an image that is one filesystem
 fsmnt mount disk.bin Z: --partition 3                    # one partition of a whole-disk image
 fsmnt mount evidence.E01 /mnt/evidence --partition 2

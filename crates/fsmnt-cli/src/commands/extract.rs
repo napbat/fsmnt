@@ -1,6 +1,7 @@
 //! The `extract` command: copies of files, without a mount.
 
 use std::io::{self, Write};
+use std::path::Path;
 
 use fsmnt::ExtractReport;
 use serde::Serialize;
@@ -38,10 +39,25 @@ pub(crate) fn handle_extract(
             line.report(done, total)
         })?
     };
-    output.emit(&ExtractDocument::new(args, &report));
+    finish(&args.source, &args.to, &report, output)?;
     if let Some(stats) = substitutions {
         report_substitutions(&stats);
     }
+    Ok(())
+}
+
+/// Show what a copy has.
+///
+/// # Errors
+///
+/// Returns an error if an entry could not be copied completely.
+pub(super) fn finish(
+    source: &str,
+    target: &Path,
+    report: &ExtractReport,
+    output: Output,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    output.emit(&ExtractDocument::new(source, target, report));
     match report.failures.len() {
         0 => Ok(()),
         count => Err(format!("{count} entries are not in the copy, or not completely").into()),
@@ -89,12 +105,12 @@ struct Failure {
 }
 
 impl ExtractDocument {
-    fn new(args: &ExtractArgs, report: &ExtractReport) -> Self {
+    fn new(source: &str, target: &Path, report: &ExtractReport) -> Self {
         Self {
             schema: SCHEMA,
             kind: "extract",
-            source: args.source.clone(),
-            output: args.to.display().to_string(),
+            source: source.to_string(),
+            output: target.display().to_string(),
             files: report.files,
             directories: report.directories,
             size_bytes: report.bytes,

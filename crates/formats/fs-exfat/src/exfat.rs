@@ -5,8 +5,9 @@ use crate::dir_entry::{
     UpcaseTableDirectoryEntry,
 };
 use crate::dir_iter::ExFatDirEntries;
+use crate::entry_set::ExFatEntrySet;
 use crate::error::{ExFatError, Result};
-use crate::fat::ExFatClusterIterator;
+use crate::fat::{ClusterSpan, ExFatClusterIterator};
 use crate::io::{Read, Seek};
 use crate::upcase::ExFatUpcaseTable;
 use zerocopy::FromBytes;
@@ -22,7 +23,7 @@ const MAX_UPCASE_TABLE_BYTES: u64 = 2 * 65_536;
 /// sector of an exFAT volume. Provides typed accessors for every
 /// boot sector field and a [`cluster_offset`](ExFat::cluster_offset)
 /// helper to translate cluster indices to byte offsets.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ExFat {
     bytes_per_sector: u32,
     cluster_size: u32,
@@ -38,8 +39,18 @@ pub struct ExFat {
     number_of_fats: u8,
     drive_select: u8,
     boot_checksum_valid: bool,
+    used_backup: bool,
     bitmap: Option<ExFatBitmap>,
     upcase_table: Option<ExFatUpcaseTable>,
+    system_files: Option<SystemFiles>,
+}
+
+/// Where the files of the volume itself are: the first cluster and the bytes.
+/// Their clusters are always FAT chains.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SystemFiles {
+    pub(crate) bitmap: (u32, u64),
+    pub(crate) upcase_table: (u32, u64),
 }
 
 /// Extracts precomputed values from a validated boot sector.
@@ -130,8 +141,10 @@ impl ExFat {
             number_of_fats: pf.number_of_fats,
             drive_select: pf.drive_select,
             boot_checksum_valid: checksum_valid,
+            used_backup,
             bitmap: None,
             upcase_table: None,
+            system_files: None,
         })
     }
 
@@ -242,6 +255,12 @@ impl ExFat {
         self.boot_checksum_valid
     }
 
+    /// Returns whether the backup boot sector replaced a damaged one.
+    #[must_use]
+    pub fn used_backup_boot_sector(&self) -> bool {
+        self.used_backup
+    }
+
     // ---------------------------------------------------------------
     // Directory iteration
     // ---------------------------------------------------------------
@@ -250,7 +269,31 @@ impl ExFat {
     /// at the given cluster.
     #[must_use]
     pub fn dir_entries(&self, start_cluster: u32) -> ExFatDirEntries<'_> {
-        ExFatDirEntries::new(self, start_cluster)
+        ExFatDirEntries::new(self, ClusterSpan::chain(start_cluster))
+    }
+
+    /// Creates a directory entry iterator for the directory with this entry
+    /// set. Unlike [`dir_entries`](Self::dir_entries), it also reads a
+    /// contiguous directory, which the FAT does not describe.
+    #[must_use]
+    pub fn dir_entries_of(&self, directory: &ExFatEntrySet) -> ExFatDirEntries<'_> {
+        ExFatDirEntries::new(self, self.clusters_of(directory))
+    }
+
+    /// The clusters of a directory.
+    pub(crate) fn clusters_of(&self, directory: &ExFatEntrySet) -> ClusterSpan {
+        let count = directory
+            .data_length()
+            .div_ceil(u64::from(self.cluster_size));
+        match u32::try_from(count) {
+            // Some tools store no length.
+            Ok(0) => ClusterSpan::chain(directory.first_cluster()),
+            count => ClusterSpan {
+                first: directory.first_cluster(),
+                count: Some(count.unwrap_or(u32::MAX)),
+                contiguous: directory.no_fat_chain(),
+            },
+        }
     }
 
     /// Creates a directory entry iterator for the root directory.
@@ -394,6 +437,10 @@ impl ExFat {
             self.read_data_from_cluster(fs, uc.first_cluster.get(), uc.data_length.get())?;
         let upcase_table = ExFatUpcaseTable::load(&upcase_data, uc.table_checksum.get())?;
         self.upcase_table = Some(upcase_table);
+        self.system_files = Some(SystemFiles {
+            bitmap: (bm.first_cluster.get(), bm.data_length.get()),
+            upcase_table: (uc.first_cluster.get(), uc.data_length.get()),
+        });
 
         Ok(())
     }
@@ -450,6 +497,10 @@ impl ExFat {
         self.bitmap.as_ref()
     }
 
+    pub(crate) const fn system_files(&self) -> Option<SystemFiles> {
+        self.system_files
+    }
+
     /// Returns a reference to the loaded up-case table, if any.
     #[must_use]
     pub fn upcase_table(&self) -> Option<&ExFatUpcaseTable> {
@@ -492,12 +543,12 @@ impl ExFat {
             return Err(ExFatError::NotFound);
         }
 
-        let mut current_cluster = self.root_directory_cluster;
+        let mut directory = ClusterSpan::chain(self.root_directory_cluster);
 
         while let Some(component) = components.next() {
             let is_last = components.peek().is_none();
 
-            let entry_set = self.find_in_directory(fs, current_cluster, component, upcase)?;
+            let entry_set = self.find_in_directory(fs, directory, component, upcase)?;
 
             if is_last {
                 return Ok(entry_set);
@@ -506,7 +557,7 @@ impl ExFat {
             if !entry_set.is_directory() {
                 return Err(ExFatError::NotADirectory);
             }
-            current_cluster = entry_set.first_cluster();
+            directory = self.clusters_of(&entry_set);
         }
 
         unreachable!()
@@ -520,7 +571,7 @@ impl ExFat {
     fn find_in_directory<T>(
         &self,
         fs: &mut T,
-        dir_cluster: u32,
+        directory: ClusterSpan,
         name: &str,
         upcase: &ExFatUpcaseTable,
     ) -> Result<crate::entry_set::ExFatEntrySet>
@@ -529,7 +580,7 @@ impl ExFat {
     {
         let search_hash = upcase.name_hash_for_str(name);
 
-        let mut iter = self.dir_entries(dir_cluster);
+        let mut iter = ExFatDirEntries::new(self, directory);
         while let Some(result) = iter.next(fs) {
             match result {
                 Ok(crate::entry_set::ExFatDirItem::FileEntry(entry_set)) => {
@@ -564,13 +615,7 @@ impl ExFat {
         T: Read + Seek,
     {
         let entry_set = self.open(fs, path)?;
-        crate::file::ExFatFile::new(
-            self,
-            fs,
-            entry_set.first_cluster(),
-            entry_set.data_length(),
-            entry_set.no_fat_chain(),
-        )
+        crate::file::ExFatFile::from_entry(self, fs, &entry_set)
     }
 }
 

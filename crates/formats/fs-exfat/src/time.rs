@@ -249,6 +249,35 @@ impl ExFatTimestamp {
         ndt.and_local_timezone(fo).single()
     }
 
+    /// Converts a time to a timestamp in UTC.
+    ///
+    /// Returns `None` for a year that exFAT cannot store (1980-2107).
+    #[cfg(feature = "chrono")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "chrono")))]
+    #[must_use]
+    pub fn from_chrono(time: chrono::DateTime<chrono::Utc>) -> Option<Self> {
+        use chrono::{Datelike, Timelike};
+
+        /// A valid offset of 0.
+        const UTC: u8 = 0x80;
+
+        let year = time
+            .year()
+            .checked_sub(1980)
+            .filter(|year| (0..128).contains(year))?;
+        let date = (year.cast_unsigned() << 9) | (time.month() << 5) | time.day();
+        let second = time.second();
+        let clock = (time.hour() << 11) | (time.minute() << 5) | (second / 2);
+        // A leap second has more than 999 ms.
+        let ten_ms = second % 2 * 100 + (time.timestamp_subsec_millis() / 10).min(99);
+        Some(Self::new(
+            u16::try_from(date).ok()?,
+            u16::try_from(clock).ok()?,
+            u8::try_from(ten_ms).ok()?,
+            UTC,
+        ))
+    }
+
     /// Converts this timestamp to a `time::OffsetDateTime`.
     ///
     /// If the UTC offset is valid, it is used; otherwise UTC

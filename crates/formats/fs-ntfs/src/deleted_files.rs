@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use bitflags::bitflags;
 
 use crate::Ntfs;
-use crate::cluster::bitmap::NtfsClusterBitmap;
+use crate::cluster::bitmap::{ClusterRangeStatus, NtfsClusterBitmap};
 use crate::error::Result;
 use crate::file::NtfsFileFlags;
 use crate::mft::NtfsMftEntries;
@@ -21,14 +21,28 @@ const SYSTEM_RECORD_COUNT: u64 = 24;
 /// Allocation status of clusters in a deleted file's data run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClusterStatus {
+    /// The run is a hole. It has no clusters, and its content is zeros.
+    Sparse,
     /// All clusters are unallocated; data is likely intact.
     AllFree,
     /// All clusters have been reallocated; data is likely overwritten.
     AllAllocated,
     /// Some clusters are free, some are allocated.
     Mixed,
-    /// Status could not be determined (sparse run or bitmap read error).
+    /// Status could not be determined (bitmap read error).
     Unknown,
+}
+
+impl From<ClusterRangeStatus> for ClusterStatus {
+    fn from(range: ClusterRangeStatus) -> Self {
+        match (range.free, range.allocated) {
+            // The run is not on the volume.
+            (0, 0) => Self::Unknown,
+            (_, 0) => Self::AllFree,
+            (0, _) => Self::AllAllocated,
+            _ => Self::Mixed,
+        }
+    }
 }
 
 /// A single contiguous run of clusters from a deleted file's `$DATA`
@@ -165,6 +179,8 @@ pub struct NtfsDeletedFile {
     pub name: Option<String>,
     /// Parent directory MFT record number, from `$FILE_NAME`.
     pub parent_record_number: Option<u64>,
+    /// Sequence number that the parent directory had, from `$FILE_NAME`.
+    pub parent_sequence_number: Option<u16>,
     /// File creation time from `$STANDARD_INFORMATION`.
     pub created: Option<NtfsTime>,
     /// File modification time from `$STANDARD_INFORMATION`.
@@ -190,6 +206,14 @@ pub struct DeletedFileScanConfig {
     pub skip_system_records: bool,
     /// Only return deleted files, not directories. Default: `false`.
     pub skip_directories: bool,
+    /// Look up the clusters of each file in the bitmap. Default: `true`.
+    ///
+    /// Each lookup can read another place of the disk. A caller that scans a
+    /// large volume can turn this off, and check the
+    /// [runs](NtfsDeletedFile::data_runs) in the order of their clusters with
+    /// [`NtfsClusterBitmap::range_status`]. Each run that is no hole has
+    /// [`ClusterStatus::Unknown`] then.
+    pub check_clusters: bool,
 }
 
 impl Default for DeletedFileScanConfig {
@@ -198,6 +222,7 @@ impl Default for DeletedFileScanConfig {
             timestamp_bounds: TimestampBounds::default(),
             skip_system_records: true,
             skip_directories: false,
+            check_clusters: true,
         }
     }
 }
@@ -345,12 +370,10 @@ impl NtfsDeletedFileScanner {
 
             let pos = run.data_position();
             let Some(byte_offset) = pos.value().map(core::num::NonZero::get) else {
-                // Sparse run — cannot verify allocation status
-                all_free = false;
                 runs.push(DeletedDataRun {
                     cluster_offset: 0,
                     cluster_count: run.allocated_size() / u64::from(self.cluster_size),
-                    status: ClusterStatus::Unknown,
+                    status: ClusterStatus::Sparse,
                 });
                 continue;
             };
@@ -358,21 +381,14 @@ impl NtfsDeletedFileScanner {
             let cluster_offset = byte_offset / u64::from(self.cluster_size);
             let cluster_count = run.allocated_size() / u64::from(self.cluster_size);
 
-            let status =
-                if let Ok(range) = self.bitmap.range_status(fs, cluster_offset, cluster_count) {
-                    if range.free == cluster_count {
-                        ClusterStatus::AllFree
-                    } else if range.allocated == cluster_count {
-                        all_free = false;
-                        ClusterStatus::AllAllocated
-                    } else {
-                        all_free = false;
-                        ClusterStatus::Mixed
-                    }
-                } else {
-                    all_free = false;
-                    ClusterStatus::Unknown
-                };
+            let status = if self.config.check_clusters {
+                self.bitmap
+                    .range_status(fs, cluster_offset, cluster_count)
+                    .map_or(ClusterStatus::Unknown, ClusterStatus::from)
+            } else {
+                ClusterStatus::Unknown
+            };
+            all_free &= status == ClusterStatus::AllFree;
 
             runs.push(DeletedDataRun {
                 cluster_offset,
@@ -421,20 +437,16 @@ impl NtfsDeletedFileScanner {
             let sequence_number = file.sequence_number();
 
             // Use name_pair() to prefer Win32/Posix names over DOS 8.3
-            let (name, parent_record_number, fn_data_size, name_parse_failed) =
-                match file.name_pair(fs, None) {
-                    Some(Ok(pair)) => {
-                        let n = pair.primary.name().to_string_lossy();
-                        let parent = pair
-                            .primary
-                            .parent_directory_reference()
-                            .file_record_number();
-                        let size = pair.primary.data_size();
-                        (Some(n), Some(parent), size, false)
-                    }
-                    Some(Err(_)) => (None, None, 0, true),
-                    None => (None, None, 0, false),
-                };
+            let (name, parent, fn_data_size, name_parse_failed) = match file.name_pair(fs, None) {
+                Some(Ok(pair)) => {
+                    let n = pair.primary.name().to_string_lossy();
+                    let parent = pair.primary.parent_directory_reference();
+                    let size = pair.primary.data_size();
+                    (Some(n), Some(parent), size, false)
+                }
+                Some(Err(_)) => (None, None, 0, true),
+                None => (None, None, 0, false),
+            };
 
             let (created, modified, accessed, mft_modified, ts_list, info_parse_failed) =
                 match file.info() {
@@ -493,7 +505,8 @@ impl NtfsDeletedFileScanner {
                 sequence_number,
                 is_directory,
                 name,
-                parent_record_number,
+                parent_record_number: parent.map(|parent| parent.file_record_number()),
+                parent_sequence_number: parent.map(|parent| parent.sequence_number()),
                 created,
                 modified,
                 accessed,

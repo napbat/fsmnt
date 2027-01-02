@@ -6,6 +6,7 @@
 
 use alloc::vec::Vec;
 
+use crate::entry_set::ExFatEntrySet;
 use crate::error::{ExFatError, Result};
 use crate::exfat::ExFat;
 use crate::io::{Read, Seek, SeekFrom, seek_target};
@@ -135,6 +136,8 @@ pub struct ExFatFile {
     geometry: FileGeometry,
     first_cluster: u32,
     data_length: u64,
+    /// The bytes that were written. The rest of the file reads as zeros.
+    valid_length: u64,
     position: u64,
     contiguous: bool,
     /// Pre-resolved cluster chain (FAT-chained mode only).
@@ -145,6 +148,26 @@ pub struct ExFatFile {
 }
 
 impl ExFatFile {
+    /// Creates a file handle from the entry set of a file.
+    ///
+    /// # Errors
+    ///
+    /// See [`new`](Self::new).
+    pub fn from_entry<T>(exfat: &ExFat, fs: &mut T, entry: &ExFatEntrySet) -> Result<Self>
+    where
+        T: Read + Seek,
+    {
+        let mut file = Self::new(
+            exfat,
+            fs,
+            entry.first_cluster(),
+            entry.data_length(),
+            entry.no_fat_chain(),
+        )?;
+        file.valid_length = entry.valid_data_length();
+        Ok(file)
+    }
+
     /// Creates a file handle from its stream metadata.
     ///
     /// For FAT-chained files, resolves the full cluster chain
@@ -217,6 +240,7 @@ impl ExFatFile {
             geometry: FileGeometry::from_exfat(exfat),
             first_cluster,
             data_length,
+            valid_length: data_length,
             position: 0,
             contiguous,
             cluster_chain,
@@ -282,6 +306,13 @@ impl<R: Read + Seek> FsReadSeek<R> for ExFatFile {
         let mut bytes_read = 0usize;
 
         while bytes_read < to_read {
+            let valid = self.valid_length.saturating_sub(self.position);
+            if valid == 0 {
+                let rest = to_read - bytes_read;
+                buf[bytes_read..to_read].fill(0);
+                self.position += u64::try_from(rest).map_err(|_| ErrorKind::InvalidInput)?;
+                return Ok(to_read);
+            }
             let cluster = self.cluster_at_offset(self.position)?;
             let offset_in_cluster = self.position % cluster_size;
             let cluster_remaining =
@@ -291,7 +322,9 @@ impl<R: Read + Seek> FsReadSeek<R> for ExFatFile {
                         byte_offset: self.position,
                     }
                 })?;
-            let chunk = (to_read - bytes_read).min(cluster_remaining);
+            let chunk = (to_read - bytes_read)
+                .min(cluster_remaining)
+                .min(usize::try_from(valid).unwrap_or(usize::MAX));
 
             let disk_offset = self.geometry.cluster_offset(cluster)? + offset_in_cluster;
             fs.seek(SeekFrom::Start(disk_offset))?;

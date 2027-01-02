@@ -119,7 +119,7 @@ impl Partition {
     /// Opens the filesystem for changes, through
     /// [`FilesystemDriver::open_writable`](crate::driver::FilesystemDriver::open_writable).
     ///
-    /// The driver for FAT can write. For another format, add a driver with
+    /// The drivers for FAT and exFAT can write. For another format, add a driver with
     /// [`Disk::with_drivers`]. Drop the volume when the changes are complete,
     /// because some formats mark the filesystem as clean then.
     ///

@@ -78,7 +78,7 @@ mod volumes;
 pub use apfs::{ApfsDriver, ApfsFilesystem, VolumeSelector};
 pub use bitlocker::BitLockerDriver;
 pub use btrfs::{BtrfsDriver, BtrfsFilesystem};
-pub use exfat::{ExFatDriver, ExFatFilesystem};
+pub use exfat::{ExFatDriver, ExFatFilesystem, WritableExFatFilesystem};
 pub use ext::{ExtDriver, ExtFilesystem};
 pub use fat::{FatDriver, FatFilesystem, WritableFatFilesystem};
 pub use ntfs::{NtfsDriver, NtfsFilesystem};

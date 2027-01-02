@@ -554,10 +554,10 @@ fn checked_time(time: SystemTime) -> FsResult<chrono::DateTime<chrono::Utc>> {
 }
 
 fn file_type(metadata: &FsMetadata) -> FileType {
-    if metadata.is_dir {
-        FileType::Directory
-    } else if metadata.is_symlink {
+    if metadata.is_symlink {
         FileType::Symlink
+    } else if metadata.is_dir {
+        FileType::Directory
     } else {
         FileType::RegularFile
     }
