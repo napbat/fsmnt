@@ -704,6 +704,7 @@ version = "0.5.0"
 dependencies = [
  "fsmnt-parser-core",
  "fsmnt-testkit",
+ "sha2",
  "spin",
  "thiserror",
 ]
@@ -789,6 +790,7 @@ name = "fsmnt-drivers"
 version = "0.5.0"
 dependencies = [
  "chrono",
+ "flate2",
  "fs-apfs",
  "fs-btrfs",
  "fs-exfat",
@@ -935,6 +937,7 @@ dependencies = [
  "crc32fast",
  "fsmnt-device",
  "fsmnt-parser-core",
+ "fsmnt-vfs",
  "libloading",
  "xts-mode",
  "zstd",
@@ -949,10 +952,13 @@ dependencies = [
  "fs4",
  "fsmnt-hostfile",
  "fsmnt-parser-core",
+ "fsmnt-testkit",
  "nostdio",
  "once_cell",
+ "rustix",
  "tempfile",
  "thiserror",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

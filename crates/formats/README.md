@@ -14,6 +14,12 @@ themselves share them: `nt-compression` (NTFS/WOF/CAB compression) and
 filesystem drivers and is wired up identically by ext4, f2fs, UBIFS, and
 Ceph — `fs-ext` and `fs-f2fs` contribute only the glue).
 
+`linux-md`, `linux-lvm`, `nt-ldm` and `nt-storage-spaces` read the metadata of a
+volume manager and tell where the bytes of its volumes are. The format of
+`nt-storage-spaces` has no documentation from Microsoft. Real pools of Windows 11
+prove it; older pools come from published research only. The documentation of the
+crate tells what it refuses.
+
 Mount integration lives in `fsmnt-drivers`, whose adapters implement
 `fsmnt_vfs::TargetFilesystem` and `fsmnt_driver_api::FilesystemDriver`.
 

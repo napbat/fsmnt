@@ -50,8 +50,8 @@ The root `Cargo.toml` is only the workspace. From the lowest layer to the highes
   traversal interfaces, the detection of filesystems, the GPT and MBR structures, and the `BlockMap`
   of a volume over several disks.
 - `crates/formats/*`: one parser for each format, and the layers that they share (`nt-compression`,
-  `linux-fscrypt`). `fs-*` read a filesystem. `linux-md`, `linux-lvm` and `nt-ldm` read the metadata
-  of a volume manager. The directory is not a crate.
+  `linux-fscrypt`). `fs-*` read a filesystem. `linux-md`, `linux-lvm`, `nt-ldm` and
+  `nt-storage-spaces` read the metadata of a volume manager. The directory is not a crate.
 - `fsmnt-vfs`: the `TargetFilesystem` trait and its optional write side `WritableFilesystem`, the
   entries, the handles, the `FsTree`, the host-directory backend `DirFilesystem`, and the
   `MountConfig`.
