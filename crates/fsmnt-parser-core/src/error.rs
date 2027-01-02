@@ -23,6 +23,24 @@ pub enum ErrorKind {
     Other,
 }
 
+impl ErrorKind {
+    /// Makes an I/O error of this category that carries `error`.
+    ///
+    /// With `std`, `get_ref` of the I/O error gives `error` back. Without it,
+    /// an I/O error has no place for a cause, so only the category stays.
+    pub fn with_error(self, error: impl core::error::Error + Send + Sync + 'static) -> io::Error {
+        #[cfg(feature = "std")]
+        {
+            io::Error::new(std_kind(self), error)
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            drop(error);
+            self.into()
+        }
+    }
+}
+
 impl fmt::Display for ErrorKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(self, f)
@@ -151,6 +169,14 @@ mod tests {
     } else {
         ErrorKind::InvalidData
     };
+
+    #[test]
+    fn an_io_error_carries_a_typed_error() {
+        let error = ErrorKind::InvalidInput.with_error(io::Error::from(ErrorKind::Interrupted));
+        assert_eq!(io_error_kind(&error), ErrorKind::InvalidInput);
+        #[cfg(feature = "std")]
+        assert!(matches!(error.get_ref(), Some(cause) if cause.is::<io::Error>()));
+    }
 
     #[test]
     fn fs_error_io_kind() {

@@ -14,6 +14,8 @@ pub use write::{MetadataChange, WritableFilesystem};
 
 use nostdio::{NoProgress, Progress};
 
+use fsmnt_parser_core::memory::try_box;
+
 use crate::tree::{FsTree, read_directories};
 use crate::{
     DeletedFile, FsEntry, FsError, FsMetadata, FsResult, OpenedDirectory, OpenedFile, OpenedTarget,
@@ -31,9 +33,22 @@ use crate::{
 /// Paths are forward-slash separated and relative to the filesystem root
 /// (no leading slash required; one is tolerated).
 ///
-/// Methods take `&mut self` because some backends require mutable access to
-/// an underlying reader.
-pub trait TargetFilesystem: Send {
+/// # Requests at the same time
+///
+/// Each read takes `&self`, so many threads can read one volume and one open file
+/// at the same time. An implementation must not hold a lock while it waits for
+/// its source. Keep a buffer or a cache in a
+/// [`Spare`](fsmnt_parser_core::memory::Spare) instead.
+///
+/// A change takes `&mut self`. A program that reads and writes puts the
+/// filesystem into a reader-writer lock of its system: shared for a read, and
+/// exclusive for a change.
+///
+/// # Memory
+///
+/// An implementation in this repository gives [`FsError::OutOfMemory`] if an
+/// allocation fails while it reads an open file.
+pub trait TargetFilesystem: Send + Sync {
     /// Return the write side of this filesystem.
     ///
     /// The default is `None`: the filesystem is read-only. A backend asks for
@@ -51,7 +66,7 @@ pub trait TargetFilesystem: Send {
     /// # Errors
     ///
     /// Returns an error if the path does not exist or cannot be opened.
-    fn open(&mut self, path: &str) -> FsResult<OpenedTarget> {
+    fn open(&self, path: &str) -> FsResult<OpenedTarget> {
         let metadata = self.metadata(path)?;
         if metadata.is_dir {
             Ok(OpenedTarget::directory(path, metadata, ()))
@@ -70,12 +85,7 @@ pub trait TargetFilesystem: Send {
     ///
     /// Returns an error if the handle is invalid or the requested bytes cannot
     /// be read.
-    fn read_open_file(
-        &mut self,
-        file: &mut OpenedFile,
-        offset: u64,
-        buffer: &mut [u8],
-    ) -> FsResult<usize> {
+    fn read_open_file(&self, file: &OpenedFile, offset: u64, buffer: &mut [u8]) -> FsResult<usize> {
         self.read_at(file.path(), offset, buffer)
     }
 
@@ -89,7 +99,7 @@ pub trait TargetFilesystem: Send {
     ///
     /// Returns an error if the handle is invalid or the directory cannot be
     /// listed.
-    fn load_open_directory(&mut self, directory: &mut OpenedDirectory) -> FsResult<Vec<FsEntry>> {
+    fn load_open_directory(&self, directory: &OpenedDirectory) -> FsResult<Vec<FsEntry>> {
         self.read_dir(directory.path())
     }
 
@@ -99,16 +109,18 @@ pub trait TargetFilesystem: Send {
     ///
     /// Returns an error if the first listing attempt fails.
     fn opened_directory_entries<'a>(
-        &mut self,
-        directory: &'a mut OpenedDirectory,
+        &self,
+        directory: &'a OpenedDirectory,
     ) -> FsResult<&'a [FsEntry]> {
-        if directory.entries.is_none() {
-            let entries = self.load_open_directory(directory)?;
-            directory.entries = Some(entries.into_boxed_slice());
+        if let Some(entries) = directory.entries.get() {
+            return Ok(entries);
         }
+        let entries = try_box(self.load_open_directory(directory)?)?;
+        // Another request can have stored the same list in between.
+        let _ = directory.entries.set(entries);
         Ok(directory
             .entries
-            .as_deref()
+            .get()
             .expect("a successful directory load populates the handle"))
     }
 
@@ -118,7 +130,7 @@ pub trait TargetFilesystem: Send {
     ///
     /// Returns an error if the path does not exist, is not a file, or
     /// cannot be read.
-    fn read(&mut self, path: &str) -> FsResult<Vec<u8>>;
+    fn read(&self, path: &str) -> FsResult<Vec<u8>>;
 
     /// Read file bytes starting at `offset` into `buffer`.
     ///
@@ -132,7 +144,7 @@ pub trait TargetFilesystem: Send {
     ///
     /// Returns an error if the path does not exist, is not a file, or the
     /// requested bytes cannot be read.
-    fn read_at(&mut self, path: &str, offset: u64, buffer: &mut [u8]) -> FsResult<usize> {
+    fn read_at(&self, path: &str, offset: u64, buffer: &mut [u8]) -> FsResult<usize> {
         let data = self.read(path)?;
         let start = usize::try_from(offset)
             .unwrap_or(usize::MAX)
@@ -148,7 +160,7 @@ pub trait TargetFilesystem: Send {
     ///
     /// Returns an error if existence could not be determined (e.g. an I/O
     /// failure while querying the backend).
-    fn try_exists(&mut self, path: &str) -> FsResult<bool>;
+    fn try_exists(&self, path: &str) -> FsResult<bool>;
 
     /// Check if a path is a directory (fallible version).
     ///
@@ -156,7 +168,7 @@ pub trait TargetFilesystem: Send {
     ///
     /// Returns an error if the check itself failed; a missing path is
     /// `Ok(false)`, not an error.
-    fn try_is_dir(&mut self, path: &str) -> FsResult<bool>;
+    fn try_is_dir(&self, path: &str) -> FsResult<bool>;
 
     /// Check if a path is a file (fallible version).
     ///
@@ -164,13 +176,13 @@ pub trait TargetFilesystem: Send {
     ///
     /// Returns an error if the check itself failed; a missing path is
     /// `Ok(false)`, not an error.
-    fn try_is_file(&mut self, path: &str) -> FsResult<bool>;
+    fn try_is_file(&self, path: &str) -> FsResult<bool>;
 
     /// Check if a path exists.
     ///
     /// Returns `false` on error. Use [`try_exists`](Self::try_exists) when
     /// you need to distinguish "not found" from I/O errors.
-    fn exists(&mut self, path: &str) -> bool {
+    fn exists(&self, path: &str) -> bool {
         self.try_exists(path).unwrap_or(false)
     }
 
@@ -178,7 +190,7 @@ pub trait TargetFilesystem: Send {
     ///
     /// Returns `false` on error. Use [`try_is_dir`](Self::try_is_dir) when
     /// you need to distinguish "not a directory" from I/O errors.
-    fn is_dir(&mut self, path: &str) -> bool {
+    fn is_dir(&self, path: &str) -> bool {
         self.try_is_dir(path).unwrap_or(false)
     }
 
@@ -186,7 +198,7 @@ pub trait TargetFilesystem: Send {
     ///
     /// Returns `false` on error. Use [`try_is_file`](Self::try_is_file)
     /// when you need to distinguish "not a file" from I/O errors.
-    fn is_file(&mut self, path: &str) -> bool {
+    fn is_file(&self, path: &str) -> bool {
         self.try_is_file(path).unwrap_or(false)
     }
 
@@ -196,7 +208,7 @@ pub trait TargetFilesystem: Send {
     ///
     /// Returns an error if the path does not exist or metadata could not
     /// be read.
-    fn metadata(&mut self, path: &str) -> FsResult<FsMetadata>;
+    fn metadata(&self, path: &str) -> FsResult<FsMetadata>;
 
     /// List directory contents.
     ///
@@ -204,7 +216,7 @@ pub trait TargetFilesystem: Send {
     ///
     /// Returns an error if the path does not exist, is not a directory,
     /// or cannot be listed.
-    fn read_dir(&mut self, path: &str) -> FsResult<Vec<FsEntry>>;
+    fn read_dir(&self, path: &str) -> FsResult<Vec<FsEntry>>;
 
     /// Read where a symbolic link leads, as the filesystem stores it.
     ///
@@ -215,7 +227,7 @@ pub trait TargetFilesystem: Send {
     ///
     /// Returns [`FsError::InvalidPath`] if the entry is no symbolic link, and
     /// [`FsError::Unsupported`] if the filesystem has none.
-    fn read_link(&mut self, _path: &str) -> FsResult<Vec<u8>> {
+    fn read_link(&self, _path: &str) -> FsResult<Vec<u8>> {
         Err(FsError::Unsupported("read a symbolic link"))
     }
 
@@ -224,7 +236,7 @@ pub trait TargetFilesystem: Send {
     /// # Errors
     ///
     /// See [`tree_with_progress`](Self::tree_with_progress).
-    fn tree(&mut self) -> FsResult<FsTree> {
+    fn tree(&self) -> FsResult<FsTree> {
         self.tree_with_progress(&mut NoProgress)
     }
 
@@ -245,7 +257,7 @@ pub trait TargetFilesystem: Send {
     /// Returns [`FsError::Cancelled`] if `progress` cancels, and another error
     /// if the root cannot be read. Damage in another place counts in
     /// [`FsTree::unreadable`].
-    fn tree_with_progress(&mut self, progress: &mut dyn Progress) -> FsResult<FsTree> {
+    fn tree_with_progress(&self, progress: &mut dyn Progress) -> FsResult<FsTree> {
         read_directories(self, progress)
     }
 
@@ -258,7 +270,7 @@ pub trait TargetFilesystem: Send {
     /// Returns [`FsError::Unsupported`] if this cannot find deleted files,
     /// [`FsError::Cancelled`] if `progress` cancels, and another error if the
     /// tables of the filesystem cannot be read.
-    fn deleted_files(&mut self, _progress: &mut dyn Progress) -> FsResult<Vec<DeletedFile>> {
+    fn deleted_files(&self, _progress: &mut dyn Progress) -> FsResult<Vec<DeletedFile>> {
         Err(FsError::Unsupported("find deleted files"))
     }
 
@@ -272,7 +284,7 @@ pub trait TargetFilesystem: Send {
     /// Returns [`FsError::NotFound`] if the file is not there any more,
     /// [`FsError::NotAFile`] for a directory, and another error if the place of
     /// the content cannot be read.
-    fn open_deleted(&mut self, _file: &DeletedFile) -> FsResult<OpenedFile> {
+    fn open_deleted(&self, _file: &DeletedFile) -> FsResult<OpenedFile> {
         Err(FsError::Unsupported("read deleted files"))
     }
 
@@ -282,7 +294,7 @@ pub trait TargetFilesystem: Send {
     ///
     /// Returns an error if the file cannot be read or its contents are
     /// not valid UTF-8.
-    fn read_to_string(&mut self, path: &str) -> FsResult<String> {
+    fn read_to_string(&self, path: &str) -> FsResult<String> {
         let bytes = self.read(path)?;
         String::from_utf8(bytes).map_err(FsError::format)
     }
@@ -300,7 +312,7 @@ pub trait TargetFilesystem: Send {
     ///
     /// Used by mount backends to report free space to the OS.
     /// Returns `None` by default (unknown / not applicable).
-    fn free_space(&mut self) -> Option<u64> {
+    fn free_space(&self) -> Option<u64> {
         None
     }
 

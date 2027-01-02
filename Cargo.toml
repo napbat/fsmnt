@@ -24,11 +24,11 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 # Internal crates
 fsmnt = { path = "crates/fsmnt" }
-fsmnt-device = { path = "crates/fsmnt-device" }
-fsmnt-driver-api = { path = "crates/fsmnt-driver-api" }
-fsmnt-drivers = { path = "crates/fsmnt-drivers" }
+fsmnt-device = { path = "crates/fsmnt-device", default-features = false }
+fsmnt-driver-api = { path = "crates/fsmnt-driver-api", default-features = false }
+fsmnt-drivers = { path = "crates/fsmnt-drivers", default-features = false }
 fsmnt-host = { path = "crates/fsmnt-host" }
-fsmnt-image = { path = "crates/fsmnt-image" }
+fsmnt-image = { path = "crates/fsmnt-image", default-features = false }
 fsmnt-mount = { path = "crates/fsmnt-mount" }
 fsmnt-parser-core = { path = "crates/fsmnt-parser-core", default-features = false }
 fsmnt-proxy = { path = "crates/fsmnt-proxy" }
@@ -69,6 +69,8 @@ clap = { version = "4", features = ["derive"] }
 ewf = { version = "0.4", default-features = false }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 lzokay = { version = "2", default-features = false, features = ["alloc", "decompress"] }
+# The version that `flate2` uses.
+miniz_oxide = { version = "0.8", default-features = false }
 # The CLI's `--json` reports. Only the binary serializes anything: the
 # library types stay free of serde so the wire format can outlive their
 # field names.
@@ -78,10 +80,7 @@ tempfile = "3"
 thiserror = { version = "2", default-features = false }
 time = { version = "0.3", default-features = false }
 # Structured diagnostics: libraries emit events, binaries subscribe.
-tracing = { version = "0.1", default-features = false, features = [
-    "std",
-    "attributes",
-] }
+tracing = { version = "0.1", default-features = false, features = ["attributes"] }
 # Subscriber side (binaries only); `tracing-log` also catches fuser's and ewf's `log` records.
 # `json` is what `--json` puts on stderr, so a program driving the CLI reads
 # one object per event instead of `level: message` prose.
@@ -121,6 +120,10 @@ strum_macros = "0.28"
 unicode-normalization = { version = "0.1", default-features = false }
 unicode-casefold = "0.2"
 xxhash-rust = { version = "0.8", default-features = false, features = ["xxh64"] }
+# Decodes zstd in memory of the caller, so a failed allocation is an error. The
+# `kernel-*` features for SIMD stay off: a kernel does not save those registers.
+structured-zstd = { version = "0.5.0", default-features = false }
+# The C library: only the encoder in tests.
 zstd = { version = "0.13", default-features = false }
 
 # Crypto stack (ext4 fscrypt, BitLocker). The majors below are pinned and
@@ -147,6 +150,10 @@ siphasher = { version = "1.0", default-features = false }
 # Pinned to 0.5 — sm4 0.6 requires Rust 1.85 and the cipher 0.5 / digest
 # 0.11 generation, same conflict.
 sm4 = { version = "0.5", default-features = false }
+# Without `std` there is no lock in the standard library.
+# `race::OnceBox`, a cell that never makes a thread wait.
+once_cell = { version = "1.21", default-features = false, features = ["alloc", "race"] }
+spin = { version = "0.12", default-features = false, features = ["spin_mutex"] }
 subtle = { version = "2.5", default-features = false }
 xts-mode = { version = "0.5", default-features = false }
 zeroize = { version = "1.7", default-features = false, features = [

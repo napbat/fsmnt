@@ -595,11 +595,12 @@ version = "0.5.0"
 dependencies = [
  "blake2",
  "divan",
- "flate2",
  "fsmnt-parser-core",
  "fsmnt-testkit",
  "lzokay",
+ "miniz_oxide",
  "sha2",
+ "structured-zstd",
  "thiserror",
  "xxhash-rust",
  "zerocopy",
@@ -740,8 +741,7 @@ version = "0.5.0"
 dependencies = [
  "crc32fast",
  "fsmnt-parser-core",
- "nostdio",
- "tempfile",
+ "spin",
  "thiserror",
  "tracing",
 ]
@@ -750,7 +750,9 @@ dependencies = [
 name = "fsmnt-driver-api"
 version = "0.5.0"
 dependencies = [
+ "chrono",
  "fsmnt-device",
+ "fsmnt-parser-core",
  "fsmnt-vfs",
  "tempfile",
  "thiserror",
@@ -779,6 +781,7 @@ dependencies = [
  "linux-md",
  "nt-bitlocker",
  "nt-ldm",
+ "thiserror",
  "tracing",
 ]
 
@@ -799,6 +802,7 @@ dependencies = [
  "fsmnt-proxy",
  "libc",
  "linux-raw-sys",
+ "thiserror",
  "tracing",
  "windows",
 ]
@@ -810,7 +814,6 @@ dependencies = [
  "ewf",
  "fsmnt-device",
  "fsmnt-parser-core",
- "nostdio",
  "sha2",
  "tempfile",
  "thiserror",
@@ -843,6 +846,7 @@ dependencies = [
  "crc32c",
  "mutants",
  "nostdio",
+ "spin",
  "zerocopy",
 ]
 
@@ -852,6 +856,7 @@ version = "0.5.0"
 dependencies = [
  "libc",
  "tempfile",
+ "thiserror",
  "tracing",
  "tracing-subscriber",
  "windows",
@@ -873,7 +878,9 @@ dependencies = [
  "bitflags",
  "chrono",
  "fs4",
+ "fsmnt-parser-core",
  "nostdio",
+ "once_cell",
  "tempfile",
  "thiserror",
 ]
@@ -1739,10 +1746,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90"
 
 [[package]]
+name = "spin"
+version = "0.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0134f9043ed38b087ac4f7d4af44c79e2c9e5094421fe3164f435ce585953b10"
+
+[[package]]
 name = "strsim"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
+
+[[package]]
+name = "structured-zstd"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f781d7a4b17e058535872a45177501004415aa83dc28bcef77200ca3add993da"
+dependencies = [
+ "twox-hash",
+]
 
 [[package]]
 name = "strum_macros"
@@ -1791,7 +1813,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -1983,6 +2005,12 @@ dependencies = [
  "tracing-log",
  "tracing-serde",
 ]
+
+[[package]]
+name = "twox-hash"
+version = "2.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 
 [[package]]
 name = "typenum"

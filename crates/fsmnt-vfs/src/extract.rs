@@ -111,7 +111,7 @@ pub enum ExtractError {
 /// Returns an error if `target` has content or cannot be written, or if
 /// `progress` cancels.
 pub fn extract(
-    filesystem: &mut dyn TargetFilesystem,
+    filesystem: &dyn TargetFilesystem,
     paths: &[&str],
     target: &Path,
     progress: &mut dyn Progress,
@@ -182,7 +182,7 @@ pub fn extract(
 /// Returns an error if `target` has content or cannot be written, or if
 /// `progress` cancels.
 pub fn recover<'f>(
-    filesystem: &mut dyn TargetFilesystem,
+    filesystem: &dyn TargetFilesystem,
     files: impl IntoIterator<Item = &'f DeletedFile>,
     target: &Path,
     progress: &mut dyn Progress,
@@ -209,7 +209,7 @@ pub fn recover<'f>(
             .and_then(|parent| copy.create_file(&file.path, name, &parent));
         match created {
             Ok((target, created)) => {
-                copy.copy_file(filesystem, opened, &file.metadata(), &target, created)?;
+                copy.copy_file(filesystem, &opened, &file.metadata(), &target, created)?;
             }
             Err(error) => copy.fail(&file.path, error.into()),
         }
@@ -266,7 +266,7 @@ impl Extraction<'_> {
     /// Copies a file, or makes a directory and lets its content wait.
     fn add(
         &mut self,
-        filesystem: &mut dyn TargetFilesystem,
+        filesystem: &dyn TargetFilesystem,
         path: &str,
         name: &str,
         metadata: &FsMetadata,
@@ -313,7 +313,7 @@ impl Extraction<'_> {
             }
         };
         match self.create_file(path, name, parent) {
-            Ok((target, file)) => self.copy_file(filesystem, opened, metadata, &target, file),
+            Ok((target, file)) => self.copy_file(filesystem, &opened, metadata, &target, file),
             Err(error) => {
                 self.fail(path, error.into());
                 Ok(())
@@ -401,8 +401,8 @@ impl Extraction<'_> {
 
     fn copy_file(
         &mut self,
-        filesystem: &mut dyn TargetFilesystem,
-        mut opened: OpenedFile,
+        filesystem: &dyn TargetFilesystem,
+        opened: &OpenedFile,
         metadata: &FsMetadata,
         target: &Path,
         mut file: File,
@@ -413,7 +413,7 @@ impl Extraction<'_> {
             if !self.progress.report(self.report.bytes, 0) {
                 return Err(ExtractError::Cancelled);
             }
-            let count = match filesystem.read_open_file(&mut opened, position, &mut self.buffer) {
+            let count = match filesystem.read_open_file(opened, position, &mut self.buffer) {
                 Ok(0) => break,
                 Ok(count) => count,
                 Err(error) => {

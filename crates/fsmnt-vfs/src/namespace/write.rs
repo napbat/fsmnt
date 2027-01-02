@@ -66,31 +66,26 @@ impl WritableFilesystem for MountNamespace {
         self.open_with(path, |fs, path| fs.create_file(path))
     }
 
-    fn write_open_file(
-        &mut self,
-        file: &mut OpenedFile,
-        offset: u64,
-        data: &[u8],
-    ) -> FsResult<usize> {
+    fn write_open_file(&mut self, file: &OpenedFile, offset: u64, data: &[u8]) -> FsResult<usize> {
         let context = NamespaceFile::of(file)?;
         self.writer_at(context.mount_point.as_deref(), context.file.path())?
-            .write_open_file(&mut context.file, offset, data)
+            .write_open_file(&context.file, offset, data)
     }
 
-    fn sync_open_file(&mut self, file: &mut OpenedFile) -> FsResult<()> {
+    fn sync_open_file(&mut self, file: &OpenedFile) -> FsResult<()> {
         let context = NamespaceFile::of(file)?;
         self.writer_at(context.mount_point.as_deref(), context.file.path())?
-            .sync_open_file(&mut context.file)
+            .sync_open_file(&context.file)
     }
 
     fn set_file_size(&mut self, path: &str, size: u64) -> FsResult<()> {
         self.change(path, |fs, path| fs.set_file_size(path, size))
     }
 
-    fn set_open_file_size(&mut self, file: &mut OpenedFile, size: u64) -> FsResult<()> {
+    fn set_open_file_size(&mut self, file: &OpenedFile, size: u64) -> FsResult<()> {
         let context = NamespaceFile::of(file)?;
         self.writer_at(context.mount_point.as_deref(), context.file.path())?
-            .set_open_file_size(&mut context.file, size)
+            .set_open_file_size(&context.file, size)
     }
 
     fn set_metadata(&mut self, path: &str, change: &MetadataChange) -> FsResult<()> {

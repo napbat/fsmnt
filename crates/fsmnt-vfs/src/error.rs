@@ -95,6 +95,12 @@ pub enum FsError {
     Format(Box<dyn Error + Send + Sync>),
 }
 
+impl From<fsmnt_parser_core::memory::OutOfMemory> for FsError {
+    fn from(_: fsmnt_parser_core::memory::OutOfMemory) -> Self {
+        Self::OutOfMemory
+    }
+}
+
 impl FsError {
     /// Makes an [`FsError::Format`] from the error of a parser, or from a text.
     pub fn format(error: impl Into<Box<dyn Error + Send + Sync>>) -> Self {

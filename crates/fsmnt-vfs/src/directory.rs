@@ -6,11 +6,13 @@
 
 mod write;
 
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
+
+use fsmnt_parser_core::io::ReadAt as _;
 
 use crate::{
     FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, OpenedDirectory, OpenedFile,
@@ -129,8 +131,8 @@ impl DirFilesystem {
 }
 
 /// The native file of a handle that this filesystem opened.
-fn native_file(file: &mut OpenedFile) -> FsResult<&mut std::fs::File> {
-    file.context_mut()
+fn native_file(file: &OpenedFile) -> FsResult<&std::fs::File> {
+    file.context()
 }
 
 impl TargetFilesystem for DirFilesystem {
@@ -138,7 +140,7 @@ impl TargetFilesystem for DirFilesystem {
         self.writable.then_some(self)
     }
 
-    fn open(&mut self, path: &str) -> FsResult<OpenedTarget> {
+    fn open(&self, path: &str) -> FsResult<OpenedTarget> {
         let resolved = self.resolve(path)?;
         let metadata = std::fs::metadata(&resolved).map_err(|e| io_error(path, e))?;
         let target_metadata = metadata_from_std(&metadata);
@@ -152,45 +154,34 @@ impl TargetFilesystem for DirFilesystem {
         }
     }
 
-    fn read_open_file(
-        &mut self,
-        file: &mut OpenedFile,
-        offset: u64,
-        buffer: &mut [u8],
-    ) -> FsResult<usize> {
-        let path = file.path().to_string();
-        let native = native_file(file)?;
-        native
-            .seek(SeekFrom::Start(offset))
-            .map_err(|e| io_error(&path, e))?;
-        native.read(buffer).map_err(|e| io_error(&path, e))
+    fn read_open_file(&self, file: &OpenedFile, offset: u64, buffer: &mut [u8]) -> FsResult<usize> {
+        native_file(file)?
+            .read_at(offset, buffer)
+            .map_err(|e| io_error(file.path(), e))
     }
 
-    fn load_open_directory(&mut self, directory: &mut OpenedDirectory) -> FsResult<Vec<FsEntry>> {
-        let path = directory.path().to_string();
-        let resolved = directory.context_mut::<PathBuf>()?;
-        read_host_directory(resolved, &path)
+    fn load_open_directory(&self, directory: &OpenedDirectory) -> FsResult<Vec<FsEntry>> {
+        read_host_directory(directory.context::<PathBuf>()?, directory.path())
     }
 
-    fn read(&mut self, path: &str) -> FsResult<Vec<u8>> {
+    fn read(&self, path: &str) -> FsResult<Vec<u8>> {
         let resolved = self.resolve(path)?;
         std::fs::read(&resolved).map_err(|e| io_error(path, e))
     }
 
-    fn read_at(&mut self, path: &str, offset: u64, buffer: &mut [u8]) -> FsResult<usize> {
+    fn read_at(&self, path: &str, offset: u64, buffer: &mut [u8]) -> FsResult<usize> {
         let resolved = self.resolve(path)?;
-        let mut file = std::fs::File::open(&resolved).map_err(|e| io_error(path, e))?;
-        file.seek(SeekFrom::Start(offset))
-            .map_err(|e| io_error(path, e))?;
-        file.read(buffer).map_err(|e| io_error(path, e))
+        std::fs::File::open(&resolved)
+            .and_then(|file| file.read_at(offset, buffer))
+            .map_err(|e| io_error(path, e))
     }
 
-    fn try_exists(&mut self, path: &str) -> FsResult<bool> {
+    fn try_exists(&self, path: &str) -> FsResult<bool> {
         let resolved = self.resolve(path)?;
         resolved.try_exists().map_err(|e| io_error(path, e))
     }
 
-    fn try_is_dir(&mut self, path: &str) -> FsResult<bool> {
+    fn try_is_dir(&self, path: &str) -> FsResult<bool> {
         let resolved = self.resolve(path)?;
         match std::fs::metadata(&resolved) {
             Ok(meta) => Ok(meta.is_dir()),
@@ -199,7 +190,7 @@ impl TargetFilesystem for DirFilesystem {
         }
     }
 
-    fn try_is_file(&mut self, path: &str) -> FsResult<bool> {
+    fn try_is_file(&self, path: &str) -> FsResult<bool> {
         let resolved = self.resolve(path)?;
         match std::fs::metadata(&resolved) {
             Ok(meta) => Ok(meta.is_file()),
@@ -208,13 +199,13 @@ impl TargetFilesystem for DirFilesystem {
         }
     }
 
-    fn metadata(&mut self, path: &str) -> FsResult<FsMetadata> {
+    fn metadata(&self, path: &str) -> FsResult<FsMetadata> {
         let resolved = self.resolve(path)?;
         let meta = std::fs::metadata(&resolved).map_err(|e| io_error(path, e))?;
         Ok(metadata_from_std(&meta))
     }
 
-    fn read_dir(&mut self, path: &str) -> FsResult<Vec<FsEntry>> {
+    fn read_dir(&self, path: &str) -> FsResult<Vec<FsEntry>> {
         let resolved = self.resolve(path)?;
         read_host_directory(&resolved, path)
     }
@@ -223,7 +214,7 @@ impl TargetFilesystem for DirFilesystem {
         fs4::total_space(&self.root).ok()
     }
 
-    fn free_space(&mut self) -> Option<u64> {
+    fn free_space(&self) -> Option<u64> {
         fs4::available_space(&self.root).ok()
     }
 }

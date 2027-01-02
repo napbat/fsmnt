@@ -171,7 +171,7 @@ fn a_host_directory_has_a_tree() {
     assert_eq!(file.expect("the file").metadata().size, 5);
     assert_eq!(tree.unreadable(), 0);
 
-    let mut missing = DirFilesystem::new(host.path().join("missing"));
+    let missing = DirFilesystem::new(host.path().join("missing"));
     assert!(missing.tree().is_err(), "the root must be readable");
 }
 
@@ -217,7 +217,7 @@ fn the_caller_sees_the_progress_and_can_cancel() {
     let host = tempfile::tempdir().expect("temp dir");
     std::fs::create_dir(host.path().join("a")).expect("directory");
     std::fs::create_dir(host.path().join("b")).expect("directory");
-    let mut filesystem = DirFilesystem::new(host.path());
+    let filesystem = DirFilesystem::new(host.path());
     let mut reports = Vec::new();
     let mut stop_at_one = |done: u64, _: u64| {
         reports.push(done);

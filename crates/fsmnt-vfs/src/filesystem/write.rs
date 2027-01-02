@@ -31,7 +31,7 @@ pub struct MetadataChange {
 ///
 /// A handle stays usable after a rename of its path or of a parent directory,
 /// and after the path is removed or replaced. So find the file through
-/// [`OpenedFile::context_mut`], not through [`OpenedFile::path`]. A mount
+/// [`OpenedFile::context`], not through [`OpenedFile::path`]. A mount
 /// backend shares one handle between all programs that open a file, so two
 /// handles of one file need no synchronization.
 ///
@@ -76,7 +76,7 @@ pub trait WritableFilesystem: TargetFilesystem {
     /// [`create_file`](Self::create_file). See also the trait documentation.
     fn write_open_file(
         &mut self,
-        _file: &mut OpenedFile,
+        _file: &OpenedFile,
         _offset: u64,
         _data: &[u8],
     ) -> FsResult<usize> {
@@ -88,7 +88,7 @@ pub trait WritableFilesystem: TargetFilesystem {
     /// # Errors
     ///
     /// See [`write_open_file`](Self::write_open_file).
-    fn sync_open_file(&mut self, _file: &mut OpenedFile) -> FsResult<()> {
+    fn sync_open_file(&mut self, _file: &OpenedFile) -> FsResult<()> {
         Err(FsError::Unsupported("flush a file"))
     }
 
@@ -106,7 +106,7 @@ pub trait WritableFilesystem: TargetFilesystem {
     /// # Errors
     ///
     /// See [`write_open_file`](Self::write_open_file).
-    fn set_open_file_size(&mut self, _file: &mut OpenedFile, _size: u64) -> FsResult<()> {
+    fn set_open_file_size(&mut self, _file: &OpenedFile, _size: u64) -> FsResult<()> {
         Err(FsError::Unsupported("change the size of an open file"))
     }
 

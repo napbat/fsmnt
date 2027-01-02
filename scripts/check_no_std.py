@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify that the parser foundation and every format stay no_std by default.
+"""Verify that the library layers and every format stay no_std by default.
 
 The script also runs Clippy over the no_std feature sets of each package, and
 checks these sets for a target that has no std. A build for the host accepts a
@@ -19,6 +19,15 @@ FORMATS = ROOT / "crates" / "formats"
 # Targets without std. rust-toolchain.toml and the `ci` task install them. The
 # second one has soft floats, so its x86_64 code cannot enable SSE or AVX.
 BARE_TARGETS = ("thumbv7em-none-eabi", "x86_64-unknown-none")
+# The packages outside of crates/formats that build without std.
+NO_STD_PACKAGES = {
+    "fsmnt-device",
+    "fsmnt-driver-api",
+    "fsmnt-drivers",
+    "fsmnt-image",
+    "fsmnt-parser-core",
+    "fsmnt-vfs",
+}
 # A feature for fuzz targets, which run on a host. Its crate links std.
 HOST_ONLY_FEATURES = {"arbitrary"}
 
@@ -85,7 +94,7 @@ def check_crate(
     manifest_path: str,
     feature_table: dict[str, list[str]],
 ) -> None:
-    """Check one parser's manifest, default build, and maximal no-std build."""
+    """Check one package's manifest, default build, and maximal no-std build."""
     for feature in feature_table:
         if feature != "std" and reaches_std(feature, feature_table):
             raise SystemExit(
@@ -128,7 +137,7 @@ def check_crate(
     feature_tree = run_cargo(*tree_arguments)
     if 'feature "std"' in feature_tree:
         raise SystemExit(
-            f"{package}: enabling all non-std parser features activates std"
+            f"{package}: enabling all non-std features activates std"
         )
 
     print(f"{package}: default and maximal feature sets are no_std")
@@ -153,7 +162,7 @@ def main() -> None:
         for package in metadata["packages"]
         if is_format_package(package)
     }
-    for package in sorted(format_packages | {"fsmnt-parser-core"}):
+    for package in sorted(format_packages | NO_STD_PACKAGES):
         package_metadata = packages.get(package)
         if package_metadata is None:
             raise SystemExit(f"required no_std package is missing: {package}")

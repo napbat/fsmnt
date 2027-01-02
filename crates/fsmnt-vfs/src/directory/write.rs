@@ -1,9 +1,10 @@
 //! Changes to the host directory.
 
 use std::fs::{self, File, FileTimes, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+
+use fsmnt_parser_core::io::WriteAt as _;
 
 use super::{DirFilesystem, io_error, metadata_from_std, native_file};
 use crate::{FsError, FsResult, MetadataChange, OpenedFile, WritableFilesystem};
@@ -39,20 +40,13 @@ impl WritableFilesystem for DirFilesystem {
         )
     }
 
-    fn write_open_file(
-        &mut self,
-        file: &mut OpenedFile,
-        offset: u64,
-        data: &[u8],
-    ) -> FsResult<usize> {
-        let native = native_file(file)?;
-        native
-            .seek(SeekFrom::Start(offset))
-            .and_then(|_| native.write(data))
+    fn write_open_file(&mut self, file: &OpenedFile, offset: u64, data: &[u8]) -> FsResult<usize> {
+        native_file(file)?
+            .write_at(offset, data)
             .map_err(|e| io_error(file.path(), e))
     }
 
-    fn sync_open_file(&mut self, file: &mut OpenedFile) -> FsResult<()> {
+    fn sync_open_file(&mut self, file: &OpenedFile) -> FsResult<()> {
         native_file(file)?
             .sync_all()
             .map_err(|e| io_error(file.path(), e))
@@ -66,7 +60,7 @@ impl WritableFilesystem for DirFilesystem {
             .map_err(|e| io_error(path, e))
     }
 
-    fn set_open_file_size(&mut self, file: &mut OpenedFile, size: u64) -> FsResult<()> {
+    fn set_open_file_size(&mut self, file: &OpenedFile, size: u64) -> FsResult<()> {
         native_file(file)?
             .set_len(size)
             .map_err(|e| io_error(file.path(), e))

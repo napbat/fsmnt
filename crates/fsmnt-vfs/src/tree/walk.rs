@@ -44,10 +44,7 @@ impl HardLinks {
 ///
 /// Returns an error if the root cannot be listed, or if `progress` cancels.
 /// Another directory that cannot be listed counts as unreadable.
-pub(crate) fn read_directories<F>(
-    filesystem: &mut F,
-    progress: &mut dyn Progress,
-) -> FsResult<FsTree>
+pub fn read_directories<F>(filesystem: &F, progress: &mut dyn Progress) -> FsResult<FsTree>
 where
     F: TargetFilesystem + ?Sized,
 {

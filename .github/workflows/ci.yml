@@ -181,8 +181,8 @@ jobs:
         run: |
           python3 scripts/check_layer_policy.py --self-test
           python3 scripts/check_layer_policy.py
-      - name: Format crates stay no_std
-        run: python3 scripts/check_formats_no_std.py
+      - name: The layers below the host stay no_std
+        run: python3 scripts/check_no_std.py
       - name: Actions use a major tag
         run: |
           if grep --recursive --perl-regexp '^\s*-?\s*uses:\s*(?!\./)[^\s#]+@(?!v\d+(\s|$))' .github; then

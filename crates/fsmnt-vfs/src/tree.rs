@@ -13,7 +13,7 @@ use chrono::{DateTime, Utc};
 use crate::FsEntryFlags;
 
 pub use build::FsTreeBuilder;
-pub(crate) use walk::read_directories;
+pub use walk::read_directories;
 
 /// The largest number of directories above an entry.
 pub(crate) const MAX_DEPTH: usize = 4096;

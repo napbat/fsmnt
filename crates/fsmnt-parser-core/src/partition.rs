@@ -14,10 +14,14 @@
 //! - LBA 1: GPT Header
 //! - LBA 2-33: Partition entries (typically 128 entries × 128 bytes)
 
-use alloc::{format, string::String, vec::Vec};
+use alloc::{format, string::String, vec, vec::Vec};
+use core::fmt;
 
 use zerocopy::byteorder::LittleEndian;
 use zerocopy::{FromBytes, Immutable, KnownLayout, U16, U32, U64, Unaligned};
+
+use crate::error::ErrorKind;
+use crate::io::{self, Read, Seek, SeekFrom};
 
 /// MBR boot signature
 pub const MBR_SIGNATURE: u16 = 0xAA55;
@@ -220,6 +224,27 @@ impl GptHeader {
         let entry_size = self.partition_entry_size.get();
         let array_bytes = u64::from(entry_size) * u64::from(self.num_partition_entries.get());
         entry_size >= 128 && entry_size.is_power_of_two() && array_bytes <= MAX_ENTRY_ARRAY_BYTES
+    }
+
+    fn check_entry_array(&self) -> Result<(), GptError> {
+        if self.has_plausible_entry_array() {
+            return Ok(());
+        }
+        Err(GptError::EntryArray {
+            entry_size: self.partition_entry_size.get(),
+            entry_count: self.num_partition_entries.get(),
+        })
+    }
+
+    /// Returns the byte offset of the entry `index` on the disk, or `None` if it
+    /// does not fit 64 bits. It does not compare `index` with the entry count.
+    #[must_use]
+    pub fn entry_offset(&self, index: u32, sector_size: u32) -> Option<u64> {
+        let array = self
+            .partition_entry_lba
+            .get()
+            .checked_mul(u64::from(sector_size))?;
+        array.checked_add(u64::from(index) * u64::from(self.partition_entry_size.get()))
     }
 
     /// Parse GPT header from bytes (should be from LBA 1)
@@ -438,101 +463,114 @@ impl GptPartitionEntry {
     }
 }
 
-/// Read GPT header from a disk (reads LBA 1)
-///
-/// # Arguments
-/// * `reader` - A reader positioned anywhere (will seek to LBA 1)
-/// * `sector_size` - Sector size in bytes (typically 512)
-///
-/// # Errors
-///
-/// Returns an I/O error when the header cannot be read or its signature is invalid.
-#[cfg(feature = "std")]
-pub fn read_gpt_header<R: std::io::Read + std::io::Seek>(
-    reader: &mut R,
-    sector_size: u64,
-) -> std::io::Result<GptHeader> {
-    use std::io::SeekFrom;
-
-    // Seek to LBA 1
-    reader.seek(SeekFrom::Start(sector_size))?;
-
-    // Read the GPT header (92 bytes, but read full sector for safety)
-    let mut buffer = [0u8; 512];
-    reader.read_exact(&mut buffer[..92])?;
-
-    // Parse the header
-    let header = GptHeader::ref_from_bytes(&buffer[..92])
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid GPT header"))?;
-
-    if !header.is_valid() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "GPT signature mismatch",
-        ));
-    }
-
-    Ok(*header)
+/// Why a GPT header or its entry array cannot be used.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum GptError {
+    /// The disk could not be read.
+    Io(io::Error),
+    /// The header does not start with `EFI PART`.
+    Signature,
+    /// The header states an entry size or an entry count that cannot be true.
+    EntryArray {
+        /// The stated size of one entry in bytes.
+        entry_size: u32,
+        /// The stated number of entries.
+        entry_count: u32,
+    },
+    /// The offset of the entry array does not fit 64 bits.
+    Overflow,
 }
 
-/// Read GPT partition entries from a disk
+impl fmt::Display for GptError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "cannot read the GPT: {error}"),
+            Self::Signature => f.write_str("the GPT header has no valid signature"),
+            Self::EntryArray {
+                entry_size,
+                entry_count,
+            } => write!(
+                f,
+                "the GPT states an impossible array of {entry_count} entries of {entry_size} bytes"
+            ),
+            Self::Overflow => f.write_str("the offset of the GPT entry array is too large"),
+        }
+    }
+}
+
+impl core::error::Error for GptError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for GptError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<GptError> for io::Error {
+    fn from(error: GptError) -> Self {
+        match error {
+            GptError::Io(error) => error,
+            error => ErrorKind::InvalidData.with_error(error),
+        }
+    }
+}
+
+/// Reads the GPT header at the byte `offset`, and checks its signature and the
+/// geometry of its entry array.
 ///
-/// # Arguments
-/// * `reader` - A reader positioned anywhere (will seek to partition entry LBA)
-/// * `header` - The GPT header (to know where partition entries are)
-/// * `sector_size` - Sector size in bytes (typically 512)
-///
-/// # Returns
-/// A vector of non-empty partition entries
+/// The primary header is in the second sector, so its offset is the sector
+/// size. The backup header is in the last sector.
 ///
 /// # Errors
 ///
-/// Returns an I/O error when the header describes an invalid entry array, or
-/// when seeking or reading the partition array fails.
-#[cfg(feature = "std")]
-pub fn read_gpt_partitions<R: std::io::Read + std::io::Seek>(
+/// Returns an error if the header cannot be read or a check fails.
+pub fn read_gpt_header<R: Read + Seek>(reader: &mut R, offset: u64) -> Result<GptHeader, GptError> {
+    reader.seek(SeekFrom::Start(offset))?;
+    let mut bytes = [0; size_of::<GptHeader>()];
+    reader.read_exact(&mut bytes)?;
+    let header: GptHeader = zerocopy::transmute!(bytes);
+    if !header.is_valid() {
+        return Err(GptError::Signature);
+    }
+    header.check_entry_array()?;
+    Ok(header)
+}
+
+/// Reads the entries of a GPT that are not empty.
+///
+/// # Errors
+///
+/// Returns an error if the header describes an invalid entry array, or if the
+/// array cannot be read.
+pub fn read_gpt_partitions<R: Read + Seek>(
     reader: &mut R,
     header: &GptHeader,
-    sector_size: u64,
-) -> std::io::Result<Vec<GptPartitionEntry>> {
-    use std::io::SeekFrom;
-
-    if !header.has_plausible_entry_array() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "GPT entry size or entry count is invalid",
-        ));
-    }
-    let array_offset = header
-        .partition_entry_lba
-        .get()
-        .checked_mul(sector_size)
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "GPT entry array offset overflow",
-            )
-        })?;
-    let num_entries = header.num_partition_entries.get() as usize;
-    let entry_size = header.partition_entry_size.get() as usize;
-
-    // Seek to partition entries
-    reader.seek(SeekFrom::Start(array_offset))?;
+    sector_size: u32,
+) -> Result<Vec<GptPartitionEntry>, GptError> {
+    header.check_entry_array()?;
+    let array = header
+        .entry_offset(0, sector_size)
+        .ok_or(GptError::Overflow)?;
+    reader.seek(SeekFrom::Start(array))?;
 
     let mut partitions = Vec::new();
-    let mut buffer = vec![0u8; entry_size];
-
-    for _ in 0..num_entries {
+    let mut buffer = vec![0; header.partition_entry_size.get() as usize];
+    for _ in 0..header.num_partition_entries.get() {
         reader.read_exact(&mut buffer)?;
-
-        if buffer.len() >= GPT_ENTRY_SIZE
-            && let Ok(entry) = GptPartitionEntry::ref_from_bytes(&buffer[..GPT_ENTRY_SIZE])
+        if let Some(entry) = GptPartitionEntry::from_bytes(&buffer)
             && !entry.is_empty()
         {
             partitions.push(*entry);
         }
     }
-
     Ok(partitions)
 }
 

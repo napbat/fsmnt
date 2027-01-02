@@ -22,6 +22,9 @@ pub use block_cache::BlockCache;
 mod grow;
 pub use grow::read_growing;
 
+mod shared;
+pub use shared::{ReadAt, ReadCursor, WriteAt};
+
 #[cfg(test)]
 mod test_support;
 

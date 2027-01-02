@@ -1,7 +1,10 @@
 //! Open files and directories.
 
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::any::Any;
+
+use once_cell::race::OnceBox;
 
 use crate::{FsEntry, FsError, FsMetadata, FsResult};
 
@@ -14,7 +17,7 @@ use crate::{FsEntry, FsError, FsMetadata, FsResult};
 pub struct OpenedFile {
     path: Box<str>,
     metadata: FsMetadata,
-    context: Box<dyn Any + Send>,
+    context: Box<dyn Any + Send + Sync>,
 }
 
 impl core::fmt::Debug for OpenedFile {
@@ -29,7 +32,11 @@ impl core::fmt::Debug for OpenedFile {
 impl OpenedFile {
     /// Creates an open file with backend-specific `context`.
     #[must_use]
-    pub fn new(path: impl Into<Box<str>>, metadata: FsMetadata, context: impl Any + Send) -> Self {
+    pub fn new(
+        path: impl Into<Box<str>>,
+        metadata: FsMetadata,
+        context: impl Any + Send + Sync,
+    ) -> Self {
         Self {
             path: path.into(),
             metadata,
@@ -54,8 +61,8 @@ impl OpenedFile {
     /// # Errors
     ///
     /// Returns [`FsError::ForeignHandle`] if another filesystem made the handle.
-    pub fn context_mut<T: Any + Send>(&mut self) -> FsResult<&mut T> {
-        self.context.downcast_mut().ok_or(FsError::ForeignHandle)
+    pub fn context<T: Any + Send + Sync>(&self) -> FsResult<&T> {
+        self.context.downcast_ref().ok_or(FsError::ForeignHandle)
     }
 }
 
@@ -67,8 +74,8 @@ impl OpenedFile {
 pub struct OpenedDirectory {
     path: Box<str>,
     metadata: FsMetadata,
-    context: Box<dyn Any + Send>,
-    pub(crate) entries: Option<Box<[FsEntry]>>,
+    context: Box<dyn Any + Send + Sync>,
+    pub(crate) entries: OnceBox<Vec<FsEntry>>,
 }
 
 impl core::fmt::Debug for OpenedDirectory {
@@ -83,12 +90,16 @@ impl core::fmt::Debug for OpenedDirectory {
 impl OpenedDirectory {
     /// Creates an open directory with backend-specific `context`.
     #[must_use]
-    pub fn new(path: impl Into<Box<str>>, metadata: FsMetadata, context: impl Any + Send) -> Self {
+    pub fn new(
+        path: impl Into<Box<str>>,
+        metadata: FsMetadata,
+        context: impl Any + Send + Sync,
+    ) -> Self {
         Self {
             path: path.into(),
             metadata,
             context: Box::new(context),
-            entries: None,
+            entries: OnceBox::new(),
         }
     }
 
@@ -109,8 +120,8 @@ impl OpenedDirectory {
     /// # Errors
     ///
     /// Returns [`FsError::ForeignHandle`] if another filesystem made the handle.
-    pub fn context_mut<T: Any + Send>(&mut self) -> FsResult<&mut T> {
-        self.context.downcast_mut().ok_or(FsError::ForeignHandle)
+    pub fn context<T: Any + Send + Sync>(&self) -> FsResult<&T> {
+        self.context.downcast_ref().ok_or(FsError::ForeignHandle)
     }
 }
 
@@ -126,7 +137,11 @@ pub enum OpenedTarget {
 impl OpenedTarget {
     /// Creates a regular-file target with backend-specific context.
     #[must_use]
-    pub fn file(path: impl Into<Box<str>>, metadata: FsMetadata, context: impl Any + Send) -> Self {
+    pub fn file(
+        path: impl Into<Box<str>>,
+        metadata: FsMetadata,
+        context: impl Any + Send + Sync,
+    ) -> Self {
         Self::File(OpenedFile::new(path, metadata, context))
     }
 
@@ -135,7 +150,7 @@ impl OpenedTarget {
     pub fn directory(
         path: impl Into<Box<str>>,
         metadata: FsMetadata,
-        context: impl Any + Send,
+        context: impl Any + Send + Sync,
     ) -> Self {
         Self::Directory(OpenedDirectory::new(path, metadata, context))
     }

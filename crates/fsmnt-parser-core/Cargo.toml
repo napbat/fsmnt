@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 nostdio = { workspace = true }
+spin = { workspace = true }
 zerocopy = { workspace = true, features = ["derive"] }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]

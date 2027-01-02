@@ -23,7 +23,7 @@ const DEVICE: &str = "device";
 const CONTENT: &[u8] = b"content";
 
 impl TargetFilesystem for Image {
-    fn open(&mut self, path: &str) -> FsResult<OpenedTarget> {
+    fn open(&self, path: &str) -> FsResult<OpenedTarget> {
         if path == DEVICE {
             return Err(FsError::NotAFile(path.to_owned()));
         }
@@ -31,15 +31,15 @@ impl TargetFilesystem for Image {
         Ok(OpenedTarget::file(path, metadata, ()))
     }
 
-    fn read_link(&mut self, _path: &str) -> FsResult<Vec<u8>> {
+    fn read_link(&self, _path: &str) -> FsResult<Vec<u8>> {
         Ok(b"/etc/passwd".to_vec())
     }
 
-    fn read(&mut self, path: &str) -> FsResult<Vec<u8>> {
+    fn read(&self, path: &str) -> FsResult<Vec<u8>> {
         Ok([CONTENT, path.as_bytes()].concat())
     }
 
-    fn read_at(&mut self, path: &str, offset: u64, buffer: &mut [u8]) -> FsResult<usize> {
+    fn read_at(&self, path: &str, offset: u64, buffer: &mut [u8]) -> FsResult<usize> {
         if path.ends_with("damaged") && offset > 0 {
             return Err(FsError::format("bad block"));
         }
@@ -49,19 +49,19 @@ impl TargetFilesystem for Image {
         Ok(rest.len())
     }
 
-    fn try_exists(&mut self, _path: &str) -> FsResult<bool> {
+    fn try_exists(&self, _path: &str) -> FsResult<bool> {
         Ok(true)
     }
 
-    fn try_is_dir(&mut self, path: &str) -> FsResult<bool> {
+    fn try_is_dir(&self, path: &str) -> FsResult<bool> {
         Ok(self.directories.contains_key(path))
     }
 
-    fn try_is_file(&mut self, path: &str) -> FsResult<bool> {
+    fn try_is_file(&self, path: &str) -> FsResult<bool> {
         Ok(!self.directories.contains_key(path))
     }
 
-    fn metadata(&mut self, path: &str) -> FsResult<FsMetadata> {
+    fn metadata(&self, path: &str) -> FsResult<FsMetadata> {
         Ok(FsMetadata {
             is_dir: self.directories.contains_key(path),
             // No host has this time.
@@ -70,7 +70,7 @@ impl TargetFilesystem for Image {
         })
     }
 
-    fn read_dir(&mut self, path: &str) -> FsResult<Vec<FsEntry>> {
+    fn read_dir(&self, path: &str) -> FsResult<Vec<FsEntry>> {
         let names = self
             .directories
             .get(path)
@@ -93,7 +93,7 @@ impl TargetFilesystem for Image {
     }
 }
 
-fn run(filesystem: &mut dyn TargetFilesystem, paths: &[&str], target: &Path) -> ExtractReport {
+fn run(filesystem: &dyn TargetFilesystem, paths: &[&str], target: &Path) -> ExtractReport {
     extract(filesystem, paths, target, &mut NoProgress).expect("extract")
 }
 
@@ -107,9 +107,9 @@ fn files_keep_their_place_content_and_time() {
     fs::write(root.join("other"), "other").expect("file");
     let target = tempfile::tempdir().expect("target");
 
-    let mut filesystem = DirFilesystem::new(root);
+    let filesystem = DirFilesystem::new(root);
     let all = target.path().join("new/all");
-    let report = run(&mut filesystem, &[], &all);
+    let report = run(&filesystem, &[], &all);
     assert_eq!((report.files, report.directories), (3, 2));
     assert_eq!(report.bytes, 1024 * 1024 + 1 + 1 + 5);
     assert_eq!(fs::read(all.join("docs/deep/a.txt")).expect("copy"), b"a");
@@ -121,7 +121,7 @@ fn files_keep_their_place_content_and_time() {
     assert_eq!(modified(&all.join("other")), modified(&root.join("other")));
 
     let some = target.path().join("some");
-    let report = run(&mut filesystem, &["/docs/deep/", "other", "missing"], &some);
+    let report = run(&filesystem, &["/docs/deep/", "other", "missing"], &some);
     assert_eq!(fs::read(some.join("deep/a.txt")).expect("copy"), b"a");
     assert_eq!(fs::read(some.join("other")).expect("copy"), b"other");
     assert_eq!(report.failures.len(), 1);
@@ -132,7 +132,7 @@ fn files_keep_their_place_content_and_time() {
 fn a_hostile_name_stays_in_the_target() {
     let outside = tempfile::tempdir().expect("directory");
     let target = outside.path().join("target");
-    let mut image = Image {
+    let image = Image {
         directories: BTreeMap::from([
             (
                 "",
@@ -147,7 +147,7 @@ fn a_hostile_name_stays_in_the_target() {
             ("..", vec![("inner", false)]),
         ]),
     };
-    let report = run(&mut image, &[], &target);
+    let report = run(&image, &[], &target);
 
     assert_eq!(report.failures.len(), 0, "{:?}", report.failures);
     assert_eq!(names(outside.path()), ["target"]);
@@ -175,7 +175,7 @@ fn a_hostile_name_stays_in_the_target() {
 #[test]
 fn damage_links_and_devices_cost_only_their_entry() {
     let target = tempfile::tempdir().expect("target");
-    let mut image = Image {
+    let image = Image {
         directories: BTreeMap::from([(
             "",
             vec![
@@ -187,7 +187,7 @@ fn damage_links_and_devices_cost_only_their_entry() {
             ],
         )]),
     };
-    let report = run(&mut image, &[], target.path());
+    let report = run(&image, &[], target.path());
 
     let failed: Vec<_> = report
         .failures
@@ -213,10 +213,10 @@ fn damage_links_and_devices_cost_only_their_entry() {
 fn a_directory_with_content_is_left_alone() {
     let target = tempfile::tempdir().expect("target");
     fs::write(target.path().join("mine"), "mine").expect("file");
-    let mut image = Image {
+    let image = Image {
         directories: BTreeMap::from([("", vec![("mine", false)])]),
     };
-    let result = extract(&mut image, &[], target.path(), &mut NoProgress);
+    let result = extract(&image, &[], target.path(), &mut NoProgress);
     assert!(
         matches!(result, Err(ExtractError::NotEmpty(_))),
         "{result:?}"
@@ -243,28 +243,28 @@ fn names(directory: &Path) -> Vec<String> {
 fn deleted_files_get_their_old_place_and_stay_in_the_target() {
     struct Trash;
     impl TargetFilesystem for Trash {
-        fn open_deleted(&mut self, file: &DeletedFile) -> FsResult<OpenedFile> {
+        fn open_deleted(&self, file: &DeletedFile) -> FsResult<OpenedFile> {
             if file.id == 0 {
                 return Err(FsError::NotFound(file.path.clone()));
             }
             Ok(OpenedFile::new(file.path.as_str(), file.metadata(), ()))
         }
-        fn read(&mut self, path: &str) -> FsResult<Vec<u8>> {
+        fn read(&self, path: &str) -> FsResult<Vec<u8>> {
             Ok(path.as_bytes().to_vec())
         }
-        fn try_exists(&mut self, _path: &str) -> FsResult<bool> {
+        fn try_exists(&self, _path: &str) -> FsResult<bool> {
             Ok(false)
         }
-        fn try_is_dir(&mut self, _path: &str) -> FsResult<bool> {
+        fn try_is_dir(&self, _path: &str) -> FsResult<bool> {
             Ok(false)
         }
-        fn try_is_file(&mut self, _path: &str) -> FsResult<bool> {
+        fn try_is_file(&self, _path: &str) -> FsResult<bool> {
             Ok(false)
         }
-        fn metadata(&mut self, path: &str) -> FsResult<FsMetadata> {
+        fn metadata(&self, path: &str) -> FsResult<FsMetadata> {
             Err(FsError::NotFound(path.to_owned()))
         }
-        fn read_dir(&mut self, path: &str) -> FsResult<Vec<FsEntry>> {
+        fn read_dir(&self, path: &str) -> FsResult<Vec<FsEntry>> {
             Err(FsError::NotFound(path.to_owned()))
         }
     }
@@ -284,7 +284,7 @@ fn deleted_files_get_their_old_place_and_stay_in_the_target() {
         .collect();
     let outside = tempfile::tempdir().expect("directory");
     let target = outside.path().join("target");
-    let report = recover(&mut Trash, &files, &target, &mut NoProgress).expect("recover");
+    let report = recover(&Trash, &files, &target, &mut NoProgress).expect("recover");
 
     assert_eq!((report.files, report.failures.len()), (5, 1));
     assert_eq!(names(outside.path()), ["target"]);

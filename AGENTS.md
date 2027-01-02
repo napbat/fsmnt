@@ -78,10 +78,13 @@ The root `Cargo.toml` is only the workspace. From the lowest layer to the highes
 - `fsmnt-parser-core` owns the byte parsing. It depends on no mount crate and no device crate.
 - A format crate depends only on `fsmnt-parser-core` and on other format crates. It exposes its own
   parser API and does not implement the mount traits.
-- `fsmnt-device` owns the device I/O. It knows no filesystem interface. Do not copy a parser into it. Re-export the item of
-  `fsmnt-parser-core`.
-- `fsmnt-drivers` is the `std` boundary. It translates the errors, paths, metadata and readers of a
-  parser. Only this crate and `fsmnt-fuzz` depend on a format crate.
+- `fsmnt-device` owns the device I/O. It knows no filesystem interface. Do not copy a
+  parser into it. Re-export the item of `fsmnt-parser-core`.
+- `fsmnt-drivers` translates the errors, paths, metadata and readers of a parser. Only this crate and
+  `fsmnt-fuzz` depend on a format crate.
+- Each crate up to `fsmnt-drivers` and `fsmnt-image` also serves inside the driver of an operating
+  system, so it is `no_std` (see [Crates without std](#crates-without-std)). `fsmnt-proxy`,
+  `fsmnt-host`, `fsmnt-mount`, `fsmnt` and `fsmnt-cli` need a host.
 - Only `[dev-dependencies]` name `fsmnt-testkit`.
 
 A platform crate compiles to an empty library on the other systems. Put its dependencies in
@@ -101,19 +104,47 @@ The root `Cargo.toml` holds the shared configuration. The layer policy checks ea
 Most format crates are vendored from tracium. `fs-qnx6` is first-party. All of them follow all
 rules of this file. In a vendored crate, prefer a change that also fits upstream.
 
-A format crate is `no_std` by default and must stay so. `scripts/check_formats_no_std.py` checks
-these rules. It also runs Clippy over the `no_std` feature sets, because a run over the workspace
-turns on `std` in each parser. It builds each crate for two targets that have no `std`, because a
-build for the host accepts a dependency that links `std`.
+## Crates without std
 
-- Keep `#![cfg_attr(not(feature = "std"), no_std)]`. `nt-compression` is always `#![no_std]`.
-- Take the I/O traits and `ErrorKind` from `fsmnt_parser_core::io`. The traits are those of `std::io`
-  with `std`, and those of `nostdio` without it. The `std` feature turns on `fsmnt-parser-core/std`.
+`fsmnt-parser-core`, each format crate, `fsmnt-vfs`, `fsmnt-device`, `fsmnt-image`,
+`fsmnt-driver-api` and `fsmnt-drivers` are `no_std` with `alloc` by default and must stay so.
+`scripts/check_no_std.py` checks these rules. It also runs Clippy over the `no_std` feature sets,
+because a run over the workspace turns on `std` in each crate. It builds each crate for two targets
+that have no `std`, because a build for the host accepts a dependency that links `std`.
+
+- Keep `#![cfg_attr(not(feature = "std"), no_std)]`. Above the parsers, the unit tests can use the
+  host: `#![cfg_attr(not(any(feature = "std", test)), no_std)]`. `nt-compression` is always
+  `#![no_std]`.
+- Put only what needs a host behind `std`: a path of the host, a thread, a clock. A function that
+  reads or writes a volume works without it.
+- In a parser, take the I/O traits and `ErrorKind` from `fsmnt_parser_core::io`. The traits are those
+  of `std::io` with `std`, and those of `nostdio` without it. The `std` feature turns on
+  `fsmnt-parser-core/std`.
 - Do not put `std` in the default features. Do not let another feature turn on `std`.
-- Set `default-features = false` for each format crate in `[workspace.dependencies]`. A consumer
+- Set `default-features = false` for each of these crates in `[workspace.dependencies]`. A consumer
   that needs `std` asks for it with `features = ["std"]`.
 - Put a dependency that links `std` behind the `std` feature or in `[dev-dependencies]`. The one
   exception is the feature `arbitrary`, which serves fuzz targets on a host.
+
+## Code inside a driver
+
+The crates without `std` can run in the kernel of an operating system. There, many requests use one
+volume at the same time, a stack has 12 to 24 KiB for all callers together, and an allocation can
+fail. These rules apply to the product code of those crates.
+
+- A read takes `&self`. Only a change of a volume takes `&mut self`. A volume and an open file are
+  `Send + Sync`.
+- A source of bytes is a `ReadAt` or a `WriteAt`, which has no position. A request that calls a
+  parser makes a `ReadCursor` of its own.
+- Hold no lock while you wait for a source. Keep a buffer or a cache in a
+  `fsmnt_parser_core::memory::Spare`. Each request takes one and puts it back.
+- Put no array of more than 512 bytes in a local variable. Do not recurse to a depth that the media
+  decides.
+- Return an error if an allocation fails, for each size that comes from the media or from the
+  request, and for each allocation of a read of an open file. Use `try_reserve`, or the functions of
+  `fsmnt_parser_core::memory`. `vec![..]`, `Box::new` and `push` stop the system.
+- Before you choose a dependency, look at its license. A module of the Linux kernel is GPL-2.0-only,
+  so a crate with only Apache-2.0 needs a feature that leaves it out.
 
 ## Rust guidelines
 

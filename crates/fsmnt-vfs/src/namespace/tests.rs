@@ -97,13 +97,13 @@ fn directory_listings_overlay_mount_points_and_rebase_paths() {
     let home_entries = namespace.read_dir("/home").expect("home listing");
     assert_eq!(home_entries.len(), 1);
 
-    let mut opened_root = namespace
+    let opened_root = namespace
         .open("/")
         .expect("open namespace root")
         .into_directory()
         .expect("root directory");
     let opened_entries = namespace
-        .opened_directory_entries(&mut opened_root)
+        .opened_directory_entries(&opened_root)
         .expect("opened root listing");
     assert!(
         opened_entries.iter().any(|entry| entry.name == "boot"),
@@ -151,11 +151,9 @@ fn changes_go_to_the_filesystem_that_holds_the_path() {
     namespace.attach("boot", boot).expect("attach boot");
     let writer = namespace.writer().expect("two filesystems are writable");
 
-    let mut file = writer.create_file("/home/a.txt").expect("create");
-    writer
-        .write_open_file(&mut file, 0, b"data")
-        .expect("write");
-    writer.sync_open_file(&mut file).expect("sync");
+    let file = writer.create_file("/home/a.txt").expect("create");
+    writer.write_open_file(&file, 0, b"data").expect("write");
+    writer.sync_open_file(&file).expect("sync");
     assert_eq!(
         fs::read(home_dir.path().join("a.txt")).expect("read"),
         b"data"
