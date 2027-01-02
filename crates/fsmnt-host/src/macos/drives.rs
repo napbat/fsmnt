@@ -25,9 +25,9 @@ use fsmnt_device::{
 };
 use fsmnt_hostfile::HostFile;
 
-use crate::HostDrives;
-use crate::common::{log_drives, open_device, set_access_error};
+use crate::common::{RequestRules, log_drives, open_device, open_reader, set_access_error};
 use crate::macos::iokit;
+use crate::{HostDevice, HostDrives};
 
 // ---------------------------------------------------------------------------
 // ioctl request codes from <sys/disk.h>
@@ -55,7 +55,7 @@ impl HostDrives {
     /// partition slice name or the device does not exist,
     /// [`HostDriveError::AccessDenied`] if permission is denied, or
     /// [`HostDriveError::Io`] for other I/O failures.
-    pub fn open_raw_volume(slice: &str) -> HostDriveResult<HostFile> {
+    pub fn open_raw_volume(slice: &str) -> HostDriveResult<HostDevice> {
         let name = slice
             .strip_prefix("/dev/r")
             .or_else(|| slice.strip_prefix("/dev/"))
@@ -70,16 +70,16 @@ impl HostDrives {
         // Prefer the raw character device.
         let raw_path = format!("/dev/r{name}");
         if Path::new(&raw_path).exists() {
-            return open_device(&raw_path);
+            return open_reader(&raw_path);
         }
 
         let block_path = format!("/dev/{name}");
-        open_device(&block_path)
+        open_reader(&block_path)
     }
 }
 
 impl HostDriveEnumerator for HostDrives {
-    type Reader = HostFile;
+    type Reader = HostDevice;
 
     fn enumerate_drives() -> HostDriveResult<Vec<HostDriveInfo>> {
         let mut drives = Vec::new();
@@ -141,8 +141,8 @@ impl HostDriveEnumerator for HostDrives {
         Ok(info)
     }
 
-    fn open_drive(id: &HostDriveId) -> HostDriveResult<HostFile> {
-        open_device(&format!("/dev/{}", id.as_str()))
+    fn open_drive(id: &HostDriveId) -> HostDriveResult<Self::Reader> {
+        open_reader(&format!("/dev/{}", id.as_str()))
     }
 }
 
@@ -178,6 +178,18 @@ fn is_partition_slice(name: &str) -> bool {
 // ---------------------------------------------------------------------------
 // ioctl helpers
 // ---------------------------------------------------------------------------
+
+/// A raw device (`/dev/rdisk0`) takes only whole blocks, at each address.
+pub(crate) fn request_rules(device: &HostFile) -> RequestRules {
+    let sector_size = ioctl_get_block_size(device.file().as_raw_fd())
+        .filter(|size| size.is_power_of_two())
+        // Only something that is no disk does not answer.
+        .unwrap_or(1);
+    RequestRules {
+        sector_size,
+        alignment: 1,
+    }
+}
 
 /// Returns the length of a block device in bytes.
 pub(crate) fn device_length(device: &HostFile) -> Option<u64> {
