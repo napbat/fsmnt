@@ -1,4 +1,4 @@
-//! The `volumes` command: what LVM puts together from disks.
+//! The `volumes` command: what a volume manager puts together from disks.
 
 use std::io::{self, Write};
 
@@ -31,6 +31,8 @@ struct VolumeRow {
     filesystem: Option<String>,
     /// Whether a disk of the volume is missing.
     degraded: bool,
+    /// Whether other volumes are on this one, so that it has no filesystem.
+    holds_volumes: bool,
     /// Why the volume does not open.
     error: Option<String>,
 }
@@ -73,6 +75,7 @@ pub(crate) fn handle_volumes(
         .iter()
         .map(|volume| {
             let (filesystem, error) = match volume.open() {
+                _ if volume.holds_volumes() => (None, None),
                 Ok(opened) => (opened.format().map(|format| format.to_string()), None),
                 Err(error) => (None, Some(error.to_string())),
             };
@@ -83,6 +86,7 @@ pub(crate) fn handle_volumes(
                 size_bytes: volume.size_bytes(),
                 filesystem,
                 degraded: volume.is_degraded(),
+                holds_volumes: volume.holds_volumes(),
                 error,
             }
         })
@@ -127,11 +131,14 @@ impl Report for VolumesDocument {
             "MANAGER", "NAME", "SIZE", "FILESYSTEM"
         )?;
         for volume in &self.volumes {
-            let state = match (&volume.error, volume.degraded) {
-                (Some(error), _) => error,
-                (None, true) => "a disk is missing",
-                (None, false) => "ok",
+            let mut state = match (&volume.error, volume.degraded) {
+                (Some(error), _) => error.clone(),
+                (None, true) => "a disk is missing".to_string(),
+                (None, false) => "ok".to_string(),
             };
+            if volume.holds_volumes {
+                state.push_str(", holds other volumes");
+            }
             let name = if volume.name.is_empty() {
                 &volume.id
             } else {

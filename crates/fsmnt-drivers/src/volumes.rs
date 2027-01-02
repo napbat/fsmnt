@@ -12,12 +12,18 @@ use tracing::{debug, warn};
 pub enum VolumeManager {
     /// The volume manager LVM2 of Linux.
     LinuxLvm,
+    /// The software RAID of Linux.
+    LinuxMd,
+    /// The dynamic disks of Windows.
+    WindowsLdm,
 }
 
 impl fmt::Display for VolumeManager {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.pad(match self {
             Self::LinuxLvm => "LVM",
+            Self::LinuxMd => "md",
+            Self::WindowsLdm => "LDM",
         })
     }
 }
@@ -89,7 +95,9 @@ pub struct FoundVolumes {
 #[must_use]
 pub fn find_volumes(sources: &mut [VolumeSource<'_>]) -> FoundVolumes {
     let mut found = FoundVolumes::default();
+    find::<Md>(sources, &mut found);
     find::<Lvm>(sources, &mut found);
+    find::<Ldm>(sources, &mut found);
     debug!(
         volumes = found.volumes.len(),
         unreadable = found.unreadable.len(),
@@ -196,6 +204,61 @@ impl Manager for Lvm {
             .unwrap_or_default()
             .into_iter()
             .map(|volume| (volume.name, volume.reason.to_string()))
+            .collect()
+    }
+}
+
+struct Md;
+
+impl Manager for Md {
+    const KIND: VolumeManager = VolumeManager::LinuxMd;
+    type Member = linux_md::Member;
+
+    fn read(source: &mut VolumeSource<'_>) -> Result<Option<Self::Member>, Box<dyn Error>> {
+        Ok(linux_md::Member::read(
+            &mut source.reader,
+            source.length,
+            source.sector_size,
+        )?)
+    }
+
+    fn is_same_group(left: &Self::Member, right: &Self::Member) -> bool {
+        left.group() == right.group()
+    }
+
+    fn volumes(members: &[Self::Member]) -> Result<Vec<ManagedVolume>, Box<dyn Error>> {
+        Ok(linux_md::volumes(members)?)
+    }
+}
+
+struct Ldm;
+
+impl Manager for Ldm {
+    const KIND: VolumeManager = VolumeManager::WindowsLdm;
+    const WHOLE_DISKS: bool = true;
+    type Member = nt_ldm::Member;
+
+    fn read(source: &mut VolumeSource<'_>) -> Result<Option<Self::Member>, Box<dyn Error>> {
+        Ok(nt_ldm::Member::read(
+            &mut source.reader,
+            source.length,
+            source.sector_size,
+        )?)
+    }
+
+    fn is_same_group(left: &Self::Member, right: &Self::Member) -> bool {
+        left.group() == right.group()
+    }
+
+    fn volumes(members: &[Self::Member]) -> Result<Vec<ManagedVolume>, Box<dyn Error>> {
+        Ok(nt_ldm::volumes(members)?)
+    }
+
+    fn unsupported(members: &[Self::Member]) -> Vec<(String, String)> {
+        nt_ldm::unsupported_volumes(members)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|volume| (volume.name, volume.error.to_string()))
             .collect()
     }
 }

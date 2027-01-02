@@ -135,7 +135,8 @@ pub(crate) enum Commands {
     /// List the partitions of a drive or a disk image.
     Partitions(PartitionsArgs),
 
-    /// List the volumes of LVM on disks, also the ones over several disks.
+    /// List the volumes of LVM, of Linux software RAID and of Windows dynamic
+    /// disks, also the ones over several disks.
     Volumes(VolumesArgs),
 
     /// Search a drive or a disk image for filesystems, wherever they sit.
@@ -247,7 +248,8 @@ pub(crate) struct MediaOptions {
     #[arg(long, value_name = "DRIVE:PARTITION", requires = "raw")]
     pub(crate) member: Vec<String>,
 
-    /// Open this volume of LVM instead of a partition: the name or the
+    /// Open this volume of LVM, of a RAID or of dynamic disks instead of a
+    /// partition: the name or the
     /// identifier that `fsmnt volumes` prints. Name the other disks of the
     /// volume with `--with`.
     #[arg(

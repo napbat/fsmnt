@@ -12,7 +12,8 @@ use super::{Disk, DiskError, Partition, Volume};
 /// more layers than this.
 const MAX_LAYERS: usize = 4;
 
-/// A volume of LVM, which can be on several drives and images.
+/// A volume of LVM, of Linux software RAID or of Windows dynamic disks. It can
+/// be on several drives and images.
 ///
 /// It works without the volume manager of the system, so it also reads the
 /// disks of another computer. If a disk of a RAID is missing, the bytes come
@@ -34,6 +35,7 @@ pub struct ManagedVolume {
     id: String,
     name: String,
     map: BlockMap,
+    holds_volumes: bool,
     /// The sources that the map counts.
     sources: Arc<[Source]>,
     drivers: Arc<DriverRegistry>,
@@ -110,6 +112,14 @@ impl ManagedVolume {
                 .iter()
                 .map(|volume| (Source::Volume(volume.clone()), SourceKind::Plain))
                 .collect();
+            for holder in layer.iter().flat_map(Self::used_sources) {
+                let Source::Volume(holder) = holder else {
+                    continue;
+                };
+                for volume in &mut found.volumes {
+                    volume.holds_volumes |= volume.id == holder.id;
+                }
+            }
             found.volumes.extend(layer);
         }
         Ok(found)
@@ -154,6 +164,7 @@ impl ManagedVolume {
                 id: found.volume.id,
                 name: found.volume.name,
                 map: found.volume.map,
+                holds_volumes: false,
                 sources: Arc::clone(&sources),
                 drivers: Arc::clone(drivers),
             })
@@ -182,6 +193,22 @@ impl ManagedVolume {
     #[must_use]
     pub const fn size_bytes(&self) -> u64 {
         self.map.length()
+    }
+
+    /// The sources that hold a part of the volume.
+    fn used_sources(&self) -> impl Iterator<Item = &Source> {
+        self.map
+            .segments()
+            .iter()
+            .flat_map(|segment| segment.mapping.columns().iter().flatten())
+            .map(|place| &self.sources[place.member])
+    }
+
+    /// Returns whether the volume holds other volumes, such as a RAID with LVM
+    /// on it. It then has no filesystem of its own.
+    #[must_use]
+    pub const fn holds_volumes(&self) -> bool {
+        self.holds_volumes
     }
 
     /// Returns whether a disk of the volume is missing. Another disk can have

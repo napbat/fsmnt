@@ -216,6 +216,22 @@ read in (and whether that was auto-detected), the kind of table, and where
 its entries came from — the media's own table, its GPT backup header, or a
 scan. The footer says how to mount one of the entries.
 
+### Volumes over several disks
+
+LVM, Linux software RAID and Windows dynamic disks put a volume together from
+several disks. fsmnt reads their metadata itself, so it also works for the disks
+of another computer and on another system:
+
+```sh
+fsmnt volumes disk1.img disk2.img disk3.img
+fsmnt list disk1.img --with disk2.img --with disk3.img --managed vg/root
+fsmnt mount disk1.img Z: --with disk2.img --with disk3.img --managed vg/root
+```
+
+Without a disk, `volumes` looks at all drives that it can read. A RAID works with
+as many missing disks as its level allows, and the command says so. A volume can
+also be on another one, such as LVM on a RAID.
+
 ### Mount
 
 ```sh
@@ -972,6 +988,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - `Volume::from_members` opens a filesystem on several partitions, in any mix of
   drives and images. `Volume::from_reader` opens one in any bytes, such as a
   RAID that `device::AssembledVolume` puts together.
+- `ManagedVolume::find` finds the volumes of LVM, Linux software RAID and
+  Windows dynamic disks on any mix of drives and images.
 - `FsTree` holds all files of a volume. `crates/fsmnt/examples/largest-files.rs` is a disk
   usage program in a few lines.
 - `default-features = false` leaves out the command line and the mount backends.

@@ -7,4 +7,5 @@ mod disk;
 mod drive;
 mod fstab;
 mod image;
+mod managed;
 mod support;
