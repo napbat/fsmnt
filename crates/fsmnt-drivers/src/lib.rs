@@ -123,14 +123,6 @@ mod identity;
 #[cfg(feature = "ntfs")]
 mod ntfs;
 mod patched;
-#[cfg(any(
-    feature = "apfs",
-    feature = "ext",
-    feature = "f2fs",
-    feature = "ntfs",
-    feature = "qnx6",
-))]
-mod posix;
 #[cfg(feature = "qnx6")]
 mod qnx6;
 #[cfg(all(test, feature = "all"))]
@@ -170,7 +162,7 @@ pub use fat::{FatDriver, FatFilesystem, WritableFatFilesystem};
 pub use ntfs::{NtfsDriver, NtfsFilesystem};
 pub use patched::PatchedReader;
 #[cfg(feature = "qnx6")]
-pub use qnx6::{Qnx6Driver, Qnx6Filesystem, WritableQnx6Filesystem};
+pub use qnx6::{Qnx6Driver, Qnx6Filesystem};
 pub use volumes::{
     FoundVolume, FoundVolumes, SourceKind, UnreadableVolume, VolumeError, VolumeManager,
     VolumeSource, find_volumes,
