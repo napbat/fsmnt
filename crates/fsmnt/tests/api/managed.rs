@@ -258,7 +258,7 @@ fn a_volume_has_a_name_and_an_identifier() {
     let directory = tempfile::tempdir().expect("temp dir");
     let disks = disks(directory.path());
     let mut found = find(&disks.iter().collect::<Vec<_>>());
-    let names: Vec<_> = found.volumes.iter().map(|volume| volume.name()).collect();
+    let names: Vec<_> = found.volumes.iter().map(ManagedVolume::name).collect();
     let (name, id) = (names[1].to_owned(), found.volumes[1].id().to_owned());
     for select in [&name, &id] {
         assert_eq!(found.by_name(select).expect("the volume").id(), id);
