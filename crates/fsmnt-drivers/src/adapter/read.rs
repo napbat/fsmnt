@@ -2,8 +2,8 @@
 
 use std::io::{self, Read, Seek, SeekFrom};
 
-use fsmnt_core::{FsError, FsResult};
 use fsmnt_parser_core::io::FsReadSeek;
+use fsmnt_vfs::{FsError, FsResult};
 
 /// Largest single allocation `read_up_to` makes before it has seen data:
 /// files past this size are read in growing steps instead of one buffer.

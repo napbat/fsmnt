@@ -141,7 +141,7 @@ cargo build --release        # binaries at target/release/fsmnt and fsmnt-proxy-
 To install straight from git instead (the crate is not on crates.io):
 
 ```sh
-cargo install --git https://github.com/napbat/fsmnt --locked fsmnt fsmnt-proxy
+cargo install --git https://github.com/napbat/fsmnt --locked fsmnt-cli fsmnt-proxy
 ```
 
 `fsmnt` is the CLI, `fsmnt-proxy` provides `fsmnt-proxy-server`. Building on
@@ -215,6 +215,22 @@ The header line names the source and its size, the sector size the table was
 read in (and whether that was auto-detected), the kind of table, and where
 its entries came from — the media's own table, its GPT backup header, or a
 scan. The footer says how to mount one of the entries.
+
+### Volumes over several disks
+
+LVM, Linux software RAID and Windows dynamic disks put a volume together from
+several disks. fsmnt reads their metadata itself, so it also works for the disks
+of another computer and on another system:
+
+```sh
+fsmnt volumes disk1.img disk2.img disk3.img
+fsmnt list disk1.img --with disk2.img --with disk3.img --managed vg/root
+fsmnt mount disk1.img Z: --with disk2.img --with disk3.img --managed vg/root
+```
+
+Without a disk, `volumes` looks at all drives that it can read. A RAID works with
+as many missing disks as its level allows, and the command says so. A volume can
+also be on another one, such as LVM on a RAID.
 
 ### Mount
 
@@ -972,13 +988,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - `Volume::from_members` opens a filesystem on several partitions, in any mix of
   drives and images. `Volume::from_reader` opens one in any bytes, such as a
   RAID that `device::AssembledVolume` puts together.
-- `FsTree` holds all files of a volume. `examples/largest-files.rs` is a disk
+- `ManagedVolume::find` finds the volumes of LVM, Linux software RAID and
+  Windows dynamic disks on any mix of drives and images.
+- `FsTree` holds all files of a volume. `crates/fsmnt/examples/largest-files.rs` is a disk
   usage program in a few lines.
 - `default-features = false` leaves out the command line and the mount backends.
   The program then needs neither FUSE nor Dokan.
 
-`fsmnt_core::TargetFilesystem` is the trait a mountable filesystem implements,
-and `fsmnt_device::DriverRegistry` is the plug-in point — register your own
+`fsmnt_vfs::TargetFilesystem` is the trait a mountable filesystem implements,
+and `fsmnt_driver_api::DriverRegistry` is the plug-in point — register your own
 `FilesystemDriver` alongside or instead of the built-in ones and hand the
 registry to `Disk::with_drivers`, `open_device_partition` or `open_image`.
 
@@ -1006,7 +1024,7 @@ so: `OpenedImage::layout_origin` and `OpenedPartition::layout_origin` are a
 or a bare byte offset. `OpenedImage` and `OpenedPartition` also report
 `truncated_by`, the bytes the opened filesystem claims that its window does
 not hold — `missing_filesystem_bytes` is the same comparison on its own.
-Every container implements the object-safe `fsmnt_device::ImageContainer`
+Every container implements the object-safe `fsmnt_ImageContainer`
 trait, so raw, EWF, VHD, and VHDX readers share one typed virtual-media
 boundary. The umbrella open functions return `OpenImageError`, retaining the
 failed path, decoded offset, detected layout, and underlying container or
@@ -1018,28 +1036,33 @@ Diagnostics reach library users through
 claimed the media, which logical volume was chosen), `info` for progress and
 outcomes, `warn` for anything a record has to keep — and none of them prints
 to stdout or stderr on its own. Install any subscriber to see them; the CLI's
-is in `src/cli/logging.rs`.
+is in `crates/fsmnt-cli/src/logging.rs`.
 
 ## Workspace layout
 
-The root package `fsmnt` is the umbrella library plus a thin CLI. Members live
-under `crates/`:
+The root is only a Cargo workspace. Each layer is a crate below `crates/`, and a
+program can take the library or only the layers that it needs:
 
 | Crate | Role |
 |-------|------|
-| `fsmnt-core` | `TargetFilesystem` trait, entry/metadata types, host-directory backend, fstab namespaces |
-| `fsmnt-parser-core` | `no_std` parser foundation: reader/error traits, boot-sector detection, GPT/MBR |
-| `fsmnt-device` | block-device abstraction, raw/EWF/VHD/VHDX image readers, disk layout, partition readers, driver registry |
-| `fsmnt-device-windows` / `-linux` / `-macos` | per-OS drive enumeration, raw opening, logical-volume resolution |
-| `fsmnt-proxy` | privileged handle-passing helper and its elevated server |
-| `fsmnt-fuse` / `fsmnt-dokan` | mount backends |
-| `fsmnt-drivers` | adapters binding the format parsers to `TargetFilesystem` |
-| `fsmnt-testkit` | cross-crate test readers, fixtures, synthetic block devices |
+| `fsmnt` | the library: disks, partitions, volumes, scans and mounts |
+| `fsmnt-cli` | the program `fsmnt` |
+| `fsmnt-vfs` | the filesystem traits, the file tree, the host-directory backend |
+| `fsmnt-device` | the bytes of a disk: partitions, damaged media, volumes over several disks |
+| `fsmnt-image` | raw, EWF, VHD and VHDX readers, and the image writer |
+| `fsmnt-driver-api` | the plug-in point for filesystem drivers |
+| `fsmnt-drivers` | the drivers for the formats below |
+| `fsmnt-host` | the drives and volumes of this computer |
+| `fsmnt-mount` | the mount backends, FUSE and Dokan |
+| `fsmnt-proxy` | the privileged read helper and its server |
+| `fsmnt-parser-core` | `no_std` parser foundation: reader and error traits, detection, GPT and MBR |
+| `fsmnt-testkit` | test readers, fixtures, synthetic block devices |
 | `fsmnt-fuzz` | libFuzzer targets ([details](crates/fsmnt-fuzz/README.md)) |
 | `crates/formats/*` | the format parsers themselves ([details](crates/formats/README.md)) |
 
 The parsers (`fs-ntfs`, `fs-fat`, `fs-exfat`, `fs-ext`, `fs-apfs`, `fs-btrfs`,
-`fs-qnx6`, `nt-bitlocker`, `nt-compression`, `linux-fscrypt`) are `no_std` by
+`fs-qnx6`, `linux-md`, `linux-lvm`, `nt-ldm`, `nt-bitlocker`, `nt-compression`,
+`linux-fscrypt`) are `no_std` by
 default with `std` behind a feature. `linux-fscrypt` is not a
 parser but the kernel's file-based-encryption layer, which sits above the
 filesystem drivers and is shared by all of them — `fs-ext` supplies only the

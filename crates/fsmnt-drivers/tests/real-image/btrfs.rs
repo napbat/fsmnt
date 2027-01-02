@@ -4,13 +4,11 @@ use std::fs::File;
 use std::io::SeekFrom;
 use std::path::Path;
 
-use fsmnt_core::{FsEntryFlags, TargetFilesystem};
-use fsmnt_device::{
-    DetectedBootSector, DeviceMember, DeviceSet, FilesystemDriver, FilesystemOpenOptions,
-    FilesystemRoot, SourceMemberId,
-};
+use fsmnt_device::{DetectedBootSector, DeviceMember, DeviceSet, SourceMemberId};
+use fsmnt_driver_api::{FilesystemDriver, FilesystemOpenOptions, FilesystemRoot};
 use fsmnt_drivers::{BtrfsDriver, BtrfsFilesystem};
 use fsmnt_testkit::{Cursor, fixture_path, read_optional_fixture};
+use fsmnt_vfs::{FsEntryFlags, TargetFilesystem};
 
 const FIXTURE: &str = "../formats/fs-btrfs/testdata/btrfs-basic.img";
 const SUBVOLUME_FIXTURE: &str = "../formats/fs-btrfs/testdata/btrfs-subvolumes.img";

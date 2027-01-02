@@ -11,8 +11,9 @@
 
 use nt_bitlocker::{BitLockerVolume, Credential, UnlockMethod};
 
-use fsmnt_core::{FsError, FsResult, TargetFilesystem};
-use fsmnt_device::{DetectedBootSector, DeviceReader, FilesystemDriver};
+use fsmnt_device::{DetectedBootSector, DeviceReader};
+use fsmnt_driver_api::FilesystemDriver;
+use fsmnt_vfs::{FsError, FsResult, TargetFilesystem};
 use tracing::debug;
 
 use crate::ntfs::NtfsFilesystem;

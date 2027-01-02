@@ -44,29 +44,32 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 
 ## Crates
 
-The root package `fsmnt` is the library that re-exports the member crates and holds the platform
-dispatch (`src/lib.rs`). Its program (`src/main.rs`) is a thin command line over the library.
+The root `Cargo.toml` is only the workspace. From the lowest layer to the highest:
 
-- `fsmnt-core`: the `TargetFilesystem` trait and its optional write side `WritableFilesystem`, the
-  entry and metadata types, the host-directory backend `DirFilesystem`, the `MountConfig` of the
-  backends, and the listing filters. It is platform-neutral.
 - `fsmnt-parser-core`: the `no_std` parser foundation. It holds the reader and error traits, the
-  traversal interfaces, the BPB and filesystem detection, and the GPT and MBR structures.
-- `fsmnt-device`: the block devices. It holds `HostDriveEnumerator`, `Disk`, `PartitionReader`, the
-  image readers, the source graph, the device sets, and `FilesystemDriver` with `DriverRegistry`.
-  It re-exports the device-facing parsing API of `fsmnt-parser-core`. It ships no filesystem
-  driver: a consumer registers each driver.
-- `fsmnt-device-windows`, `fsmnt-device-linux`, `fsmnt-device-macos`: the drive enumeration, the raw
-  open, and the resolution from a partition extent to the logical block views of the system.
-- `fsmnt-proxy`: the privileged read helper. A drive crate first tries direct access. If the system
+  traversal interfaces, the detection of filesystems, the GPT and MBR structures, and the `BlockMap`
+  of a volume over several disks.
+- `crates/formats/*`: one parser for each format, and the layers that they share (`nt-compression`,
+  `linux-fscrypt`). `fs-*` read a filesystem. `linux-md`, `linux-lvm` and `nt-ldm` read the metadata
+  of a volume manager. The directory is not a crate.
+- `fsmnt-vfs`: the `TargetFilesystem` trait and its optional write side `WritableFilesystem`, the
+  entries, the handles, the `FsTree`, the host-directory backend `DirFilesystem`, and the
+  `MountConfig`.
+- `fsmnt-device`: the bytes of a disk. It holds the drive traits, the partition readers, the readers
+  for damaged media, and `AssembledVolume` for a volume over several disks. It re-exports the
+  device-facing parsing API of `fsmnt-parser-core`.
+- `fsmnt-image`: the readers and the writer of disk images.
+- `fsmnt-driver-api`: `FilesystemDriver` and `DriverRegistry`, the plug-in point for drivers.
+- `fsmnt-drivers`: the drivers for the formats of this repository.
+- `fsmnt-proxy`: the privileged read helper. `fsmnt-host` first tries direct access. If the system
   denies it, the crate gets a read-only handle from the elevated `fsmnt-proxy-server`.
-- `fsmnt-fuse`, `fsmnt-dokan`: the mount backends for Unix (FUSE) and Windows (Dokan).
-- `fsmnt-drivers`: the adapters from the format parsers to `TargetFilesystem` and
-  `FilesystemDriver`.
+- `fsmnt-host`: the drives and volumes of this computer, with one module for each system.
+- `fsmnt-mount`: the mount backends, FUSE on Unix and Dokan on Windows.
+- `fsmnt`: the library that puts these together (`Disk`, `Partition`, `Volume`).
+- `fsmnt-cli`: the program `fsmnt`, a thin command line over the library. Each command has a module
+  in `src/commands/`.
 - `fsmnt-testkit`: the test readers, the fixture helpers and the synthetic block devices.
 - `fsmnt-fuzz`: the libFuzzer targets.
-- `crates/formats/*`: the filesystem parsers and the layers that they share. The directory is not a
-  crate. `nt-compression` and `linux-fscrypt` are shared layers, not parsers.
 
 ## Layers
 
@@ -75,7 +78,7 @@ dispatch (`src/lib.rs`). Its program (`src/main.rs`) is a thin command line over
 - `fsmnt-parser-core` owns the byte parsing. It depends on no mount crate and no device crate.
 - A format crate depends only on `fsmnt-parser-core` and on other format crates. It exposes its own
   parser API and does not implement the mount traits.
-- `fsmnt-device` owns the device I/O. Do not copy a parser into it. Re-export the item of
+- `fsmnt-device` owns the device I/O. It knows no filesystem interface. Do not copy a parser into it. Re-export the item of
   `fsmnt-parser-core`.
 - `fsmnt-drivers` is the `std` boundary. It translates the errors, paths, metadata and readers of a
   parser. Only this crate and `fsmnt-fuzz` depend on a format crate.

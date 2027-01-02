@@ -8,9 +8,9 @@ use std::path::Path;
 
 use fs_ext::io::{Read, Seek};
 use fs_ext::{Ext, ExtError};
-use fsmnt_core::{FsEntry, FsEntryFlags, FsMetadata, FsResult};
 use fsmnt_parser_core::iter::FsTryIterator;
 use fsmnt_parser_core::traverse::{EntryKind, FsDirectory};
+use fsmnt_vfs::{FsEntry, FsEntryFlags, FsMetadata, FsResult};
 use tracing::debug;
 
 use super::{Reader, map_ext_error, metadata_of};

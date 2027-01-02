@@ -1,0 +1,23 @@
+[package]
+name = "linux-lvm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+crc32fast = { workspace = true }
+fsmnt-parser-core = { workspace = true, default-features = false }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+# Unpacks the recorded metadata of testdata/real.gz.
+flate2 = { workspace = true }
+
+[features]
+default = []
+std = ["crc32fast/std", "fsmnt-parser-core/std", "thiserror/std"]
+
+[lints]
+workspace = true

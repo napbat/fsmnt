@@ -10,12 +10,13 @@ use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use fs_fat::{Fat, FatAttributes, FatFileValue, FatTime};
-use fsmnt_core::{
+use fsmnt_device::{DetectedBootSector, DeviceReader};
+use fsmnt_driver_api::FilesystemDriver;
+use fsmnt_parser_core::iter::FsTryIterator;
+use fsmnt_vfs::{
     FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, OpenedDirectory, OpenedFile,
     OpenedTarget, TargetFilesystem, normalize_path,
 };
-use fsmnt_device::{DetectedBootSector, DeviceReader, FilesystemDriver};
-use fsmnt_parser_core::iter::FsTryIterator;
 use tracing::debug;
 
 use crate::adapter::{

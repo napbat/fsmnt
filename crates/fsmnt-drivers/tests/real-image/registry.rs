@@ -8,12 +8,13 @@
 use std::io::Cursor;
 use std::path::PathBuf;
 
-use fsmnt_core::TargetFilesystem;
 use fsmnt_device::{
-    DetectedBootSector, FS_DETECT_PROBE_SIZE, FilesystemOpenOptions, PartitionReader,
-    detect_boot_sector_at, ext_backup_superblock_at,
+    DetectedBootSector, FS_DETECT_PROBE_SIZE, PartitionReader, detect_boot_sector_at,
+    ext_backup_superblock_at,
 };
+use fsmnt_driver_api::FilesystemOpenOptions;
 use fsmnt_drivers::{ExtFilesystem, default_registry};
+use fsmnt_vfs::TargetFilesystem;
 
 /// Load a fixture image from a sibling vendored crate, or `None` if the
 /// fixture has not been generated.

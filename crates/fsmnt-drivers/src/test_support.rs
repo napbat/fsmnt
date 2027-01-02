@@ -1,6 +1,6 @@
 //! Shared assertions for adapter contract tests.
 
-use fsmnt_core::TargetFilesystem;
+use fsmnt_vfs::TargetFilesystem;
 
 /// Opens `path` two times and reads `(offset, content)` of `later` through the
 /// second handle, then `earlier` through the first.

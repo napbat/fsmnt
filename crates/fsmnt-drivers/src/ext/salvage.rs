@@ -19,7 +19,7 @@ use std::path::Path;
 
 use fs_ext::io::{Read, Seek, SeekFrom};
 use fs_ext::{Ext, ExtInode};
-use fsmnt_core::{FsEntry, FsEntryFlags, FsMetadata};
+use fsmnt_vfs::{FsEntry, FsEntryFlags, FsMetadata};
 use tracing::warn;
 
 use super::{Reader, metadata_of};

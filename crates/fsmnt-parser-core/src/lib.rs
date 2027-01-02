@@ -12,6 +12,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod block_map;
 pub mod bytes;
 mod checksum;
 /// Error types shared by filesystem parsers.

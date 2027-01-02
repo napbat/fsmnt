@@ -12,7 +12,7 @@
 //! the source, and nothing is written back.
 
 use fs_ext::io::{Read, Seek, SeekFrom};
-use fsmnt_core::{FsError, FsResult};
+use fsmnt_vfs::{FsError, FsResult};
 use tracing::debug;
 
 use crate::adapter::read_available;

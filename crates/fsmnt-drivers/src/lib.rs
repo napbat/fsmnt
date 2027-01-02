@@ -5,9 +5,9 @@
 //! `fsmnt-parser-core` foundation) and the two traits the mount stack is
 //! built on:
 //!
-//! - [`TargetFilesystem`](fsmnt_core::TargetFilesystem) — the read-only
+//! - [`TargetFilesystem`](fsmnt_vfs::TargetFilesystem) — the read-only
 //!   file-tree interface the mount backends consume.
-//! - [`FilesystemDriver`](fsmnt_device::FilesystemDriver) — the plug-in
+//! - [`FilesystemDriver`](fsmnt_driver_api::FilesystemDriver) — the plug-in
 //!   point that turns a partition-scoped reader plus a
 //!   [`DetectedBootSector`](fsmnt_device::DetectedBootSector) into a
 //!   mountable filesystem.
@@ -32,12 +32,12 @@
 //! let registry = default_registry();
 //! let reader = Box::new(std::io::Cursor::new(Vec::new()));
 //! let fs = registry.open(reader, DetectedBootSector::Ntfs)?;
-//! # Ok::<(), fsmnt_core::FsError>(())
+//! # Ok::<(), fsmnt_vfs::FsError>(())
 //! ```
 //!
 //! # `BitLocker` credentials
 //!
-//! [`FilesystemDriver::open`](fsmnt_device::FilesystemDriver::open) takes no
+//! [`FilesystemDriver::open`](fsmnt_driver_api::FilesystemDriver::open) takes no
 //! credentials, so they live on the driver itself.  Build a
 //! [`BitLockerDriver`] with the credentials you have and hand it to
 //! [`registry_with_bitlocker`]:
@@ -53,7 +53,7 @@
 //! # Registering your own driver
 //!
 //! [`DriverRegistry`] stays open: start from [`default_registry`] and push
-//! additional [`FilesystemDriver`](fsmnt_device::FilesystemDriver)
+//! additional [`FilesystemDriver`](fsmnt_driver_api::FilesystemDriver)
 //! implementations, or build an empty registry and register only what you
 //! need.  Drivers are consulted in registration order, so a driver added
 //! before the defaults wins for the types it claims.
@@ -73,6 +73,7 @@ mod patched;
 mod qnx6;
 #[cfg(test)]
 mod test_support;
+mod volumes;
 
 pub use apfs::{ApfsDriver, ApfsFilesystem, VolumeSelector};
 pub use bitlocker::BitLockerDriver;
@@ -83,8 +84,12 @@ pub use fat::{FatDriver, FatFilesystem};
 pub use ntfs::{NtfsDriver, NtfsFilesystem};
 pub use patched::PatchedReader;
 pub use qnx6::{Qnx6Driver, Qnx6Filesystem};
+pub use volumes::{
+    FoundVolume, FoundVolumes, SourceKind, UnreadableVolume, VolumeManager, VolumeSource,
+    find_volumes,
+};
 
-use fsmnt_device::DriverRegistry;
+use fsmnt_driver_api::DriverRegistry;
 
 /// A registry holding every driver that needs no configuration.
 ///
@@ -120,7 +125,7 @@ pub fn registry_with_bitlocker(driver: BitLockerDriver) -> DriverRegistry {
 mod tests {
     use super::*;
     use fsmnt_device::DetectedBootSector as D;
-    use fsmnt_device::FilesystemDriver;
+    use fsmnt_driver_api::FilesystemDriver;
 
     #[test]
     fn each_driver_has_a_stable_name_and_supports_only_its_own_types() {
