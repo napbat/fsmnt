@@ -1,160 +1,252 @@
-//! Opens volumes and reads files, as the driver of a system does for a request.
+//! Opens volumes, and lists and reads them, as the driver of a system does for a
+//! request.
 
 use alloc::boxed::Box;
+use alloc::vec;
 
 use fsmnt_device::{DetectedBootSector, ReadAt, detect_boot_sector_at};
 use fsmnt_driver_api::{DriverRegistry, FilesystemOpenOptions, FscryptKeySpec};
-use fsmnt_drivers::default_registry;
+use fsmnt_drivers::{BitLockerDriver, registry_with_bitlocker};
 use fsmnt_parser_core::memory::try_box;
-use fsmnt_vfs::{FsEntry, FsErrorKind, FsResult, OpenedFile, OpenedTarget, TargetFilesystem};
+use fsmnt_vfs::{FsError, FsResult, OpenedFile, TargetFilesystem};
 use sha2::{Digest, Sha512};
 
-use super::{HEAP, console, stack};
+use super::changes;
+use super::console;
+use super::examine::{Limit, examine};
+use super::image::{Image, image};
+use super::managed;
+use super::requests::{self, Source};
 
-/// The most stack that an operation may use. A thread of the Windows kernel has
-/// 24 KiB, and one of Linux has 16 KiB, for all layers together.
-const STACK_LIMIT: usize = 12 * 1024;
+/// The lines `1` to `3000`.
+pub(super) static NUMBERS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/numbers.txt"));
 
-static EXT: &[u8] = include_bytes!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../formats/fs-ext/testdata/ext4-fscrypt.img"
-));
-static EXFAT: &[u8] = include_bytes!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../formats/fs-exfat/testdata/testfs1"
-));
-
-/// A file in a directory of an image.
-struct Case {
-    image: &'static [u8],
-    format: DetectedBootSector,
+/// A file of a volume.
+pub(super) struct Case {
+    pub(super) name: &'static str,
+    pub(super) format: DetectedBootSector,
     /// The text whose hash is the master key of the file.
-    key: Option<&'static str>,
-    directory: &'static str,
-    name: &'static str,
-    path: &'static str,
-    content: &'static [u8],
+    pub(super) key: Option<&'static str>,
+    pub(super) path: &'static str,
+    /// The start of the file.
+    pub(super) content: &'static [u8],
 }
 
-const CASES: [Case; 4] = [
-    Case {
-        image: EXFAT,
-        format: DetectedBootSector::ExFat,
-        key: None,
-        directory: "/",
-        name: "hello.txt",
-        path: "/hello.txt",
-        content: b"Hello, exFAT!",
-    },
+static CASES: [(Image, Case); 10] = [
+    (
+        image!("apfs"),
+        Case::new(
+            "APFS",
+            DetectedBootSector::Apfs,
+            "/docs/numbers.txt",
+            NUMBERS,
+        ),
+    ),
+    (
+        image!("bitlocker"),
+        Case::new(
+            "BitLocker",
+            DetectedBootSector::BitLocker,
+            "/docs/new.txt",
+            b"new\nnew\n",
+        ),
+    ),
+    (
+        image!("btrfs"),
+        Case::new(
+            "Btrfs with zstd",
+            DetectedBootSector::Btrfs,
+            "/docs/numbers.txt",
+            NUMBERS,
+        ),
+    ),
+    (
+        image!("exfat"),
+        Case::new(
+            "exFAT",
+            DetectedBootSector::ExFat,
+            "/hello.txt",
+            b"Hello, exFAT!",
+        ),
+    ),
     // AES-256-XTS, and names with AES-256-CTS.
-    Case {
-        image: EXT,
-        format: DetectedBootSector::Ext,
-        key: Some("tracium-fscrypt-v2-fixture"),
-        directory: "/v2_dir",
-        name: "hello.txt",
-        path: "/v2_dir/hello.txt",
-        content: b"v2 hello\n",
-    },
-    Case {
-        image: EXT,
-        format: DetectedBootSector::Ext,
-        key: Some("tracium-fscrypt-v2-adiantum-fixture"),
-        directory: "/v2_adiantum_dir",
-        name: "hello.txt",
-        path: "/v2_adiantum_dir/hello.txt",
-        content: b"adiantum hello\n",
-    },
-    Case {
-        image: EXT,
-        format: DetectedBootSector::Ext,
-        key: Some("tracium-fscrypt-v2-hctr2-fixture"),
-        directory: "/v2_hctr2_dir",
-        name: "hello.txt",
-        path: "/v2_hctr2_dir/hello.txt",
-        content: b"hctr2 hello\n",
-    },
+    (
+        image!("ext"),
+        Case {
+            key: Some("tracium-fscrypt-v2-fixture"),
+            ..Case::new(
+                "ext4",
+                DetectedBootSector::Ext,
+                "/v2_dir/hello.txt",
+                b"v2 hello\n",
+            )
+        },
+    ),
+    (
+        image!("ext"),
+        Case {
+            key: Some("tracium-fscrypt-v2-adiantum-fixture"),
+            ..Case::new(
+                "ext4 with Adiantum",
+                DetectedBootSector::Ext,
+                "/v2_adiantum_dir/hello.txt",
+                b"adiantum hello\n",
+            )
+        },
+    ),
+    (
+        image!("ext"),
+        Case {
+            key: Some("tracium-fscrypt-v2-hctr2-fixture"),
+            ..Case::new(
+                "ext4 with HCTR2",
+                DetectedBootSector::Ext,
+                "/v2_hctr2_dir/hello.txt",
+                b"hctr2 hello\n",
+            )
+        },
+    ),
+    (
+        image!("ntfs"),
+        Case::new(
+            "NTFS",
+            DetectedBootSector::Ntfs,
+            "/docs/new.txt",
+            b"new\nnew\n",
+        ),
+    ),
+    (
+        image!("qnx6"),
+        Case::new(
+            "QNX6",
+            DetectedBootSector::Qnx6,
+            "/subdir/inner.txt",
+            b"inside the subdirectory\n",
+        ),
+    ),
+    (
+        image!("qnx6"),
+        Case::new(
+            "QNX6 with an indirect block",
+            DetectedBootSector::Qnx6,
+            "/indirect.bin",
+            [[0; 512], [1; 512]].as_flattened(),
+        ),
+    ),
 ];
 
-/// Checks each case. A wrong result panics, which ends the kernel.
+static MANAGED: Case = Case::new(
+    "ext2 on LVM on RAID 5",
+    DetectedBootSector::Ext,
+    "/numbers",
+    NUMBERS,
+);
+static DEGRADED: Case = Case::new(
+    "the same without a disk",
+    DetectedBootSector::Ext,
+    "/numbers",
+    NUMBERS,
+);
+
+/// Checks each volume. A wrong result panics, which ends the kernel.
 pub(super) fn check() {
     // A driver makes its registry one time, when the system loads it.
-    let registry = default_registry();
-    for case in &CASES {
-        console::print(format_args!("{}\n", case.path));
-        case.check(&registry);
+    let registry = registry_with_bitlocker(BitLockerDriver::new());
+    for (image, case) in &CASES {
+        case.check(&registry, || Ok(try_box(Source(*image))?));
     }
+    let disks = [image!("raid-1"), image!("raid-2"), image!("raid-3")];
+    MANAGED.check(&registry, || Ok(try_box(Source(managed::volume(&disks)?))?));
+    DEGRADED.check(&registry, || {
+        Ok(try_box(Source(managed::volume(&disks[1..])?))?)
+    });
+    changes::check(&registry);
 }
 
 impl Case {
-    fn check(&self, registry: &DriverRegistry) {
+    pub(super) const fn new(
+        name: &'static str,
+        format: DetectedBootSector,
+        path: &'static str,
+        content: &'static [u8],
+    ) -> Self {
+        Self {
+            name,
+            format,
+            key: None,
+            path,
+            content,
+        }
+    }
+
+    /// Opens the volume, lists the directory of the file and reads the file.
+    pub(super) fn check(
+        &'static self,
+        registry: &DriverRegistry,
+        source: impl Fn() -> FsResult<Box<dyn ReadAt>>,
+    ) {
+        console::print(format_args!("{}\n", self.name));
         let keys = self.key.map(|text| {
             let key: [u8; 64] = Sha512::digest(text).into();
             FscryptKeySpec::v2(key.to_vec())
         });
         let options = FilesystemOpenOptions::new().with_fscrypt_keys(keys.into_iter().collect());
-
-        let detected = examine("detect", || Ok(detect_boot_sector_at(self.image, 0)?));
-        assert_eq!(detected, self.format);
-        let volume = examine("open the volume", || {
-            let source: Box<dyn ReadAt> = try_box(self.image)?;
+        let open = || {
+            let source = source()?;
+            let detected = detect_boot_sector_at(&source, 0)?;
+            assert_eq!(detected, self.format);
             registry.open_with_options(source, detected, &options)
-        });
-        let entries = examine("list the directory", || volume.read_dir(self.directory));
-        assert!(has_file(&entries, self.name), "{entries:?}");
+        };
+
+        let volume = examine("open the volume", Limit::Open, open);
+        examine("list the directory", Limit::Request, || self.list(&*volume));
+        let mut buffer = vec![0; self.content.len()];
         // The first read also makes the cipher and the caches.
-        let file = examine("open the file and read it", || {
+        let file = examine("open the file and read it", Limit::Request, || {
             let file = self.open(&*volume)?;
-            self.read(&*volume, &file)?;
+            self.read(&*volume, &file, &mut buffer)?;
             Ok(file)
         });
-        examine("read it again", || self.read(&*volume, &file));
+        examine("read it again", Limit::Request, || {
+            self.read(&*volume, &file, &mut buffer)
+        });
+        requests::check(self, open().expect("open the volume again"));
     }
 
-    fn open(&self, volume: &dyn TargetFilesystem) -> FsResult<OpenedFile> {
-        match volume.open(self.path)? {
-            OpenedTarget::File(file) => Ok(file),
-            OpenedTarget::Directory(_) => panic!("{} is a directory", self.path),
+    pub(super) fn list(&self, volume: &dyn TargetFilesystem) -> FsResult<()> {
+        let (directory, name) = self.path.rsplit_once('/').expect("an absolute path");
+        let entries = volume.read_dir(if directory.is_empty() { "/" } else { directory })?;
+        let found = entries
+            .iter()
+            .any(|entry| entry.name == name && !entry.metadata.is_dir);
+        assert!(found, "{name} is not in {entries:?}");
+        Ok(())
+    }
+
+    pub(super) fn open(&self, volume: &dyn TargetFilesystem) -> FsResult<OpenedFile> {
+        volume.open(self.path)?.into_file()
+    }
+
+    pub(super) fn read(
+        &self,
+        volume: &dyn TargetFilesystem,
+        file: &OpenedFile,
+        buffer: &mut [u8],
+    ) -> FsResult<()> {
+        buffer.fill(0xFF);
+        let mut filled = 0;
+        while filled < buffer.len() {
+            match volume.read_open_file(file, filled as u64, &mut buffer[filled..])? {
+                0 => break,
+                count => filled += count,
+            }
         }
-    }
-
-    fn read(&self, volume: &dyn TargetFilesystem, file: &OpenedFile) -> FsResult<()> {
-        let mut buffer = [0; 64];
-        let count = volume.read_open_file(file, 0, &mut buffer)?;
-        assert!(buffer[..count].starts_with(self.content), "{buffer:?}");
+        assert!(buffer == self.content, "{} has wrong content", self.path);
         Ok(())
     }
 }
 
-fn has_file(entries: &[FsEntry], name: &str) -> bool {
-    entries
-        .iter()
-        .any(|entry| entry.name == name && !entry.metadata.is_dir)
-}
-
-/// Returns the result of `operation`. Each of its allocations fails one time,
-/// which must give an error and not stop the kernel.
-fn examine<T>(name: &str, operation: impl Fn() -> FsResult<T>) -> T {
-    let (result, depth) = stack::depth(&operation);
-    let result = result.unwrap_or_else(|error| panic!("{name}: {error}"));
-
-    let mut number = 0;
-    loop {
-        HEAP.watch(Some(number));
-        let attempt = operation();
-        let count = HEAP.stop();
-        match attempt {
-            Ok(_) if count <= number => break,
-            // An operation can do without the memory.
-            Ok(_) => {}
-            Err(error) if error.kind() == FsErrorKind::OutOfMemory => {}
-            Err(error) => panic!("{name}: without allocation {number}: {error}"),
-        }
-        number += 1;
-    }
-    console::print(format_args!(
-        "  {name}: {number} allocations, {depth} bytes of stack\n"
-    ));
-    assert!(depth <= STACK_LIMIT, "{name} uses too much stack");
-    result
+/// Converts an error that only a mistake of the kernel causes.
+pub(super) fn unexpected(error: impl core::error::Error + Send + Sync + 'static) -> FsError {
+    FsError::format(error)
 }

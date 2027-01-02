@@ -1,8 +1,13 @@
 //! The start and the end of the kernel.
 
 mod boot;
+mod changes;
 mod console;
+mod examine;
 mod heap;
+mod image;
+mod managed;
+mod requests;
 mod stack;
 mod volumes;
 
@@ -16,6 +21,7 @@ static HEAP: Heap = Heap::new();
 /// The start code calls this one time, on the stack of [`stack`].
 extern "C" fn main() -> ! {
     volumes::check();
+    examine::finish();
     console::print(format_args!("all is well\n"));
     console::exit(console::Status::Good)
 }

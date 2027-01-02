@@ -182,7 +182,10 @@ jobs:
           python3 scripts/check_layer_policy.py --self-test
           python3 scripts/check_layer_policy.py
       - name: The layers below the host stay no_std
-        run: python3 scripts/check_no_std.py
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends qemu-system-x86
+          python3 scripts/check_no_std.py
       - name: Actions use a major tag
         run: |
           if grep --recursive --perl-regexp '^\s*-?\s*uses:\s*(?!\./)[^\s#]+@(?!v\d+(\s|$))' .github; then

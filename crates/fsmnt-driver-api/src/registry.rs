@@ -1,13 +1,17 @@
 //! The set of drivers that a program knows.
 
-use std::fmt;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::fmt;
 
 use fsmnt_vfs::{FsError, FsResult, TargetFilesystem};
 use tracing::debug;
 
-use fsmnt_device::{DetectedBootSector, DeviceMember, DeviceReader, DeviceSet, DeviceWriter};
+use fsmnt_device::{DetectedBootSector, DeviceMember, DeviceSet, ReadAt, WriteAt};
 
-use crate::{FilesystemDriver, FilesystemOpenOptions, ResolvedFilesystem, ResolvedMemberDiscovery};
+use crate::{
+    FilesystemDriver, FilesystemOpenOptions, OpenError, ResolvedFilesystem, ResolvedMemberDiscovery,
+};
 
 /// An ordered collection of [`FilesystemDriver`]s.
 ///
@@ -68,7 +72,7 @@ impl DriverRegistry {
     /// the selected driver fails to open the partition.
     pub fn open(
         &self,
-        reader: Box<dyn DeviceReader>,
+        reader: Box<dyn ReadAt>,
         detected: DetectedBootSector,
     ) -> FsResult<Box<dyn TargetFilesystem>> {
         self.require(detected)?.open(reader, detected)
@@ -82,7 +86,7 @@ impl DriverRegistry {
     /// rejects the requested root, or opening fails.
     pub fn open_with_options(
         &self,
-        reader: Box<dyn DeviceReader>,
+        reader: Box<dyn ReadAt>,
         detected: DetectedBootSector,
         options: &FilesystemOpenOptions,
     ) -> FsResult<Box<dyn TargetFilesystem>> {
@@ -98,7 +102,7 @@ impl DriverRegistry {
     /// an error if no driver supports `detected` or if opening fails.
     pub fn open_writable(
         &self,
-        device: Box<dyn DeviceWriter>,
+        device: Box<dyn WriteAt>,
         detected: DetectedBootSector,
         options: &FilesystemOpenOptions,
     ) -> FsResult<Box<dyn TargetFilesystem>> {
@@ -115,10 +119,10 @@ impl DriverRegistry {
     #[tracing::instrument(skip_all, fields(members = devices.len(), detected = ?detected))]
     pub fn open_devices(
         &self,
-        mut devices: DeviceSet,
+        devices: DeviceSet,
         detected: DetectedBootSector,
     ) -> FsResult<Box<dyn TargetFilesystem>> {
-        let Some((driver, resolved)) = self.find_for_devices(&mut devices, detected)? else {
+        let Some((driver, resolved)) = self.find_for_devices(&devices, detected)? else {
             return Err(self.no_driver_error(detected));
         };
         driver.open_devices(devices, resolved)
@@ -150,11 +154,11 @@ impl DriverRegistry {
     #[tracing::instrument(skip_all, fields(members = devices.len(), detected = ?detected))]
     pub fn open_devices_with_options_resolved(
         &self,
-        mut devices: DeviceSet,
+        devices: DeviceSet,
         detected: DetectedBootSector,
         options: &FilesystemOpenOptions,
     ) -> FsResult<ResolvedFilesystem> {
-        let Some((driver, resolved)) = self.find_for_devices(&mut devices, detected)? else {
+        let Some((driver, resolved)) = self.find_for_devices(&devices, detected)? else {
             return Err(self.no_driver_error(detected));
         };
         let filesystem = driver.open_devices_with_options(devices, resolved, options)?;
@@ -175,7 +179,7 @@ impl DriverRegistry {
     /// cannot parse its authoritative discovery metadata.
     pub fn discover_members(
         &self,
-        member: &mut DeviceMember,
+        member: &DeviceMember,
         detected: DetectedBootSector,
     ) -> FsResult<Option<ResolvedMemberDiscovery>> {
         for driver in &self.drivers {
@@ -197,7 +201,7 @@ impl DriverRegistry {
 
     fn find_for_devices<'a>(
         &'a self,
-        devices: &mut DeviceSet,
+        devices: &DeviceSet,
         detected: DetectedBootSector,
     ) -> FsResult<Option<(&'a dyn FilesystemDriver, DetectedBootSector)>> {
         for driver in &self.drivers {
@@ -221,13 +225,10 @@ impl DriverRegistry {
     }
 
     fn no_driver_error(&self, detected: DetectedBootSector) -> FsError {
-        let available = if self.drivers.is_empty() {
-            "none registered".to_string()
-        } else {
-            self.names().join(", ")
-        };
-        FsError::Filesystem(format!(
-            "no filesystem driver for {detected:?} (available drivers: {available})"
-        ))
+        OpenError::NoDriver {
+            detected,
+            available: self.names(),
+        }
+        .into()
     }
 }

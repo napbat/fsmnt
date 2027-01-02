@@ -89,7 +89,8 @@ The root `Cargo.toml` is only the workspace. From the lowest layer to the highes
 - Each crate up to `fsmnt-drivers` and `fsmnt-image` also serves inside the driver of an operating
   system, so it is `no_std` (see [Crates without std](#crates-without-std)). `fsmnt-hostfile`,
   `fsmnt-proxy`, `fsmnt-host`, `fsmnt-mount`, `fsmnt` and `fsmnt-cli` need a host.
-- Only `[dev-dependencies]` name `fsmnt-testkit`.
+- Only `[dev-dependencies]` name `fsmnt-testkit`. The one exception is the build script of
+  `fsmnt-kernel-check`, which makes its images.
 
 A platform crate compiles to an empty library on the other systems. Put its dependencies in
 `[target.'cfg(...)'.dependencies]` and its modules behind `#[cfg(...)]`. A workspace build then
@@ -115,9 +116,10 @@ rules of this file. In a vendored crate, prefer a change that also fits upstream
 `scripts/check_no_std.py` checks these rules. It also runs Clippy over the `no_std` feature sets,
 because a run over the workspace turns on `std` in each crate. It builds each crate for two targets
 that have no `std`, because a build for the host accepts a dependency that links `std`. At the end it
-links `fsmnt-kernel-check`, and runs it if QEMU is installed: each allocation of an open, a list and a
-read fails one time, and the stack has a limit. `python scripts/check_no_std.py --kernel` does only
-this step.
+links `fsmnt-kernel-check`, and runs it if QEMU is installed (CI must have it): each allocation of an
+open, a list, a read and a change fails one time, a second request runs while the first one waits, and
+the stack has a limit. `python scripts/check_no_std.py --kernel` does only this step. Add a new format
+to the cases of the kernel.
 
 - Keep `#![cfg_attr(not(feature = "std"), no_std)]`. Above the parsers, the unit tests can use the
   host: `#![cfg_attr(not(any(feature = "std", test)), no_std)]`. `nt-compression` is always
@@ -139,12 +141,18 @@ The crates without `std` can run in the kernel of an operating system. There, ma
 volume at the same time, a stack has 12 to 24 KiB for all callers together, and an allocation can
 fail. These rules apply to the product code of those crates.
 
-- A read takes `&self`. Only a change of a volume takes `&mut self`. A volume and an open file are
-  `Send + Sync`.
+- A read and a change take `&self`. A volume and an open file are `Send + Sync`.
 - A source of bytes is a `ReadAt` or a `WriteAt`, which has no position. A request that calls a
   parser makes a `ReadCursor` of its own.
-- Hold no lock while you wait for a source. Keep a buffer or a cache in a
+- A volume that only reads holds no lock while it waits for a source. Keep a buffer or a cache in a
   `fsmnt_parser_core::memory::Spare`. Each request takes one and puts it back.
+- A volume that changes uses `fsmnt_parser_core::sync::Lock`, which can sleep. Hold a `spin` lock only
+  for a few instructions, and never during I/O. Lock in this order: an open file, then the metadata
+  of the volume, then a `spin` lock.
+  - Have the lock of the metadata alone only for the changes of the metadata. Write the data of a file
+    without it: reserve the space, write the data, then record the space and the size.
+  - Share the lock of an open file for a read and for a write of its data. Have it alone only to cut
+    the file or to change how it stores its data, so that no request uses space that is free again.
 - Put no array of more than 512 bytes in a local variable. Do not recurse to a depth that the media
   decides. Put a larger value on the heap with `try_box_with`. Use `sort_unstable`, because `sort` and
   a `BTreeMap` from an iterator need 4 KiB of stack.

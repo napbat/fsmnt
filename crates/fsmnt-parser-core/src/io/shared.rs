@@ -56,8 +56,10 @@ pub trait ReadAt: Send + Sync {
 
 /// A [`ReadAt`] that can also change its bytes.
 ///
-/// Two writes to the same bytes at the same time give one of the two results, or
-/// a mix. The caller orders them.
+/// Many threads can write at the same time. Two writes to the same bytes at the
+/// same time give one of the two results, or a mix, so the caller orders them.
+/// Two writes to different bytes both stay, also in one sector: an implementation
+/// that reads a sector, changes a part and writes it again must order that.
 pub trait WriteAt: ReadAt {
     /// Writes the start of `data` at `offset`, and returns the number of bytes.
     ///

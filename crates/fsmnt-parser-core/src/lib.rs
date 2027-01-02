@@ -26,6 +26,7 @@ pub mod memory;
 pub mod open_files;
 pub mod partition;
 pub mod simd;
+pub mod sync;
 pub mod traverse;
 
 pub use boot_sector::{

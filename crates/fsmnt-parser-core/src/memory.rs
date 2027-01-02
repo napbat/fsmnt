@@ -5,8 +5,10 @@
 //! module, and `try_reserve` of the collections, return an error instead.
 
 mod map;
+mod sort;
 
 pub use map::TryMap;
+pub use sort::{sort_by, sort_by_key};
 
 use alloc::alloc::{Layout, alloc};
 use alloc::boxed::Box;

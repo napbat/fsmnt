@@ -646,6 +646,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "fs-f2fs"
+version = "0.5.0"
+dependencies = [
+ "crc32fast",
+ "fsmnt-parser-core",
+ "fsmnt-testkit",
+ "linux-fscrypt",
+ "lzokay",
+ "sha2",
+ "structured-zstd",
+ "thiserror",
+ "unicode-normalization",
+ "zstd",
+]
+
+[[package]]
 name = "fs-fat"
 version = "0.5.0"
 dependencies = [
@@ -759,6 +775,7 @@ dependencies = [
  "chrono",
  "fsmnt-device",
  "fsmnt-parser-core",
+ "fsmnt-testkit",
  "fsmnt-vfs",
  "tempfile",
  "thiserror",
@@ -833,7 +850,9 @@ dependencies = [
  "fsmnt-device",
  "fsmnt-hostfile",
  "fsmnt-parser-core",
+ "fsmnt-testkit",
  "sha2",
+ "spin",
  "tempfile",
  "thiserror",
  "tracing",
@@ -844,10 +863,12 @@ dependencies = [
 name = "fsmnt-kernel-check"
 version = "0.5.0"
 dependencies = [
+ "flate2",
  "fsmnt-device",
  "fsmnt-driver-api",
  "fsmnt-drivers",
  "fsmnt-parser-core",
+ "fsmnt-testkit",
  "fsmnt-vfs",
  "sha2",
  "spin",
@@ -901,9 +922,13 @@ dependencies = [
 name = "fsmnt-testkit"
 version = "0.5.0"
 dependencies = [
+ "aes",
+ "ccm",
+ "crc32fast",
  "fsmnt-device",
  "fsmnt-parser-core",
  "libloading",
+ "xts-mode",
 ]
 
 [[package]]

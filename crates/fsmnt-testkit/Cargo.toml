@@ -7,12 +7,17 @@ authors.workspace = true
 license.workspace = true
 
 [dependencies]
+aes = { workspace = true, optional = true }
+ccm = { workspace = true, optional = true }
+crc32fast = { workspace = true, optional = true }
 fsmnt-device = { workspace = true, features = ["std"], optional = true }
 fsmnt-parser-core = { workspace = true, default-features = false }
 libloading = { workspace = true, optional = true }
+xts-mode = { workspace = true, optional = true }
 
 [features]
 default = []
+bitlocker = ["dep:aes", "dep:ccm", "dep:crc32fast", "dep:xts-mode"]
 compression = ["dep:libloading"]
 device = ["dep:fsmnt-device"]
 

@@ -4,7 +4,8 @@
 //! bytes (length 16..=64); info prefix = "fscrypt\0" || `context_byte`.
 
 use hkdf::Hkdf;
-use sha2::Sha512;
+use sha2::{Digest, Sha512};
+use zeroize::Zeroizing;
 
 use crate::types::{FscryptKeyIdentifier, FscryptMasterKey};
 
@@ -29,6 +30,22 @@ pub mod ctx {
     pub const INODE_HASH_KEY: u8 = 7;
 }
 
+/// HKDF-Extract with the salt of the kernel: HMAC-SHA512 with a key of zeros, which
+/// leaves only the two pads of HMAC.
+///
+/// `Hkdf::new` does the same, but it needs 0.5 KiB more stack.
+#[inline(never)]
+fn extract(master_key: &FscryptMasterKey) -> Zeroizing<[u8; 64]> {
+    let hash = |pad: u8, message: &[u8]| {
+        Sha512::new()
+            .chain_update([pad; 128])
+            .chain_update(message)
+            .finalize()
+    };
+    let inner = Zeroizing::new(<[u8; 64]>::from(hash(0x36, master_key.as_bytes())));
+    Zeroizing::new(hash(0x5C, &*inner).into())
+}
+
 /// Run HKDF-SHA512 with the kernel salt (64 zero bytes), the master key
 /// as IKM, and the given context + `application_info`. It fills `output`.
 ///
@@ -42,7 +59,8 @@ pub fn derive(
     application_info: &[u8],
     output: &mut [u8],
 ) {
-    let hk = Hkdf::<Sha512>::new(Some(&[0u8; 64]), master_key.as_bytes());
+    let hk = Hkdf::<Sha512>::from_prk(&*extract(master_key))
+        .expect("HKDF-Extract gives a key of the necessary length");
     // The info field of the kernel.
     let info: [&[u8]; 3] = [b"fscrypt\0", &[context], application_info];
     hk.expand_multi_info(&info, output)

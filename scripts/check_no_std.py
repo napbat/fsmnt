@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import os
 import shutil
 import subprocess
 import sys
@@ -188,6 +189,8 @@ def check_kernel(target_directory: str) -> None:
     )
     run_cargo("build", *arguments, environment=flags)
     qemu = shutil.which(QEMU)
+    if qemu is None and os.environ.get("CI"):
+        raise SystemExit(f"{KERNEL}: {QEMU} is not there, and CI must run the kernel")
     if qemu is None:
         print(f"{KERNEL}: linked; {QEMU} is not there, so the kernel did not run")
         return
@@ -195,6 +198,8 @@ def check_kernel(target_directory: str) -> None:
     completed = subprocess.run(
         (
             *(qemu, "-display", "none", "-serial", "stdio", "-no-reboot"),
+            # A network card needs the ROM of another package.
+            *("-nic", "none"),
             *("-m", "256", "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"),
             *("-kernel", str(image)),
         ),

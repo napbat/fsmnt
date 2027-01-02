@@ -264,13 +264,15 @@ same in a program.
 
 ```sh
 fsmnt image 2 usb-stick.img --verify      # a whole drive
-fsmnt image 0 efi.vhd --partition 0       # one partition, as a VHD
+fsmnt image 0 disk.vhdx                   # a virtual disk that grows with its content
+fsmnt image 0 efi.vhd --partition 0 --fixed   # one partition, as a VHD with its whole size
 fsmnt image evidence.E01 evidence.img     # convert an image
 ```
 
 The command prints the SHA-256 of the copy. If the disk has bad sectors, it reads
 everything around them, puts zeros in their place, and lists them. It never
-replaces a file, and the empty parts of a disk need no space in a raw image.
+replaces a file, and the empty parts of a disk need no space in the image. With
+`--fixed`, a VHD takes its whole size at once.
 `fsmnt::copy_media` does the same in a program.
 
 ### Mount

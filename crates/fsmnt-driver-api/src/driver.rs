@@ -1,12 +1,14 @@
 //! The trait of a filesystem driver, and what a driver tells about a source.
 
-use std::fmt;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::fmt;
 
 use fsmnt_vfs::{FsError, FsResult, TargetFilesystem};
 
-use fsmnt_device::{DetectedBootSector, DeviceMember, DeviceReader, DeviceSet, DeviceWriter};
+use fsmnt_device::{DetectedBootSector, DeviceMember, DeviceSet, ReadAt, WriteAt};
 
-use crate::{FilesystemOpenOptions, FilesystemRoot};
+use crate::{FilesystemOpenOptions, FilesystemRoot, OpenError};
 
 /// Filesystem opened after any geometry-dependent driver probe.
 pub struct ResolvedFilesystem {
@@ -137,8 +139,7 @@ pub trait FilesystemDriver: Send + Sync {
     ///
     /// The default implementation delegates to [`supports`](Self::supports)
     /// without reading. Drivers for layouts whose identifying metadata moves
-    /// with device geometry can override this method. An override must restore
-    /// every reader position before returning.
+    /// with device geometry can override this method.
     ///
     /// # Errors
     ///
@@ -146,7 +147,7 @@ pub trait FilesystemDriver: Send + Sync {
     /// cannot be read.
     fn probe_devices(
         &self,
-        _devices: &mut DeviceSet,
+        _devices: &DeviceSet,
         detected: DetectedBootSector,
     ) -> FsResult<Option<DetectedBootSector>> {
         Ok(self.supports(detected).then_some(detected))
@@ -156,16 +157,15 @@ pub trait FilesystemDriver: Send + Sync {
     ///
     /// Drivers that own device mapping, such as Btrfs, return the inspected
     /// member identity and every member referenced by authoritative metadata.
-    /// Other drivers return `None`. Implementations must restore the reader
-    /// position before returning, including on errors.
+    /// Other drivers return `None`.
     ///
     /// # Errors
     ///
     /// Returns an error when a positively identified filesystem has malformed
-    /// member metadata or the original reader position cannot be restored.
+    /// member metadata.
     fn discover_members(
         &self,
-        _member: &mut DeviceMember,
+        _member: &DeviceMember,
         _detected: DetectedBootSector,
     ) -> FsResult<Option<FilesystemMemberDiscovery>> {
         Ok(None)
@@ -179,7 +179,7 @@ pub trait FilesystemDriver: Send + Sync {
     /// filesystem type.
     fn open(
         &self,
-        reader: Box<dyn DeviceReader>,
+        reader: Box<dyn ReadAt>,
         detected: DetectedBootSector,
     ) -> FsResult<Box<dyn TargetFilesystem>>;
 
@@ -204,13 +204,11 @@ pub trait FilesystemDriver: Send + Sync {
     /// selector or recovery options, or when opening fails.
     fn open_with_options(
         &self,
-        reader: Box<dyn DeviceReader>,
+        reader: Box<dyn ReadAt>,
         detected: DetectedBootSector,
         options: &FilesystemOpenOptions,
     ) -> FsResult<Box<dyn TargetFilesystem>> {
-        if options.root() != &FilesystemRoot::Default {
-            return Err(unsupported_root(self.name(), options.root()));
-        }
+        reject_unsupported_root(self.name(), options)?;
         reject_unsupported_recovery(self.name(), options)?;
         self.open(reader, detected)
     }
@@ -227,7 +225,7 @@ pub trait FilesystemDriver: Send + Sync {
     /// the options, or when opening fails.
     fn open_writable(
         &self,
-        _device: Box<dyn DeviceWriter>,
+        _device: Box<dyn WriteAt>,
         _detected: DetectedBootSector,
         _options: &FilesystemOpenOptions,
     ) -> FsResult<Box<dyn TargetFilesystem>> {
@@ -249,9 +247,7 @@ pub trait FilesystemDriver: Send + Sync {
         devices: DeviceSet,
         detected: DetectedBootSector,
     ) -> FsResult<Box<dyn TargetFilesystem>> {
-        let reader = devices
-            .into_single_reader()
-            .map_err(|error| FsError::Filesystem(error.to_string()))?;
+        let reader = devices.into_single_reader().map_err(FsError::format)?;
         self.open(reader, detected)
     }
 
@@ -275,17 +271,29 @@ pub trait FilesystemDriver: Send + Sync {
         if options == &FilesystemOpenOptions::new() {
             return self.open_devices(devices, detected);
         }
-        let reader = devices
-            .into_single_reader()
-            .map_err(|error| FsError::Filesystem(error.to_string()))?;
+        let reader = devices.into_single_reader().map_err(FsError::format)?;
         self.open_with_options(reader, detected, options)
     }
 }
 
-fn unsupported_root(driver: &str, root: &FilesystemRoot) -> FsError {
-    FsError::Filesystem(format!(
-        "filesystem driver {driver:?} does not support root selector {root:?}"
-    ))
+/// Reject a root selector, for a driver whose filesystems have one root.
+///
+/// # Errors
+///
+/// Returns [`OpenError::UnsupportedRoot`] for a root other than
+/// [`FilesystemRoot::Default`].
+pub fn reject_unsupported_root(
+    driver: &'static str,
+    options: &FilesystemOpenOptions,
+) -> FsResult<()> {
+    match options.root() {
+        FilesystemRoot::Default => Ok(()),
+        root => Err(OpenError::UnsupportedRoot {
+            driver,
+            root: root.clone(),
+        }
+        .into()),
+    }
 }
 
 /// Reject the recovery options a driver cannot honour.
@@ -297,20 +305,18 @@ fn unsupported_root(driver: &str, root: &FilesystemRoot) -> FsError {
 ///
 /// # Errors
 ///
-/// Returns an error when a backup-metadata copy or salvage mode was
-/// requested of a driver that implements neither.
-pub fn reject_unsupported_recovery(driver: &str, options: &FilesystemOpenOptions) -> FsResult<()> {
+/// Returns [`OpenError::UnsupportedBackup`] or
+/// [`OpenError::UnsupportedSalvage`] when a backup-metadata copy or salvage
+/// mode was requested of a driver that implements neither.
+pub fn reject_unsupported_recovery(
+    driver: &'static str,
+    options: &FilesystemOpenOptions,
+) -> FsResult<()> {
     if let Some(group) = options.ext_backup_superblock() {
-        return Err(FsError::Filesystem(format!(
-            "filesystem driver {driver:?} cannot open from the backup metadata in block group \
-             {group}; backup superblocks are an ext2/3/4 feature"
-        )));
+        return Err(OpenError::UnsupportedBackup { driver, group }.into());
     }
     if options.salvage() {
-        return Err(FsError::Filesystem(format!(
-            "filesystem driver {driver:?} has no salvage mode; --salvage recovers files from ext \
-             volumes whose directory tree is damaged"
-        )));
+        return Err(OpenError::UnsupportedSalvage { driver }.into());
     }
     Ok(())
 }

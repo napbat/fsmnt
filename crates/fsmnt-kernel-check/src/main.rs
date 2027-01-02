@@ -1,11 +1,15 @@
 //! A small kernel that uses the library as the driver of an operating system does.
 //!
-//! It opens volumes from images in its own memory through `fsmnt-drivers`, lists a
-//! directory and reads a file. It has its own allocator and panic handler, and
-//! links without a library of a host. So the link fails if a crate needs one.
+//! It opens a volume of each format through `fsmnt-drivers`, lists a directory and
+//! reads a file. One volume is on LVM on a RAID 5. It also changes a FAT and an exFAT
+//! volume. `build.rs` makes the images. The kernel has its own allocator and panic
+//! handler, and links without a library of a host. So the link fails if a crate needs
+//! one.
 //!
 //! When it runs, each allocation of each operation fails one time. The operation
-//! must then return an error. The kernel also measures the stack.
+//! must then return an error. The kernel also measures the stack, and runs a second
+//! request while the first one waits for the source. A lock that the first one holds
+//! would stop the kernel.
 //!
 //! `scripts/check_no_std.py` links the kernel, and runs it if QEMU is there:
 //!

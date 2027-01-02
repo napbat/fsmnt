@@ -5,6 +5,9 @@
 //! normal or `no_std` dependency graphs.
 
 mod allocation;
+pub mod apfs;
+#[cfg(feature = "bitlocker")]
+pub mod bitlocker;
 mod blocking;
 #[cfg(feature = "compression")]
 pub mod compression;

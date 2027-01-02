@@ -20,5 +20,10 @@ fsmnt-vfs = { workspace = true }
 sha2 = { workspace = true, features = ["force-soft"] }
 spin = { workspace = true }
 
+# The build script makes the images of the volumes on the host.
+[build-dependencies]
+flate2 = { workspace = true }
+fsmnt-testkit = { workspace = true, features = ["bitlocker"] }
+
 [lints]
 workspace = true

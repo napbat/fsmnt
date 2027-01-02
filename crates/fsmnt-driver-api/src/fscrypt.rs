@@ -15,9 +15,13 @@
 //! carries the bytes (in a [`Zeroizing`] buffer, and out of every `Debug`
 //! output) and states the grammar an operator types.
 
-use std::fmt;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
+use core::str::FromStr;
+#[cfg(feature = "std")]
 use std::path::PathBuf;
-use std::str::FromStr;
 
 use zeroize::Zeroizing;
 
@@ -31,6 +35,77 @@ const MAX_KEY_BYTES: usize = 64;
 const V1_KEY_BYTES: usize = 64;
 /// Length of a v1 master-key descriptor (`fscrypt_context_v1`).
 const DESCRIPTOR_BYTES: usize = 8;
+/// Length of a v2 master-key identifier (`fscrypt_policy_v2`).
+const IDENTIFIER_BYTES: usize = 16;
+
+/// How a policy on a volume names the master key that it needs.
+///
+/// It is not a secret: the volume stores it in plain text. `Display` writes it
+/// as lowercase hex, and [`FscryptKeyRef::from_hex`] reads that form.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum FscryptKeyRef {
+    /// The descriptor of a v1 policy, which a person chose.
+    Descriptor([u8; DESCRIPTOR_BYTES]),
+    /// The identifier of a v2 policy, which the kernel derives from the key.
+    Identifier([u8; IDENTIFIER_BYTES]),
+}
+
+impl FscryptKeyRef {
+    /// Reads the hex form. The length tells the version of the policy.
+    #[must_use]
+    pub fn from_hex(text: &str) -> Option<Self> {
+        let bytes = parse_hex(text).ok()?;
+        if let Ok(descriptor) = <[u8; DESCRIPTOR_BYTES]>::try_from(bytes.as_slice()) {
+            return Some(Self::Descriptor(descriptor));
+        }
+        bytes.try_into().ok().map(Self::Identifier)
+    }
+}
+
+impl fmt::Display for FscryptKeyRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let bytes: &[u8] = match self {
+            Self::Descriptor(bytes) => bytes,
+            Self::Identifier(bytes) => bytes,
+        };
+        bytes.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+    }
+}
+
+/// A read needs a master key that the filesystem does not have.
+///
+/// It is the value of an
+/// [`FsError::KeyRequired`](fsmnt_vfs::FsError::KeyRequired).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MissingFscryptKey {
+    /// The number of the encrypted inode.
+    pub inode: u32,
+    /// The key that its policy names.
+    pub key: FscryptKeyRef,
+}
+
+impl fmt::Display for MissingFscryptKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { inode, key } = self;
+        let policy = match key {
+            FscryptKeyRef::Descriptor(_) => "V1",
+            FscryptKeyRef::Identifier(_) => "V2",
+        };
+        write!(
+            f,
+            "inode {inode} is fscrypt-encrypted and the master key it names is not registered \
+             (policy {policy}, key {key}); supply it with "
+        )?;
+        match key {
+            FscryptKeyRef::Descriptor(_) => write!(f, "--fscrypt-key v1:{key}:<KEY>"),
+            FscryptKeyRef::Identifier(_) => f.write_str(
+                "--fscrypt-key <KEY> (a v2 identifier is derived from the key, so it is not typed)",
+            ),
+        }
+    }
+}
+
+impl core::error::Error for MissingFscryptKey {}
 
 /// One fscrypt master key, as an operator states it.
 ///
@@ -52,6 +127,8 @@ const DESCRIPTOR_BYTES: usize = 8;
 /// | `<HEX>` or `v2:<HEX>` | a v2 master key, 16–64 bytes (32–128 hex digits) |
 /// | `v1:<DESCRIPTOR>:<HEX>` | a v1 master key, where `DESCRIPTOR` is 16 hex digits (8 bytes) |
 /// | `@<PATH>`, `v2:@<PATH>`, `v1:<DESCRIPTOR>:@<PATH>` | the same, with the key read as raw bytes from `PATH` |
+///
+/// The `@<PATH>` forms need the feature `std`.
 ///
 /// `Debug` prints key *lengths* and the descriptor, never key bytes, so a
 /// spec can sit inside a struct that is logged.
@@ -127,7 +204,10 @@ impl fmt::Debug for FscryptKeySpec {
         match self {
             Self::V1 { descriptor, key } => formatter
                 .debug_struct("FscryptKeySpec::V1")
-                .field("descriptor", &hex(descriptor))
+                .field(
+                    "descriptor",
+                    &format_args!("{}", FscryptKeyRef::Descriptor(*descriptor)),
+                )
                 .field("key_bytes", &key.len())
                 .finish(),
             Self::V2 { key } => formatter
@@ -136,17 +216,6 @@ impl fmt::Debug for FscryptKeySpec {
                 .finish(),
         }
     }
-}
-
-/// Lowercase hex, for descriptors and identifiers (never for key bytes).
-fn hex(bytes: &[u8]) -> String {
-    use fmt::Write;
-
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        write!(output, "{byte:02x}").expect("writing to a String cannot fail");
-    }
-    output
 }
 
 /// Why a textual [`FscryptKeySpec`] could not be read.
@@ -203,7 +272,11 @@ pub enum FscryptKeySpecParseError {
         /// Length that was supplied.
         found: usize,
     },
+    /// The `@PATH` form, in a build without files.
+    #[error("this build cannot read an fscrypt key from a file; give the key as hex digits")]
+    NoKeyFiles,
     /// The `@PATH` form named a file that could not be read.
+    #[cfg(feature = "std")]
     #[error("cannot read the fscrypt key from {path:?}: {source}")]
     KeyFile {
         /// Path that was named.
@@ -242,16 +315,26 @@ impl FromStr for FscryptKeySpec {
 /// digits otherwise, checked against the length range fscrypt accepts.
 fn read_key(text: &str) -> Result<Vec<u8>, FscryptKeySpecParseError> {
     let key = match text.strip_prefix('@') {
-        Some(path) => std::fs::read(path).map_err(|source| FscryptKeySpecParseError::KeyFile {
-            path: PathBuf::from(path),
-            source,
-        })?,
+        Some(path) => read_key_file(path)?,
         None => parse_hex(text)?,
     };
     if key.len() < MIN_KEY_BYTES || key.len() > MAX_KEY_BYTES {
         return Err(FscryptKeySpecParseError::KeyLength { found: key.len() });
     }
     Ok(key)
+}
+
+#[cfg(feature = "std")]
+fn read_key_file(path: &str) -> Result<Vec<u8>, FscryptKeySpecParseError> {
+    std::fs::read(path).map_err(|source| FscryptKeySpecParseError::KeyFile {
+        path: PathBuf::from(path),
+        source,
+    })
+}
+
+#[cfg(not(feature = "std"))]
+const fn read_key_file(_path: &str) -> Result<Vec<u8>, FscryptKeySpecParseError> {
+    Err(FscryptKeySpecParseError::NoKeyFiles)
 }
 
 /// Decode the 8-byte v1 descriptor.
@@ -312,7 +395,12 @@ mod tests {
 
     /// 64 bytes of key material as hex, the length both versions accept.
     fn hex64() -> String {
-        hex(&(0..64u8).collect::<Vec<_>>())
+        use std::fmt::Write as _;
+
+        (0..64u8).fold(String::new(), |mut text, byte| {
+            write!(text, "{byte:02x}").expect("a String takes all text");
+            text
+        })
     }
 
     #[test]
@@ -350,6 +438,7 @@ mod tests {
         assert_eq!(spec.key().len(), 64);
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn a_key_file_is_read_as_raw_bytes() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -372,17 +461,45 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn a_missing_key_file_names_the_path() {
         let error = "@no/such/key.bin"
             .parse::<FscryptKeySpec>()
             .expect_err("a key file that is not there");
-        let message = error.to_string();
-        assert!(
-            message.contains("cannot read the fscrypt key from"),
-            "{message}"
-        );
-        assert!(message.contains("key.bin"), "{message}");
+        assert!(matches!(
+            error,
+            FscryptKeySpecParseError::KeyFile { path, .. }
+                if path == std::path::Path::new("no/such/key.bin")
+        ));
+    }
+
+    #[cfg(not(feature = "std"))]
+    #[test]
+    fn a_key_file_needs_the_standard_library() {
+        assert!(matches!(
+            "@key.bin".parse::<FscryptKeySpec>(),
+            Err(FscryptKeySpecParseError::NoKeyFiles)
+        ));
+    }
+
+    #[test]
+    fn a_missing_key_says_which_one_and_how_to_pass_it() {
+        for (text, parts) in [
+            ("4f".repeat(16), ["policy V2", "--fscrypt-key <KEY>"]),
+            (
+                "aabbccddeeff0011".to_owned(),
+                ["policy V1", "--fscrypt-key v1:aabbccddeeff0011:<KEY>"],
+            ),
+        ] {
+            let key = FscryptKeyRef::from_hex(&text).expect("a key reference");
+            assert_eq!(key.to_string(), text);
+            let message = MissingFscryptKey { inode: 42, key }.to_string();
+            for part in ["inode 42", &text].into_iter().chain(parts) {
+                assert!(message.contains(part), "{message}");
+            }
+        }
+        assert_eq!(FscryptKeyRef::from_hex("4f2a"), None);
     }
 
     #[test]
@@ -391,10 +508,10 @@ mod tests {
             let error = text
                 .parse::<FscryptKeySpec>()
                 .expect_err("outside 16..=64 bytes");
-            assert!(
-                error.to_string().contains("key must be 16–64 bytes"),
-                "{error}"
-            );
+            assert!(matches!(
+                error,
+                FscryptKeySpecParseError::KeyLength { found } if found == text.len() / 2
+            ));
         }
     }
 
@@ -403,12 +520,10 @@ mod tests {
         let error = format!("v1:aabbccddeeff0011:{}", "aa".repeat(32))
             .parse::<FscryptKeySpec>()
             .expect_err("32 bytes is too short for v1");
-        assert!(
-            error
-                .to_string()
-                .contains("v1 master keys must be at least 64 bytes"),
-            "{error}"
-        );
+        assert!(matches!(
+            error,
+            FscryptKeySpecParseError::V1KeyLength { found: 32 }
+        ));
     }
 
     #[test]
@@ -417,15 +532,11 @@ mod tests {
             let error = format!("v1:{descriptor}:{}", hex64())
                 .parse::<FscryptKeySpec>()
                 .expect_err("descriptor is not 8 bytes");
-            let message = error.to_string();
-            assert!(
-                message.contains("v1 key descriptor must be 16 hex digits"),
-                "{message}"
-            );
-            assert!(
-                message.contains(descriptor),
-                "a short field is quoted so the typo is visible: {message}"
-            );
+            // A short field is quoted, so the typo is visible.
+            assert!(matches!(
+                error,
+                FscryptKeySpecParseError::Descriptor { found } if found.contains(descriptor)
+            ));
         }
     }
 
@@ -446,10 +557,7 @@ mod tests {
         let error = "v1:aabbccddeeff0011"
             .parse::<FscryptKeySpec>()
             .expect_err("no key half");
-        assert!(
-            error.to_string().contains("v1:<DESCRIPTOR>:<KEY>"),
-            "{error}"
-        );
+        assert!(matches!(error, FscryptKeySpecParseError::V1MissingKey));
     }
 
     #[test]
@@ -457,9 +565,11 @@ mod tests {
         let mut text = "aa".repeat(32);
         text.replace_range(10..11, "z");
         let error = text.parse::<FscryptKeySpec>().expect_err("z is not hex");
-        let message = error.to_string();
-        assert!(message.contains("position 10"), "{message}");
-        assert!(!message.contains(&text), "the key text must not be echoed");
+        assert!(!error.to_string().contains(&text), "the key must not show");
+        assert!(matches!(
+            error,
+            FscryptKeySpecParseError::NotHex { position: 10 }
+        ));
     }
 
     #[test]
@@ -467,10 +577,10 @@ mod tests {
         let error = "aaa"
             .parse::<FscryptKeySpec>()
             .expect_err("odd digit count");
-        assert!(
-            error.to_string().contains("even number of digits"),
-            "{error}"
-        );
+        assert!(matches!(
+            error,
+            FscryptKeySpecParseError::OddHex { digits: 3 }
+        ));
     }
 
     #[test]
