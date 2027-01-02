@@ -27,13 +27,24 @@ pub struct MetadataChange {
 /// operation returns [`FsError::Unsupported`] by default, so a format can add
 /// the operations one at a time.
 ///
+/// # Many requests at the same time
+///
+/// Each operation takes `&self`, so many threads change a volume at the same
+/// time, while others read it. The implementation orders what must not overlap,
+/// for example with a [`Lock`](fsmnt_parser_core::sync::Lock). A write of data
+/// should not wait for a write to another file.
+///
+/// Two writes to the same bytes at the same time give one of the two results, or
+/// a mix. Two writes to different bytes of a file both stay, also if both make
+/// the file longer. A request that starts after the end of another one sees its
+/// result.
+///
 /// # Open files
 ///
 /// A handle stays usable after a rename of its path or of a parent directory,
 /// and after the path is removed or replaced. So find the file through
-/// [`OpenedFile::context`], not through [`OpenedFile::path`]. A mount
-/// backend shares one handle between all programs that open a file, so two
-/// handles of one file need no synchronization.
+/// [`OpenedFile::context`], not through [`OpenedFile::path`]. Two
+/// handles of one file show the same content and the same size.
 ///
 /// Paths follow the rules of [`TargetFilesystem`]. An implementation must not
 /// leave the source inconsistent when an operation fails.
@@ -50,7 +61,7 @@ pub trait WritableFilesystem: TargetFilesystem {
     /// # Errors
     ///
     /// See the trait documentation.
-    fn open_writable(&mut self, _path: &str) -> FsResult<OpenedFile> {
+    fn open_writable(&self, _path: &str) -> FsResult<OpenedFile> {
         Err(FsError::Unsupported("open a file for writes"))
     }
 
@@ -60,7 +71,7 @@ pub trait WritableFilesystem: TargetFilesystem {
     ///
     /// Returns [`FsError::AlreadyExists`] if `path` exists. See also the trait
     /// documentation.
-    fn create_file(&mut self, _path: &str) -> FsResult<OpenedFile> {
+    fn create_file(&self, _path: &str) -> FsResult<OpenedFile> {
         Err(FsError::Unsupported("create a file"))
     }
 
@@ -74,12 +85,7 @@ pub trait WritableFilesystem: TargetFilesystem {
     /// Returns an error if `file` is not a handle of
     /// [`open_writable`](Self::open_writable) or
     /// [`create_file`](Self::create_file). See also the trait documentation.
-    fn write_open_file(
-        &mut self,
-        _file: &OpenedFile,
-        _offset: u64,
-        _data: &[u8],
-    ) -> FsResult<usize> {
+    fn write_open_file(&self, _file: &OpenedFile, _offset: u64, _data: &[u8]) -> FsResult<usize> {
         Err(FsError::Unsupported("write to a file"))
     }
 
@@ -88,7 +94,7 @@ pub trait WritableFilesystem: TargetFilesystem {
     /// # Errors
     ///
     /// See [`write_open_file`](Self::write_open_file).
-    fn sync_open_file(&mut self, _file: &OpenedFile) -> FsResult<()> {
+    fn sync_open_file(&self, _file: &OpenedFile) -> FsResult<()> {
         Err(FsError::Unsupported("flush a file"))
     }
 
@@ -97,7 +103,7 @@ pub trait WritableFilesystem: TargetFilesystem {
     /// # Errors
     ///
     /// See the trait documentation.
-    fn set_file_size(&mut self, _path: &str, _size: u64) -> FsResult<()> {
+    fn set_file_size(&self, _path: &str, _size: u64) -> FsResult<()> {
         Err(FsError::Unsupported("change the size of a file"))
     }
 
@@ -106,7 +112,7 @@ pub trait WritableFilesystem: TargetFilesystem {
     /// # Errors
     ///
     /// See [`write_open_file`](Self::write_open_file).
-    fn set_open_file_size(&mut self, _file: &OpenedFile, _size: u64) -> FsResult<()> {
+    fn set_open_file_size(&self, _file: &OpenedFile, _size: u64) -> FsResult<()> {
         Err(FsError::Unsupported("change the size of an open file"))
     }
 
@@ -117,7 +123,7 @@ pub trait WritableFilesystem: TargetFilesystem {
     /// # Errors
     ///
     /// See the trait documentation.
-    fn set_metadata(&mut self, _path: &str, _change: &MetadataChange) -> FsResult<()> {
+    fn set_metadata(&self, _path: &str, _change: &MetadataChange) -> FsResult<()> {
         Err(FsError::Unsupported("change attributes"))
     }
 
@@ -127,7 +133,7 @@ pub trait WritableFilesystem: TargetFilesystem {
     ///
     /// Returns [`FsError::AlreadyExists`] if `path` exists. See also the trait
     /// documentation.
-    fn create_directory(&mut self, _path: &str) -> FsResult<()> {
+    fn create_directory(&self, _path: &str) -> FsResult<()> {
         Err(FsError::Unsupported("create a directory"))
     }
 
@@ -137,7 +143,7 @@ pub trait WritableFilesystem: TargetFilesystem {
     ///
     /// Returns [`FsError::NotAFile`] for a directory. See also the trait
     /// documentation.
-    fn remove_file(&mut self, _path: &str) -> FsResult<()> {
+    fn remove_file(&self, _path: &str) -> FsResult<()> {
         Err(FsError::Unsupported("remove a file"))
     }
 
@@ -147,7 +153,7 @@ pub trait WritableFilesystem: TargetFilesystem {
     ///
     /// Returns [`FsError::DirectoryNotEmpty`] if the directory has entries. See
     /// also the trait documentation.
-    fn remove_directory(&mut self, _path: &str) -> FsResult<()> {
+    fn remove_directory(&self, _path: &str) -> FsResult<()> {
         Err(FsError::Unsupported("remove a directory"))
     }
 
@@ -157,7 +163,7 @@ pub trait WritableFilesystem: TargetFilesystem {
     ///
     /// Returns [`FsError::AlreadyExists`] if `to` exists and `replace` is not
     /// set. See also the trait documentation.
-    fn rename(&mut self, _from: &str, _to: &str, _replace: bool) -> FsResult<()> {
+    fn rename(&self, _from: &str, _to: &str, _replace: bool) -> FsResult<()> {
         Err(FsError::Unsupported("rename a file"))
     }
 }

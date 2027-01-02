@@ -66,7 +66,7 @@ impl MountConfig {
     ///
     /// Returns [`FsError::Unsupported`] for a read-write mount of a filesystem
     /// without a [`writer`](TargetFilesystem::writer).
-    pub fn check_access(&self, fs: &mut dyn TargetFilesystem) -> FsResult<()> {
+    pub fn check_access(&self, fs: &dyn TargetFilesystem) -> FsResult<()> {
         if self.is_writable() && fs.writer().is_none() {
             return Err(FsError::Unsupported("mount this filesystem read-write"));
         }

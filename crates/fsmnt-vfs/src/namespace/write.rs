@@ -8,11 +8,11 @@ use crate::{FsError, FsResult, MetadataChange, OpenedFile, WritableFilesystem};
 impl MountNamespace {
     /// The write side of the filesystem at `mount_point`.
     fn writer_at(
-        &mut self,
+        &self,
         mount_point: Option<&str>,
         path: &str,
-    ) -> FsResult<&mut dyn WritableFilesystem> {
-        self.filesystem_mut(mount_point)
+    ) -> FsResult<&dyn WritableFilesystem> {
+        self.filesystem(mount_point)
             .writer()
             .ok_or_else(|| FsError::ReadOnly(path.to_string()))
     }
@@ -31,9 +31,9 @@ impl MountNamespace {
 
     /// Run `operation` on the filesystem that holds `path`.
     fn change<T>(
-        &mut self,
+        &self,
         path: &str,
-        operation: impl FnOnce(&mut dyn WritableFilesystem, &str) -> FsResult<T>,
+        operation: impl FnOnce(&dyn WritableFilesystem, &str) -> FsResult<T>,
     ) -> FsResult<T> {
         let route = self.route_name(path)?;
         let writer = self.writer_at(route.mount_point.as_deref(), path)?;
@@ -42,9 +42,9 @@ impl MountNamespace {
 
     /// Open a file with `operation`, and wrap its handle for this namespace.
     fn open_with(
-        &mut self,
+        &self,
         path: &str,
-        operation: impl FnOnce(&mut dyn WritableFilesystem, &str) -> FsResult<OpenedFile>,
+        operation: impl FnOnce(&dyn WritableFilesystem, &str) -> FsResult<OpenedFile>,
     ) -> FsResult<OpenedFile> {
         let file = self.change(path, operation)?;
         let mount_point = self.route(&canonical_path(path)?).mount_point;
@@ -58,55 +58,55 @@ impl MountNamespace {
 }
 
 impl WritableFilesystem for MountNamespace {
-    fn open_writable(&mut self, path: &str) -> FsResult<OpenedFile> {
+    fn open_writable(&self, path: &str) -> FsResult<OpenedFile> {
         self.open_with(path, |fs, path| fs.open_writable(path))
     }
 
-    fn create_file(&mut self, path: &str) -> FsResult<OpenedFile> {
+    fn create_file(&self, path: &str) -> FsResult<OpenedFile> {
         self.open_with(path, |fs, path| fs.create_file(path))
     }
 
-    fn write_open_file(&mut self, file: &OpenedFile, offset: u64, data: &[u8]) -> FsResult<usize> {
+    fn write_open_file(&self, file: &OpenedFile, offset: u64, data: &[u8]) -> FsResult<usize> {
         let context = NamespaceFile::of(file)?;
         self.writer_at(context.mount_point.as_deref(), context.file.path())?
             .write_open_file(&context.file, offset, data)
     }
 
-    fn sync_open_file(&mut self, file: &OpenedFile) -> FsResult<()> {
+    fn sync_open_file(&self, file: &OpenedFile) -> FsResult<()> {
         let context = NamespaceFile::of(file)?;
         self.writer_at(context.mount_point.as_deref(), context.file.path())?
             .sync_open_file(&context.file)
     }
 
-    fn set_file_size(&mut self, path: &str, size: u64) -> FsResult<()> {
+    fn set_file_size(&self, path: &str, size: u64) -> FsResult<()> {
         self.change(path, |fs, path| fs.set_file_size(path, size))
     }
 
-    fn set_open_file_size(&mut self, file: &OpenedFile, size: u64) -> FsResult<()> {
+    fn set_open_file_size(&self, file: &OpenedFile, size: u64) -> FsResult<()> {
         let context = NamespaceFile::of(file)?;
         self.writer_at(context.mount_point.as_deref(), context.file.path())?
             .set_open_file_size(&context.file, size)
     }
 
-    fn set_metadata(&mut self, path: &str, change: &MetadataChange) -> FsResult<()> {
+    fn set_metadata(&self, path: &str, change: &MetadataChange) -> FsResult<()> {
         let route = self.route(&canonical_path(path)?);
         self.writer_at(route.mount_point.as_deref(), path)?
             .set_metadata(&route.relative, change)
     }
 
-    fn create_directory(&mut self, path: &str) -> FsResult<()> {
+    fn create_directory(&self, path: &str) -> FsResult<()> {
         self.change(path, |fs, path| fs.create_directory(path))
     }
 
-    fn remove_file(&mut self, path: &str) -> FsResult<()> {
+    fn remove_file(&self, path: &str) -> FsResult<()> {
         self.change(path, |fs, path| fs.remove_file(path))
     }
 
-    fn remove_directory(&mut self, path: &str) -> FsResult<()> {
+    fn remove_directory(&self, path: &str) -> FsResult<()> {
         self.change(path, |fs, path| fs.remove_directory(path))
     }
 
-    fn rename(&mut self, from: &str, to: &str, replace: bool) -> FsResult<()> {
+    fn rename(&self, from: &str, to: &str, replace: bool) -> FsResult<()> {
         let source = self.route_name(from)?;
         let target = self.route_name(to)?;
         if source.mount_point != target.mount_point {

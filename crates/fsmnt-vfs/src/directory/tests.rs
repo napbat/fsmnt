@@ -171,14 +171,14 @@ fn writable_fixture() -> (tempfile::TempDir, DirFilesystem) {
 
 #[test]
 fn only_a_writable_directory_has_a_writer() {
-    let (dir, mut fs) = fixture();
+    let (dir, fs) = fixture();
     assert!(fs.writer().is_none());
     assert!(DirFilesystem::new_writable(dir.path()).writer().is_some());
 }
 
 #[test]
 fn writes_reach_the_host_and_the_open_handle() {
-    let (dir, mut fs) = writable_fixture();
+    let (dir, fs) = writable_fixture();
     let file = fs.create_file("sub/new.txt").expect("create");
     assert_eq!(fs.write_open_file(&file, 0, b"hello").expect("write"), 5);
     // A gap reads as zeros.
@@ -197,7 +197,7 @@ fn writes_reach_the_host_and_the_open_handle() {
 
 #[test]
 fn a_read_handle_does_not_write() {
-    let (_dir, mut fs) = writable_fixture();
+    let (_dir, fs) = writable_fixture();
     let file = fs
         .open("hello.txt")
         .and_then(OpenedTarget::into_file)
@@ -213,7 +213,7 @@ fn a_read_handle_does_not_write() {
 
 #[test]
 fn changes_size_and_attributes() {
-    let (_dir, mut fs) = writable_fixture();
+    let (_dir, fs) = writable_fixture();
     fs.set_file_size("hello.txt", 2).expect("cut");
     assert_eq!(fs.read("hello.txt").expect("read"), b"he");
 
@@ -239,7 +239,7 @@ fn changes_size_and_attributes() {
 
 #[test]
 fn creates_and_removes_names() {
-    let (_dir, mut fs) = writable_fixture();
+    let (_dir, fs) = writable_fixture();
     fs.create_directory("made").expect("create a directory");
     assert!(matches!(
         fs.create_directory("made"),
@@ -261,7 +261,7 @@ fn creates_and_removes_names() {
 
 #[test]
 fn rename_replaces_only_on_request() {
-    let (_dir, mut fs) = writable_fixture();
+    let (_dir, fs) = writable_fixture();
     assert!(matches!(
         fs.rename("hello.txt", "sub/nested.txt", false),
         Err(FsError::AlreadyExists(_))
@@ -274,7 +274,7 @@ fn rename_replaces_only_on_request() {
 
 #[test]
 fn changes_outside_the_root_and_of_the_root_are_rejected() {
-    let (_dir, mut fs) = writable_fixture();
+    let (_dir, fs) = writable_fixture();
     assert!(matches!(
         fs.create_file("../x"),
         Err(FsError::InvalidPath(_))
@@ -291,7 +291,7 @@ fn changes_outside_the_root_and_of_the_root_are_rejected() {
 
 #[test]
 fn an_open_file_changes_size_after_its_name_is_gone() {
-    let (dir, mut fs) = writable_fixture();
+    let (dir, fs) = writable_fixture();
     let file = fs.open_writable("hello.txt").expect("open");
     std::fs::rename(dir.path().join("hello.txt"), dir.path().join("moved")).expect("move");
     fs.set_open_file_size(&file, 1).expect("cut");
@@ -300,7 +300,7 @@ fn an_open_file_changes_size_after_its_name_is_gone() {
 
 #[test]
 fn a_name_can_change_its_case() {
-    let (_dir, mut fs) = writable_fixture();
+    let (_dir, fs) = writable_fixture();
     fs.rename("hello.txt", "Hello.txt", false).expect("rename");
     let entries = fs.read_dir("").expect("list");
     assert!(entries.iter().any(|entry| entry.name == "Hello.txt"));
@@ -338,4 +338,35 @@ fn threads_share_one_open_file() {
             });
         }
     });
+}
+
+#[test]
+fn threads_change_one_directory_and_one_file_at_the_same_time() {
+    const THREADS: u64 = 8;
+    const BLOCK: u8 = 97;
+    let directory = tempfile::tempdir().expect("directory");
+    let filesystem = DirFilesystem::new_writable(directory.path());
+    let writer = filesystem.writer().expect("writable");
+    let file = writer.create_file("shared").expect("create");
+    std::thread::scope(|scope| {
+        for thread in 0..THREADS {
+            let file = &file;
+            scope.spawn(move || {
+                let data = [b'a' + u8::try_from(thread).expect("few threads"); BLOCK as usize];
+                let own = format!("own-{thread}");
+                for step in 0..50 {
+                    let offset = (step * THREADS + thread) * u64::from(BLOCK);
+                    let count = writer.write_open_file(file, offset, &data).expect("write");
+                    assert_eq!(count, data.len());
+                    drop(writer.create_file(&own).expect("create"));
+                    writer.remove_file(&own).expect("remove");
+                }
+            });
+        }
+    });
+    let content = std::fs::read(directory.path().join("shared")).expect("read");
+    assert_eq!(content.len() as u64, 50 * THREADS * u64::from(BLOCK));
+    for (block, thread) in content.chunks(usize::from(BLOCK)).zip((b'a'..b'i').cycle()) {
+        assert!(block.iter().all(|&byte| byte == thread));
+    }
 }

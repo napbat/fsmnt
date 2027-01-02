@@ -40,9 +40,8 @@ use crate::{
 /// its source. Keep a buffer or a cache in a
 /// [`Spare`](fsmnt_parser_core::memory::Spare) instead.
 ///
-/// A change takes `&mut self`. A program that reads and writes puts the
-/// filesystem into a reader-writer lock of its system: shared for a read, and
-/// exclusive for a change.
+/// A change goes through the [`writer`](Self::writer), which many threads can use
+/// at the same time too.
 ///
 /// # Memory
 ///
@@ -53,7 +52,7 @@ pub trait TargetFilesystem: Send + Sync {
     ///
     /// The default is `None`: the filesystem is read-only. A backend asks for
     /// it only for a mount with [`MountAccess::ReadWrite`](crate::MountAccess).
-    fn writer(&mut self) -> Option<&mut dyn WritableFilesystem> {
+    fn writer(&self) -> Option<&dyn WritableFilesystem> {
         None
     }
 

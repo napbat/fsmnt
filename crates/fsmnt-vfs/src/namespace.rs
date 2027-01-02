@@ -141,17 +141,6 @@ impl MountNamespace {
         }
     }
 
-    fn filesystem_mut(&mut self, mount_point: Option<&str>) -> &mut dyn TargetFilesystem {
-        match mount_point {
-            Some(mount_point) => self
-                .mounts
-                .get_mut(mount_point)
-                .expect("route mount point must remain attached")
-                .as_mut(),
-            None => self.root.as_mut(),
-        }
-    }
-
     fn has_mounted_descendant(&self, path: &str) -> bool {
         self.mounts
             .keys()
@@ -219,9 +208,9 @@ impl MountNamespace {
 
 impl TargetFilesystem for MountNamespace {
     /// The namespace is writable if one of its filesystems is.
-    fn writer(&mut self) -> Option<&mut dyn WritableFilesystem> {
-        let writable = self.root.writer().is_some()
-            || self.mounts.values_mut().any(|fs| fs.writer().is_some());
+    fn writer(&self) -> Option<&dyn WritableFilesystem> {
+        let writable =
+            self.root.writer().is_some() || self.mounts.values().any(|fs| fs.writer().is_some());
         writable.then_some(self)
     }
 

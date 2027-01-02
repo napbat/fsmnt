@@ -29,31 +29,31 @@ impl DirFilesystem {
 }
 
 impl WritableFilesystem for DirFilesystem {
-    fn open_writable(&mut self, path: &str) -> FsResult<OpenedFile> {
+    fn open_writable(&self, path: &str) -> FsResult<OpenedFile> {
         self.open_with(path, OpenOptions::new().read(true).write(true))
     }
 
-    fn create_file(&mut self, path: &str) -> FsResult<OpenedFile> {
+    fn create_file(&self, path: &str) -> FsResult<OpenedFile> {
         self.open_with(
             path,
             OpenOptions::new().read(true).write(true).create_new(true),
         )
     }
 
-    fn write_open_file(&mut self, file: &OpenedFile, offset: u64, data: &[u8]) -> FsResult<usize> {
+    fn write_open_file(&self, file: &OpenedFile, offset: u64, data: &[u8]) -> FsResult<usize> {
         native_file(file)?
             .write_at(offset, data)
             .map_err(|e| io_error(file.path(), e))
     }
 
-    fn sync_open_file(&mut self, file: &OpenedFile) -> FsResult<()> {
+    fn sync_open_file(&self, file: &OpenedFile) -> FsResult<()> {
         native_file(file)?
             .file()
             .sync_all()
             .map_err(|e| io_error(file.path(), e))
     }
 
-    fn set_file_size(&mut self, path: &str, size: u64) -> FsResult<()> {
+    fn set_file_size(&self, path: &str, size: u64) -> FsResult<()> {
         OpenOptions::new()
             .write(true)
             .open(self.resolve_name(path)?)
@@ -61,14 +61,14 @@ impl WritableFilesystem for DirFilesystem {
             .map_err(|e| io_error(path, e))
     }
 
-    fn set_open_file_size(&mut self, file: &OpenedFile, size: u64) -> FsResult<()> {
+    fn set_open_file_size(&self, file: &OpenedFile, size: u64) -> FsResult<()> {
         native_file(file)?
             .file()
             .set_len(size)
             .map_err(|e| io_error(file.path(), e))
     }
 
-    fn set_metadata(&mut self, path: &str, change: &MetadataChange) -> FsResult<()> {
+    fn set_metadata(&self, path: &str, change: &MetadataChange) -> FsResult<()> {
         let resolved = self.resolve(path)?;
         let current = fs::metadata(&resolved).map_err(|e| io_error(path, e))?;
         let mut times = FileTimes::new();
@@ -93,11 +93,11 @@ impl WritableFilesystem for DirFilesystem {
         Ok(())
     }
 
-    fn create_directory(&mut self, path: &str) -> FsResult<()> {
+    fn create_directory(&self, path: &str) -> FsResult<()> {
         fs::create_dir(self.resolve_name(path)?).map_err(|e| io_error(path, e))
     }
 
-    fn remove_file(&mut self, path: &str) -> FsResult<()> {
+    fn remove_file(&self, path: &str) -> FsResult<()> {
         let resolved = self.resolve_name(path)?;
         let metadata = fs::symlink_metadata(&resolved).map_err(|e| io_error(path, e))?;
         if metadata.is_dir() {
@@ -106,7 +106,7 @@ impl WritableFilesystem for DirFilesystem {
         fs::remove_file(resolved).map_err(|e| io_error(path, e))
     }
 
-    fn remove_directory(&mut self, path: &str) -> FsResult<()> {
+    fn remove_directory(&self, path: &str) -> FsResult<()> {
         let resolved = self.resolve_name(path)?;
         let metadata = fs::symlink_metadata(&resolved).map_err(|e| io_error(path, e))?;
         if !metadata.is_dir() {
@@ -115,7 +115,7 @@ impl WritableFilesystem for DirFilesystem {
         fs::remove_dir(resolved).map_err(|e| io_error(path, e))
     }
 
-    fn rename(&mut self, from: &str, to: &str, replace: bool) -> FsResult<()> {
+    fn rename(&self, from: &str, to: &str, replace: bool) -> FsResult<()> {
         let source = self.resolve_name(from)?;
         let target = self.resolve_name(to)?;
         // The host has no portable rename that refuses to replace, so another

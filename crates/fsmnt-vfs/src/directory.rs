@@ -137,7 +137,7 @@ fn native_file(file: &OpenedFile) -> FsResult<&HostFile> {
 }
 
 impl TargetFilesystem for DirFilesystem {
-    fn writer(&mut self) -> Option<&mut dyn WritableFilesystem> {
+    fn writer(&self) -> Option<&dyn WritableFilesystem> {
         self.writable.then_some(self)
     }
 

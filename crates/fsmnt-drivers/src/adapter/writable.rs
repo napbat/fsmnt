@@ -9,8 +9,9 @@ use chrono::{DateTime, Utc};
 use fsmnt_driver_api::{
     Clock, FilesystemOpenOptions, reject_unsupported_recovery, reject_unsupported_root,
 };
-use fsmnt_parser_core::io::{Read, ReadCursor, Seek, Write, WriteAt};
+use fsmnt_parser_core::io::{self, Read, ReadCursor, Seek, Write, WriteAt};
 use fsmnt_parser_core::memory::{try_box, try_format};
+use fsmnt_parser_core::sync::{Lock, LockRank};
 use fsmnt_vfs::{
     FsEntry, FsError, FsMetadata, FsResult, MetadataChange, OpenedDirectory, OpenedFile,
     OpenedTarget, TargetFilesystem, WritableFilesystem, relative_path,
@@ -347,7 +348,7 @@ pub(crate) use fat_error;
 /// `WritableFatFilesystem`.
 pub struct WritableVolume<F: WritableFormat> {
     volume: FormatFilesystem<F>,
-    writer: F::Writer,
+    writer: Lock<F::Writer>,
     clock: Clock,
 }
 
@@ -361,22 +362,22 @@ impl<F: WritableFormat + fmt::Debug> fmt::Debug for WritableVolume<F> {
 
 impl<F: WritableFormat> WritableVolume<F> {
     /// Open a volume from `device` (offset 0 = start of the volume), with the
-    /// default [`Clock`].
+    /// default options.
     ///
     /// # Errors
     ///
     /// Returns an error if the volume does not have the format, or if its
     /// layout is not safe to change.
     pub fn new(device: F::Device) -> FsResult<Self> {
-        Self::with_clock(device, Clock::default())
+        Self::with_options(device, &FilesystemOpenOptions::new())
     }
 
-    /// Open a volume, and take the time of each change from `clock`.
+    /// Open a volume with the clock and the locks of `options`.
     ///
     /// # Errors
     ///
     /// See [`new`](Self::new).
-    pub fn with_clock(device: F::Device, clock: Clock) -> FsResult<Self> {
+    pub fn with_options(device: F::Device, options: &FilesystemOpenOptions) -> FsResult<Self> {
         let mut volume = F::open(device)?;
         let writer = F::Writer::new(&mut ReadCursor::new(volume.format.device())).at("/")?;
         if writer.was_dirty() {
@@ -387,19 +388,20 @@ impl<F: WritableFormat> WritableVolume<F> {
         }
         Ok(Self {
             volume,
-            writer,
-            clock,
+            writer: Lock::new(options.locks(), LockRank::Metadata, writer)
+                .map_err(io::Error::from)?,
+            clock: options.clock(),
         })
     }
 
     /// Run a change of the object at `path`.
     fn change<R>(
-        &mut self,
+        &self,
         path: &str,
         operation: impl FnOnce(&mut F::Writer, &mut ReadCursor<'_, F::Device>) -> Result<R, F::Error>,
     ) -> FsResult<R> {
         let mut device = ReadCursor::new(self.volume.format.device());
-        operation(&mut self.writer, &mut device).at(path)
+        operation(&mut *self.writer.lock(), &mut device).at(path)
     }
 
     /// The position of one read in the source.
@@ -420,14 +422,14 @@ impl<F: WritableFormat> WritableVolume<F> {
 impl<F: WritableFormat> Drop for WritableVolume<F> {
     fn drop(&mut self) {
         let mut device = ReadCursor::new(self.volume.format.device());
-        if let Err(error) = self.writer.finish(&mut device) {
+        if let Err(error) = self.writer.get_mut().finish(&mut device) {
             warn!(format = F::NAME, %error, "could not close a volume; it needs a check");
         }
     }
 }
 
 impl<F: WritableFormat> TargetFilesystem for WritableVolume<F> {
-    fn writer(&mut self) -> Option<&mut dyn WritableFilesystem> {
+    fn writer(&self) -> Option<&dyn WritableFilesystem> {
         Some(self)
     }
 
@@ -435,6 +437,7 @@ impl<F: WritableFormat> TargetFilesystem for WritableVolume<F> {
         let metadata = self.volume.metadata(path)?;
         let handle = self
             .writer
+            .share()
             .open(&mut self.device(), relative_path(path))
             .at(path)?;
         Ok(if metadata.is_dir {
@@ -447,6 +450,7 @@ impl<F: WritableFormat> TargetFilesystem for WritableVolume<F> {
     fn read_open_file(&self, file: &OpenedFile, offset: u64, buffer: &mut [u8]) -> FsResult<usize> {
         let handle = Self::handle(file)?;
         self.writer
+            .share()
             .read(&mut self.device(), handle, offset, buffer)
             .at(file.path())
     }
@@ -454,6 +458,7 @@ impl<F: WritableFormat> TargetFilesystem for WritableVolume<F> {
     fn load_open_directory(&self, directory: &OpenedDirectory) -> FsResult<Vec<FsEntry>> {
         let handle = directory.context()?;
         self.writer
+            .share()
             .list(&mut self.device(), handle)
             .at(directory.path())
     }
@@ -491,7 +496,7 @@ impl<F: WritableFormat> TargetFilesystem for WritableVolume<F> {
     }
 
     fn free_space(&self) -> Option<u64> {
-        Some(self.writer.free_space())
+        Some(self.writer.share().free_space())
     }
 
     fn volume_uuid(&self) -> Option<String> {
@@ -506,7 +511,7 @@ impl<F: WritableFormat> TargetFilesystem for WritableVolume<F> {
 /// The writer gets each path as it is. [`fsmnt_vfs::normalize_path`] would cut `a:` from
 /// the name `a:b`, and the file would get another name.
 impl<F: WritableFormat> WritableFilesystem for WritableVolume<F> {
-    fn open_writable(&mut self, path: &str) -> FsResult<OpenedFile> {
+    fn open_writable(&self, path: &str) -> FsResult<OpenedFile> {
         let file = self.open(path)?.into_file()?;
         if file.metadata().readonly {
             return Err(FsError::with_path(FsError::PermissionDenied, path));
@@ -514,13 +519,13 @@ impl<F: WritableFormat> WritableFilesystem for WritableVolume<F> {
         Ok(file)
     }
 
-    fn create_file(&mut self, path: &str) -> FsResult<OpenedFile> {
+    fn create_file(&self, path: &str) -> FsResult<OpenedFile> {
         let now = self.now();
         let handle = self.change(path, |writer, device| writer.create_file(device, path, now))?;
         Ok(OpenedFile::new(path, self.volume.metadata(path)?, handle)?)
     }
 
-    fn write_open_file(&mut self, file: &OpenedFile, offset: u64, data: &[u8]) -> FsResult<usize> {
+    fn write_open_file(&self, file: &OpenedFile, offset: u64, data: &[u8]) -> FsResult<usize> {
         let now = self.now();
         let handle = Self::handle(file)?;
         self.change(file.path(), |writer, device| {
@@ -528,17 +533,17 @@ impl<F: WritableFormat> WritableFilesystem for WritableVolume<F> {
         })
     }
 
-    fn sync_open_file(&mut self, file: &OpenedFile) -> FsResult<()> {
+    fn sync_open_file(&self, file: &OpenedFile) -> FsResult<()> {
         Self::handle(file)?;
         self.change(file.path(), |writer, device| writer.flush(device))
     }
 
-    fn set_file_size(&mut self, path: &str, size: u64) -> FsResult<()> {
+    fn set_file_size(&self, path: &str, size: u64) -> FsResult<()> {
         let file = self.open_writable(path)?;
         self.set_open_file_size(&file, size)
     }
 
-    fn set_open_file_size(&mut self, file: &OpenedFile, size: u64) -> FsResult<()> {
+    fn set_open_file_size(&self, file: &OpenedFile, size: u64) -> FsResult<()> {
         let now = self.now();
         let handle = Self::handle(file)?;
         self.change(file.path(), |writer, device| {
@@ -546,28 +551,28 @@ impl<F: WritableFormat> WritableFilesystem for WritableVolume<F> {
         })
     }
 
-    fn set_metadata(&mut self, path: &str, change: &MetadataChange) -> FsResult<()> {
+    fn set_metadata(&self, path: &str, change: &MetadataChange) -> FsResult<()> {
         self.change(path, |writer, device| {
             writer.set_metadata(device, path, change)
         })
     }
 
-    fn create_directory(&mut self, path: &str) -> FsResult<()> {
+    fn create_directory(&self, path: &str) -> FsResult<()> {
         let now = self.now();
         self.change(path, |writer, device| {
             writer.create_directory(device, path, now)
         })
     }
 
-    fn remove_file(&mut self, path: &str) -> FsResult<()> {
+    fn remove_file(&self, path: &str) -> FsResult<()> {
         self.change(path, |writer, device| writer.remove_file(device, path))
     }
 
-    fn remove_directory(&mut self, path: &str) -> FsResult<()> {
+    fn remove_directory(&self, path: &str) -> FsResult<()> {
         self.change(path, |writer, device| writer.remove_directory(device, path))
     }
 
-    fn rename(&mut self, from: &str, to: &str, replace: bool) -> FsResult<()> {
+    fn rename(&self, from: &str, to: &str, replace: bool) -> FsResult<()> {
         self.change(from, |writer, device| {
             writer.rename(device, from, to, replace)
         })
@@ -600,6 +605,6 @@ where
     if let Some(backup) = boot_backup::find_if_primary_damaged(&device, family)? {
         return Err(FsError::format(backup.as_error()));
     }
-    let volume = WritableVolume::<F>::with_clock(device, options.clock())?;
+    let volume = WritableVolume::<F>::with_options(device, options)?;
     Ok(try_box(volume)?)
 }
