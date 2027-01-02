@@ -2,19 +2,16 @@
 
 use std::fmt;
 
-use super::{FsTree, MAX_DEPTH, NO_PARENT, Node, TreeMetadata, to_usize};
+use super::{FsTree, Info, MAX_DEPTH, NO_PARENT, Node, TreeMetadata, UNKNOWN, to_usize};
 use crate::filesystem::FsEntryFlags;
 
 /// The parent of an entry in the root, while the tree is built.
 const ROOT: u32 = u32::MAX - 1;
 
-/// An entry as the filesystem stores it: with the identifier of its directory.
+/// The identifiers of an entry and of its directory.
 struct Link {
     id: u64,
     parent: u64,
-    name_start: usize,
-    name_length: u32,
-    metadata: TreeMetadata,
 }
 
 /// Makes a [`FsTree`] from entries in any order.
@@ -25,6 +22,7 @@ struct Link {
 pub struct FsTreeBuilder {
     root: u64,
     names: String,
+    infos: Vec<Info>,
     links: Vec<Link>,
     unreadable: u64,
 }
@@ -45,6 +43,7 @@ impl FsTreeBuilder {
         Self {
             root,
             names: String::new(),
+            infos: Vec::new(),
             links: Vec::new(),
             unreadable: 0,
         }
@@ -61,12 +60,16 @@ impl FsTreeBuilder {
             u32::try_from(self.links.len()).is_ok_and(|index| index < ROOT),
             "a tree has less than 2^32 entries"
         );
-        self.links.push(Link {
-            id,
-            parent,
+        self.links.push(Link { id, parent });
+        self.infos.push(Info {
             name_start: self.names.len(),
             name_length: u32::try_from(name.len()).expect("a name has less than 2^32 bytes"),
-            metadata,
+            file_id: metadata.file_id.unwrap_or(UNKNOWN),
+            size: metadata.size,
+            allocated: metadata.allocated.unwrap_or(UNKNOWN),
+            modified: metadata.modified,
+            flags: metadata.flags,
+            is_dir: metadata.is_dir,
         });
         self.names.push_str(name);
     }
@@ -84,7 +87,14 @@ impl FsTreeBuilder {
     /// [system file](FsEntryFlags::SYSTEM_FILE) also gets its flag.
     #[must_use]
     pub fn finish(self) -> FsTree {
-        let mut order = Order::new(self.root, &self.links);
+        let Self {
+            root,
+            names,
+            mut infos,
+            links,
+            unreadable,
+        } = self;
+        let mut order = Order::new(root, links, &infos);
         order.place_root();
         let root_count = order.placed.len();
         order.place_content(0);
@@ -92,53 +102,35 @@ impl FsTreeBuilder {
 
         // The entries whose directory is missing, and then one entry of each
         // cycle and of each level that is too deep.
-        for index in 0..self.links.len() {
+        for index in 0..infos.len() {
             if order.parents[index] == NO_PARENT {
                 order.place_orphan(index);
             }
         }
         order.place_content(first_orphan);
-        for index in 0..self.links.len() {
+        for index in 0..infos.len() {
             let start = order.placed.len();
             order.place_orphan(index);
             order.place_content(start);
         }
 
-        let mut nodes: Vec<Node> = Vec::with_capacity(self.links.len());
-        for place in &order.placed {
-            let link = &self.links[to_usize(place.link)];
-            let mut metadata = link.metadata;
-            if place.parent != NO_PARENT {
-                let parent = nodes[to_usize(place.parent)].metadata.flags;
-                metadata.flags |= parent & FsEntryFlags::SYSTEM_FILE;
+        let nodes = order.placed;
+        for node in &nodes {
+            if node.parent != NO_PARENT {
+                let parent = to_usize(nodes[to_usize(node.parent)].info);
+                let inherited = infos[parent].flags & FsEntryFlags::SYSTEM_FILE;
+                infos[to_usize(node.info)].flags |= inherited;
             }
-            nodes.push(Node {
-                name_start: link.name_start,
-                name_length: link.name_length,
-                parent: place.parent,
-                first_child: place.first_child,
-                child_count: place.child_count,
-                metadata,
-            });
         }
         FsTree {
-            names: self.names,
+            names,
+            infos,
             nodes,
             root_count,
             first_orphan,
-            unreadable: self.unreadable,
+            unreadable,
         }
     }
-}
-
-/// An entry in the order of the tree.
-struct Place {
-    /// The index in [`FsTreeBuilder::links`].
-    link: u32,
-    /// The index in [`Order::placed`].
-    parent: u32,
-    first_child: u32,
-    child_count: u32,
 }
 
 /// Sorts the entries so that each directory comes before its content, and the
@@ -151,16 +143,18 @@ struct Order {
     next: Vec<u32>,
     root_head: u32,
     is_placed: Vec<bool>,
-    placed: Vec<Place>,
+    placed: Vec<Node>,
 }
 
 impl Order {
-    fn new(root: u64, links: &[Link]) -> Self {
+    fn new(root: u64, links: Vec<Link>, infos: &[Info]) -> Self {
+        let count = links.len();
         let mut directories: Vec<(u64, u32)> = links
             .iter()
+            .zip(infos)
             .zip(0_u32..)
-            .filter(|(link, _)| link.metadata.is_dir)
-            .map(|(link, index)| (link.id, index))
+            .filter(|((_, info), _)| info.is_dir)
+            .map(|((link, _), index)| (link.id, index))
             .collect();
         directories.sort_unstable();
 
@@ -178,8 +172,10 @@ impl Order {
             })
             .collect();
 
-        let mut heads = vec![NO_PARENT; links.len()];
-        let mut next = vec![NO_PARENT; links.len()];
+        drop((links, directories));
+
+        let mut heads = vec![NO_PARENT; count];
+        let mut next = vec![NO_PARENT; count];
         let mut root_head = NO_PARENT;
         // In reverse, so that each list has the order of the links.
         for (index, parent) in parents.iter().enumerate().rev() {
@@ -196,8 +192,8 @@ impl Order {
             heads,
             next,
             root_head,
-            is_placed: vec![false; links.len()],
-            placed: Vec::with_capacity(links.len()),
+            is_placed: vec![false; count],
+            placed: Vec::with_capacity(count),
         }
     }
     /// Places the content of the root.
@@ -225,8 +221,8 @@ impl Order {
             }
             if depth < MAX_DEPTH {
                 let first_child = self.placed.len();
-                let link = to_usize(self.placed[index].link);
-                self.place_list(self.heads[link], to_u32(index));
+                let info = to_usize(self.placed[index].info);
+                self.place_list(self.heads[info], to_u32(index));
                 let child_count = self.placed.len() - first_child;
                 let place = &mut self.placed[index];
                 place.first_child = to_u32(first_child);
@@ -251,8 +247,8 @@ impl Order {
 
     fn place(&mut self, index: usize, parent: u32) {
         self.is_placed[index] = true;
-        self.placed.push(Place {
-            link: to_u32(index),
+        self.placed.push(Node {
+            info: to_u32(index),
             parent,
             first_child: 0,
             child_count: 0,

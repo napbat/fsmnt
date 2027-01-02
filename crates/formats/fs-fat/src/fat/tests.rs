@@ -724,3 +724,27 @@ fn next_cluster_fat12_shifts_odd_entry_right_to_recover_value() {
         "FAT[3] must decode to 0x0A0 via `entry >> 4`; mutated `<< 4` would produce 0x0A00 (>=0x0FF8, EOC)",
     );
 }
+
+#[test]
+fn free_clusters_counts_each_entry_width() {
+    let mut fat12 = build_fat12_image();
+    // Entry 4 uses only its high bits, and entry 7 only its low bits.
+    fat12[0x200 + 7] = 0x01;
+    fat12[0x200 + 10] = 0x10;
+    let mut fat16 = build_fat16_image();
+    fat16[0x200 + 2 * 4_086 + 1] = 0x80;
+    let mut fat32 = build_fat32_image();
+    // Only reserved bits, so the cluster is free.
+    fat32[32 * 512 + 4 * 9 + 3] = 0xF0;
+    fat32[32 * 512 + 4 * 10 + 3] = 0x08;
+    for (image, used) in [(fat12, 4), (fat16, 3), (fat32, 3)] {
+        let mut image = Cursor::new(image);
+        let fat = Fat::new(&mut image).expect("valid image");
+        assert_eq!(
+            fat.free_clusters(&mut image).expect("read the table"),
+            fat.total_clusters() - used,
+            "{}",
+            fat.fat_type()
+        );
+    }
+}

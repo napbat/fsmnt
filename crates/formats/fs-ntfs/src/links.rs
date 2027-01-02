@@ -5,7 +5,7 @@ use crate::attribute::NtfsAttributeType;
 use crate::error::Result;
 use crate::file::reference::NtfsFileReference;
 use crate::file::{KnownNtfsFileRecordNumber, NtfsFile};
-use crate::io::{Read, Seek};
+use crate::io::{Progress, Read, Seek};
 use crate::ntfs::Ntfs;
 use crate::structured_values::{NtfsFileNameRef, NtfsFileNamespace, NtfsStandardInformation};
 use crate::types::NtfsPosition;
@@ -187,6 +187,7 @@ pub(crate) fn scan<T: Read + Seek>(
     ntfs: &Ntfs,
     fs: &mut T,
     names: Names,
+    progress: &mut dyn Progress,
     mut visit: impl FnMut(&NtfsLink<'_>),
 ) -> Result<u64> {
     let mut single = Parts::default();
@@ -195,24 +196,28 @@ pub(crate) fn scan<T: Read + Seek>(
     let mut split: BTreeMap<(u64, u16), Parts> = BTreeMap::new();
     let key = |file: NtfsFileReference| (file.file_record_number(), file.sequence_number());
 
-    let unreadable = ntfs.mft_entries(fs)?.for_each_in_use(ntfs, fs, |record| {
-        if let Some(base) = record.base_record_reference() {
-            split.entry(key(base)).or_default().add(record);
-            return;
-        }
-        let reference =
-            NtfsFileReference::from_parts(record.file_record_number(), record.sequence_number());
-        single.clear();
-        single.base = Some((reference, record.is_directory()));
-        single.add(record);
-        if single.has_attribute_list {
-            let parts = split.entry(key(reference)).or_default();
-            parts.base = single.base;
-            parts.add(record);
-        } else {
-            single.visit(names, &mut visit);
-        }
-    });
+    let unreadable = ntfs
+        .mft_entries(fs)?
+        .for_each_in_use(ntfs, fs, progress, |record| {
+            if let Some(base) = record.base_record_reference() {
+                split.entry(key(base)).or_default().add(record);
+                return;
+            }
+            let reference = NtfsFileReference::from_parts(
+                record.file_record_number(),
+                record.sequence_number(),
+            );
+            single.clear();
+            single.base = Some((reference, record.is_directory()));
+            single.add(record);
+            if single.has_attribute_list {
+                let parts = split.entry(key(reference)).or_default();
+                parts.base = single.base;
+                parts.add(record);
+            } else {
+                single.visit(names, &mut visit);
+            }
+        })?;
     for parts in split.values() {
         parts.visit(names, &mut visit);
     }
@@ -229,18 +234,23 @@ impl Ntfs {
     /// The system files of NTFS are included. The short name of a file that
     /// also has a long name is not.
     ///
+    /// `progress` gets the number of records that are done, and all records. It
+    /// returns `false` to cancel.
+    ///
     /// Returns the number of records that are damaged or that could not be
     /// read.
     ///
     /// # Errors
     ///
-    /// Returns an error if the Master File Table cannot be found.
+    /// Returns an error if the Master File Table cannot be found, or if
+    /// `progress` cancels.
     pub fn for_each_link<T: Read + Seek>(
         &self,
         fs: &mut T,
+        progress: &mut dyn Progress,
         visit: impl FnMut(&NtfsLink<'_>),
     ) -> Result<u64> {
-        scan(self, fs, Names::WithoutShortDuplicates, visit)
+        scan(self, fs, Names::WithoutShortDuplicates, progress, visit)
     }
 }
 

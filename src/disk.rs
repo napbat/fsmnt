@@ -6,9 +6,10 @@
 mod system;
 mod volume;
 
-use std::fmt;
+use std::error::Error;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::{fmt, io};
 
 use fsmnt_core::FsError;
 use fsmnt_device::{
@@ -45,7 +46,7 @@ pub enum DiskError {
     Container(#[from] ImageOpenError),
     /// Access to the bytes of a drive or an image failed.
     #[error(transparent)]
-    Io(#[from] std::io::Error),
+    Io(#[from] io::Error),
     /// The disk has no partition with this index.
     #[error("{disk} has no partition {index}")]
     NoPartition {
@@ -69,6 +70,37 @@ pub enum DiskError {
     /// The filesystem of a drive could not be opened.
     #[error(transparent)]
     Device(#[from] OpenDeviceError),
+}
+
+impl DiskError {
+    /// Returns whether the process has no right to read a drive or a file.
+    ///
+    /// A program can then ask for more rights, or for `fsmnt-proxy-server`.
+    #[must_use]
+    pub fn is_access_denied(&self) -> bool {
+        is_access_denied(self)
+    }
+}
+
+fn is_access_denied(error: &(dyn Error + 'static)) -> bool {
+    // The source of a transparent error is the source of the error in it, so a
+    // walk along the sources alone does not see that one.
+    match error.downcast_ref() {
+        Some(DiskError::Drive(inner)) => return is_access_denied(inner),
+        Some(DiskError::Layout(inner)) => return is_access_denied(inner),
+        Some(DiskError::Io(inner)) => return is_access_denied(inner),
+        Some(DiskError::Filesystem(inner)) => return is_access_denied(inner),
+        _ => {}
+    }
+    if let Some(DriveLayoutError::Drive(inner)) = error.downcast_ref() {
+        return is_access_denied(inner);
+    }
+    matches!(error.downcast_ref(), Some(HostDriveError::AccessDenied))
+        || matches!(error.downcast_ref(), Some(FsError::PermissionDenied(_)))
+        || error
+            .downcast_ref::<io::Error>()
+            .is_some_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
+        || error.source().is_some_and(is_access_denied)
 }
 
 /// Where the bytes of a disk are.
@@ -238,7 +270,7 @@ impl Disk {
             Source::Drive(id) => {
                 let info = HostDrives::get_drive_info(id)?;
                 let length = info.size_bytes.ok_or_else(|| {
-                    std::io::Error::other(format!("the length of {self} is not known"))
+                    io::Error::other(format!("the length of {self} is not known"))
                 })?;
                 let sector_size = info
                     .sector_size
@@ -372,3 +404,6 @@ impl Partition {
         )?)
     }
 }
+
+#[cfg(test)]
+mod tests;

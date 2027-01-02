@@ -16,6 +16,9 @@ pub type Result<T, E = NtfsError> = core::result::Result<T, E>;
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum NtfsError {
+    /// The caller cancelled the operation through its progress function.
+    #[error("the operation was cancelled")]
+    Cancelled,
     #[error(
         "The NTFS file at byte position {position:#x} has no attribute of type {ty:?}, but it was expected"
     )]
@@ -843,6 +846,7 @@ impl ParserError for NtfsError {
                 position.value().map(core::num::NonZero::get)
             }
             Self::BufferTooSmall { .. }
+            | Self::Cancelled
             | Self::InvalidFileRecordNumber { .. }
             | Self::InvalidMftLcn
             | Self::InvalidMftMirrLcn

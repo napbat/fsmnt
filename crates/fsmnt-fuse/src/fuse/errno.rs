@@ -21,6 +21,7 @@ pub(super) fn errno(error: &FsError) -> Errno {
         FsError::ReadOnly(_) => Errno::EROFS,
         FsError::Unsupported(_) => Errno::EOPNOTSUPP,
         FsError::Io(error) => io_errno(error.kind()),
+        FsError::Cancelled => Errno::ECANCELED,
         FsError::Filesystem(_) => Errno::EIO,
     }
 }

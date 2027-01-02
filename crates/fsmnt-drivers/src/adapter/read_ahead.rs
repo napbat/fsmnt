@@ -1,6 +1,9 @@
 //! Large sequential reads for the scan of a table.
 
 use std::io::{self, Read, Seek, SeekFrom};
+use std::mem;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
 use std::time::{Duration, Instant};
 
 /// Finds the length of the large reads from the speed of the source.
@@ -20,6 +23,11 @@ impl Window {
     /// The first length only has to be short, so that a small table and a slow
     /// device do not wait for data that nobody needs.
     const FIRST: usize = 256 * 1024;
+    /// Below this, a large read has no use beside a direct one.
+    const SMALLEST: usize = 4096;
+    /// The part of the table that one window can hold. What the caller makes
+    /// from the table is much larger than this.
+    const SHARE: u64 = 64;
     /// A gain below this is noise, and does not pay for the memory.
     const GAIN: f64 = 1.05;
     /// One slow read can have another reason, such as a second program.
@@ -27,7 +35,9 @@ impl Window {
 
     /// `table_length` is the number of bytes that the caller reads in sequence.
     fn new(table_length: u64) -> Self {
-        let limit = usize::try_from(table_length).unwrap_or(usize::MAX).max(1);
+        let table = usize::try_from(table_length).unwrap_or(usize::MAX);
+        let share = usize::try_from(table_length / Self::SHARE).unwrap_or(usize::MAX);
+        let limit = share.max(Self::FIRST).min(table).max(1);
         Self {
             length: Self::FIRST.min(limit),
             limit,
@@ -58,6 +68,86 @@ impl Window {
         }
         self.length = self.length.saturating_mul(2).min(self.limit);
     }
+
+    /// Learns from a read that failed. The next one is shorter, so that the
+    /// good bytes around a bad sector are not read again and again.
+    fn shrink(&mut self) {
+        self.length = (self.length / 2).max(Self::SMALLEST).min(self.limit);
+        self.best = None;
+        self.misses = 0;
+    }
+}
+
+/// A part of the source that the reading thread has to read.
+struct Request {
+    from: SeekFrom,
+    /// The thread fills its whole length.
+    buffer: Vec<u8>,
+}
+
+/// What the reading thread found for a [`Request`].
+struct Answer {
+    /// The position and the number of bytes.
+    result: io::Result<(u64, usize)>,
+    buffer: Vec<u8>,
+    duration: Duration,
+}
+
+/// Answers each request in its order, until nobody can ask any more.
+fn serve<R: Read + Seek>(source: &mut R, requests: Receiver<Request>, answers: &Sender<Answer>) {
+    for Request { from, mut buffer } in requests {
+        let start = Instant::now();
+        let result = source
+            .seek(from)
+            .and_then(|position| Ok((position, read_full(source, &mut buffer)?)));
+        let answer = Answer {
+            result,
+            buffer,
+            duration: start.elapsed(),
+        };
+        if answers.send(answer).is_err() {
+            return;
+        }
+    }
+}
+
+/// Calls `scan` with a reader that reads ahead on a second thread, so that the
+/// device works while `scan` looks at the bytes that are already here.
+///
+/// `table_length` is the number of bytes that `scan` reads in sequence.
+pub(crate) fn with_read_ahead<R, T>(
+    source: &mut R,
+    table_length: u64,
+    scan: impl FnOnce(&mut ReadAhead) -> T,
+) -> T
+where
+    R: Read + Seek + Send,
+{
+    thread::scope(|scope| {
+        let (requests, received) = mpsc::channel();
+        let (sender, answers) = mpsc::channel();
+        scope.spawn(move || serve(source, received, &sender));
+        // The thread ends when the reader drops its side of the channel.
+        scan(&mut ReadAhead {
+            requests,
+            answers,
+            ahead: None,
+            spare: Vec::new(),
+            window: Vec::new(),
+            window_start: 0,
+            size: Window::new(table_length),
+            left: table_length,
+            position: 0,
+            direct_end: None,
+        })
+    })
+}
+
+/// The window after the current one.
+enum Ahead {
+    /// The thread still reads it.
+    Pending(u64),
+    Ready(u64, Answer),
 }
 
 /// A reader that reads ahead while the caller reads in sequence.
@@ -66,29 +156,28 @@ impl Window {
 /// read of a device costs a system call. A read at another position, for
 /// example of an attribute outside the table, goes directly to the source and
 /// does not discard the window.
-pub(crate) struct ReadAhead<'r, R> {
-    source: &'r mut R,
+pub(crate) struct ReadAhead {
+    requests: Sender<Request>,
+    answers: Receiver<Answer>,
+    ahead: Option<Ahead>,
+    /// A buffer for the next request.
+    spare: Vec<u8>,
     window: Vec<u8>,
     window_start: u64,
     size: Window,
+    /// The bytes of the table that no window had yet.
+    left: u64,
     position: u64,
     /// The end of the last direct read. A read from here is sequential.
     direct_end: Option<u64>,
 }
 
-impl<'r, R: Read + Seek> ReadAhead<'r, R> {
-    /// `table_length` is the number of bytes that the caller reads in sequence.
-    pub(crate) fn new(source: &'r mut R, table_length: u64) -> Self {
-        Self {
-            source,
-            window: Vec::new(),
-            window_start: 0,
-            size: Window::new(table_length),
-            position: 0,
-            direct_end: None,
-        }
-    }
+/// The reading thread only ends early if the source panics.
+fn no_thread<E>(_: E) -> io::Error {
+    io::Error::other("the reading thread ended")
+}
 
+impl ReadAhead {
     /// The bytes of the window from the position.
     fn buffered(&self) -> &[u8] {
         self.position
@@ -98,19 +187,67 @@ impl<'r, R: Read + Seek> ReadAhead<'r, R> {
             .unwrap_or_default()
     }
 
+    fn window_end(&self) -> u64 {
+        self.window_start + to_u64(self.window.len())
+    }
+
+    fn ask(&mut self, from: SeekFrom, length: usize) -> io::Result<()> {
+        let mut buffer = mem::take(&mut self.spare);
+        buffer.resize(length, 0);
+        self.requests
+            .send(Request { from, buffer })
+            .map_err(no_thread)
+    }
+
+    /// Waits for the window ahead, if the thread still reads it.
+    fn finish_ahead(&mut self) -> io::Result<()> {
+        if let Some(Ahead::Pending(start)) = self.ahead {
+            self.ahead = Some(Ahead::Ready(start, self.answers.recv().map_err(no_thread)?));
+        }
+        Ok(())
+    }
+
+    /// Asks, and waits for the answer.
+    fn read_now(&mut self, from: SeekFrom, length: usize) -> io::Result<Answer> {
+        // The answers come in the order of the requests.
+        self.finish_ahead()?;
+        self.ask(from, length)?;
+        self.answers.recv().map_err(no_thread)
+    }
+
     /// Replaces the window by the bytes from the position.
     fn fill(&mut self) -> io::Result<()> {
-        let length = self.size.length;
-        self.window.resize(length, 0);
-        let start = Instant::now();
+        let follows = !self.window.is_empty() && self.position == self.window_end();
+        self.finish_ahead()?;
+        let answer = match self.ahead.take() {
+            Some(Ahead::Ready(start, answer)) if start == self.position => answer,
+            other => {
+                if let Some(Ahead::Ready(_, answer)) = other {
+                    self.spare = answer.buffer;
+                }
+                self.read_now(SeekFrom::Start(self.position), self.size.length)?
+            }
+        };
+        self.spare = mem::replace(&mut self.window, answer.buffer);
         self.window_start = self.position;
-        let filled = self
-            .source
-            .seek(SeekFrom::Start(self.position))
-            .and_then(|_| read_full(self.source, &mut self.window));
-        self.window.truncate(*filled.as_ref().unwrap_or(&0));
-        if filled? == length {
-            self.size.learn(start.elapsed());
+        let (_, filled) = answer.result.inspect_err(|_| {
+            self.window.clear();
+            self.size.shrink();
+        })?;
+        let is_full = filled == self.window.len();
+        self.window.truncate(filled);
+        self.left = self.left.saturating_sub(to_u64(filled));
+        if is_full && filled == self.size.length {
+            self.size.learn(answer.duration);
+        }
+        // Two windows in sequence show that the caller goes on. After a jump,
+        // the next part of the table can be anywhere.
+        if follows && is_full && self.left > 0 {
+            let length = usize::try_from(self.left)
+                .map_or(self.size.length, |left| left.min(self.size.length));
+            let end = self.window_end();
+            self.ask(SeekFrom::Start(end), length)?;
+            self.ahead = Some(Ahead::Pending(end));
         }
         Ok(())
     }
@@ -130,17 +267,18 @@ fn read_full(source: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
     Ok(filled)
 }
 
-impl<R: Read + Seek> Read for ReadAhead<'_, R> {
+impl Read for ReadAhead {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         if self.buffered().is_empty() {
-            let window_end = self.window_start + to_u64(self.window.len());
-            let is_sequential = (!self.window.is_empty() && self.position == window_end)
+            let is_sequential = (!self.window.is_empty() && self.position == self.window_end())
                 || self.direct_end == Some(self.position);
             // One bad sector must not take the whole window with it, so an
             // error of the large read leads to the direct read.
             if !is_sequential || self.fill().is_err() {
-                self.source.seek(SeekFrom::Start(self.position))?;
-                let count = self.source.read(buffer)?;
+                let answer = self.read_now(SeekFrom::Start(self.position), buffer.len())?;
+                let (_, count) = answer.result?;
+                buffer[..count].copy_from_slice(&answer.buffer[..count]);
+                self.spare = answer.buffer;
                 self.position += to_u64(count);
                 self.direct_end = Some(self.position);
                 return Ok(count);
@@ -154,7 +292,7 @@ impl<R: Read + Seek> Read for ReadAhead<'_, R> {
     }
 }
 
-impl<R: Read + Seek> Seek for ReadAhead<'_, R> {
+impl Seek for ReadAhead {
     fn seek(&mut self, target: SeekFrom) -> io::Result<u64> {
         self.position = match target {
             SeekFrom::Start(position) => position,
@@ -162,7 +300,7 @@ impl<R: Read + Seek> Seek for ReadAhead<'_, R> {
                 .position
                 .checked_add_signed(offset)
                 .ok_or(io::ErrorKind::InvalidInput)?,
-            SeekFrom::End(_) => self.source.seek(target)?,
+            SeekFrom::End(_) => self.read_now(target, 0)?.result?.0,
         };
         Ok(self.position)
     }
@@ -184,12 +322,14 @@ mod tests {
     struct Source {
         inner: Cursor<Vec<u8>>,
         reads: usize,
+        bytes: u64,
         bad: Option<u64>,
     }
 
     impl Read for Source {
         fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
             self.reads += 1;
+            self.bytes += to_u64(buffer.len());
             let start = self.inner.position();
             let end = start + to_u64(buffer.len());
             if self.bad.is_some_and(|bad| (start..end).contains(&bad)) {
@@ -210,11 +350,12 @@ mod tests {
         Source {
             inner: Cursor::new(bytes.collect()),
             reads: 0,
+            bytes: 0,
             bad: None,
         }
     }
 
-    fn record_at(reader: &mut ReadAhead<'_, Source>, position: usize) -> io::Result<[u8; 1024]> {
+    fn record_at(reader: &mut ReadAhead, position: usize) -> io::Result<[u8; 1024]> {
         let mut record = [0; 1024];
         reader.seek(SeekFrom::Start(to_u64(position)))?;
         reader.read_exact(&mut record)?;
@@ -227,16 +368,17 @@ mod tests {
         let source_length = length;
         let mut source = source(length);
         let expected = source.inner.get_ref().clone();
-        let mut reader = ReadAhead::new(&mut source, to_u64(source_length));
-        for position in (0..length).step_by(1024) {
-            let record = record_at(&mut reader, position).expect("a record");
-            assert_eq!(record, expected[position..position + 1024]);
-            if position == TABLE {
-                let other = record_at(&mut reader, 2 * TABLE + 7).expect("another place");
-                assert_eq!(other, expected[2 * TABLE + 7..2 * TABLE + 7 + 1024]);
+        with_read_ahead(&mut source, to_u64(source_length), |reader| {
+            for position in (0..length).step_by(1024) {
+                let record = record_at(reader, position).expect("a record");
+                assert_eq!(record, expected[position..position + 1024]);
+                if position == TABLE {
+                    let other = record_at(reader, 2 * TABLE + 7).expect("another place");
+                    assert_eq!(other, expected[2 * TABLE + 7..2 * TABLE + 7 + 1024]);
+                }
             }
-        }
-        assert_eq!(reader.read(&mut [0; 8]).expect("the end"), 0);
+            assert_eq!(reader.read(&mut [0; 8]).expect("the end"), 0);
+        });
         // The 3073 records take at most one read for each 256 KiB, and a few
         // direct ones.
         assert!(source.reads <= 20, "{} reads", source.reads);
@@ -244,14 +386,20 @@ mod tests {
 
     #[test]
     fn a_bad_sector_only_fails_its_own_record() {
-        let source_length = 64 * 1024;
-        let mut source = source(source_length);
-        source.bad = Some(10 * 1024 + 5);
-        let mut reader = ReadAhead::new(&mut source, to_u64(source_length));
-        let failed: Vec<usize> = (0..64)
-            .filter(|record| record_at(&mut reader, record * 1024).is_err())
-            .collect();
-        assert_eq!(failed, [10]);
+        for (records, bad) in [(64, 10), (16 * 1024, 9_000)] {
+            let length = records * 1024;
+            let mut source = source(length);
+            source.bad = Some(to_u64(bad * 1024 + 5));
+            let failed: Vec<usize> = with_read_ahead(&mut source, to_u64(length), |reader| {
+                (0..records)
+                    .filter(|record| record_at(reader, record * 1024).is_err())
+                    .collect()
+            });
+            assert_eq!(failed, [bad]);
+            // The records before the bad one must not each cost a window.
+            let most = 2 * to_u64(length) + to_u64(Window::FIRST);
+            assert!(source.bytes < most, "{} bytes", source.bytes);
+        }
     }
 
     /// The length that [`Window`] chooses for a device that transfers

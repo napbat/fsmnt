@@ -4,10 +4,12 @@ use alloc::vec::Vec;
 use fsmnt_testkit::Cursor;
 
 use crate::attribute::NtfsAttributeType;
+use crate::error::NtfsError;
 use crate::file::synthetic::{
     RECORD_SIZE, ResidentAttr, change_record, file_name_value, file_record, mft_image,
     non_resident_record,
 };
+use crate::io::NoProgress;
 use crate::ntfs::Ntfs;
 
 const WIN32: u8 = 1;
@@ -58,7 +60,7 @@ fn scan(records: &[Record]) -> (Vec<Found>, u64) {
     let ntfs = Ntfs::new(&mut fs).expect("open the volume");
     let mut links = Vec::new();
     let unreadable = ntfs
-        .for_each_link(&mut fs, |link| {
+        .for_each_link(&mut fs, &mut NoProgress, |link| {
             links.push(Found {
                 record: link.reference().file_record_number(),
                 name: link.name().name().to_string_lossy(),
@@ -185,4 +187,19 @@ fn the_allocated_size_is_what_the_attribute_uses_on_the_disk() {
         let old = allocated(|record| put(record, 12, &flag.to_le_bytes()));
         assert_eq!(old, 8 * 512, "flag {flag:#x}");
     }
+}
+
+#[test]
+fn the_caller_can_cancel_the_scan() {
+    let records = [file_record(1, 1, 1, &[name(WIN32, "file")]); 3];
+    let mut fs = Cursor::new(mft_image(&records));
+    let ntfs = Ntfs::new(&mut fs).expect("open the volume");
+    let mut reports = Vec::new();
+    let mut cancel = |done: u64, total: u64| {
+        reports.push((done <= total, total > 0));
+        false
+    };
+    let result = ntfs.for_each_link(&mut fs, &mut cancel, |_| panic!("no link after a cancel"));
+    assert!(matches!(result, Err(NtfsError::Cancelled)), "{result:?}");
+    assert_eq!(reports, [(true, true)]);
 }

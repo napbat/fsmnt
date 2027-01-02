@@ -8,6 +8,7 @@ rust-version.workspace = true
 bitflags = { workspace = true }
 chrono = { workspace = true, features = ["std"] }
 fs4 = { workspace = true }
+nostdio = { workspace = true, features = ["std"] }
 thiserror = { workspace = true }
 
 [dev-dependencies]

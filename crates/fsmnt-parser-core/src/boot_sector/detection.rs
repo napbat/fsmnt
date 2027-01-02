@@ -1,3 +1,5 @@
+use core::fmt;
+
 use super::{
     BOOT_SECTOR_SIZE, BOOT_SIGNATURE, BootSectorHeader, DosBpb, ExFatBootSector, Fat16Ebpb,
     Fat32Ebpb, NtfsEbpb, probe_apfs, probe_btrfs_volume, probe_ext, qnx6,
@@ -58,6 +60,26 @@ pub enum DetectedBootSector {
     GptPartitioned,
     /// Unknown or unrecognized
     Unknown,
+}
+
+impl fmt::Display for DetectedBootSector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(match self {
+            Self::Ntfs => "NTFS",
+            Self::Fat12 => "FAT12",
+            Self::Fat16 => "FAT16",
+            Self::Fat32 => "FAT32",
+            Self::ExFat => "exFAT",
+            Self::Ext => "ext2/3/4",
+            Self::Apfs => "APFS",
+            Self::Btrfs => "Btrfs",
+            Self::Qnx6 => "QNX6",
+            Self::BitLocker => "BitLocker",
+            Self::MbrPartitioned => "MBR partition table",
+            Self::GptPartitioned => "GPT partition table",
+            Self::Unknown => "unknown",
+        })
+    }
 }
 
 /// Diagnostic result for boot sector detection.

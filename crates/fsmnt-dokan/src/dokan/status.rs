@@ -5,6 +5,7 @@ use std::io::ErrorKind;
 use dokan::NtStatus;
 use fsmnt_core::FsError;
 
+const STATUS_CANCELLED: NtStatus = ntstatus(0xC000_0120);
 const STATUS_IO_DEVICE_ERROR: NtStatus = ntstatus(0xC000_0185);
 const STATUS_FILE_TOO_LARGE: NtStatus = ntstatus(0xC000_0904);
 
@@ -28,6 +29,7 @@ pub(super) fn status(error: &FsError) -> NtStatus {
         FsError::ReadOnly(_) => NtStatus::MEDIA_WRITE_PROTECTED,
         FsError::Unsupported(_) => NtStatus::NOT_SUPPORTED,
         FsError::Io(error) => io_status(error.kind()),
+        FsError::Cancelled => STATUS_CANCELLED,
         FsError::Filesystem(_) => NtStatus::UNSUCCESSFUL,
     }
 }

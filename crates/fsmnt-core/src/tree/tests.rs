@@ -1,7 +1,7 @@
 use std::convert::Infallible;
 
 use super::{FsTree, FsTreeBuilder, MAX_DEPTH, TreeMetadata};
-use crate::{DirFilesystem, FsEntryFlags, TargetFilesystem};
+use crate::{DirFilesystem, FsEntryFlags, FsError, TargetFilesystem};
 
 const ROOT: u64 = 5;
 
@@ -173,4 +173,71 @@ fn a_host_directory_has_a_tree() {
 
     let mut missing = DirFilesystem::new(host.path().join("missing"));
     assert!(missing.tree().is_err(), "the root must be readable");
+}
+
+#[test]
+fn a_path_finds_its_entry() {
+    let mut builder = FsTreeBuilder::new(ROOT);
+    builder.add(1, ROOT, "Top", directory());
+    builder.add(2, 1, "FILE", file(1));
+    builder.add(3, 1, "File", file(2));
+    builder.add(4, ROOT, "\u{c4}rger", file(3));
+    let tree = builder.finish();
+    for (path, size) in [
+        ("Top/File", Some(2)),
+        ("top/FILE", Some(1)),
+        ("/Top//file/", Some(1)),
+        ("\u{e4}RGER", Some(3)),
+        ("Top/other", None),
+        ("Top/File/below", None),
+        ("", None),
+    ] {
+        let found = tree.find(path).map(|entry| entry.metadata().size);
+        assert_eq!(found, size, "{path}");
+    }
+}
+
+#[test]
+fn a_file_number_and_an_allocated_size_can_be_unknown() {
+    let mut builder = FsTreeBuilder::new(ROOT);
+    let known = TreeMetadata {
+        file_id: Some(0),
+        allocated: Some(0),
+        ..file(7)
+    };
+    builder.add(1, ROOT, "known", known);
+    builder.add(2, ROOT, "unknown", file(7));
+    let tree = builder.finish();
+    let metadata: Vec<_> = tree.entries().map(super::TreeEntry::metadata).collect();
+    assert_eq!(metadata, [known, file(7)]);
+}
+
+#[test]
+fn the_caller_sees_the_progress_and_can_cancel() {
+    let host = tempfile::tempdir().expect("temp dir");
+    std::fs::create_dir(host.path().join("a")).expect("directory");
+    std::fs::create_dir(host.path().join("b")).expect("directory");
+    let mut filesystem = DirFilesystem::new(host.path());
+    let mut reports = Vec::new();
+    let mut stop_at_one = |done: u64, _: u64| {
+        reports.push(done);
+        done < 1
+    };
+    let result = filesystem.tree_with_progress(&mut stop_at_one);
+    assert!(matches!(result, Err(FsError::Cancelled)), "{result:?}");
+    assert_eq!(reports, [0, 1]);
+}
+
+#[test]
+#[cfg(unix)]
+fn the_second_name_of_a_host_file_is_a_hard_link() {
+    let host = tempfile::tempdir().expect("temp dir");
+    std::fs::write(host.path().join("a"), b"12345").expect("file");
+    std::fs::hard_link(host.path().join("a"), host.path().join("b")).expect("link");
+    std::fs::write(host.path().join("c"), b"12345").expect("file");
+    let tree = DirFilesystem::new(host.path()).tree().expect("read all");
+    let links = tree
+        .entries()
+        .filter(|entry| entry.metadata().flags.contains(FsEntryFlags::HARD_LINK));
+    assert_eq!(links.count(), 1);
 }

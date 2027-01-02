@@ -23,5 +23,6 @@ pub use filter::filter_entries;
 pub use fstab::{Fstab, FstabEntry, FstabParseError, FstabSource};
 pub use mount::{MountAccess, MountConfig};
 pub use namespace::MountNamespace;
+pub use nostdio::{NoProgress, Progress};
 pub use time::{from_system_time, to_system_time};
 pub use tree::{FsTree, FsTreeBuilder, TreeEntry, TreeMetadata};

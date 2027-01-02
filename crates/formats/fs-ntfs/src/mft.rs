@@ -7,7 +7,7 @@ use crate::attribute::NtfsAttributeType;
 use crate::data_run_map::DataRunMap;
 use crate::error::{NtfsError, Result};
 use crate::file::{NtfsFile, NtfsFileFlags};
-use crate::io::{Read, Seek};
+use crate::io::{Progress, Read, Seek};
 use crate::ntfs::Ntfs;
 
 /// Sequential iterator over all MFT file records.
@@ -173,15 +173,32 @@ impl NtfsMftEntries {
     ///
     /// Returns the number of records that could not be read. A record without
     /// any signature was never used, so it does not count.
+    ///
+    /// `progress` gets the number of records that are done, and all records.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NtfsError::Cancelled`] if `progress` cancels.
     pub(crate) fn for_each_in_use<T: Read + Seek>(
         mut self,
         ntfs: &Ntfs,
         fs: &mut T,
+        progress: &mut dyn Progress,
         mut visit: impl FnMut(&NtfsFile<'_>),
-    ) -> u64 {
+    ) -> Result<u64> {
+        /// A call for each record would cost more than the record.
+        const RECORDS_PER_REPORT: u64 = 1024;
         let mut unreadable = 0;
         let mut buffer = Vec::new();
+        let mut next_report = 0;
         while let Some(result) = self.next_with_buffer(ntfs, fs, core::mem::take(&mut buffer)) {
+            // A damaged segment can skip many records at one time.
+            if self.current_record >= next_report {
+                if !progress.report(self.current_record, self.total_records) {
+                    return Err(NtfsError::Cancelled);
+                }
+                next_report = self.current_record + RECORDS_PER_REPORT;
+            }
             match result {
                 Ok(file) => {
                     if file.flags().contains(NtfsFileFlags::IN_USE) {
@@ -200,7 +217,7 @@ impl NtfsMftEntries {
                 Err(_) => unreadable += 1,
             }
         }
-        unreadable
+        Ok(unreadable)
     }
 
     /// Moves past the records that remain in the current segment.

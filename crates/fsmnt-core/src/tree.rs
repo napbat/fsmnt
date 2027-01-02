@@ -38,15 +38,29 @@ pub struct TreeMetadata {
     pub flags: FsEntryFlags,
 }
 
-/// The place of an entry and its name, which is a part of [`FsTree::names`].
-#[derive(Clone, Copy)]
-struct Node {
+/// The name and the metadata of an entry. A volume can have millions of them,
+/// so the fields that [`TreeMetadata`] has as an `Option` are plain numbers.
+struct Info {
     name_start: usize,
     name_length: u32,
+    file_id: u64,
+    size: u64,
+    allocated: u64,
+    modified: Option<DateTime<Utc>>,
+    flags: FsEntryFlags,
+    is_dir: bool,
+}
+
+/// Stands for `None` in [`Info`]. No filesystem has such a file number or size.
+const UNKNOWN: u64 = u64::MAX;
+
+/// The place of an entry.
+struct Node {
+    /// The index in [`FsTree::infos`].
+    info: u32,
     parent: u32,
     first_child: u32,
     child_count: u32,
-    metadata: TreeMetadata,
 }
 
 /// All files and directories of a volume, in memory.
@@ -60,6 +74,8 @@ struct Node {
 /// reverse.
 pub struct FsTree {
     names: String,
+    /// In the order in which the filesystem gave the entries.
+    infos: Vec<Info>,
     /// The content of the root, then each directory level, then the orphans.
     nodes: Vec<Node>,
     root_count: usize,
@@ -111,6 +127,17 @@ impl FsTree {
     /// Returns the content of the root.
     pub fn root(&self) -> impl DoubleEndedIterator<Item = TreeEntry<'_>> + ExactSizeIterator {
         self.range(0, self.root_count)
+    }
+
+    /// Returns the entry with this path below the root. The separator is `/`.
+    ///
+    /// The name of a file can differ from the path only in upper and lower case,
+    /// as NTFS and FAT permit it. A name that is equal comes first.
+    #[must_use]
+    pub fn find(&self, path: &str) -> Option<TreeEntry<'_>> {
+        let mut names = path.split('/').filter(|name| !name.is_empty());
+        let first = child_with_name(self.root(), names.next()?)?;
+        names.try_fold(first, |entry, name| child_with_name(entry.children(), name))
     }
 
     /// Calls `visit` with the path of each entry below the root, and with the
@@ -169,7 +196,7 @@ impl fmt::Debug for TreeEntry<'_> {
         f.debug_struct("TreeEntry")
             .field("index", &self.index)
             .field("name", &self.name())
-            .field("metadata", self.metadata())
+            .field("metadata", &self.metadata())
             .finish_non_exhaustive()
     }
 }
@@ -186,17 +213,30 @@ impl<'t> TreeEntry<'t> {
         self.index
     }
 
+    fn info(self) -> &'t Info {
+        &self.tree.infos[to_usize(self.node().info)]
+    }
+
     /// Returns the name in its directory.
     #[must_use]
     pub fn name(self) -> &'t str {
-        let node = self.node();
-        &self.tree.names[node.name_start..][..to_usize(node.name_length)]
+        let info = self.info();
+        &self.tree.names[info.name_start..][..to_usize(info.name_length)]
     }
 
     /// Returns the metadata of the entry.
     #[must_use]
-    pub fn metadata(self) -> &'t TreeMetadata {
-        &self.node().metadata
+    pub fn metadata(self) -> TreeMetadata {
+        let info = self.info();
+        let known = |value| (value != UNKNOWN).then_some(value);
+        TreeMetadata {
+            file_id: known(info.file_id),
+            is_dir: info.is_dir,
+            size: info.size,
+            allocated: known(info.allocated),
+            modified: info.modified,
+            flags: info.flags,
+        }
     }
 
     /// Returns the directory that holds the entry. It is `None` in the root,
@@ -239,6 +279,30 @@ impl<'t> TreeEntry<'t> {
         names.reverse();
         names.join("/")
     }
+}
+
+fn child_with_name<'t>(
+    children: impl Iterator<Item = TreeEntry<'t>>,
+    name: &str,
+) -> Option<TreeEntry<'t>> {
+    let mut similar = None;
+    for child in children {
+        if child.name() == name {
+            return Some(child);
+        }
+        let lower = |text: &str| {
+            text.chars()
+                .flat_map(char::to_lowercase)
+                .collect::<Vec<_>>()
+        };
+        if similar.is_none()
+            && child.name().len() == name.len()
+            && lower(child.name()) == lower(name)
+        {
+            similar = Some(child);
+        }
+    }
+    similar
 }
 
 fn to_usize(value: u32) -> usize {

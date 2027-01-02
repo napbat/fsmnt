@@ -2,7 +2,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use crate::error::Result;
-use crate::io::{Read, Seek};
+use crate::io::{NoProgress, Read, Seek};
 use crate::links::{Names, scan};
 use crate::ntfs::Ntfs;
 use crate::structured_values::NtfsFileNamespace;
@@ -73,7 +73,7 @@ impl NtfsParentMap {
     /// Returns an error if the MFT iterator cannot be initialized.
     pub fn build<T: Read + Seek>(ntfs: &Ntfs, fs: &mut T) -> Result<Self> {
         let mut map: BTreeMap<u64, Vec<NtfsChildEntry>> = BTreeMap::new();
-        scan(ntfs, fs, Names::All, |link| {
+        scan(ntfs, fs, Names::All, &mut NoProgress, |link| {
             let parent = link.name().parent_directory_reference();
             map.entry(parent.file_record_number())
                 .or_default()

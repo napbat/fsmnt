@@ -731,6 +731,7 @@ dependencies = [
  "bitflags",
  "chrono",
  "fs4",
+ "nostdio",
  "tempfile",
  "thiserror",
 ]
