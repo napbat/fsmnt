@@ -14,6 +14,8 @@
 //! the inode tables when the directory tree is not usable.
 
 mod backup;
+mod deleted;
+mod details;
 mod dir;
 mod error;
 mod fscrypt;
@@ -22,33 +24,42 @@ mod target;
 #[cfg(all(test, feature = "all"))]
 mod tests;
 mod tree;
+mod write;
 
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
+use core::ops::ControlFlow;
 
 use chrono::{DateTime, Utc};
 use fs_ext::{
-    Ext, ExtError, ExtFileKind, ExtInode, ExtPositionedFile, ExtTimestamp, JournalReplay,
-    OrphanReplay, OverlayReader,
+    Ext, ExtDeletedFiles, ExtError, ExtFileKind, ExtInode, ExtPositionedFile, ExtTimestamp,
+    JournalReplay, OrphanReplay, OverlayReader,
 };
 use fsmnt_device::DetectedBootSector;
 use fsmnt_driver_api::{
     FilesystemDriver, FilesystemOpenOptions, FscryptKeyRef, FscryptKeySpec, MissingFscryptKey,
     reject_unsupported_root,
 };
-use fsmnt_parser_core::io::{self, Read, ReadAt, ReadCursor, Seek, SeekFrom};
+use fsmnt_parser_core::io::{self, Read, ReadAt, ReadCursor, Seek, SeekFrom, WriteAt};
 use fsmnt_parser_core::memory::{try_box, try_format, try_push};
 use fsmnt_parser_core::traverse::EntryKind;
-use fsmnt_vfs::{FsEntry, FsError, FsMetadata, FsResult, FsTree, Progress, TargetFilesystem};
+use fsmnt_vfs::{
+    AttributeEntry, DeletedFile, DetailMask, FsDetails, FsEntry, FsError, FsMetadata, FsResult,
+    FsTree, ListDetail, ListOutcome, ListPosition, Progress, TargetFilesystem, VolumeInfo,
+};
 use once_cell::race::OnceBox;
 use tracing::debug;
 
-use crate::adapter::{AtPath, Format, FormatError, FormatFilesystem, NodeKind, posix_components};
+use crate::adapter::{
+    AtPath, Format, FormatError, FormatFilesystem, ListVisitor, NodeKind, posix_components,
+};
 use crate::identity;
+use crate::posix::copy_from;
 pub use error::ExtOpenError;
 use target::Target;
+pub use write::WritableExtFilesystem;
 
 /// Root inode number for ext2/ext3/ext4.
 const EXT4_ROOT_INO: u32 = 2;
@@ -72,6 +83,8 @@ pub struct ExtFormat<R> {
     /// so a mount that never opens the directory never pays for it. Two
     /// requests at the same time can both sweep, and nobody waits.
     salvaged: OnceBox<Vec<salvage::SalvagedInode>>,
+    /// The deleted files, filled the first time that a caller looks for them.
+    deleted: OnceBox<ExtDeletedFiles>,
 }
 
 impl<R> fmt::Debug for ExtFormat<R> {
@@ -164,7 +177,7 @@ fn metadata_of(inode: &ExtInode<'_>) -> FsMetadata {
         created: inode.crtime().and_then(ts_to_utc),
         modified: ts_to_utc(inode.mtime()),
         accessed: ts_to_utc(inode.atime()),
-        readonly: false,
+        readonly: !is_dir && !inode.is_symlink() && inode.mode() & 0o222 == 0,
         hidden: false,
         system: false,
     }
@@ -175,7 +188,19 @@ impl FormatError for ExtError {
         match self {
             Self::NotFound => FsError::with_path(FsError::NotFound, path),
             Self::NotADirectory { .. } => FsError::with_path(FsError::NotADirectory, path),
-            Self::IsADirectory { .. } => FsError::with_path(FsError::NotAFile, path),
+            Self::IsADirectory { .. } | Self::NotAFile { .. } => {
+                FsError::with_path(FsError::NotAFile, path)
+            }
+            Self::AlreadyExists => FsError::with_path(FsError::AlreadyExists, path),
+            Self::DirectoryNotEmpty => FsError::with_path(FsError::DirectoryNotEmpty, path),
+            Self::InvalidName | Self::MoveIntoItself => {
+                FsError::with_path(FsError::InvalidPath, path)
+            }
+            Self::ReadOnlyInode { .. } => FsError::with_path(FsError::PermissionDenied, path),
+            Self::DiskFull | Self::NoFreeInodes | Self::AttributeTooLarge => FsError::NoSpace,
+            Self::FileTooLarge => FsError::FileTooLarge,
+            Self::InvalidAttribute { .. } | Self::InvalidDevice => FsError::InvalidArgument,
+            Self::UnknownHandle => FsError::ForeignHandle,
             Self::Io(error) => FsError::Io(error),
             Self::Cancelled => FsError::Cancelled,
             Self::OutOfMemory => FsError::OutOfMemory,
@@ -284,7 +309,9 @@ impl<R: ReadAt> FormatFilesystem<ExtFormat<R>> {
     /// encrypted volume is still mountable when the census cannot read part
     /// of the tree.
     fn report_fscrypt(&mut self) -> FsResult<()> {
-        let found = self.format.with_reader(fscrypt::notices)?;
+        let found = self
+            .format
+            .with_reader(|ext, reader| fscrypt::notices(ext, reader))?;
         for notice in found {
             try_push(&mut self.notices, notice)?;
         }
@@ -339,6 +366,7 @@ impl<R: ReadAt> FormatFilesystem<ExtFormat<R>> {
             overlay,
             salvage: false,
             salvaged: OnceBox::new(),
+            deleted: OnceBox::new(),
         })?;
         if let Some(notice) = notice {
             filesystem.add_notice(notice)?;
@@ -612,6 +640,67 @@ impl<R: ReadAt> Format for ExtFormat<R> {
         self.with_reader(|ext, reader| dir::list(ext, reader, inum, path))
     }
 
+    /// The salvage view has names that no directory has, so it keeps the whole list.
+    fn list_from(
+        &self,
+        node: &Target,
+        path: &str,
+        from: ListPosition,
+        detail: ListDetail,
+        visit: &mut ListVisitor<'_>,
+    ) -> Option<FsResult<ListOutcome>> {
+        let inum = match node {
+            Target::SalvageRoot => return None,
+            Target::Root if self.salvage => return None,
+            Target::Root => EXT4_ROOT_INO,
+            Target::Inode(inum) => *inum,
+        };
+        Some(self.with_reader(|ext, reader| {
+            dir::list_from(ext, reader, (inum, path), from, detail, visit)
+        }))
+    }
+
+    fn details(&self, node: &Target, path: &str, _want: DetailMask) -> FsResult<FsDetails> {
+        let Some(inum) = node.inode() else {
+            return Ok(details::salvage_directory());
+        };
+        self.with_reader(|ext, reader| ext.inode(reader, inum).map(|inode| details::of(&inode)))
+            .at(path)
+    }
+
+    fn list_attributes(
+        &self,
+        node: &Target,
+        path: &str,
+        visit: &mut dyn FnMut(&AttributeEntry<'_>) -> ControlFlow<()>,
+    ) -> FsResult<()> {
+        let Some(inum) = node.inode() else {
+            return Ok(());
+        };
+        self.with_reader(|ext, reader| details::list_xattrs(ext, reader, inum, path, visit))
+    }
+
+    fn read_attribute(
+        &self,
+        node: &Target,
+        path: &str,
+        name: &[u8],
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> FsResult<Option<usize>> {
+        let Some(inum) = node.inode() else {
+            return Ok(None);
+        };
+        let value = self.with_reader(|ext, reader| details::xattr(ext, reader, inum, name));
+        Ok(value
+            .at(path)?
+            .map(|value| copy_from(&value, offset, buffer)))
+    }
+
+    fn volume_info(&self) -> FsResult<VolumeInfo> {
+        Ok(details::volume(&self.ext)?)
+    }
+
     fn open_stream(&self, node: &Target, path: &str) -> FsResult<ExtPositionedFile> {
         // The synthetic salvage directory has no inode.
         let inum = node
@@ -669,6 +758,14 @@ impl<R: ReadAt> Format for ExtFormat<R> {
             self.salvage,
             progress,
         ))
+    }
+
+    fn deleted_files(&self, progress: &mut dyn Progress) -> FsResult<Vec<DeletedFile>> {
+        deleted::find(self, progress)
+    }
+
+    fn open_deleted(&self, file: &DeletedFile) -> FsResult<(Target, ExtPositionedFile)> {
+        deleted::open(self, file)
     }
 
     fn total_size(&self) -> Option<u64> {
@@ -737,5 +834,16 @@ impl FilesystemDriver for ExtDriver {
             }
             None => ExtFilesystem::opened(reader, replay, salvage, keys)?.boxed(),
         }
+    }
+
+    /// Without the option for a repair, a volume that needs a recovery only opens for
+    /// reads. See [`WritableExtFilesystem::with_options`].
+    fn open_writable(
+        &self,
+        device: Box<dyn WriteAt>,
+        _detected: DetectedBootSector,
+        options: &FilesystemOpenOptions,
+    ) -> FsResult<Box<dyn TargetFilesystem>> {
+        write::open_writable(self.name(), device, options)
     }
 }

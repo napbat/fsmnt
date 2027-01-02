@@ -61,6 +61,7 @@
 
 extern crate alloc;
 
+mod deleted;
 mod dir_entry;
 mod error;
 mod fat;
@@ -70,12 +71,14 @@ mod traverse;
 mod value;
 mod write;
 
+pub use deleted::{FatDeletedFile, FatDeletedTimes};
 pub use dir_entry::{
     DIR_ENTRY_SIZE, DirFileEntryData, FatAttributes, FatDirEntries, FatDirEntry, LfnEntryData,
 };
 pub use error::{FatError, Result};
 pub use fat::{Fat, FatType};
 pub use file::FatFile;
+pub use fsmnt_parser_core::deleted::ClusterState;
 pub use time::FatTime;
 pub use traverse::{FatDirectory, FatDirectoryEntry, FatDirectoryIter};
 pub use value::FatFileValue;

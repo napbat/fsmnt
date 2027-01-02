@@ -290,7 +290,6 @@ fn write_dir_entry_encodes_name_len_per_filetype_feature() {
         inode: 42,
         file_type: 7,
         name: b"report.txt".to_vec(),
-        order: 0,
         hash: 0,
     };
 

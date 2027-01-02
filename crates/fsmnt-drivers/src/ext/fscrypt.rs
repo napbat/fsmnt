@@ -20,7 +20,7 @@ use alloc::vec::Vec;
 
 use fs_ext::{Ext, ExtError, FscryptKeyDescriptor, FscryptMasterKey, FscryptPolicy};
 use fsmnt_driver_api::{FscryptKeyRef, FscryptKeySpec};
-use fsmnt_parser_core::io::{Read, ReadAt, ReadCursor, Seek};
+use fsmnt_parser_core::io::{Read, Seek};
 use fsmnt_parser_core::iter::FsTryIterator;
 use fsmnt_parser_core::memory::{OutOfMemory, try_lossy_string, try_push, try_to_string};
 use fsmnt_vfs::FsResult;
@@ -31,7 +31,7 @@ use crate::fscrypt::{
 };
 
 use super::dir::EXT4_FT_DIR;
-use super::{EXT4_ROOT_INO, ExtOpenError, Reader};
+use super::{EXT4_ROOT_INO, ExtOpenError};
 
 /// Register each supplied master key with the opened filesystem.
 ///
@@ -83,9 +83,9 @@ pub(super) fn register_keys(ext: &mut Ext, specs: &[FscryptKeySpec]) -> FsResult
 /// # Errors
 ///
 /// Returns an error if an allocation fails.
-pub(super) fn notices<S: ReadAt>(
+pub(super) fn notices<R: Read + Seek>(
     ext: &Ext,
-    reader: &mut Reader<'_, ReadCursor<'_, S>>,
+    reader: &mut R,
 ) -> Result<Vec<String>, OutOfMemory> {
     if !ext.has_fscrypt() {
         return Ok(Vec::new());
@@ -105,7 +105,7 @@ pub(super) fn notices<S: ReadAt>(
 /// then *not* descended into: fscrypt policies are inherited, so everything
 /// below it answers to the same key, and without that key its children's
 /// names are ciphertext anyway.
-fn walk<R: Read + Seek>(ext: &Ext, reader: &mut Reader<'_, R>) -> Result<KeyCensus, OutOfMemory> {
+fn walk<R: Read + Seek>(ext: &Ext, reader: &mut R) -> Result<KeyCensus, OutOfMemory> {
     let mut census = KeyCensus::default();
     let mut queue: VecDeque<(u32, String, usize)> = VecDeque::new();
     queue.try_reserve(1)?;
@@ -178,7 +178,7 @@ fn check_memory(error: &ExtError) -> Result<(), OutOfMemory> {
 /// Every failure is a reason to report less, never to fail the mount.
 fn child_directories<R: Read + Seek>(
     ext: &Ext,
-    reader: &mut Reader<'_, R>,
+    reader: &mut R,
     inum: u32,
     path: &str,
 ) -> Result<Vec<(String, u32)>, OutOfMemory> {

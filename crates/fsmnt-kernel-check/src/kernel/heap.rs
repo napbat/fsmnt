@@ -8,7 +8,7 @@ use core::ptr::null_mut;
 
 use spin::Mutex;
 
-const SIZE: usize = 32 << 20;
+const SIZE: usize = 64 << 20;
 /// The largest alignment that the allocator can give.
 const PAGE: usize = 4096;
 /// The smallest block. It can hold the pointer of the list of free blocks.

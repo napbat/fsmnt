@@ -7,7 +7,7 @@ use fsmnt_parser_core::memory::{try_push, try_to_vec};
 use super::Qnx6Writer;
 use super::change::{Blocks, Change, View};
 use super::directory::{Entry, Names, inode_of, is_empty, search, visit_slots};
-use super::file::Qnx6Handle;
+use super::file::{Qnx6Handle, Qnx6Object};
 use super::name::{check, long_name_of, read_name};
 use super::tree::Cursor;
 use crate::fs::Qnx6DirectoryEntry;
@@ -26,6 +26,8 @@ const DIRECTORY: u16 = 0o040_000;
 const REGULAR: u16 = 0o100_000;
 const SYMBOLIC_LINK: u16 = 0o120_000;
 const PERMISSIONS: u16 = 0o7777;
+const WRITE: u16 = 0o222;
+const WRITE_BY_OWNER: u16 = 0o200;
 
 /// The attributes of a new file, directory or symbolic link.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -36,8 +38,21 @@ pub struct Qnx6NewObject {
     pub uid: u32,
     /// The group.
     pub gid: u32,
-    /// All times of the object, in seconds since 1970.
+    /// The time of the creation, in seconds since 1970.
     pub time: u32,
+    /// Other times for the object. `None` is the time of the creation.
+    pub times: Qnx6Times,
+}
+
+/// The times of an object, in seconds since 1970.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Qnx6Times {
+    /// The creation.
+    pub created: Option<u32>,
+    /// The last content change.
+    pub modified: Option<u32>,
+    /// The last access.
+    pub accessed: Option<u32>,
 }
 
 /// The attributes that [`Qnx6Writer::set_attributes`] changes. `None` keeps a value.
@@ -45,16 +60,15 @@ pub struct Qnx6NewObject {
 pub struct Qnx6AttributeChange {
     /// New permissions, with the special bits. Other bits have no effect.
     pub permissions: Option<u16>,
+    /// Takes the right to write from everyone, or gives it to the owner if nobody has
+    /// it. This comes after the new permissions.
+    pub read_only: Option<bool>,
     /// New owner.
     pub uid: Option<u32>,
     /// New group.
     pub gid: Option<u32>,
-    /// New creation time, in seconds since 1970.
-    pub created: Option<u32>,
-    /// New time of the last content change.
-    pub modified: Option<u32>,
-    /// New time of the last access.
-    pub accessed: Option<u32>,
+    /// New times.
+    pub times: Qnx6Times,
 }
 
 /// Splits a path into the path of its directory and its name.
@@ -96,23 +110,73 @@ impl<S: ReadAt> View<'_, S> {
 }
 
 impl<S: WriteAt> Qnx6Writer<S> {
-    /// Reads the inode of a path. It does not follow a symbolic link.
+    pub(super) fn find_in(&self, view: &View<'_, S>, object: Qnx6Object<'_>) -> Result<Qnx6Inode> {
+        match object {
+            Qnx6Object::Path(path) => view.resolve(path),
+            Qnx6Object::Handle(handle) => view.inode(self.number_of(handle)?),
+        }
+    }
+
+    fn find_for(&self, change: &Change<'_, S>, object: Qnx6Object<'_>) -> Result<Qnx6Inode> {
+        match object {
+            Qnx6Object::Path(path) => change.resolve(path),
+            Qnx6Object::Handle(handle) => change.inode(self.number_of(handle)?),
+        }
+    }
+
+    /// Reads the inode of an object.
     ///
     /// # Errors
     ///
-    /// Returns an error if the path does not exist or cannot be read.
-    pub fn inode(&self, path: &[u8]) -> Result<Qnx6Inode> {
-        self.view(|view| view.resolve(path))
+    /// Returns [`Qnx6Error::NotFound`] if the object does not exist, also if it has an
+    /// open handle, and another error if it cannot be read.
+    pub fn inode<'a>(&self, object: impl Into<Qnx6Object<'a>>) -> Result<Qnx6Inode> {
+        let object = object.into();
+        self.view(|view| self.find_in(view, object))
+    }
+
+    /// Calls `visit` with the name and the inode of each entry of a directory, without
+    /// `.` and `..`. No metadata changes in between, and `visit` must not use the writer.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error of `visit`, and the errors of
+    /// [`read_directory`](Self::read_directory).
+    pub fn visit_directory<'a>(
+        &self,
+        directory: impl Into<Qnx6Object<'a>>,
+        mut visit: impl FnMut(&[u8], &Qnx6Inode) -> Result<()>,
+    ) -> Result<()> {
+        let directory = directory.into();
+        self.view(|view| {
+            let directory = self.find_in(view, directory)?;
+            let mut cursor = Cursor::try_new()?;
+            let mut buffer = Vec::new();
+            visit_slots(view, &directory, |index, slot| {
+                if let Some(inode) = inode_of(view, index, slot)? {
+                    let names = &view.metadata.long_names;
+                    let name = read_name(view, names, slot, &mut cursor, &mut buffer)?;
+                    if !matches!(name, b"." | b"..") {
+                        visit(name, &view.inode(inode)?)?;
+                    }
+                }
+                Ok(true)
+            })
+        })
     }
 
     /// Lists a directory, with `.` and `..`.
     ///
     /// # Errors
     ///
-    /// Returns an error if the path is no directory or cannot be read.
-    pub fn read_directory(&self, path: &[u8]) -> Result<Vec<Qnx6DirectoryEntry>> {
+    /// Returns an error if the object is no directory or cannot be read.
+    pub fn read_directory<'a>(
+        &self,
+        directory: impl Into<Qnx6Object<'a>>,
+    ) -> Result<Vec<Qnx6DirectoryEntry>> {
+        let directory = directory.into();
         self.view(|view| {
-            let directory = view.resolve(path)?;
+            let directory = self.find_in(view, directory)?;
             let mut entries = Vec::new();
             let mut cursor = Cursor::try_new()?;
             let mut buffer = Vec::new();
@@ -139,12 +203,23 @@ impl<S: WriteAt> Qnx6Writer<S> {
     /// for a name that QNX does not permit, and another error if the volume has no space.
     pub fn create_file(&self, path: &[u8], new: &Qnx6NewObject) -> Result<Qnx6Handle> {
         let handle = self.new_handle()?;
+        self.create_at(&handle, path, new)?;
+        Ok(handle)
+    }
+
+    /// Creates an empty regular file for a handle of [`new_handle`](Self::new_handle).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Qnx6Error::UnknownHandle`] if the handle has a file already. See also
+    /// [`create_file`](Self::create_file).
+    pub fn create_at(&self, handle: &Qnx6Handle, path: &[u8], new: &Qnx6NewObject) -> Result<()> {
         self.change(new.time, |change| {
+            self.check_new(handle)?;
             let number = change.create(path, REGULAR, new, TreeDescriptor::EMPTY)?;
             change.created = Some((handle.clone(), number));
             Ok(())
-        })?;
-        Ok(handle)
+        })
     }
 
     /// Creates an empty directory.
@@ -209,10 +284,16 @@ impl<S: WriteAt> Qnx6Writer<S> {
     ///
     /// Returns [`Qnx6Error::TooManyLinks`] if it has 65535 names, and the errors of
     /// [`create_file`](Self::create_file).
-    pub fn create_link(&self, existing: &[u8], path: &[u8], time: u32) -> Result<()> {
+    pub fn create_link<'a>(
+        &self,
+        existing: impl Into<Qnx6Object<'a>>,
+        path: &[u8],
+        time: u32,
+    ) -> Result<()> {
+        let existing = existing.into();
         self.change(time, |change| {
             change.keep_reserve();
-            let inode = change.resolve(existing)?;
+            let inode = self.find_for(change, existing)?;
             if inode.file_type().is_directory() {
                 return Err(Qnx6Error::NotAFile(inode.number()));
             }
@@ -262,28 +343,29 @@ impl<S: WriteAt> Qnx6Writer<S> {
         })
     }
 
-    /// Changes the attributes of a path. `time` becomes the time of the last attribute
-    /// change. It does not follow a symbolic link.
+    /// Changes the attributes of an object. `time` becomes the time of the last attribute
+    /// change.
     ///
     /// # Errors
     ///
-    /// Returns an error if the path does not exist or cannot be read.
-    pub fn set_attributes(
+    /// Returns an error if the object does not exist or cannot be read.
+    pub fn set_attributes<'a>(
         &self,
-        path: &[u8],
+        object: impl Into<Qnx6Object<'a>>,
         attributes: &Qnx6AttributeChange,
         time: u32,
     ) -> Result<()> {
+        let object = object.into();
         self.change(time, |change| {
-            let inode = change.resolve(path)?;
+            let inode = self.find_for(change, object)?;
             let order = change.geometry().order;
             let record = change.inode_bytes(inode.number())?;
             let words = [
                 (8, attributes.uid),
                 (12, attributes.gid),
-                (16, attributes.created),
-                (20, attributes.modified),
-                (24, attributes.accessed),
+                (16, attributes.times.created),
+                (20, attributes.times.modified),
+                (24, attributes.times.accessed),
                 (28, Some(time)),
             ];
             for (offset, value) in words {
@@ -291,10 +373,14 @@ impl<S: WriteAt> Qnx6Writer<S> {
                     order.write_u32(record, offset, value);
                 }
             }
-            if let Some(permissions) = attributes.permissions {
-                let mode = inode.mode() & !PERMISSIONS | permissions & PERMISSIONS;
-                order.write_u16(record, 32, mode);
-            }
+            let permissions = attributes.permissions.unwrap_or(inode.permissions());
+            let permissions = match attributes.read_only {
+                Some(true) => permissions & !WRITE,
+                Some(false) if permissions & WRITE == 0 => permissions | WRITE_BY_OWNER,
+                _ => permissions,
+            };
+            let mode = inode.mode() & !PERMISSIONS | permissions & PERMISSIONS;
+            order.write_u16(record, 32, mode);
             Ok(())
         })
     }
@@ -365,8 +451,13 @@ impl<S: ReadAt> Change<'_, S> {
         tree.store(record, 0, 36, 100, order);
         order.write_u32(record, 8, new.uid);
         order.write_u32(record, 12, new.gid);
-        for offset in [16, 20, 24, 28] {
-            order.write_u32(record, offset, new.time);
+        let Qnx6Times {
+            created,
+            modified,
+            accessed,
+        } = new.times;
+        for (offset, time) in [(16, created), (20, modified), (24, accessed), (28, None)] {
+            order.write_u32(record, offset, time.unwrap_or(new.time));
         }
         order.write_u16(record, 32, kind | new.permissions & PERMISSIONS);
         order.write_u16(record, 34, 1);

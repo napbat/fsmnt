@@ -3,12 +3,13 @@ use alloc::vec::Vec;
 use crate::attribute::NtfsAttributeType;
 use crate::boot_sector::{BootSector, BootSectorExt};
 use crate::cluster::bitmap::NtfsClusterBitmap;
+use crate::data_run_map::DataRunMap;
 use crate::error::{NtfsError, Result};
 use crate::file::{KnownNtfsFileRecordNumber, NtfsFile};
 use crate::io::{Read, Seek, SeekFrom};
 use crate::metafiles::NtfsAttrDef;
 use crate::metafiles::NtfsBadClusters;
-use crate::mft::NtfsMftEntries;
+use crate::mft::{self, NtfsMftEntries};
 use crate::structured_values::{NtfsVolumeInformation, NtfsVolumeName};
 use crate::types::NtfsPosition;
 use crate::upcase_table::UpcaseTable;
@@ -37,6 +38,9 @@ pub struct Ntfs {
     file_record_size: u32,
     /// Serial number of the NTFS volume.
     serial_number: u64,
+    /// Where the File Records are, if the Master File Table has an Attribute List.
+    /// Otherwise, its first record tells it.
+    mft_map: Option<DataRunMap>,
     /// Table of Unicode uppercase characters (only required for case-insensitive comparisons).
     upcase_table: Option<UpcaseTable>,
 }
@@ -86,10 +90,12 @@ impl Ntfs {
             mft_mirror_position,
             file_record_size,
             serial_number,
+            mft_map: None,
             upcase_table,
         };
         ntfs.mft_position = boot_sector.mft_lcn()?.position(&ntfs)?;
         ntfs.mft_mirror_position = boot_sector.mft_mirr_lcn()?.position(&ntfs)?;
+        ntfs.mft_map = mft::load_table(&ntfs, fs)?;
 
         Ok(ntfs)
     }
@@ -116,12 +122,17 @@ impl Ntfs {
             .checked_mul(u64::from(self.file_record_size))
             .ok_or(NtfsError::InvalidFileRecordNumber { file_record_number })?;
 
+        let invalid = || NtfsError::InvalidFileRecordNumber { file_record_number };
+        let mut buffer = Vec::new();
+        if let Some(map) = &self.mft_map {
+            let (position, _) = map.resolve_position(offset).ok_or_else(invalid)?;
+            let position = position.value().ok_or_else(invalid)?;
+            return NtfsFile::read(self, fs, position, file_record_number, &mut buffer);
+        }
+
         // The MFT may be split into multiple data runs, referenced by its $DATA attribute.
         // We therefore read it just like any other non-resident attribute value.
-        // However, this code assumes that the MFT does not have an Attribute List!
-        //
         let mft_position = self.mft_position.value().ok_or(NtfsError::InvalidMftLcn)?;
-        let mut buffer = Vec::new();
         let mft = NtfsFile::read(self, fs, mft_position, 0, &mut buffer)?;
         let position = {
             let mft_data_attribute =
@@ -130,12 +141,15 @@ impl Ntfs {
             mft_data_value.seek(fs, SeekFrom::Start(offset))?;
             mft_data_value.data_position()
         };
-        let position = position
-            .value()
-            .ok_or(NtfsError::InvalidFileRecordNumber { file_record_number })?;
+        let position = position.value().ok_or_else(invalid)?;
 
         buffer = mft.into_buffer();
         NtfsFile::read(self, fs, position, file_record_number, &mut buffer)
+    }
+
+    /// See [`mft::load_table`].
+    pub(crate) fn mft_map(&self) -> Option<&DataRunMap> {
+        self.mft_map.as_ref()
     }
 
     /// Returns the size of a File Record of this NTFS filesystem, in bytes.
@@ -358,6 +372,7 @@ impl Ntfs {
             mft_mirror_position: NtfsPosition::none(),
             file_record_size: 1024,
             serial_number: 0,
+            mft_map: None,
             upcase_table: Some(upcase_table),
         }
     }

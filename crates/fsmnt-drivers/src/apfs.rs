@@ -9,10 +9,13 @@
 //! `decmpfs`-compressed files and `FileVault`-encrypted volumes surface as
 //! typed errors rather than as empty or garbage data.
 
+mod details;
+
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
+use core::ops::ControlFlow;
 
 use chrono::{DateTime, Utc};
 use fs_apfs::{
@@ -25,10 +28,15 @@ use fsmnt_driver_api::{
 };
 use fsmnt_parser_core::io::{ReadAt, ReadCursor};
 use fsmnt_parser_core::memory::OutOfMemory;
-use fsmnt_vfs::{FsEntry, FsError, FsMetadata, FsResult, TargetFilesystem};
+use fsmnt_vfs::{
+    AttributeEntry, DetailMask, FsDetails, FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult,
+    ListDetail, ListOutcome, ListPosition, TargetFilesystem, VolumeInfo,
+};
 use tracing::debug;
 
-use crate::adapter::{AtPath, Format, FormatError, FormatFilesystem, NodeKind, link_flags};
+use crate::adapter::{
+    AtPath, Format, FormatError, FormatFilesystem, ListVisitor, NodeKind, link_flags,
+};
 use crate::identity;
 
 /// The name of the driver.
@@ -253,6 +261,7 @@ pub struct ApfsNode {
 pub struct ApfsFormat<R> {
     reader: R,
     volume: Volume,
+    label: String,
     volume_uuid: [u8; 16],
     block_size: u32,
     total_size: u64,
@@ -291,7 +300,7 @@ impl<R: ReadAt> FormatFilesystem<ApfsFormat<R>> {
     pub fn open(reader: R, selector: &VolumeSelector) -> FsResult<Self> {
         let mut cursor = ReadCursor::new(&reader);
         let apfs = Apfs::new(&mut cursor).at("/")?;
-        let volumes = apfs.volumes(&mut cursor).at("/")?;
+        let mut volumes = apfs.volumes(&mut cursor).at("/")?;
         let index = select_volume_index(&volumes, selector)?;
         let superblock = &volumes[index];
         if superblock.is_encrypted() {
@@ -314,6 +323,7 @@ impl<R: ReadAt> FormatFilesystem<ApfsFormat<R>> {
         Self::from_format(ApfsFormat {
             reader,
             volume,
+            label: core::mem::take(&mut volumes[index].name),
             volume_uuid,
             block_size,
             total_size,
@@ -327,13 +337,9 @@ impl<R: ReadAt> ApfsFormat<R> {
         ReadCursor::new(&self.reader)
     }
 
-    /// Convert an APFS [`DirEntry`] to an [`FsEntry`].
-    ///
-    /// The child inode is looked up best-effort: on failure the entry still
-    /// appears, classified by the directory record's own type byte, so one
-    /// unreadable inode never aborts a listing.
-    fn entry_to_fs_entry(&self, entry: DirEntry) -> FsResult<FsEntry> {
-        let metadata = match self.volume.inode(&mut self.cursor(), entry.file_id) {
+    /// Reads the metadata of the file `id`, whose directory entry states `file_type`.
+    fn describe(&self, id: u64, file_type: DirEntryType) -> FsResult<(FsMetadata, FsEntryFlags)> {
+        let metadata = match self.volume.inode(&mut self.cursor(), id) {
             Ok(Some(inode)) => metadata_of(
                 &inode,
                 &stream_sizes(&inode).unwrap_or(StreamSizes {
@@ -344,14 +350,23 @@ impl<R: ReadAt> ApfsFormat<R> {
             // This is no damage of the inode.
             Err(ApfsError::OutOfMemory) => return Err(FsError::OutOfMemory),
             Ok(None) | Err(_) => FsMetadata {
-                is_dir: entry.file_type == DirEntryType::Directory,
+                is_dir: file_type == DirEntryType::Directory,
                 ..FsMetadata::default()
             },
         };
+        Ok((metadata, link_flags(file_type == DirEntryType::Symlink)))
+    }
 
+    /// Convert an APFS [`DirEntry`] to an [`FsEntry`].
+    ///
+    /// The child inode is looked up best-effort: on failure the entry still
+    /// appears, classified by the directory record's own type byte, so one
+    /// unreadable inode never aborts a listing.
+    fn entry_to_fs_entry(&self, entry: DirEntry) -> FsResult<FsEntry> {
+        let (metadata, flags) = self.describe(entry.file_id, entry.file_type)?;
         Ok(FsEntry {
             name: entry.name,
-            flags: link_flags(entry.file_type == DirEntryType::Symlink),
+            flags,
             file_id: Some(entry.file_id),
             metadata,
         })
@@ -403,6 +418,45 @@ impl<R: ReadAt> Format for ApfsFormat<R> {
             entries.push(self.entry_to_fs_entry(entry)?);
         }
         Ok(entries)
+    }
+
+    fn list_from(
+        &self,
+        node: &ApfsNode,
+        path: &str,
+        from: ListPosition,
+        detail: ListDetail,
+        visit: &mut ListVisitor<'_>,
+    ) -> Option<FsResult<ListOutcome>> {
+        Some(self.list_names(node, path, from, detail, visit))
+    }
+
+    fn details(&self, node: &ApfsNode, path: &str, want: DetailMask) -> FsResult<FsDetails> {
+        details::of(node, want).at(path)
+    }
+
+    fn list_attributes(
+        &self,
+        node: &ApfsNode,
+        path: &str,
+        visit: &mut dyn FnMut(&AttributeEntry<'_>) -> ControlFlow<()>,
+    ) -> FsResult<()> {
+        self.list_xattrs(node, path, visit)
+    }
+
+    fn read_attribute(
+        &self,
+        node: &ApfsNode,
+        path: &str,
+        name: &[u8],
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> FsResult<Option<usize>> {
+        self.read_xattr(node, path, name, offset, buffer)
+    }
+
+    fn volume_info(&self) -> FsResult<VolumeInfo> {
+        Ok(details::volume(&self.label, self.volume.name_comparison())?)
     }
 
     fn open_stream(&self, node: &ApfsNode, path: &str) -> FsResult<File> {

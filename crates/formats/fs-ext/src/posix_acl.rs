@@ -1,4 +1,4 @@
-//! Decoder for the Linux on-disk POSIX ACL xattr format.
+//! The access control lists of POSIX, as ext stores them and as programs see them.
 //!
 //! Linux stores POSIX ACLs in `system.posix_acl_access` and
 //! `system.posix_acl_default` extended attributes. On the disk, ext has its own
@@ -6,9 +6,10 @@
 //! more for the identifier of a named user or group. The attribute that a
 //! program gets has another layout (`<linux/posix_acl_xattr.h>`, version 2).
 //!
-//! This module does no semantic validation (e.g. requiring
+//! [`decode`] does no semantic validation (e.g. requiring
 //! `USER_OBJ`/`GROUP_OBJ`/`OTHER` to be present): consumers that need
-//! kernel-grade validation should layer it on top.
+//! kernel-grade validation should layer it on top. [`from_linux`] does all checks of
+//! the kernel.
 
 use alloc::vec::Vec;
 
@@ -202,6 +203,131 @@ pub(crate) fn set_mode(inode: u32, bytes: &mut [u8], mode: u16) -> Result<()> {
         bytes[offset + 2..offset + 4].copy_from_slice(&bits.to_le_bytes());
     }
     Ok(())
+}
+
+impl PosixAclEntry {
+    /// The tag, the bits and the identifier as they are on the disk.
+    fn parts(&self) -> (u16, u16, Option<u32>) {
+        match *self {
+            Self::UserObj { perm } => (ACL_USER_OBJ, perm, None),
+            Self::User { uid, perm } => (ACL_USER, perm, Some(uid)),
+            Self::GroupObj { perm } => (ACL_GROUP_OBJ, perm, None),
+            Self::Group { gid, perm } => (ACL_GROUP, perm, Some(gid)),
+            Self::Mask { perm } => (ACL_MASK, perm, None),
+            Self::Other { perm } => (ACL_OTHER, perm, None),
+        }
+    }
+}
+
+/// Returns the value of an attribute with the entries (`ext4_acl_to_disk`).
+pub(crate) fn encode(entries: &[PosixAclEntry]) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(HEADER_SIZE + entries.len() * LONG_ENTRY_SIZE)?;
+    bytes.extend_from_slice(&ACL_VERSION.to_le_bytes());
+    for entry in entries {
+        let (tag, perm, id) = entry.parts();
+        bytes.extend_from_slice(&tag.to_le_bytes());
+        bytes.extend_from_slice(&perm.to_le_bytes());
+        if let Some(id) = id {
+            bytes.extend_from_slice(&id.to_le_bytes());
+        }
+    }
+    Ok(bytes)
+}
+
+/// Reads a list in the format of Linux programs, and checks it as the kernel does
+/// (`posix_acl_from_xattr` and `posix_acl_valid`). An empty one has no entries.
+pub(crate) fn from_linux(bytes: &[u8]) -> Result<Vec<PosixAclEntry>> {
+    const LINUX_VERSION: u32 = 2;
+    const NO_ID: u32 = u32::MAX;
+
+    let invalid = || ExtError::InvalidAttribute {
+        reason: "the access control list is damaged",
+    };
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (header, rest) = bytes.split_at_checked(HEADER_SIZE).ok_or_else(invalid)?;
+    let (chunks, []) = rest.as_chunks::<LONG_ENTRY_SIZE>() else {
+        return Err(invalid());
+    };
+    if le_u32(header, 0) != LINUX_VERSION {
+        return Err(invalid());
+    }
+    let mut entries = Vec::new();
+    entries.try_reserve_exact(chunks.len())?;
+    // The tags come in their order, and only the ones with a name can repeat.
+    let mut last = 0;
+    let mut has_names = false;
+    let mut found = 0;
+    for chunk in chunks {
+        let (tag, perm, id) = (le_u16(chunk, 0), le_u16(chunk, 2), le_u32(chunk, 4));
+        let is_named = matches!(tag, ACL_USER | ACL_GROUP);
+        if perm > 7 || tag < last || tag == last && !is_named || is_named && id == NO_ID {
+            return Err(invalid());
+        }
+        last = tag;
+        has_names |= is_named;
+        found |= tag;
+        entries.push(match tag {
+            ACL_USER_OBJ => PosixAclEntry::UserObj { perm },
+            ACL_USER => PosixAclEntry::User { uid: id, perm },
+            ACL_GROUP_OBJ => PosixAclEntry::GroupObj { perm },
+            ACL_GROUP => PosixAclEntry::Group { gid: id, perm },
+            ACL_MASK => PosixAclEntry::Mask { perm },
+            ACL_OTHER => PosixAclEntry::Other { perm },
+            _ => return Err(invalid()),
+        });
+    }
+    let needed = ACL_USER_OBJ | ACL_GROUP_OBJ | ACL_OTHER;
+    let is_complete = found & needed == needed && (!has_names || found & ACL_MASK != 0);
+    if !entries.is_empty() && !is_complete {
+        return Err(invalid());
+    }
+    Ok(entries)
+}
+
+/// Returns the permission bits that a list stands for, and whether it says no more
+/// than they do (`posix_acl_equiv_mode`).
+pub(crate) fn mode(entries: &[PosixAclEntry]) -> (u16, bool) {
+    let (mut mode, mut mask, mut is_mode) = (0, None, true);
+    for entry in entries {
+        match *entry {
+            PosixAclEntry::UserObj { perm } => mode |= (perm & 7) << 6,
+            PosixAclEntry::GroupObj { perm } => mode |= (perm & 7) << 3,
+            PosixAclEntry::Other { perm } => mode |= perm & 7,
+            PosixAclEntry::Mask { perm } => {
+                mask = Some(perm & 7);
+                is_mode = false;
+            }
+            PosixAclEntry::User { .. } | PosixAclEntry::Group { .. } => is_mode = false,
+        }
+    }
+    if let Some(mask) = mask {
+        mode = mode & !0o070 | mask << 3;
+    }
+    (mode, is_mode)
+}
+
+/// Makes the access list of a new file from the default list of its directory, and
+/// returns the mode of the file (`posix_acl_create_masq`).
+pub(crate) fn inherit(entries: &mut [PosixAclEntry], mode: u16) -> u16 {
+    let has_mask = entries
+        .iter()
+        .any(|entry| matches!(entry, PosixAclEntry::Mask { .. }));
+    let mut allowed = mode & 0o777;
+    for entry in entries {
+        let (perm, shift) = match entry {
+            PosixAclEntry::UserObj { perm } => (perm, 6),
+            PosixAclEntry::GroupObj { perm } if !has_mask => (perm, 3),
+            PosixAclEntry::Mask { perm } => (perm, 3),
+            PosixAclEntry::Other { perm } => (perm, 0),
+            _ => continue,
+        };
+        *perm &= mode >> shift & 7;
+        allowed &= *perm << shift | !(7 << shift);
+    }
+    mode & !0o777 | allowed
 }
 
 #[cfg(test)]

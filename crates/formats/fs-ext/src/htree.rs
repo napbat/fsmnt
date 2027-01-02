@@ -304,11 +304,47 @@ impl DxPath {
         else {
             return Ok(false);
         };
-        let node = &mut self.nodes[level];
+        let node = &self.nodes[level];
         let entry = node.chosen_entry + 1;
         if node.hash(entry) != self.hash | 1 {
             return Ok(false);
         }
+        self.enter(ext, r, inode, level, entry, levels)?;
+        Ok(true)
+    }
+
+    /// Moves to the leaf after this one in the order of the hashes, and returns the first
+    /// hash of it. Its lowest bit is set if the names with the last hash go on there.
+    pub(crate) fn advance<R: Read + Seek>(
+        &mut self,
+        ext: &Ext,
+        r: &mut R,
+        inode: &ExtInode<'_>,
+    ) -> Result<Option<u32>> {
+        let levels = self.nodes.len();
+        let Some(level) = self
+            .nodes
+            .iter()
+            .rposition(|node| node.chosen_entry + 1 < node.count())
+        else {
+            return Ok(None);
+        };
+        let entry = self.nodes[level].chosen_entry + 1;
+        let hash = self.nodes[level].hash(entry);
+        self.enter(ext, r, inode, level, entry, levels)?;
+        Ok(Some(hash))
+    }
+
+    /// Chooses an entry of the node at `level`, and goes down to the first leaf below it.
+    fn enter<R: Read + Seek>(
+        &mut self,
+        ext: &Ext,
+        r: &mut R,
+        inode: &ExtInode<'_>,
+        level: usize,
+        entry: usize,
+        levels: usize,
+    ) -> Result<()> {
         self.steps = self
             .steps
             .checked_sub(1)
@@ -316,6 +352,7 @@ impl DxPath {
                 inode: inode.inode_number(),
                 offset: 0,
             })?;
+        let node = &mut self.nodes[level];
         node.chosen_entry = entry;
         self.leaf = node.child(entry);
         self.nodes.truncate(level + 1);
@@ -323,7 +360,7 @@ impl DxPath {
             let block = read_dir_block(ext, r, inode, self.leaf)?;
             self.push(ext, inode, self.leaf, block, None)?;
         }
-        Ok(true)
+        Ok(())
     }
 }
 
@@ -476,23 +513,13 @@ pub(crate) fn read_dir_block<R: Read + Seek>(
     Ok(buf)
 }
 
-/// Scan a leaf block for a directory entry matching `name`.
-///
-/// When `casefold` is true, comparison uses ASCII case-insensitive
-/// matching (the casefolded form of both names).
-///
-/// When `filenames_cipher` is `Some`, the on-disk name bytes are
-/// fscrypt-encrypted ciphertext: each is decrypted into a scratch
-/// buffer before comparison, and the matched entry's returned name is
-/// the plaintext.
-fn scan_leaf_block<R: Read + Seek>(
+/// Reads a block with names, and checks its checksum.
+pub(crate) fn read_leaf_block<R: Read + Seek>(
     ext: &Ext,
     r: &mut R,
     inode: &ExtInode<'_>,
     leaf_block: u32,
-    name: &crate::casefold::PreparedLookupName<'_>,
-    filenames_cipher: Option<&crate::fscrypt::FilenameCipher>,
-) -> Result<Option<ExtLookupEntry>> {
+) -> Result<Vec<u8>> {
     let block_data = read_dir_block(ext, r, inode, leaf_block)?;
 
     // Validate directory leaf checksum. On METADATA_CSUM filesystems,
@@ -514,6 +541,27 @@ fn scan_leaf_block<R: Read + Seek>(
         }
     }
 
+    Ok(block_data)
+}
+
+/// Scan a leaf block for a directory entry matching `name`.
+///
+/// When `casefold` is true, comparison uses ASCII case-insensitive
+/// matching (the casefolded form of both names).
+///
+/// When `filenames_cipher` is `Some`, the on-disk name bytes are
+/// fscrypt-encrypted ciphertext: each is decrypted into a scratch
+/// buffer before comparison, and the matched entry's returned name is
+/// the plaintext.
+fn scan_leaf_block<R: Read + Seek>(
+    ext: &Ext,
+    r: &mut R,
+    inode: &ExtInode<'_>,
+    leaf_block: u32,
+    name: &crate::casefold::PreparedLookupName<'_>,
+    filenames_cipher: Option<&crate::fscrypt::FilenameCipher>,
+) -> Result<Option<ExtLookupEntry>> {
+    let block_data = read_leaf_block(ext, r, inode, leaf_block)?;
     let has_filetype = ext.has_filetype();
     let dir_inode = inode.inode_number();
 

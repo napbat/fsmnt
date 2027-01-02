@@ -43,7 +43,7 @@ chmod +x "${root}/init"
 arguments="$(IFS=,; echo "${*:---small}")"
 qemu-system-x86_64 -enable-kvm -cpu host -m 5G -smp 2 -nographic -no-reboot \
     -kernel "/boot/vmlinuz-${version}" -initrd /tmp/initrd \
-    -append "console=ttyS0 quiet loglevel=4 guest_arguments=${arguments}" \
+    -append "console=ttyS0 quiet loglevel=4 panic=-1 guest_arguments=${arguments}" \
     -virtfs local,path=/,mount_tag=files,security_model=none,multidevs=remap \
     | tee /tmp/log
 grep --quiet "guest status 0" /tmp/log

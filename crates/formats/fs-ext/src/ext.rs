@@ -281,6 +281,7 @@ pub struct Ext {
     pub(crate) prj_quota_inum: u32,
     pub(crate) is_64bit: bool,
     pub(crate) uuid: [u8; 16],
+    pub(crate) volume_name: [u8; 16],
     pub(crate) hash_seed: [u32; 4],
     /// The hash version of a new index (`s_def_hash_version`).
     pub(crate) default_hash_version: u8,
@@ -343,6 +344,7 @@ fn ext_from_open_parts(parts: OpenParts<'_>) -> Ext {
         prj_quota_inum: sb.s_prj_quota_inum.get(),
         is_64bit: parts.geometry.is_64bit,
         uuid: sb.s_uuid,
+        volume_name: sb.s_volume_name,
         hash_seed: [
             sb.s_hash_seed[0].get(),
             sb.s_hash_seed[1].get(),
@@ -583,6 +585,26 @@ impl Ext {
         &self.uuid
     }
 
+    /// The label of the volume (`s_volume_name`), without the zeros after it. It is
+    /// empty if the volume has none.
+    #[must_use]
+    pub fn volume_name(&self) -> &[u8] {
+        let end = self.volume_name.iter().position(|byte| *byte == 0);
+        &self.volume_name[..end.unwrap_or(self.volume_name.len())]
+    }
+
+    /// Whether a directory can ignore the case of its names (`INCOMPAT_CASEFOLD`).
+    #[must_use]
+    pub fn supports_casefold(&self) -> bool {
+        self.incompat.contains(IncompatFeatures::CASEFOLD)
+    }
+
+    /// Whether the volume can have encrypted files (`INCOMPAT_ENCRYPT`).
+    #[must_use]
+    pub fn supports_encryption(&self) -> bool {
+        self.incompat.contains(IncompatFeatures::ENCRYPT)
+    }
+
     /// First non-reserved inode (`s_first_ino`).
     ///
     /// Inodes below this number are reserved for filesystem internals
@@ -796,15 +818,6 @@ impl Ext {
     }
 
     /// Whether the filesystem uses clustered allocation (`RO_COMPAT_BIGALLOC`).
-    ///
-    /// This method is used by `mutator.rs` tests and future callers.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "gate removed in Task 26; kept for test and future use"
-        )
-    )]
     pub(crate) fn has_bigalloc(&self) -> bool {
         self.ro_compat.contains(RoCompatFeatures::BIGALLOC)
     }

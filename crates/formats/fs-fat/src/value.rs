@@ -81,6 +81,13 @@ impl FatFileValue {
         }
     }
 
+    /// Creates the content of a deleted file, whose clusters are not in the table.
+    pub(crate) fn contiguous(fat: &Fat, first_cluster: u32, data_size: u32) -> Self {
+        let mut value = Self::new(fat, Some(first_cluster), u64::from(data_size));
+        value.content.geometry.is_contiguous = true;
+        value
+    }
+
     /// Reads at `offset`, and returns the number of bytes. It is smaller than
     /// the buffer only at the end of the file, or if the cluster chain is too
     /// short for the size.

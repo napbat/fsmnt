@@ -21,12 +21,14 @@ use fsmnt_parser_core::io::{Read, ReadAt, ReadCursor, Seek, WriteAt};
 use fsmnt_parser_core::iter::FsTryIterator;
 use fsmnt_parser_core::memory::try_push;
 use fsmnt_vfs::{
-    FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, TargetFilesystem, relative_path,
+    DeletedFile, FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, Progress, TargetFilesystem,
+    relative_path,
 };
 use tracing::debug;
 
 use crate::adapter::{
-    AtPath, Format, FormatFilesystem, NodeKind, fat_error, open_writable, root_metadata,
+    AtPath, Format, FormatFilesystem, NodeKind, deleted_files, fat_error, open_writable,
+    root_metadata,
 };
 use crate::boot_backup;
 use crate::identity;
@@ -195,6 +197,25 @@ impl<T: ReadAt> Format for FatFormat<T> {
         buffer: &mut [u8],
     ) -> Result<usize, FatError> {
         stream.read_at(&mut ReadCursor::new(&self.reader), offset, buffer)
+    }
+
+    fn deleted_files(&self, progress: &mut dyn Progress) -> FsResult<Vec<DeletedFile>> {
+        let mut reader = ReadCursor::new(&self.reader);
+        let found = self.fat.deleted_files(&mut reader, progress).at("/")?;
+        Ok(deleted_files(found, |times| {
+            fat_time_to_datetime(times.modified)
+        })?)
+    }
+
+    fn open_deleted(&self, file: &DeletedFile) -> FsResult<(Self::Node, Self::Stream)> {
+        let mut reader = ReadCursor::new(&self.reader);
+        let opened = self.fat.open_deleted(&mut reader, file.id);
+        let (entry, stream) = opened.at(&file.path)?;
+        // Another entry can be there after a change of the volume.
+        if u64::from(entry.file_size()) != file.size {
+            return Err(FsError::with_path(FsError::NotFound, &file.path));
+        }
+        Ok((Some(entry), stream))
     }
 
     fn total_size(&self) -> Option<u64> {

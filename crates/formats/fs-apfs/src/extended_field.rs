@@ -115,26 +115,16 @@ impl ExtendedFields {
             });
         }
         let num_exts = usize::from(u16::from_le_bytes([region[0], region[1]]));
-        let used_data = usize::from(u16::from_le_bytes([region[2], region[3]]));
-
-        // `xf_used_data` bounds the descriptor table plus its packed values;
-        // any bytes past it are trailing slack and must not be consumed as
-        // field data, even when the region itself is longer.
-        let blob_end = XF_BLOB_HEADER_SIZE
-            .checked_add(used_data)
-            .filter(|&end| end <= region.len())
-            .ok_or(ApfsError::Malformed {
-                structure: "xf_blob_t",
-                reason: "xf_used_data exceeds the region",
-            })?;
+        // The reference says that `xf_used_data` also counts the descriptors, but macOS
+        // counts only the values. Each field has its length, so this needs no total.
         let descriptors_end = XF_BLOB_HEADER_SIZE
             .checked_add(num_exts.saturating_mul(X_FIELD_SIZE))
-            .filter(|&end| end <= blob_end)
+            .filter(|&end| end <= region.len())
             .ok_or(ApfsError::Malformed {
                 structure: "xf_blob_t",
                 reason: "extended-field descriptors exceed the region",
             })?;
-        let data_region = &region[descriptors_end..blob_end];
+        let data_region = &region[descriptors_end..];
 
         let mut fields = Vec::new();
         fields.try_reserve_exact(num_exts)?;
@@ -182,6 +172,15 @@ impl ExtendedFields {
     #[must_use]
     pub fn dstream(&self) -> Option<&[u8]> {
         self.field(INO_EXT_TYPE_DSTREAM).map(|f| f.data.as_slice())
+    }
+
+    /// The number of the device that the inode stands for, from its `INO_EXT_TYPE_RDEV`
+    /// field: the major number in the high 8 bits, and the minor number in the other 24.
+    #[must_use]
+    pub fn device(&self) -> Option<(u32, u32)> {
+        let field = self.field(INO_EXT_TYPE_RDEV)?;
+        let number = u32::from_le_bytes(*field.data.first_chunk()?);
+        Some((number >> 24, number & 0x00FF_FFFF))
     }
 
     /// The number of sparse (hole) bytes in the inode's data, from its
@@ -299,8 +298,7 @@ mod tests {
 
     #[test]
     fn value_past_the_region_is_rejected() {
-        // One descriptor (xf_used_data 4, covering just the descriptor)
-        // claiming a 200-byte value with no data behind it.
+        // One descriptor claiming a 200-byte value with no data behind it.
         let region = [1u8, 0, 4, 0, INO_EXT_TYPE_NAME, 0, 200, 0];
         assert!(matches!(
             ExtendedFields::parse(&region),
@@ -331,28 +329,12 @@ mod tests {
     }
 
     #[test]
-    fn trailing_slack_past_xf_used_data_is_not_consumed() {
-        // A valid one-field blob followed by 8 bytes of slack. A descriptor
-        // size reaching into the slack must be rejected, not silently read.
-        let mut region = blob(&[(INO_EXT_TYPE_DOCUMENT_ID, 0, vec![1, 2, 3, 4])]);
-        let blob_len = region.len();
-        region.extend_from_slice(&[0xFF; 8]);
-        // The blob still parses: only the declared `xf_used_data` is used.
-        let xf = ExtendedFields::parse(&region).unwrap();
-        assert_eq!(
-            xf.field(INO_EXT_TYPE_DOCUMENT_ID).unwrap().data,
-            vec![1, 2, 3, 4]
-        );
-
-        // Widen the field's declared size to reach into the slack region.
-        region[6..8].copy_from_slice(
-            &u16::try_from(blob_len)
-                .expect("the test fixture value fits in u16")
-                .to_le_bytes(),
-        );
-        assert!(matches!(
-            ExtendedFields::parse(&region),
-            Err(ApfsError::Malformed { .. })
-        ));
+    fn the_total_counts_the_descriptors_or_not() {
+        let mut region = blob(&[(INO_EXT_TYPE_DSTREAM, 0, vec![7; 40])]);
+        for total in [40_u8, 44] {
+            region[2] = total;
+            let fields = ExtendedFields::parse(&region).unwrap();
+            assert_eq!(fields.dstream(), Some([7; 40].as_slice()));
+        }
     }
 }

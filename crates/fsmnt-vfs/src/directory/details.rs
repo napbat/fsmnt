@@ -9,8 +9,9 @@ use fsmnt_hostfile::HostFile;
 
 use super::{DirFilesystem, HostDirectory, io_error, native_file};
 use crate::{
-    AttributeEntry, AttributeWrite, DetailChange, DetailMask, FileRef, FsDetails, FsError,
-    FsResult, NewEntry, NewKind, OpenedFile, StreamEntry, VolumeInfo, WritableFilesystem as _,
+    AttributeEntry, AttributeWrite, Detail, DetailChange, DetailMask, FileRef, FsDetails, FsError,
+    FsResult, MetadataChange, NewEntry, NewKind, OpenedFile, StreamEntry, VolumeInfo,
+    WritableFilesystem as _,
 };
 
 #[cfg(unix)]
@@ -56,7 +57,29 @@ impl DirFilesystem {
     }
 
     pub(super) fn host_details(&self, file: FileRef<'_>, want: DetailMask) -> FsResult<FsDetails> {
-        host::details(&self.host_ref(file)?, want).map_err(|error| io_error(file.path(), error))
+        let failed = |error| io_error(file.path(), error);
+        let (mut details, device) = host::details(&self.host_ref(file)?, want).map_err(failed)?;
+        if matches!(details.file_id, Detail::Known(_)) && device != self.root_device()? {
+            details.file_id = Detail::Unknown;
+        }
+        Ok(details)
+    }
+
+    fn root_device(&self) -> FsResult<u64> {
+        if let Some(device) = self.device.get() {
+            return Ok(*device);
+        }
+        let device = host::device(&self.root).map_err(|error| io_error("", error))?;
+        Ok(*self.device.get_or_init(|| device))
+    }
+
+    /// Makes the changes of the whole host volume durable.
+    pub(super) fn host_sync(&self) -> FsResult<()> {
+        host::sync(&self.root).map_err(FsError::Io)
+    }
+
+    pub(super) fn change_times(&self, path: &str, change: &MetadataChange) -> FsResult<()> {
+        host::set_times(&self.resolve(path)?, change).map_err(|error| io_error(path, error))
     }
 
     pub(super) fn host_attributes(
@@ -190,8 +213,8 @@ impl DirFilesystem {
             self.change_security(path.into(), descriptor)?;
         }
         let is_link = matches!(new.kind, NewKind::Symlink { .. });
-        if new.metadata != crate::MetadataChange::default() {
-            if is_link {
+        if new.metadata != MetadataChange::default() {
+            if is_link && !cfg!(unix) {
                 // This would change the target.
                 return Err(FsError::Unsupported("create a link with attributes"));
             }

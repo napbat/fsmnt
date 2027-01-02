@@ -9,7 +9,7 @@ use crate::{Btrfs, BtrfsEntry, BtrfsError, DiskKey, Result};
 use fsmnt_parser_core::io::{ReadAt, read_growing};
 use fsmnt_parser_core::memory::{Spare, try_box_with, try_zeroed};
 
-mod compression;
+pub(crate) mod compression;
 
 #[cfg(feature = "fuzzing")]
 pub(crate) use compression::decompress;

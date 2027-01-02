@@ -6,6 +6,7 @@
 //! event, so `-q`, `-v` and `--log-file` do not change what a pipeline reads.
 
 pub(crate) mod deleted;
+pub(crate) mod details;
 pub(crate) mod extract;
 pub(crate) mod image;
 pub(crate) mod list;

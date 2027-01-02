@@ -39,7 +39,7 @@ mod tree;
 mod volume;
 
 pub use attribute::{AttributeEntry, AttributeWrite, StreamEntry};
-pub use deleted::{DeletedContent, DeletedFile};
+pub use deleted::{DeletedContent, DeletedEvidence, DeletedFile};
 pub use details::{
     Detail, DetailChange, DetailMask, DeviceNumber, FileKind, FileRef, FsDetails, NewEntry, NewKind,
 };
@@ -49,7 +49,8 @@ pub use entry::{FsEntry, FsEntryFlags, FsMetadata};
 pub use error::{FsError, FsErrorKind, FsResult};
 #[cfg(feature = "std")]
 pub use extract::{
-    ExtractError, ExtractFailure, ExtractReport, RenamedEntry, SkippedLink, extract, recover,
+    ExtractError, ExtractFailure, ExtractReport, ExtractedEntry, RenamedEntry, SkippedLink,
+    extract, extract_with, recover,
 };
 pub use filesystem::{MetadataChange, TargetFilesystem, WritableFilesystem};
 pub use filter::filter_entries;

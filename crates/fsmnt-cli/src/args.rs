@@ -160,10 +160,12 @@ pub(crate) enum Commands {
     List(Box<ListArgs>),
 
     /// List the deleted files that the filesystem still describes, and copy them
-    /// with `--to`. NTFS only.
+    /// with `--to`. NTFS, ext2, ext3, ext4, FAT and exFAT.
     ///
     /// The list tells whether other files use the space now. The content can be
-    /// gone even if none does, for example on an SSD.
+    /// gone even if none does, for example on an SSD. It also tells whether the
+    /// size and the place of the content are the last ones, come from an older
+    /// copy in the journal, or are only a guess.
     Deleted(Box<DeletedArgs>),
 
     /// Copy files and directories out of a drive or an image, without a mount.
@@ -332,6 +334,10 @@ pub(crate) struct VolumesArgs {
 }
 
 /// Everything `fsmnt list` accepts.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each one is an independent flag of the command line"
+)]
 #[derive(Args, Clone, Debug)]
 #[command(group = ArgGroup::new("source_kind").multiple(false))]
 pub(crate) struct ListArgs {
@@ -357,6 +363,13 @@ pub(crate) struct ListArgs {
     /// `<orphan>/`.
     #[arg(long)]
     pub(crate) all: bool,
+
+    /// Also show the type, the rights, the owner, the group, the number of names, the size
+    /// and the time of the last change of each entry. `-` stands for a value that the
+    /// filesystem does not have, and `?` for one that fsmnt does not read. This reads each
+    /// file by itself, so it is slower.
+    #[arg(long)]
+    pub(crate) details: bool,
 
     #[command(flatten)]
     pub(crate) media: MediaOptions,
@@ -412,6 +425,13 @@ pub(crate) struct ExtractArgs {
     /// The directory for the copy. It must be empty, or must not exist.
     #[arg(long, value_name = "DIRECTORY")]
     pub(crate) to: PathBuf,
+
+    /// Also write what the copy cannot have to this new file: owners, rights, all times,
+    /// link targets, device numbers, extended attributes, named streams and security
+    /// descriptors. The file has one line of JSON for each entry. A value with more than
+    /// 1,024 bytes goes to a file of its own in the directory `FILE.data`.
+    #[arg(long, value_name = "FILE")]
+    pub(crate) metadata: Option<PathBuf>,
 
     /// Read SOURCE as a disk image path without consulting the filesystem.
     #[arg(long, group = "source_kind")]

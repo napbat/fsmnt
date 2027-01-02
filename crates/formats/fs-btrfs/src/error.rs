@@ -1,6 +1,7 @@
 use alloc::collections::TryReserveError;
 
 use fsmnt_parser_core::memory::OutOfMemory;
+use fsmnt_parser_core::sync::LockError;
 use thiserror::Error;
 
 use crate::io;
@@ -374,6 +375,72 @@ pub enum BtrfsError {
     /// Extent metadata selected bytes outside the encoded or decoded buffer.
     #[error("Btrfs file extent range exceeds its backing data")]
     InvalidFileExtentRange,
+    /// A file or directory with this name exists already.
+    #[error("the name exists already")]
+    AlreadyExists,
+    /// A directory has entries, so it cannot be removed or replaced.
+    #[error("the directory is not empty")]
+    DirectoryNotEmpty,
+    /// An operation for a file got a directory.
+    #[error("Btrfs object is a directory")]
+    IsADirectory,
+    /// An operation for a directory got the root of another subvolume.
+    #[error("Btrfs object is a subvolume")]
+    IsASubvolume,
+    /// Both names of an operation must be in one subvolume.
+    #[error("the names are in two subvolumes")]
+    OtherSubvolume,
+    /// In a snapshot, a name of a subvolume of the source leads to nothing.
+    #[error("the name leads to a subvolume of the source of this snapshot")]
+    SubvolumeOfSnapshotSource,
+    /// A name is empty or too long, or it has a byte that is not possible.
+    #[error("invalid name")]
+    InvalidName,
+    /// A directory cannot be inside itself.
+    #[error("a directory cannot move into itself")]
+    MoveIntoItself,
+    /// The file has the largest number of names.
+    #[error("the file has too many names")]
+    TooManyLinks,
+    /// A value does not fit in a block of its tree.
+    #[error("the value is too large for a tree block")]
+    ItemTooLarge,
+    /// The volume has no space for the change.
+    #[error("the Btrfs volume is full")]
+    DiskFull,
+    /// The file cannot change.
+    #[error("the file cannot change: {reason}")]
+    ReadOnlyInode {
+        /// Why it cannot.
+        reason: &'static str,
+    },
+    /// The subvolume or snapshot is read-only.
+    #[error("the Btrfs subvolume is read-only")]
+    ReadOnlySubvolume,
+    /// The handle belongs to another volume.
+    #[error("the handle belongs to another volume")]
+    UnknownHandle,
+    /// The volume cannot change.
+    #[error("the Btrfs volume cannot be changed: {reason}")]
+    NotWritable {
+        /// Why it cannot.
+        reason: &'static str,
+    },
+    /// Read-only-compatible feature bits that the writer does not know.
+    #[error("unsupported Btrfs read-only-compatible feature flags {flags:#x}")]
+    UnsupportedCompatRoFeatures {
+        /// Unsupported bits from the superblock's mask.
+        flags: u64,
+    },
+    /// A log tree has changes that are not in the other trees yet.
+    #[error("the Btrfs volume has a log tree, which a system must replay first")]
+    LogReplayRequired,
+    /// Linux does not change a seed device, because other volumes can use it.
+    #[error("the Btrfs volume has a seed device")]
+    SeedDevice,
+    /// The program did not say how to make a lock.
+    #[error("no lock: {0}")]
+    NoLock(LockError),
     /// A file cannot fit in the current process address space.
     #[error("Btrfs file size {size} cannot be represented in memory")]
     FileTooLarge {
@@ -420,6 +487,15 @@ impl From<OutOfMemory> for BtrfsError {
 impl From<TryReserveError> for BtrfsError {
     fn from(_: TryReserveError) -> Self {
         Self::OutOfMemory
+    }
+}
+
+impl From<LockError> for BtrfsError {
+    fn from(error: LockError) -> Self {
+        match error {
+            LockError::OutOfMemory => Self::OutOfMemory,
+            LockError::NoSource => Self::NoLock(error),
+        }
     }
 }
 

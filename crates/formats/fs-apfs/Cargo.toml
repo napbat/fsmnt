@@ -10,6 +10,7 @@ license.workspace = true
 bitflags = { workspace = true }
 fsmnt-parser-core = { workspace = true, default-features = false }
 sha2 = { workspace = true }
+spin = { workspace = true, features = ["once"] }
 thiserror = { workspace = true }
 # NFD normalization for APFS directory-entry name hashing; no_std.
 unicode-normalization = { workspace = true }
@@ -26,7 +27,7 @@ time = ["dep:time"]
 
 [dev-dependencies]
 divan = { workspace = true }
-fsmnt-testkit = { workspace = true }
+fsmnt-testkit = { workspace = true, features = ["zstd"] }
 # Placeholder crate so `#[mutants::skip]` annotations compile under
 # cargo-mutants. See crates/formats/fs-ext/docs/mutation-testing.md for how the
 # annotation is interpreted.

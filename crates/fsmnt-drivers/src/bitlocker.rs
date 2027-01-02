@@ -17,8 +17,8 @@ use core::fmt;
 use nt_bitlocker::{BitLockerError, BitLockerVolume, Credential, KeyProtectorInfo, UnlockMethod};
 
 use fsmnt_device::DetectedBootSector;
-use fsmnt_driver_api::FilesystemDriver;
-use fsmnt_parser_core::io::ReadAt;
+use fsmnt_driver_api::{FilesystemDriver, FilesystemOpenOptions};
+use fsmnt_parser_core::io::{ReadAt, WriteAt};
 use fsmnt_parser_core::memory::{OutOfMemory, try_collect, try_push, try_to_string, try_to_vec};
 use fsmnt_vfs::{FsError, FsResult, TargetFilesystem};
 use tracing::debug;
@@ -169,6 +169,19 @@ impl FilesystemDriver for BitLockerDriver {
 
     fn supports(&self, detected: DetectedBootSector) -> bool {
         detected == DetectedBootSector::BitLocker
+    }
+
+    /// Refuses the volume: this driver cannot encrypt.
+    fn open_writable(
+        &self,
+        _device: Box<dyn WriteAt>,
+        _detected: DetectedBootSector,
+        _options: &FilesystemOpenOptions,
+    ) -> FsResult<Box<dyn TargetFilesystem>> {
+        Err(FsError::Unsupported(
+            "write to a BitLocker volume; turn BitLocker off in Windows first, or open the volume \
+             only for reads",
+        ))
     }
 
     fn open(

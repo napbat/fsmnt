@@ -387,7 +387,6 @@ impl<'ext, 'op, T: Read + Seek> HtreeSurgeon<'ext, 'op, T> {
             inode: ctx.child_inum,
             file_type: ctx.file_type,
             name: try_to_vec(ctx.name)?,
-            order: 0,
             hash: path.hash,
         };
         if path.hash >= boundary_hash & !1 {
@@ -423,7 +422,14 @@ impl<'ext, 'op, T: Read + Seek> HtreeSurgeon<'ext, 'op, T> {
             entry.hash = name_hash(self.ext, version, &entry.name)
                 .ok_or(invalid_entry(parent_inum, 0x1C))?;
         }
-        entries.sort_unstable_by_key(|entry| (entry.hash, entry.order));
+        // A sort needs stack for 48 values, and an entry is large.
+        let mut order = try_collect((0..entries.len()).map(|index| (entries[index].hash, index)))?;
+        order.sort_unstable();
+        let mut entries = try_collect(
+            order
+                .into_iter()
+                .map(|(_, index)| core::mem::take(&mut entries[index])),
+        )?;
         let sizes: Vec<usize> = try_collect(entries.iter().map(LeafEntry::size))?;
         let total: usize = sizes.iter().sum();
         let mut low = 0;
@@ -653,13 +659,11 @@ fn set_limit(block: &mut [u8], offset: usize, limit: usize) {
 }
 
 /// An entry of a directory block that moves to another one.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct LeafEntry {
     pub(crate) inode: u32,
     pub(crate) file_type: u8,
     pub(crate) name: Vec<u8>,
-    /// On-disk order index, used as a stable secondary sort key.
-    pub(crate) order: u32,
     /// Htree major hash; filled in after collection.
     pub(crate) hash: u32,
 }
@@ -696,7 +700,6 @@ pub(crate) fn collect_leaf_entries(
     let usable_end = directory_entry_region_end(block);
     let mut entries = Vec::new();
     let mut offset = 0usize;
-    let mut order = 0u32;
     while offset < usable_end {
         if offset + 8 > usable_end {
             return Err(invalid_entry(inode, offset));
@@ -730,11 +733,9 @@ pub(crate) fn collect_leaf_entries(
                     inode: entry_inode,
                     file_type,
                     name: try_to_vec(&block[offset + 8..offset + 8 + name_len])?,
-                    order,
                     hash: 0,
                 },
             )?;
-            order += 1;
         }
         offset = next;
     }

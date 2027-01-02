@@ -9,8 +9,9 @@
 use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::ops::ControlFlow;
 
-use crate::catalog::{Catalog, CatalogRecord, J_KEY_SIZE, JObjType};
+use crate::catalog::{Catalog, CatalogRecord, J_KEY_SIZE, JKey, JObjType};
 use crate::error::{ApfsError, Result};
 use crate::io::{Read, Seek};
 use fsmnt_parser_core::memory::{try_lossy_string, try_push, try_to_vec};
@@ -115,6 +116,29 @@ impl DirEntry {
             xfields,
         })
     }
+}
+
+/// A name that a listing gives. It borrows the memory of the listing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListedName<'b> {
+    /// The name, without the trailing NUL.
+    pub name: &'b [u8],
+    /// The object identifier of the inode.
+    pub file_id: u64,
+    /// The type of the file.
+    pub file_type: DirEntryType,
+    /// The position after this name.
+    pub next: u64,
+}
+
+/// The bits of a position below the hash and the length of a name. They count the names
+/// with the same hash and the same length.
+const SAME_HASH_BITS: u32 = 24;
+
+/// Returns the word that the tree sorts the names of a hashed directory by.
+fn name_len_and_hash(key: &[u8]) -> Option<u32> {
+    let field = key.get(J_KEY_SIZE..)?.first_chunk()?;
+    Some(u32::from_le_bytes(*field))
 }
 
 /// Parses the name (and hash, if present) from a `DIR_REC` record key.
@@ -263,6 +287,76 @@ impl<'a> Directory<'a> {
                 Ok(())
             })?;
         Ok(entries)
+    }
+
+    /// Lists the names from a position, until `visit` breaks. The first position is zero,
+    /// and each name has the one after it.
+    ///
+    /// On a hashed volume, a position is the hash of a name, so a listing continues with
+    /// one descent of the tree. On other volumes, which are rare, it is the number of the
+    /// name, and the listing skips the records before it.
+    ///
+    /// # Errors
+    ///
+    /// Propagates catalog-walk and parsing errors. Returns [`ApfsError::Malformed`] if the
+    /// names of a hashed volume are not in order, because a listing could not end then.
+    pub fn list_from<T: Read + Seek>(
+        &self,
+        reader: &mut T,
+        from: u64,
+        mut visit: impl FnMut(ListedName<'_>) -> ControlFlow<()>,
+    ) -> Result<ControlFlow<()>> {
+        let hashed = self.cmp.hashed;
+        let first = if hashed { from >> SAME_HASH_BITS } else { 0 };
+        let dir_id = self.dir_id;
+        let is_before = |key: &[u8]| {
+            let Ok(header) = JKey::parse(key) else {
+                return false;
+            };
+            if header.obj_id != dir_id || header.kind != JObjType::DirRec {
+                return header.obj_id < dir_id
+                    || header.obj_id == dir_id
+                        && header.kind.as_value() < JObjType::DirRec.as_value();
+            }
+            hashed && name_len_and_hash(key).is_some_and(|word| u64::from(word) < first)
+        };
+        let mut flow = ControlFlow::Continue(());
+        let mut last = None;
+        let mut count = 0_u64;
+        self.catalog
+            .visit_records_from(reader, dir_id, &is_before, |header, key, value| {
+                if header.kind != JObjType::DirRec {
+                    return Ok(ControlFlow::Continue(()));
+                }
+                let (name, _) = parse_drec_name_bytes(key, hashed)?;
+                if hashed {
+                    let word = name_len_and_hash(key);
+                    if word < last {
+                        return Err(ApfsError::Malformed {
+                            structure: "j_drec_hashed_key_t",
+                            reason: "the names are not in the order of their hashes",
+                        });
+                    }
+                    if word != last {
+                        last = word;
+                        count = u64::from(word.unwrap_or_default()) << SAME_HASH_BITS;
+                    }
+                }
+                let position = count;
+                count += 1;
+                if position < from {
+                    return Ok(ControlFlow::Continue(()));
+                }
+                let (file_id, _, flags) = parse_drec_value(value)?;
+                flow = visit(ListedName {
+                    name,
+                    file_id,
+                    file_type: DirEntryType::from_flags(flags),
+                    next: count,
+                });
+                Ok(flow)
+            })?;
+        Ok(flow)
     }
 
     /// Looks up a single child by name.

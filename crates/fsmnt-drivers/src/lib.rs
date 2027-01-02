@@ -130,6 +130,10 @@ mod patched;
     feature = "ntfs",
     feature = "qnx6",
 ))]
+#[cfg_attr(
+    not(feature = "f2fs"),
+    expect(dead_code, reason = "only F2FS uses all of these functions")
+)]
 mod posix;
 #[cfg(feature = "qnx6")]
 mod qnx6;
@@ -161,13 +165,13 @@ pub use btrfs::{BtrfsDriver, BtrfsFilesystem};
 #[cfg(feature = "exfat")]
 pub use exfat::{ExFatDriver, ExFatFilesystem, WritableExFatFilesystem};
 #[cfg(feature = "ext")]
-pub use ext::{ExtDriver, ExtFilesystem, ExtOpenError};
+pub use ext::{ExtDriver, ExtFilesystem, ExtOpenError, WritableExtFilesystem};
 #[cfg(feature = "f2fs")]
 pub use f2fs::{F2fsDriver, F2fsFilesystem, F2fsOpenError};
 #[cfg(feature = "fat")]
 pub use fat::{FatDriver, FatFilesystem, WritableFatFilesystem};
 #[cfg(feature = "ntfs")]
-pub use ntfs::{NtfsDriver, NtfsFilesystem};
+pub use ntfs::{NtfsDriver, NtfsFilesystem, NtfsOpenError, WritableNtfsFilesystem};
 pub use patched::PatchedReader;
 #[cfg(feature = "qnx6")]
 pub use qnx6::{Qnx6Driver, Qnx6Filesystem, WritableQnx6Filesystem};

@@ -184,7 +184,14 @@ fn mount_error(mountpoint: &str, error: io::Error) -> MountError {
 
 /// The options that the kernel and the mount helper get.
 fn mount_options(config: &MountConfig) -> Vec<MountOption> {
-    let mut options = vec![MountOption::FSName(config.fsname.clone())];
+    // A volume shows the owners, the rights and the devices of its source. A program in it
+    // must not get the rights of its owner here, and a device must not open one of this
+    // computer.
+    let mut options = vec![
+        MountOption::FSName(config.fsname.clone()),
+        MountOption::NoSuid,
+        MountOption::NoDev,
+    ];
     // Only macFUSE knows these. The Linux kernel refuses a mount with an
     // option that it does not know.
     if cfg!(target_os = "macos") {
@@ -193,13 +200,14 @@ fn mount_options(config: &MountConfig) -> Vec<MountOption> {
             MountOption::CUSTOM(format!("volname={}", config.volname)),
         ]);
     }
-    if config.is_writable() {
-        // The kernel then checks the mode bits, so a program cannot open a
-        // read-only file for writes.
-        options.extend([MountOption::RW, MountOption::DefaultPermissions]);
+    // `DefaultPermissions` is not here. The kernel would compare the users of this computer
+    // with those of the source, which can be another computer. `Volume::check_write` has the
+    // rules of a volume.
+    options.push(if config.is_writable() {
+        MountOption::RW
     } else {
-        options.push(MountOption::RO);
-    }
+        MountOption::RO
+    });
     options
 }
 

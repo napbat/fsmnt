@@ -40,6 +40,8 @@ pub use superblock::{
     qnx6_crc32,
 };
 
-pub use write::{Qnx6AttributeChange, Qnx6Handle, Qnx6NewObject, Qnx6Writer};
+pub use write::{
+    Qnx6AttributeChange, Qnx6Handle, Qnx6NewObject, Qnx6Object, Qnx6Times, Qnx6Writer,
+};
 
 pub use fsmnt_parser_core::io;

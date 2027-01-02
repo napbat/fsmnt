@@ -136,6 +136,21 @@ fn content_after_the_extent_length_is_ignored() {
     }
 }
 
+/// Linux compresses a file up to its end, but the extent has whole sectors.
+#[test]
+fn the_last_sector_has_zeros_after_the_stream() {
+    for &compression in ALGORITHMS {
+        for missing in [1, 100, SECTOR_SIZE - 1] {
+            let length = 3 * SECTOR_SIZE;
+            let source = sample(length - missing);
+            let encoded = encode(&source, compression);
+            let decoded = decode(&encoded, compression, length).expect("decode");
+            assert!(decoded[..source.len()] == source, "{compression:?}");
+            assert!(decoded[source.len()..].iter().all(|&byte| byte == 0));
+        }
+    }
+}
+
 #[test]
 fn a_truncated_or_short_extent_is_an_error() {
     let source = sample(3 * SECTOR_SIZE);
@@ -148,7 +163,8 @@ fn a_truncated_or_short_extent_is_an_error() {
                 "{compression:?}, {length} byte(s)"
             );
         }
-        let result = decode(&encoded, compression, source.len() + 1);
+        // The stream must reach into the last sector.
+        let result = decode(&encoded, compression, source.len() + SECTOR_SIZE);
         assert!(
             matches!(result, Err(BtrfsError::DecompressionFailed { .. })),
             "{compression:?}"

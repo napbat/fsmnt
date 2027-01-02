@@ -1,12 +1,14 @@
-//! Deleted files and links of an NTFS volume. `testdata/ntfs/generate.sh` tells
+//! Deleted files, and links of an NTFS volume. `testdata/ntfs/generate.sh` tells
 //! what is on it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::io::{Cursor, Read as _};
 use std::path::Path;
 
 use flate2::read::GzDecoder;
-use fsmnt::{DeletedContent, DeletedFile, FsError, NoProgress, Volume, drivers};
+use fsmnt::{DeletedContent, DeletedEvidence, DeletedFile, FsError, NoProgress, Volume, drivers};
+use sha2::{Digest as _, Sha256};
 
 fn volume() -> Volume {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/ntfs/deleted.img.gz");
@@ -98,4 +100,65 @@ fn a_link_tells_where_it_leads() {
         volume.read_link("docs"),
         Err(FsError::InvalidPath(_))
     ));
+}
+
+/// Linux made these volumes, with a list of what it deleted. `gen-deleted.sh` of each
+/// format tells how.
+#[test]
+fn what_the_drivers_of_linux_deleted_comes_back() {
+    let formats = Path::new(env!("CARGO_MANIFEST_DIR")).join("../formats");
+    for (format, name, all) in [
+        ("fs-ext", "ext2", 83),
+        ("fs-ext", "ext4", 87),
+        ("fs-fat", "fat12", 100),
+        ("fs-fat", "fat32", 100),
+        ("fs-exfat", "exfat", 101),
+    ] {
+        let image = format!("testdata/deleted-{name}.img.zst");
+        let image = fsmnt_testkit::read_zstd_fixture(formats.join(format), image);
+        let image = Cursor::new(image.expect("fixture"));
+        let volume =
+            Volume::from_reader(image, &drivers::default_registry()).expect("open the volume");
+        let list = formats.join(format!("{format}/testdata/deleted-{name}.tsv"));
+        let list = std::fs::read_to_string(list).expect("list");
+        let known: BTreeSet<_> = list
+            .lines()
+            .filter(|line| !line.starts_with("live"))
+            .filter_map(|line| line.rsplit('\t').next())
+            .collect();
+
+        let files = volume
+            .deleted_files(&mut NoProgress)
+            .expect("deleted files");
+        let free: Vec<_> = files
+            .iter()
+            .filter(|file| file.content == DeletedContent::Free && !file.is_dir)
+            .collect();
+        let directory = tempfile::tempdir().expect("temp dir");
+        let target = directory.path().join("copy");
+        let filesystem = volume.into_filesystem();
+        let copies = free.iter().copied();
+        let report = fsmnt::recover(filesystem.as_ref(), copies, &target, &mut NoProgress);
+        let report = report.expect("recover");
+        assert!(report.failures.is_empty(), "{name}: {:?}", report.failures);
+
+        // The path alone is not enough, because some files lost a part of it.
+        let mut right = BTreeSet::new();
+        for file in free {
+            let copy = std::fs::read(target.join(&file.path)).expect("copy");
+            let digest = Sha256::digest(&copy);
+            let digest = digest.iter().fold(String::new(), |mut text, byte| {
+                write!(text, "{byte:02x}").expect("a text");
+                text
+            });
+            let is_right = known.contains(digest.as_str());
+            let path = &file.path;
+            assert!(
+                is_right || file.evidence != DeletedEvidence::Last,
+                "{name}: {path}"
+            );
+            right.extend(is_right.then_some(digest));
+        }
+        assert_eq!(right.len(), all, "{name}");
+    }
 }

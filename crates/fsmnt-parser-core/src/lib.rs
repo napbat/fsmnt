@@ -17,6 +17,7 @@ pub mod bytes;
 #[cfg(feature = "unicode-casefold")]
 pub mod casefold;
 mod checksum;
+pub mod deleted;
 /// Error types shared by filesystem parsers.
 pub mod error;
 pub mod io;

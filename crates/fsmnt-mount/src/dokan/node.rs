@@ -45,6 +45,8 @@ pub(super) struct NodeState {
     handles: usize,
     /// Whether the path was removed or replaced.
     pub(super) removed: bool,
+    /// The number of names of the file and its identifier, after a program asked for them.
+    pub(super) numbers: Option<(u32, u64)>,
 }
 
 impl NodeState {
@@ -79,6 +81,7 @@ impl Node {
                 users: 0,
                 handles: 0,
                 removed: false,
+                numbers: None,
             }),
         })
     }
@@ -246,6 +249,13 @@ impl Nodes {
         self.by_path
             .get(path)
             .is_some_and(|entry| std::ptr::eq(entry.as_ptr(), Arc::as_ptr(node)))
+    }
+
+    /// Return the nodes of the named streams of a file.
+    pub(super) fn streams_of(&self, file: &str) -> Vec<Below> {
+        let mut nodes = self.at_or_below(file);
+        nodes.retain(|below| below.exact && below.rest.starts_with(':'));
+        nodes
     }
 
     /// Return each node at or below `path`, with the rest of its path.

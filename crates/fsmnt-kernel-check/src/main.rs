@@ -1,10 +1,10 @@
 //! A small kernel that uses the library as the driver of an operating system does.
 //!
 //! It opens a volume of each format through `fsmnt-drivers`, lists a directory and
-//! reads a file. One volume is on LVM on a RAID 5. It also changes a FAT and an exFAT
-//! volume. `build.rs` makes the images. The kernel has its own allocator and panic
-//! handler, and links without a library of a host. So the link fails if a crate needs
-//! one.
+//! reads a file. One volume is on LVM on a RAID 5. It also changes FAT, exFAT, ext2,
+//! ext4, NTFS and QNX6 volumes. `build.rs` makes the images. The kernel has its own
+//! allocator and panic handler, and links without a library of a host. So the link fails
+//! if a crate needs one.
 //!
 //! When it runs, each allocation of each operation fails one time. The operation
 //! must then return an error. The kernel also measures the stack, and runs a second

@@ -14,7 +14,7 @@ use super::metadata::View;
 use super::path::{self, Target};
 use crate::error::{ExtError, Result};
 use crate::ext::Ext;
-use crate::inode::{ExtInode, InodeFlags};
+use crate::inode::{ExtDeviceId, ExtInode, InodeFlags};
 use crate::io::{Read, Seek, Write};
 use crate::orphan::release_inodes;
 use crate::time::ExtTimestamp;
@@ -24,8 +24,9 @@ const SHORT_TARGET: usize = 60;
 
 /// The attributes of a new file, directory or symbolic link.
 ///
-/// The writer does not apply a default access control list of the parent
-/// directory, and not its set-group-ID bit.
+/// As in Linux, a default access control list of the directory limits the mode and
+/// goes to the new file. If the directory has the set-group-ID bit, the file gets its
+/// group.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ExtCreate {
     /// The permission bits. The file type bits have no effect.
@@ -34,6 +35,49 @@ pub struct ExtCreate {
     pub uid: u32,
     /// The group that owns the file.
     pub gid: u32,
+    /// The time of the last access. `None` is the time of the operation.
+    pub accessed: Option<ExtTimestamp>,
+    /// The time of the last content change. `None` is the time of the operation.
+    pub modified: Option<ExtTimestamp>,
+    /// The creation time. `None` is the time of the operation.
+    pub created: Option<ExtTimestamp>,
+}
+
+/// A file without data of its own.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExtSpecialFile {
+    /// A named pipe.
+    Pipe,
+    /// A socket.
+    Socket,
+    /// A device that gives characters.
+    CharDevice(ExtDeviceId),
+    /// A device that gives blocks.
+    BlockDevice(ExtDeviceId),
+}
+
+impl ExtSpecialFile {
+    /// The type bits of the mode, and the start of the block map, which has the
+    /// number of the device (`ext4_iget`).
+    fn parts(self) -> Result<(u16, [u32; 2])> {
+        let (kind, device) = match self {
+            Self::Pipe => (0x1000, None),
+            Self::Socket => (0xC000, None),
+            Self::CharDevice(device) => (0x2000, Some(device)),
+            Self::BlockDevice(device) => (0x6000, Some(device)),
+        };
+        let map = match device {
+            None => [0, 0],
+            Some(ExtDeviceId { major, minor }) if major < 256 && minor < 256 => {
+                [major << 8 | minor, 0]
+            }
+            Some(ExtDeviceId { major, minor }) if major < 1 << 12 && minor < 1 << 20 => {
+                [0, minor & 0xFF | major << 8 | (minor & !0xFF) << 12]
+            }
+            Some(_) => return Err(ExtError::InvalidDevice),
+        };
+        Ok((kind, map))
+    }
 }
 
 /// The attributes that [`ExtWriter::set_attributes`] changes. `None` keeps the
@@ -83,7 +127,7 @@ impl ExtWriter {
             change.touch(view, parent, true)?;
             Ok(handle)
         };
-        self.run(fs, time, create, |_| {})
+        self.run(fs, time, create, |_, _| {})
     }
 
     /// Creates an empty file, and opens it.
@@ -158,24 +202,51 @@ impl ExtWriter {
         self.create(fs, path.as_ref(), (TYPE_SYMLINK, &create), time, fill)
     }
 
-    /// Gives the file at `existing` a second name.
+    /// Creates a pipe, a socket or a device, and opens it.
     ///
     /// # Errors
     ///
-    /// Returns [`ExtError::IsADirectory`] for a directory, and
+    /// Returns [`ExtError::InvalidDevice`] for a major number from 4096 or a minor
+    /// number from 2^20. See also [`create_file`](Self::create_file).
+    pub fn create_special<T: Read + Write + Seek>(
+        &self,
+        fs: &mut T,
+        path: impl AsRef<[u8]>,
+        special: ExtSpecialFile,
+        create: &ExtCreate,
+        time: ExtTimestamp,
+    ) -> Result<ExtHandle> {
+        let (kind, [old, new]) = special.parts()?;
+        let fill = |change: &mut Change<'_>, view: &mut View<'_, '_, T>, number, _| {
+            change.edit_inode(view, number, |bytes| {
+                bytes[0x28..0x2C].copy_from_slice(&old.to_le_bytes());
+                bytes[0x2C..0x30].copy_from_slice(&new.to_le_bytes());
+            })
+        };
+        self.create(fs, path.as_ref(), (kind, create), time, fill)
+    }
+
+    /// Gives an open file or symbolic link another name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExtError::IsADirectory`] for a directory,
+    /// [`ExtError::NotFound`] if no name leads to the file any more, and
     /// [`ExtError::TooManyLinks`] if the file has the largest number of names.
     /// See also [`create_file`](Self::create_file).
     pub fn create_link<T: Read + Write + Seek>(
         &self,
         fs: &mut T,
-        existing: impl AsRef<[u8]>,
+        file: &ExtHandle,
         path: impl AsRef<[u8]>,
         time: ExtTimestamp,
     ) -> Result<()> {
-        let (existing, path) = (existing.as_ref(), path.as_ref());
+        let (number, path) = (self.node(file)?.inode, path.as_ref());
         let link = |change: &mut Change<'_>, view: &mut View<'_, '_, T>| {
-            let number = path::find(&self.ext, view, existing)?;
             let inode = self.ext.inode(view, number)?;
+            if inode.links_count() == 0 {
+                return Err(ExtError::NotFound);
+            }
             if inode.is_directory() {
                 return Err(ExtError::IsADirectory { inode: number });
             }
@@ -189,7 +260,7 @@ impl ExtWriter {
             change.add_entry(view, parent, target.name, entry)?;
             change.touch(view, parent, true)
         };
-        self.run(fs, time, link, |()| {})
+        self.run(fs, time, link, |(), _| {})
     }
 
     /// Changes the mode, the owner or the times of an open file or directory. An
@@ -229,7 +300,7 @@ impl ExtWriter {
                 }
             })
         };
-        self.run(fs, time, set, |()| {})
+        self.run(fs, time, set, |(), _| {})
     }
 
     /// Removes a name of a file or a symbolic link. Without another name, its
@@ -290,7 +361,7 @@ impl ExtWriter {
             change.mutator.barrier()?;
             self.drop_link(change, view, number, limit)
         };
-        let rest = self.run_with_limit(fs, time, remove, |rest| self.note_removal(rest))?;
+        let rest = self.run_with_limit(fs, time, remove, |rest, _| self.note_removal(rest))?;
         self.end_removal(fs, rest, time)
     }
 
@@ -367,7 +438,7 @@ impl ExtWriter {
             }
             Ok(true)
         };
-        while !self.run_with_limit(fs, time, free, |_| {})? {}
+        while !self.run_with_limit(fs, time, free, |_, _| {})? {}
         Ok(())
     }
 
@@ -404,7 +475,7 @@ impl ExtWriter {
             }
         };
         loop {
-            match self.run_with_limit(fs, time, rename, |rest| self.note_removal(rest)) {
+            match self.run_with_limit(fs, time, rename, |rest, _| self.note_removal(rest)) {
                 Err(ExtError::DiskFull) if self.release_leftovers(fs, time)? => {}
                 result => return self.end_removal(fs, result?, time),
             }
@@ -482,7 +553,7 @@ fn check_directory<T: Read + Seek>(ext: &Ext, fs: &mut T, number: u32, adds: boo
 }
 
 /// Checks that the links of an inode can change.
-fn check_links(inode: &ExtInode<'_>) -> Result<()> {
+pub(super) fn check_links(inode: &ExtInode<'_>) -> Result<()> {
     if inode
         .flags()
         .intersects(InodeFlags::IMMUTABLE_FL | InodeFlags::APPEND_FL)

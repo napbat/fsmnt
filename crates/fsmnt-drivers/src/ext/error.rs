@@ -28,6 +28,21 @@ pub enum ExtOpenError {
         source: ExtError,
     },
 
+    /// The volume has changes that only its journal knows, so nobody can write to it
+    /// before a recovery.
+    #[error(
+        "{0}: the last program did not close the volume; allow a repair (--repair) to write the \
+         changes in its journal to their places first"
+    )]
+    NeedsRepair(#[source] ExtError),
+
+    /// The recovery before an open for writes failed.
+    #[error("the repair of the volume failed: {source}; check it with e2fsck")]
+    Repair {
+        /// The error of the writer.
+        source: ExtError,
+    },
+
     /// The root inode is there, but it is no directory.
     #[error(
         "root inode {EXT4_ROOT_INO} is not a directory; the superblock at this offset does not \
@@ -97,6 +112,9 @@ impl From<ExtOpenError> for FsError {
             ExtOpenError::Replay {
                 source: ExtError::OutOfMemory,
                 ..
+            }
+            | ExtOpenError::Repair {
+                source: ExtError::OutOfMemory,
             }
             | ExtOpenError::RootUnreadable(ExtError::OutOfMemory)
             | ExtOpenError::RootNotListable(Self::OutOfMemory)

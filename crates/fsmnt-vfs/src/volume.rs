@@ -86,6 +86,11 @@ bitflags::bitflags! {
         const ENCRYPTION = 0x0400;
         /// A [`ListPosition`](crate::ListPosition) is valid for each open of the directory.
         const STABLE_POSITIONS = 0x0800;
+        /// Two files never have the same [`FsDetails::file_id`](crate::FsDetails::file_id),
+        /// also if they are in different parts of the tree, such as two subvolumes. So two
+        /// names with the same identifier are hard links of one file. A mount sends the
+        /// requests for both names to one of them, so a wrong promise damages files.
+        const UNIQUE_FILE_IDS = 0x1000;
     }
 }
 

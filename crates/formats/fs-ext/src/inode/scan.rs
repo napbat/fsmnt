@@ -132,6 +132,29 @@ impl<'e> InodeScan<'e> {
         progress: &mut dyn Progress,
         mut visit: impl FnMut(ExtInode<'e>),
     ) -> Result<u64> {
+        let mut damaged = 0;
+        let unreadable = self.for_each_record(fs, progress, |_, number, record| {
+            if !is_in_use(record) {
+                return Ok(());
+            }
+            match self.ext.parse_inode(number, record) {
+                Ok(inode) => visit(inode),
+                Err(ExtError::OutOfMemory) => return Err(ExtError::OutOfMemory),
+                Err(_) => damaged += 1,
+            }
+            Ok(())
+        })?;
+        Ok(unreadable + damaged)
+    }
+
+    /// Calls `visit` with the number and the bytes of each record, also of the ones that
+    /// no file uses. It works as [`for_each`](Self::for_each).
+    pub(crate) fn for_each_record<T: Read + Seek>(
+        &self,
+        fs: &mut T,
+        progress: &mut dyn Progress,
+        mut visit: impl FnMut(&mut T, u32, &[u8]) -> Result<()>,
+    ) -> Result<u64> {
         let inode_size = usize::from(self.ext.inode_size);
         let mut block = try_zeroed(self.ext.block_size as usize)?;
         let per_block = self.ext.block_size / u32::from(self.ext.inode_size);
@@ -154,14 +177,7 @@ impl<'e> InodeScan<'e> {
                         .chunks_exact(inode_size)
                         .zip(table.first_inode + index..)
                     {
-                        if !is_in_use(record) {
-                            continue;
-                        }
-                        match self.ext.parse_inode(number, record) {
-                            Ok(inode) => visit(inode),
-                            Err(ExtError::OutOfMemory) => return Err(ExtError::OutOfMemory),
-                            Err(_) => unreadable += 1,
-                        }
+                        visit(fs, number, record)?;
                     }
                 } else {
                     unreadable += u64::from(count);
@@ -179,7 +195,7 @@ impl<'e> InodeScan<'e> {
 
 /// Does the same as [`ExtInode::is_in_use`] before the work of parsing. Most
 /// records of a table are often free.
-fn is_in_use(record: &[u8]) -> bool {
+pub(crate) fn is_in_use(record: &[u8]) -> bool {
     let (mode, links, deletion_time) = (
         le_u16(record, 0x00),
         le_u16(record, 0x1A),

@@ -1,7 +1,7 @@
 //! The calls of Windows.
 
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io;
 use std::ops::ControlFlow;
 use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
@@ -9,6 +9,7 @@ use std::os::windows::fs::OpenOptionsExt as _;
 use std::os::windows::io::AsRawHandle as _;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
 use windows_sys::Win32::Foundation::{
@@ -20,17 +21,19 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FileBasicInfo, FindClose, FindFirstStreamW,
-    FindNextStreamW, FindStreamInfoStandard, GetFileInformationByHandle,
-    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetVolumeInformationW,
-    GetVolumePathNameW, WIN32_FIND_STREAM_DATA,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES, FileBasicInfo,
+    FindClose, FindFirstStreamW, FindNextStreamW, FindStreamInfoStandard,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+    GetVolumeInformationW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
+    WIN32_FIND_STREAM_DATA,
 };
 
 use super::HostRef;
 use crate::directory::list::file_kind;
 use crate::{
     AttributeEntry, AttributeNames, AttributeWrite, CaseRule, Detail, DetailChange, DetailMask,
-    FsDetails, NameLimit, NameUnit, NewKind, StreamEntry, TimeRule, VolumeFeatures, VolumeInfo,
+    FsDetails, MetadataChange, NameLimit, NameUnit, NewKind, StreamEntry, TimeRule, VolumeFeatures,
+    VolumeInfo,
 };
 
 /// The parts of a descriptor that need no privilege. The list for the audit needs one.
@@ -84,8 +87,27 @@ fn open_entry(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-#[expect(unsafe_code, reason = "std gives the number of links only in nightly")]
-pub(super) fn details(file: &HostRef<'_>, want: DetailMask) -> io::Result<FsDetails> {
+#[expect(unsafe_code, reason = "std gives these numbers only in nightly")]
+fn numbers(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+    let mut information = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: The handle is open, and the structure is valid for writes.
+    check(unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut information) })?;
+    Ok(information)
+}
+
+/// Returns the number of the volume that holds a directory.
+pub(super) fn device(path: &Path) -> io::Result<u64> {
+    let directory = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    Ok(numbers(&directory)?.dwVolumeSerialNumber.into())
+}
+
+/// Returns also the number of the volume that holds the file, if `want` has
+/// [`DetailMask::FILE_ID`].
+#[expect(unsafe_code, reason = "std has no API for the time of the last change")]
+pub(super) fn details(file: &HostRef<'_>, want: DetailMask) -> io::Result<(FsDetails, u64)> {
     let opened;
     let file = match file {
         HostRef::Path(path) => {
@@ -104,10 +126,10 @@ pub(super) fn details(file: &HostRef<'_>, want: DetailMask) -> io::Result<FsDeta
         ..FsDetails::default()
     };
     let handle: HANDLE = file.as_raw_handle();
+    let mut device = 0;
     if want.intersects(DetailMask::LINKS | DetailMask::FILE_ID) {
-        let mut information = BY_HANDLE_FILE_INFORMATION::default();
-        // SAFETY: The handle is open, and the structure is valid for writes.
-        check(unsafe { GetFileInformationByHandle(handle, &raw mut information) })?;
+        let information = numbers(file)?;
+        device = information.dwVolumeSerialNumber.into();
         details.links = Detail::Known(information.nNumberOfLinks.into());
         let high = u64::from(information.nFileIndexHigh) << 32;
         details.file_id = Detail::Known(high | u64::from(information.nFileIndexLow));
@@ -121,7 +143,7 @@ pub(super) fn details(file: &HostRef<'_>, want: DetailMask) -> io::Result<FsDeta
         })?;
         details.changed = file_time(information.ChangeTime);
     }
-    Ok(details)
+    Ok((details, device))
 }
 
 /// Zero means that the filesystem does not store the time.
@@ -316,6 +338,59 @@ pub(super) fn set_details(_file: &HostRef<'_>, _change: &DetailChange) -> io::Re
     Err(io::ErrorKind::Unsupported.into())
 }
 
+/// Returns the path of the volume that holds `root`, with a NUL at its end.
+#[expect(unsafe_code, reason = "std has no API for the path of a volume")]
+fn volume_path(root: &Path) -> io::Result<Vec<u16>> {
+    let path = wide(fs::canonicalize(root)?.as_os_str());
+    let mut volume = vec![0_u16; MAX_PATH_UNITS];
+    let size = u32::try_from(volume.len()).map_err(io::Error::other)?;
+    // SAFETY: The path ends with a NUL, and the buffer has `size` writable units.
+    check(unsafe { GetVolumePathNameW(path.as_ptr(), volume.as_mut_ptr(), size) })?;
+    Ok(volume)
+}
+
+/// Flushes the volume, if the user can open it.
+#[expect(unsafe_code, reason = "std has no API for the name of a volume")]
+pub(super) fn sync(root: &Path) -> io::Result<()> {
+    /// The units of `\\?\Volume{GUID}\` with its NUL.
+    const NAME_UNITS: u32 = 50;
+    let path = volume_path(root)?;
+    let mut name = [0_u16; NAME_UNITS as usize];
+    // SAFETY: The path ends with a NUL, and the buffer has `NAME_UNITS` writable units.
+    let result = check(unsafe {
+        GetVolumeNameForVolumeMountPointW(path.as_ptr(), name.as_mut_ptr(), NAME_UNITS)
+    });
+    if result.is_err() {
+        // A share of another computer has no such name, and its host does the work.
+        return Ok(());
+    }
+    // With the backslash at the end, this would be the root directory.
+    let end = name.iter().position(|unit| *unit == 0).unwrap_or(1) - 1;
+    let volume = OpenOptions::new()
+        .write(true)
+        .open(OsString::from_wide(&name[..end]));
+    match volume {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(()),
+        volume => volume?.sync_all(),
+    }
+}
+
+pub(super) fn set_times(path: &Path, change: &MetadataChange) -> io::Result<()> {
+    let mut times = FileTimes::new();
+    if let Some(accessed) = change.accessed {
+        times = times.set_accessed(SystemTime::from(accessed));
+    }
+    if let Some(modified) = change.modified {
+        times = times.set_modified(SystemTime::from(modified));
+    }
+    OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        // Windows opens a directory only with this flag.
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?
+        .set_times(times)
+}
+
 #[expect(unsafe_code, reason = "std has no API for the information of a volume")]
 pub(super) fn volume_info(root: &Path) -> io::Result<VolumeInfo> {
     /// These flags tell about the filesystem (`winnt.h`).
@@ -328,11 +403,7 @@ pub(super) fn volume_info(root: &Path) -> io::Result<VolumeInfo> {
         (0x0000_0010, VolumeFeatures::COMPRESSION),
         (0x0002_0000, VolumeFeatures::ENCRYPTION),
     ];
-    let path = wide(fs::canonicalize(root)?.as_os_str());
-    let mut volume = vec![0_u16; MAX_PATH_UNITS];
-    let size = u32::try_from(volume.len()).map_err(io::Error::other)?;
-    // SAFETY: The path ends with a NUL, and the buffer has `size` writable units.
-    check(unsafe { GetVolumePathNameW(path.as_ptr(), volume.as_mut_ptr(), size) })?;
+    let volume = volume_path(root)?;
     let mut label = [0_u16; 261];
     let (mut name_length, mut flags) = (0, 0);
     // SAFETY: The path of the volume ends with a NUL. The buffer has 261 units, and the

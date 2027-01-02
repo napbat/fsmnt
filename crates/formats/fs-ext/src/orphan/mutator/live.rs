@@ -71,6 +71,8 @@ pub(crate) struct Sealed {
     /// The changed blocks without the superblock. A volume with a journal has
     /// one stage.
     pub(crate) stages: Vec<Stage>,
+    /// The first stage only marks new blocks and inodes as used.
+    pub(crate) starts_with_marks: bool,
     /// The new content of the block with the superblock.
     pub(crate) superblock: Option<Box<[u8]>>,
     /// The new descriptors.
@@ -166,6 +168,7 @@ impl<'a> Mutator<'a> {
             Some(live) => (live.order, live.busy, live.freed),
             None => (None, SortedMap::new(), Vec::new()),
         };
+        let mut starts_with_marks = false;
         let stages = match order {
             None => {
                 let blocks = self
@@ -208,6 +211,7 @@ impl<'a> Mutator<'a> {
                 }
                 let mut stages = Vec::new();
                 stages.try_reserve_exact(order.stages.len() + 2)?;
+                starts_with_marks = !first.is_empty();
                 stages.push(first);
                 stages.extend(order.stages);
                 stages.push(last);
@@ -217,6 +221,7 @@ impl<'a> Mutator<'a> {
         };
         Ok(Sealed {
             stages,
+            starts_with_marks,
             superblock,
             groups,
             inodes,

@@ -1,6 +1,6 @@
 use alloc::vec::Vec;
 use fsmnt_parser_core::error::ErrorKind;
-use fsmnt_parser_core::memory::try_push;
+use fsmnt_parser_core::memory::{try_collect, try_push};
 
 use crate::attribute::value::NtfsDataRuns;
 use crate::error::Result;
@@ -36,6 +36,12 @@ fn end_offset(offset: u64, size: u64) -> Result<u64> {
 }
 
 impl DataRunMap {
+    pub(crate) fn try_clone(&self) -> Result<Self> {
+        Ok(Self {
+            segments: try_collect(self.segments.iter().cloned())?,
+        })
+    }
+
     /// Builds a map from an attribute's data runs.
     pub(crate) fn from_data_runs(data_runs: NtfsDataRuns<'_, '_>) -> Result<Self> {
         let mut segments = Vec::new();

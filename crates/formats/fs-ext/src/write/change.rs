@@ -1,15 +1,16 @@
 //! One operation: its changes of the metadata.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use fsmnt_parser_core::bytes::le_u32;
-use fsmnt_parser_core::memory::{try_to_vec, try_zeroed};
+use fsmnt_parser_core::memory::{try_box, try_to_vec, try_zeroed};
 
 use super::superblock;
 use crate::block_group::SystemBlocks;
 use crate::error::Result;
 use crate::ext::Ext;
-use crate::feature_flags::RoCompatFeatures;
+use crate::feature_flags::{CompatFeatures, RoCompatFeatures};
 use crate::inode::ExtInode;
 use crate::io::{Read, Seek, SeekFrom};
 use crate::orphan::mapping::{self, MappedRun};
@@ -19,7 +20,8 @@ use crate::time::ExtTimestamp;
 /// The changes of one operation. They are only in memory.
 pub(super) struct Change<'a> {
     pub(super) ext: &'a Ext,
-    pub(super) mutator: Mutator<'a>,
+    /// It is on the heap, because it is large for the stack of a kernel.
+    pub(super) mutator: Box<Mutator<'a>>,
     pub(super) time: ExtTimestamp,
     system: &'a SystemBlocks,
     has_journal: bool,
@@ -35,7 +37,7 @@ impl<'a> Change<'a> {
     ) -> Result<Self> {
         Ok(Self {
             ext: volume.ext,
-            mutator: Mutator::live(volume, !has_journal)?,
+            mutator: try_box(Mutator::live(volume, !has_journal)?)?,
             time,
             system: volume.system,
             has_journal,
@@ -121,12 +123,27 @@ impl<'a> Change<'a> {
         le_u32(self.mutator.superblock_bytes(), offset + field)
     }
 
-    fn set_superblock_u32(&mut self, field: usize, value: u32) -> Result<()> {
+    /// Changes the bytes of the superblock.
+    pub(super) fn edit_superblock(&mut self, edit: impl FnOnce(&mut [u8])) -> Result<()> {
         let (_, offset) = self.ext.superblock_host();
         Ok(self.mutator.patch_superblock_bytes(|bytes| {
-            bytes[offset + field..][..4].copy_from_slice(&value.to_le_bytes());
+            edit(&mut bytes[offset..offset + superblock::SIZE]);
             Ok(())
         })?)
+    }
+
+    fn set_superblock_u32(&mut self, field: usize, value: u32) -> Result<()> {
+        self.edit_superblock(|bytes| bytes[field..][..4].copy_from_slice(&value.to_le_bytes()))
+    }
+
+    /// Adds a feature that other systems can ignore.
+    pub(super) fn add_compat(&mut self, feature: CompatFeatures) -> Result<()> {
+        let old = self.superblock_u32(superblock::COMPAT);
+        let new = old | feature.bits();
+        if new != old {
+            self.set_superblock_u32(superblock::COMPAT, new)?;
+        }
+        Ok(())
     }
 
     /// Changes the features that other systems can ignore if they only read.

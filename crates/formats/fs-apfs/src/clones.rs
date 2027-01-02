@@ -121,7 +121,8 @@ pub struct ExtentRefs {
 impl ExtentRefs {
     /// Wraps the extent-reference tree as a lookup handle.
     ///
-    /// `tree` is a [`Catalog`] built on the volume's `apfs_extentref_tree_oid`.
+    /// `tree` is a [physical](Catalog::physical) tree with the volume's
+    /// `apfs_extentref_tree_oid`.
     #[must_use]
     pub fn new(tree: Catalog) -> Self {
         Self { tree }

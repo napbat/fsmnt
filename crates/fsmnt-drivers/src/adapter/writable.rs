@@ -363,6 +363,7 @@ macro_rules! fat_error {
                     Self::InvalidName | Self::MoveIntoItself => FsError::InvalidPath,
                     Self::Io(error) => return FsError::Io(error),
                     Self::OutOfMemory => return FsError::OutOfMemory,
+                    Self::Cancelled => return FsError::Cancelled,
                     Self::DiskFull | Self::DirectoryFull => return FsError::NoSpace,
                     Self::FileTooLarge => return FsError::FileTooLarge,
                     Self::UnknownHandle => return FsError::ForeignHandle,

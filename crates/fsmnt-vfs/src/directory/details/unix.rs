@@ -7,10 +7,11 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
-use chrono::DateTime;
+use chrono::{DateTime, Utc};
 use rustix::fs::{
-    AtFlags, CWD, Gid, Uid, XattrFlags, chownat, fchown, fgetxattr, flistxattr, fremovexattr,
-    fsetxattr, lgetxattr, llistxattr, lremovexattr, lsetxattr,
+    AtFlags, CWD, Gid, Timespec, Timestamps, UTIME_OMIT, Uid, XattrFlags, chownat, fchown,
+    fgetxattr, flistxattr, fremovexattr, fsetxattr, lgetxattr, llistxattr, lremovexattr, lsetxattr,
+    utimensat,
 };
 use rustix::io::Errno;
 
@@ -18,7 +19,8 @@ use super::HostRef;
 use crate::directory::list::file_kind;
 use crate::{
     AttributeEntry, AttributeNames, AttributeWrite, Detail, DetailChange, DetailMask, DeviceNumber,
-    FileKind, FsDetails, NameLimit, NameUnit, NewKind, StreamEntry, VolumeFeatures, VolumeInfo,
+    FileKind, FsDetails, MetadataChange, NameLimit, NameUnit, NewKind, StreamEntry, VolumeFeatures,
+    VolumeInfo,
 };
 
 /// What a file without an attribute gives.
@@ -34,7 +36,13 @@ fn metadata(file: &HostRef<'_>) -> io::Result<fs::Metadata> {
     }
 }
 
-pub(super) fn details(file: &HostRef<'_>, _want: DetailMask) -> io::Result<FsDetails> {
+/// Returns the device of a file that is no link.
+pub(super) fn device(path: &Path) -> io::Result<u64> {
+    Ok(fs::metadata(path)?.dev())
+}
+
+/// Returns also the device that holds the file.
+pub(super) fn details(file: &HostRef<'_>, _want: DetailMask) -> io::Result<(FsDetails, u64)> {
     let metadata = metadata(file)?;
     let kind = file_kind(metadata.file_type());
     let is_device = matches!(kind, Some(FileKind::CharDevice | FileKind::BlockDevice));
@@ -45,7 +53,7 @@ pub(super) fn details(file: &HostRef<'_>, _want: DetailMask) -> io::Result<FsDet
     };
     let nanoseconds = u32::try_from(metadata.ctime_nsec()).unwrap_or_default();
     let changed = DateTime::from_timestamp(metadata.ctime(), nanoseconds);
-    Ok(FsDetails {
+    let details = FsDetails {
         kind: kind.map_or(Detail::Unknown, Detail::Known),
         // The cast keeps the twelve bits of the mask.
         mode: Detail::Known(u16::try_from(metadata.mode() & 0o7777).unwrap_or_default()),
@@ -59,7 +67,8 @@ pub(super) fn details(file: &HostRef<'_>, _want: DetailMask) -> io::Result<FsDet
         },
         file_id: Detail::Known(metadata.ino()),
         changed: changed.map_or(Detail::Unknown, Detail::Known),
-    })
+    };
+    Ok((details, metadata.dev()))
 }
 
 #[cfg(target_os = "linux")]
@@ -238,9 +247,66 @@ pub(super) fn volume_info(root: &Path) -> io::Result<VolumeInfo> {
             })
         }),
         attribute_names: Detail::Known(names),
+        // `DirFilesystem` hides the identifiers of other devices.
+        features: VolumeFeatures::UNIQUE_FILE_IDS,
         missing: VolumeFeatures::NAMED_STREAMS | VolumeFeatures::SECURITY_DESCRIPTORS,
         ..VolumeInfo::default()
     })
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn sync(root: &Path) -> io::Result<()> {
+    Ok(rustix::fs::syncfs(fs::File::open(root)?)?)
+}
+
+#[cfg(target_os = "macos")]
+#[expect(unsafe_code, reason = "no crate has this function of the system")]
+pub(super) fn sync(root: &Path) -> io::Result<()> {
+    use std::ffi::{CString, c_char, c_int};
+
+    // `unistd.h`: write also the cache of the drive, and wait for the end.
+    const SYNC_VOLUME_FULLSYNC: c_int = 1;
+    const SYNC_VOLUME_WAIT: c_int = 2;
+    unsafe extern "C" {
+        fn sync_volume_np(path: *const c_char, flags: c_int) -> c_int;
+    }
+
+    let root = CString::new(root.as_os_str().as_bytes())?;
+    // SAFETY: The path ends with a NUL, and the function only reads it.
+    match unsafe { sync_volume_np(root.as_ptr(), SYNC_VOLUME_FULLSYNC | SYNC_VOLUME_WAIT) } {
+        0 => Ok(()),
+        error => Err(io::Error::from_raw_os_error(error)),
+    }
+}
+
+/// These systems only have a call for all volumes.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[expect(clippy::unnecessary_wraps, reason = "the other systems report errors")]
+pub(super) fn sync(_root: &Path) -> io::Result<()> {
+    rustix::fs::sync();
+    Ok(())
+}
+
+/// Sets the times of an entry, without an open of it. An open of a pipe would wait.
+pub(super) fn set_times(path: &Path, change: &MetadataChange) -> io::Result<()> {
+    let time = |time: Option<DateTime<Utc>>| {
+        time.map_or(
+            Timespec {
+                tv_sec: 0,
+                tv_nsec: UTIME_OMIT,
+            },
+            |time| Timespec {
+                tv_sec: time.timestamp(),
+                // A leap second has more than one second of them.
+                tv_nsec: time.timestamp_subsec_nanos().min(999_999_999).into(),
+            },
+        )
+    };
+    let times = Timestamps {
+        last_access: time(change.accessed),
+        last_modification: time(change.modified),
+    };
+    Ok(utimensat(CWD, path, &times, AtFlags::SYMLINK_NOFOLLOW)?)
 }
 
 /// Gives a new file no more rights than it will have.

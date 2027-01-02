@@ -43,7 +43,7 @@ mod volume;
 mod xattr;
 
 pub use checkpoint::F2fsCheckpoint;
-pub use directory::F2fsDirEntry;
+pub use directory::{F2fsDirEntry, F2fsListedName};
 pub use error::{DecompressionFault, F2fsError, Result};
 pub use file::F2fsFile;
 pub use fscrypt::{

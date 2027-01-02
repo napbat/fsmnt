@@ -220,6 +220,10 @@ pub enum ExFatError {
         reason: &'static str,
     },
 
+    /// The caller stopped the search for deleted files.
+    #[error("cancelled")]
+    Cancelled,
+
     /// The system has no memory for an allocation.
     #[error("out of memory")]
     OutOfMemory,

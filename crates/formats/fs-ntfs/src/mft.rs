@@ -3,12 +3,79 @@ use alloc::vec::Vec;
 use fsmnt_parser_core::memory::try_box;
 use fsmnt_parser_core::{ErrorKind, io_error_kind};
 
-use crate::attribute::NtfsAttributeType;
+use crate::attribute::value::NtfsDataRuns;
+use crate::attribute::{NtfsAttribute, NtfsAttributeType};
 use crate::data_run_map::DataRunMap;
 use crate::error::{NtfsError, Result};
 use crate::file::{NtfsFile, NtfsFileFlags};
-use crate::io::{Progress, Read, Seek};
+use crate::io::{self, Progress, Read, Seek};
 use crate::ntfs::Ntfs;
+use crate::structured_values::NtfsAttributeList;
+
+/// Reads where all File Records are, if the Master File Table has an Attribute List.
+/// `None` if its first record tells it.
+///
+/// A volume that is old and fragmented has such a table. NTFS keeps each record with a part
+/// of the data runs in the parts before it.
+///
+/// A damaged part ends the result, so that the records before it stay readable.
+pub(crate) fn load_table<T: Read + Seek>(ntfs: &Ntfs, fs: &mut T) -> Result<Option<DataRunMap>> {
+    match load_table_strictly(ntfs, fs) {
+        Err(NtfsError::OutOfMemory) => Err(NtfsError::OutOfMemory),
+        // Each later use of the table shows the error of its first record.
+        Err(_) => Ok(None),
+        result => result,
+    }
+}
+
+fn load_table_strictly<T: Read + Seek>(ntfs: &Ntfs, fs: &mut T) -> Result<Option<DataRunMap>> {
+    let position = ntfs.mft_position().value();
+    let mft = NtfsFile::new(ntfs, fs, position.ok_or(NtfsError::InvalidMftLcn)?, 0)?;
+    let list = match mft.find_resident_attribute(NtfsAttributeType::AttributeList, None, None) {
+        Err(NtfsError::AttributeNotFound { .. }) => return Ok(None),
+        list => list?,
+    };
+    let data = mft.find_resident_attribute(NtfsAttributeType::Data, None, None)?;
+    let mut map = DataRunMap::from_data_runs(data.non_resident_value()?.data_runs())?;
+    match add_later_extents(ntfs, fs, &list, &mut map) {
+        Err(NtfsError::OutOfMemory) => Err(NtfsError::OutOfMemory),
+        _ => Ok(Some(map)),
+    }
+}
+
+/// Adds the data runs of the other records to `map`, which finds these records.
+fn add_later_extents<'n, T: Read + Seek>(
+    ntfs: &'n Ntfs,
+    fs: &mut T,
+    list: &NtfsAttribute<'n, '_>,
+    map: &mut DataRunMap,
+) -> Result<()> {
+    let damaged = || NtfsError::from(io::Error::from(ErrorKind::InvalidData));
+    let list: NtfsAttributeList<'_, '_> = list.structured_value(fs)?;
+    let mut entries = list.entries();
+    let mut buffer = Vec::new();
+    while let Some(entry) = entries.next(fs) {
+        let entry = entry?;
+        if !entry.is_later_extent_of(NtfsAttributeType::Data)? {
+            continue;
+        }
+        let start = u64::try_from(entry.lowest_vcn().offset(ntfs)?).map_err(|_| damaged())?;
+        if start != map.total_size() {
+            return Err(damaged());
+        }
+        let number = entry.base_file_reference().file_record_number();
+        let position = number
+            .checked_mul(u64::from(ntfs.file_record_size()))
+            .and_then(|offset| map.resolve_position(offset))
+            .and_then(|(position, _)| position.value());
+        let file = NtfsFile::read(ntfs, fs, position.ok_or_else(damaged)?, number, &mut buffer)?;
+        let extent = entry.to_attribute(&file)?;
+        let (data, position) = extent.non_resident_value_data_and_position()?;
+        map.extend_data_runs(NtfsDataRuns::new(ntfs, data, position))?;
+        buffer = file.into_buffer();
+    }
+    Ok(())
+}
 
 /// Sequential iterator over all MFT file records.
 ///
@@ -57,7 +124,10 @@ impl NtfsMftEntries {
         let non_resident_value = mft_data_attribute.non_resident_value()?;
         let mft_data_size = non_resident_value.len();
 
-        let map = DataRunMap::from_data_runs(non_resident_value.data_runs())?;
+        let map = match ntfs.mft_map() {
+            Some(map) => map.try_clone()?,
+            None => DataRunMap::from_data_runs(non_resident_value.data_runs())?,
+        };
 
         let file_record_size = ntfs.file_record_size();
         let total_records = mft_data_size / u64::from(file_record_size);
@@ -139,17 +209,19 @@ impl NtfsMftEntries {
             return None;
         }
 
+        let record_number = self.current_record;
         // Get the current segment (should always be valid if total_records is correct).
         let Some((seg_position, seg_size)) = self.map.segment(self.segment_index) else {
-            // We've run off the end of segments before exhausting records.
-            // This shouldn't happen with a well-formed MFT, but handle gracefully.
+            // The data runs of a damaged MFT end before its records. The caller gets one
+            // error for all that are missing.
             self.current_record = self.total_records;
-            return None;
+            return Some(Err(NtfsError::InvalidFileRecordNumber {
+                file_record_number: record_number,
+            }));
         };
 
         // Compute the physical position for this record.
         let position = seg_position + self.offset_in_segment;
-        let record_number = self.current_record;
 
         // Advance state before the read so we make progress even on error.
         self.offset_in_segment += u64::from(self.file_record_size);

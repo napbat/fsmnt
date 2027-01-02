@@ -16,8 +16,9 @@ time = { workspace = true, optional = true }
 zerocopy = { workspace = true, features = ["derive"] }
 
 [dev-dependencies]
-fsmnt-testkit = { workspace = true }
+fsmnt-testkit = { workspace = true, features = ["zstd"] }
 mutants = { workspace = true }
+sha2 = { workspace = true }
 
 [features]
 default = []

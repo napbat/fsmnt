@@ -8,11 +8,12 @@ use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
-use fsmnt::{FsEntryFlags, FsTree, TreeEntry};
+use fsmnt::{FsEntryFlags, FsTree, TargetFilesystem, TreeEntry};
 use serde::Serialize;
 use tracing::{info, warn};
 
 use crate::args::ListArgs;
+use crate::commands::details::{self, Facts};
 use crate::output::{Output, SCHEMA};
 use crate::source::media::{OpenedMedia, open_media};
 use crate::source::resolve;
@@ -44,9 +45,13 @@ pub(crate) fn handle_list(
         );
     }
 
+    let shown = Shown {
+        all: args.all,
+        details: args.details.then_some(filesystem.as_ref()),
+    };
     let written = match &args.output {
-        Some(path) => create(path).and_then(|file| write_list(&tree, args.all, output, file)),
-        None => write_list(&tree, args.all, output, io::stdout().lock()),
+        Some(path) => create(path).and_then(|file| write_list(&tree, shown, output, file)),
+        None => write_list(&tree, shown, output, io::stdout().lock()),
     };
     match written {
         Ok(count) => info!("listed {count} files and directories"),
@@ -58,6 +63,15 @@ pub(crate) fn handle_list(
         report_substitutions(&stats);
     }
     Ok(())
+}
+
+/// What the list has.
+#[derive(Clone, Copy)]
+struct Shown<'f> {
+    /// Also the system files and the files without a directory.
+    all: bool,
+    /// The filesystem to ask for the details, if the list has them.
+    details: Option<&'f dyn TargetFilesystem>,
 }
 
 fn create(path: &Path) -> io::Result<File> {
@@ -95,19 +109,33 @@ struct ListedEvent<'a> {
     /// Whether the directory of the entry is gone. `path` then starts at the
     /// first directory that still exists.
     orphan: bool,
+    /// What `--details` adds. An entry that cannot be read has only `unknown` facts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    details: Option<Facts>,
 }
 
 /// Writes each entry, and returns their number.
-fn write_list(tree: &FsTree, all: bool, output: Output, target: impl Write) -> io::Result<u64> {
+fn write_list(
+    tree: &FsTree,
+    shown: Shown<'_>,
+    output: Output,
+    target: impl Write,
+) -> io::Result<u64> {
     let mut target = BufWriter::with_capacity(256 * 1024, target);
     let mut count = 0;
     let mut write = |path: &str, entry: TreeEntry<'_>| -> io::Result<()> {
         let metadata = entry.metadata();
         let system = metadata.flags.contains(FsEntryFlags::SYSTEM_FILE);
-        if system && !all {
+        if system && !shown.all {
             return Ok(());
         }
         count += 1;
+        // A path does not lead to these two.
+        let has_path = !system && !entry.is_orphan();
+        let details = shown.details.map(|filesystem| {
+            let read = || details::read(filesystem, path).ok();
+            has_path.then(read).flatten()
+        });
         match output {
             Output::Json => serde_json::to_writer(
                 &mut target,
@@ -123,9 +151,20 @@ fn write_list(tree: &FsTree, all: bool, output: Output, target: impl Write) -> i
                     hard_link: metadata.flags.contains(FsEntryFlags::HARD_LINK),
                     system,
                     orphan: entry.is_orphan(),
+                    details: details.map(|found| Facts::of(&found.unwrap_or_default())),
                 },
             )?,
             Output::Human => {
+                if let Some(details) = details {
+                    let time = metadata.modified.map(|time| time.to_rfc3339());
+                    write!(
+                        target,
+                        "{} {} {} ",
+                        details::columns(details.as_ref()),
+                        metadata.size,
+                        time.as_deref().unwrap_or("-")
+                    )?;
+                }
                 if entry.is_orphan() {
                     target.write_all(ORPHAN.as_bytes())?;
                 }
@@ -140,7 +179,7 @@ fn write_list(tree: &FsTree, all: bool, output: Output, target: impl Write) -> i
 
     tree.for_each_path(&mut write)?;
     let orphans = tree.entries().filter(|entry| entry.is_orphan());
-    if all {
+    if shown.all {
         for orphan in orphans {
             write(&orphan.path(), orphan)?;
         }

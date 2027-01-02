@@ -7,7 +7,8 @@ use fsmnt_parser_core::sync::Locks;
 use super::change::Change;
 use super::metadata::View;
 use super::{
-    ExtWriter, check_features, check_state, journal, read_at, seal_superblock, superblock, write_at,
+    ExtWriter, check_features, check_state, journal, open_layout, read_at, seal_superblock,
+    superblock, write_at,
 };
 use crate::error::{ExtError, Result};
 use crate::ext::Ext;
@@ -17,6 +18,19 @@ use crate::journal::{FastCommitStopReason, JournalReplay, OverlaySource, StopRea
 use crate::orphan::parse::{scan_orphan_file, walk_legacy_chain};
 use crate::orphan::plan::{OrphanDisposition, OrphanPlan};
 use crate::time::ExtTimestamp;
+
+/// What a recovery changed.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ExtRecovery {
+    /// The transactions of the journal.
+    pub transactions: u32,
+    /// The fast commits after them.
+    pub fast_commits: u32,
+    /// The removed files that were still open.
+    pub removed_files: u32,
+    /// The files that were not cut completely.
+    pub cut_files: u32,
+}
 
 impl ExtWriter {
     /// Opens a volume that was not closed, for changes.
@@ -37,19 +51,21 @@ impl ExtWriter {
         locks: Locks,
         time: ExtTimestamp,
     ) -> Result<Self> {
-        let ext = Ext::open_lenient(fs)?;
+        let ext = open_layout(fs, Ext::open_lenient)?;
         check_features(&ext)?;
         let (host, offset) = ext.superblock_host();
         let mut block = try_zeroed(ext.block_size() as usize)?;
         read_at(fs, host * u64::from(ext.block_size()), &mut block)?;
         check_state(&ext, &block[offset..offset + superblock::SIZE])?;
+        let mut recovery = None;
         let ext = if ext.needs_journal_recovery() {
-            replay_journal(&ext, fs)?;
-            Ext::open_lenient(fs)?
+            recovery = Some(replay_journal(&ext, fs)?);
+            open_layout(fs, Ext::open_lenient)?
         } else {
             ext
         };
         let mut writer = Self::open_recovered(ext, fs, locks)?;
+        writer.recovery = recovery;
         writer.release_orphans(fs, time)?;
         Ok(writer)
     }
@@ -87,6 +103,18 @@ impl ExtWriter {
                 reason: "its list of removed files is damaged",
             });
         }
+        let is_removed =
+            |disposition: &OrphanDisposition| matches!(disposition, OrphanDisposition::Unlinked);
+        let dispositions = || {
+            let listed = plan.legacy.iter().map(|entry| &entry.disposition);
+            listed.chain(plan.orphan_file.iter().map(|entry| &entry.disposition))
+        };
+        let all = u32::try_from(dispositions().count()).unwrap_or(u32::MAX);
+        let removed = dispositions().filter(|&disposition| is_removed(disposition));
+        let removed = u32::try_from(removed.count()).unwrap_or(u32::MAX);
+        let recovery = self.recovery.get_or_insert_default();
+        recovery.removed_files = removed;
+        recovery.cut_files = all - removed;
         self.metadata.get_mut().orphans = try_collect(plan.legacy.iter().map(|entry| entry.inode))?;
         for entry in &plan.legacy {
             self.release_orphan(fs, entry.inode, entry.disposition, time, None)?;
@@ -103,7 +131,7 @@ impl ExtWriter {
                 let none = RoCompatFeatures::empty();
                 change.set_ro_compat(none, RoCompatFeatures::ORPHAN_PRESENT)
             };
-            self.run(fs, time, clear, |()| {})?;
+            self.run(fs, time, clear, |(), _| {})?;
         }
         self.sync(fs)
     }
@@ -131,7 +159,7 @@ impl ExtWriter {
             }
             Ok(false)
         };
-        while self.run_with_limit(fs, time, cut, |_| {})? {}
+        while self.run_with_limit(fs, time, cut, |_, _| {})? {}
         Ok(())
     }
 }
@@ -156,7 +184,7 @@ impl Change<'_> {
 }
 
 /// Writes the blocks of the journal to their places, and makes it empty.
-fn replay_journal<T: Read + Write + Seek>(ext: &Ext, fs: &mut T) -> Result<()> {
+fn replay_journal<T: Read + Write + Seek>(ext: &Ext, fs: &mut T) -> Result<ExtRecovery> {
     let replay = JournalReplay::build(ext, fs)?;
     let plan = replay.plan();
     let fast = replay.fast_commit_plan();
@@ -181,6 +209,11 @@ fn replay_journal<T: Read + Write + Seek>(ext: &Ext, fs: &mut T) -> Result<()> {
             reason: "its journal is damaged",
         });
     }
+    let recovery = ExtRecovery {
+        transactions: u32::try_from(plan.committed.len()).unwrap_or(u32::MAX),
+        fast_commits: fast.map_or(0, |plan| plan.transactions_replayed),
+        ..ExtRecovery::default()
+    };
     let last = plan
         .committed
         .last()
@@ -205,5 +238,5 @@ fn replay_journal<T: Read + Write + Seek>(ext: &Ext, fs: &mut T) -> Result<()> {
     journal::clear(ext, fs, last)?;
     write_at(fs, place, clean)?;
     fs.flush()?;
-    Ok(())
+    Ok(recovery)
 }

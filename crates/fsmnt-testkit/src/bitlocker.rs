@@ -4,6 +4,7 @@ use aes::Aes128;
 use aes::cipher::KeyInit;
 use ccm::aead::AeadInPlace;
 use ccm::consts::{U12, U16};
+use fsmnt_parser_core::boot_sector::BITLOCKER_IDENTIFIER;
 use xts_mode::Xts128;
 
 const SECTOR: usize = 512;
@@ -31,33 +32,54 @@ const VALUE_MASTER_KEY: u16 = 8;
 /// Encrypts `volume` with AES-128-XTS. The key is on the volume, as Windows leaves it
 /// when a user suspends the protection.
 ///
-/// The metadata is after the end of the volume. Windows has it in files of the
-/// volume, which a reader does not see.
+/// The metadata is after the end of the volume, so each byte of `volume` stays visible.
 ///
 /// # Panics
 ///
 /// Panics if the length of `volume` is not a multiple of 512.
 #[must_use]
 pub fn encrypt(volume: &[u8]) -> Vec<u8> {
-    assert!(volume.len().is_multiple_of(SECTOR), "a part of a sector");
-    let places = [0, 1, 2].map(|index| volume.len() + index * METADATA_STEP);
-    let backup = volume.len() + 3 * METADATA_STEP;
+    let places = [0, 1, 2, 3].map(|index| volume.len() + index * METADATA_STEP);
+    encrypt_around(volume, places)
+}
+
+/// Does the same with other places for the three metadata blocks and for the backup
+/// area. Windows has them in files of the volume.
+///
+/// # Panics
+///
+/// Panics if the length of `volume` or a place is not a multiple of 512.
+#[must_use]
+pub fn encrypt_around(volume: &[u8], places: [usize; 4]) -> Vec<u8> {
+    let whole = |length: &usize| length.is_multiple_of(SECTOR);
+    assert!(
+        whole(&volume.len()) && places.iter().all(whole),
+        "a part of a sector"
+    );
+    let [.., backup] = places;
+    let blocks = &places[..3];
+    let moved = MOVED_SECTORS * SECTOR;
+    let end = blocks.iter().map(|place| place + METADATA_STEP).max();
+    let end = end.unwrap_or(0).max(backup + moved).max(volume.len());
 
     let mut image = volume.to_vec();
+    image.resize(end, 0);
+    image[backup..backup + moved].copy_from_slice(&volume[..moved]);
     let [data, tweak] = VOLUME_KEYS.map(|key| Aes128::new(&key.into()));
     let cipher = Xts128::new(data, tweak);
-    for (number, sector) in image.as_chunks_mut::<SECTOR>().0.iter_mut().enumerate() {
+    // What is after the end of the volume is not encrypted.
+    let (sectors, _) = image[..volume.len()].as_chunks_mut::<SECTOR>();
+    for (number, sector) in sectors.iter_mut().enumerate() {
         cipher.encrypt_sector(sector, (number as u128).to_le_bytes());
     }
 
-    image.resize(backup, 0);
-    // The backup area is not in the encrypted part.
-    image.extend(&volume[..MOVED_SECTORS * SECTOR]);
-
-    let offsets = places.map(|place| (place as u64).to_le_bytes()).concat();
+    let offsets: Vec<u8> = blocks
+        .iter()
+        .flat_map(|place| (*place as u64).to_le_bytes())
+        .collect();
     image[..SECTOR].copy_from_slice(&header(volume.len(), &offsets));
     let metadata = metadata(volume.len(), backup, &offsets);
-    for place in places {
+    for &place in blocks {
         image[place..place + metadata.len()].copy_from_slice(&metadata);
     }
     image
@@ -71,6 +93,7 @@ fn header(length: usize, offsets: &[u8]) -> [u8; SECTOR] {
     sector[11..13].copy_from_slice(&512_u16.to_le_bytes());
     sector[13] = 8; // sectors of a cluster
     sector[0x28..0x30].copy_from_slice(&((length / SECTOR) as u64).to_le_bytes());
+    sector[0xA0..0xB0].copy_from_slice(&BITLOCKER_IDENTIFIER);
     sector[0xB0..0xC8].copy_from_slice(offsets);
     sector[510..].copy_from_slice(&[0x55, 0xAA]);
     sector

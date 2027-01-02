@@ -3,6 +3,7 @@ use super::*;
 #[test]
 fn raw_entry_marks_encryption_state() {
     let plain = ExtRawDirEntry {
+        offset: 0,
         name: b"plain.txt",
         inode_number: 1,
         file_type: 1,
@@ -12,6 +13,7 @@ fn raw_entry_marks_encryption_state() {
     assert!(!plain.is_encrypted_name());
 
     let encrypted = ExtRawDirEntry {
+        offset: 0,
         name: b"\x12\x34\x56\x78ciphertextxxxx",
         inode_number: 2,
         file_type: 1,
@@ -70,6 +72,7 @@ fn resolve_kind_with_filetype_maps_each_ext4_ft() {
 fn name_nokey_encoded_passes_through_dot_entries_in_encrypted_dirs() {
     for dot in [b"." as &[u8], b".."] {
         let entry = ExtRawDirEntry {
+            offset: 0,
             name: dot,
             inode_number: 2,
             file_type: 2,
@@ -92,6 +95,7 @@ fn name_nokey_encoded_passes_through_dot_entries_in_encrypted_dirs() {
 fn name_nokey_encoded_forwards_dirhash_trailer() {
     let name: &[u8] = b"ciphertext-name!";
     let cf_entry = ExtRawDirEntry {
+        offset: 0,
         name,
         inode_number: 7,
         file_type: 1,
@@ -112,6 +116,7 @@ fn name_nokey_encoded_forwards_dirhash_trailer() {
 
     // A non-casefolded encrypted entry keeps the zero dirhash.
     let plain_enc = ExtRawDirEntry {
+        offset: 0,
         name,
         inode_number: 7,
         file_type: 1,

@@ -68,6 +68,22 @@ pub struct ExtractFailure {
     pub error: FsError,
 }
 
+/// An entry that [`extract_with`] is done with.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct ExtractedEntry<'a> {
+    /// The path in the filesystem. It is empty for the root.
+    pub path: &'a str,
+    /// The file or the directory on the host, or `None` for a link and a special file, which
+    /// the copy does not have.
+    pub target: Option<&'a Path>,
+    /// The metadata in the filesystem.
+    pub metadata: &'a FsMetadata,
+}
+
+/// The function that gets each entry of a copy.
+type EntryVisitor<'v> = dyn FnMut(&ExtractedEntry<'_>) -> io::Result<()> + 'v;
+
 /// Why [`extract`] stopped. Damage in the filesystem does not stop it.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -83,6 +99,9 @@ pub enum ExtractError {
         /// The error of the host.
         source: io::Error,
     },
+    /// The function of [`extract_with`] failed.
+    #[error("cannot store the metadata: {0}")]
+    Visitor(#[source] io::Error),
     /// The caller cancelled the copy through its progress function.
     #[error("the copy was cancelled")]
     Cancelled,
@@ -101,7 +120,8 @@ pub enum ExtractError {
 ///
 /// A file that cannot be read keeps the bytes before the damage, and is in
 /// [`ExtractReport::failures`]. A file keeps its times of access and change. It
-/// does not keep its owner and its rights.
+/// does not keep its owner, its rights, its attributes and its streams. [`extract_with`]
+/// lets the caller store them.
 ///
 /// `progress` gets the number of bytes that are done, without a total. It
 /// returns `false` to cancel.
@@ -116,9 +136,30 @@ pub fn extract(
     target: &Path,
     progress: &mut dyn Progress,
 ) -> Result<ExtractReport, ExtractError> {
+    extract_with(filesystem, paths, target, progress, &mut |_| Ok(()))
+}
+
+/// Copies as [`extract`] does, and calls `visit` with each entry after its copy.
+///
+/// The host cannot store all that a filesystem knows about a file. `visit` can ask the
+/// filesystem for it, and store it somewhere else. A file whose content has damage also goes to
+/// `visit`. An entry that is not in the copy at all does not, apart from links and special
+/// files.
+///
+/// # Errors
+///
+/// As [`extract`], and [`ExtractError::Visitor`] if `visit` fails.
+pub fn extract_with(
+    filesystem: &dyn TargetFilesystem,
+    paths: &[&str],
+    target: &Path,
+    progress: &mut dyn Progress,
+    visit: &mut EntryVisitor<'_>,
+) -> Result<ExtractReport, ExtractError> {
     let target = empty_directory(target)?;
     let mut copy = Extraction {
         progress,
+        visit,
         report: ExtractReport::default(),
         waiting: Vec::new(),
         buffer: vec![0; BLOCK],
@@ -140,6 +181,12 @@ pub fn extract(
         }
     }
     while let Some(directory) = copy.waiting.pop() {
+        if directory.path.is_empty() {
+            match filesystem.metadata("") {
+                Ok(metadata) => copy.visit("", Some(&directory.target), &metadata)?,
+                Err(error) => copy.fail("", error),
+            }
+        }
         let entries = match filesystem.read_dir(&directory.path) {
             Ok(entries) => entries,
             Err(error) => {
@@ -197,6 +244,7 @@ pub fn recover<'f>(
     let target = empty_directory(target)?;
     let mut copy = Extraction {
         progress,
+        visit: &mut |_| Ok(()),
         report: ExtractReport::default(),
         waiting: Vec::new(),
         buffer: vec![0; BLOCK],
@@ -257,12 +305,27 @@ impl Directory {
 
 struct Extraction<'p> {
     progress: &'p mut dyn Progress,
+    visit: &'p mut EntryVisitor<'p>,
     report: ExtractReport,
     waiting: Vec<Directory>,
     buffer: Vec<u8>,
 }
 
 impl Extraction<'_> {
+    fn visit(
+        &mut self,
+        path: &str,
+        target: Option<&Path>,
+        metadata: &FsMetadata,
+    ) -> Result<(), ExtractError> {
+        let entry = ExtractedEntry {
+            path,
+            target,
+            metadata,
+        };
+        (self.visit)(&entry).map_err(ExtractError::Visitor)
+    }
+
     fn fail(&mut self, path: &str, error: FsError) {
         self.report.failures.push(ExtractFailure {
             path: path.to_owned(),
@@ -291,12 +354,13 @@ impl Extraction<'_> {
                 path: path.to_owned(),
                 target: target.map(|target| String::from_utf8_lossy(&target).into_owned()),
             });
-            return Ok(());
+            return self.visit(path, None, metadata);
         }
         if metadata.is_dir {
             match self.create(path, name, parent, |target| fs::create_dir(target)) {
                 Ok((target, ())) => {
                     self.report.directories += 1;
+                    self.visit(path, Some(&target), metadata)?;
                     self.waiting.push(Directory {
                         path: path.to_owned(),
                         target,
@@ -312,7 +376,7 @@ impl Extraction<'_> {
             Ok(opened) => opened,
             Err(FsError::NotAFile(_)) => {
                 self.report.special.push(path.to_owned());
-                return Ok(());
+                return self.visit(path, None, metadata);
             }
             Err(error) => {
                 self.fail(path, error);
@@ -320,7 +384,10 @@ impl Extraction<'_> {
             }
         };
         match self.create_file(path, name, parent) {
-            Ok((target, file)) => self.copy_file(filesystem, &opened, metadata, &target, file),
+            Ok((target, file)) => {
+                self.copy_file(filesystem, &opened, metadata, &target, file)?;
+                self.visit(path, Some(&target), metadata)
+            }
             Err(error) => {
                 self.fail(path, error.into());
                 Ok(())

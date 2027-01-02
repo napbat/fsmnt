@@ -7,6 +7,7 @@ use super::crash::{Recorder, put, torn};
 use super::format::{EXT2, EXT3, EXT4, LARGE_BLOCKS, LAYOUTS, Layout, NO_JOURNAL};
 use super::model::{Model, Random, Runner, pattern, time};
 use crate::checksum::compute_superblock_csum;
+use crate::io::Write as _;
 use crate::{Ext, ExtCreate, ExtError, ExtWriter, Result};
 use fsmnt_parser_core::bytes::le_u32;
 
@@ -23,6 +24,9 @@ const MODE: ExtCreate = ExtCreate {
     mode: 0o644,
     uid: 1000,
     gid: 100,
+    accessed: None,
+    modified: None,
+    created: None,
 };
 
 fn open(layout: Layout) -> Volume {
@@ -31,7 +35,7 @@ fn open(layout: Layout) -> Volume {
     (volume, fs)
 }
 
-fn close((volume, mut fs): Volume) -> Vec<u8> {
+fn close((mut volume, mut fs): Volume) -> Vec<u8> {
     volume.finish(&mut fs, NOW).unwrap();
     let image = fs.into_inner();
     check(&image);
@@ -92,7 +96,7 @@ fn a_stop_at_any_write_leaves_the_state_before_or_after() {
                     put(&mut image, write);
                 }
                 let mut fs = Cursor::new(image.clone());
-                let volume = ExtWriter::recover(&mut fs, checked_locks(), NOW).unwrap();
+                let mut volume = ExtWriter::recover(&mut fs, checked_locks(), NOW).unwrap();
                 volume.finish(&mut fs, NOW).unwrap();
                 let found = Model::of(volume.ext(), &mut fs).unwrap();
                 if let Some(difference) = torn(&before, &runner.model, &found) {
@@ -132,7 +136,7 @@ fn a_failed_write_stops_the_writer() {
             Err(ExtError::WriterStopped)
         ));
 
-        let volume = ExtWriter::recover(&mut fs, checked_locks(), NOW).unwrap();
+        let mut volume = ExtWriter::recover(&mut fs, checked_locks(), NOW).unwrap();
         let names = ["old", "new"].map(|name| volume.open(&mut fs, name).is_ok());
         assert_ne!(names[0], names[1]);
         volume.finish(&mut fs, NOW).unwrap();
@@ -142,8 +146,8 @@ fn a_failed_write_stops_the_writer() {
 
 #[test]
 fn a_volume_without_a_journal_only_leaks_space() {
-    // A name leads to a complete file after each write, and a file with a name
-    // has its blocks in the bitmap.
+    // A name leads to a complete file after each write, also if the device lost some of the
+    // writes after its last flush.
     for layout in [EXT2, NO_JOURNAL] {
         let mut fs = Recorder::new(layout.format());
         let volume = ExtWriter::new(&mut fs, checked_locks()).unwrap();
@@ -152,7 +156,9 @@ fn a_volume_without_a_journal_only_leaks_space() {
             .write(&mut fs, &old, 0, &pattern(1, 20_000), NOW)
             .unwrap();
         let mut image = fs.inner.get_ref().clone();
+        fs.flush().unwrap();
         fs.writes.clear();
+        fs.flushes.clear();
         volume.rename(&mut fs, "old", "new", false, NOW).unwrap();
         let new = volume.create_file(&mut fs, "other", &MODE, NOW).unwrap();
         volume
@@ -160,26 +166,39 @@ fn a_volume_without_a_journal_only_leaks_space() {
             .unwrap();
         volume.set_size(&mut fs, &old, 9000, NOW).unwrap();
         volume.remove_file(&mut fs, "other", NOW).unwrap();
-        for write in &fs.writes {
-            put(&mut image, write);
-            let mut fs = Cursor::new(image.clone());
-            let ext = Ext::new(&mut fs).unwrap();
-            let mut found = 0;
-            for name in ["old", "new", "other"] {
-                let Ok(entry) = ext.root_directory().lookup(&mut fs, name.as_bytes()) else {
-                    continue;
-                };
-                found += usize::from(name != "other");
-                let inode = ext.inode(&mut fs, entry.inode_number).unwrap();
-                assert!(inode.is_in_use());
-                let size = usize::try_from(inode.size()).unwrap();
-                let mut data = vec![0; size];
-                let file = inode.open_file().unwrap().into_positioned();
-                file.read_at(&ext, &mut fs, 0, &mut data).unwrap();
-                let seed = if name == "other" { 2 } else { 1 };
-                assert!(data == pattern(seed, size), "the data of {name}");
+        let mut random = Random::new(1);
+        let mut safe = 0;
+        for end in 1..=fs.writes.len() {
+            while fs.flushes.contains(&(end - 1)) && safe < end - 1 {
+                put(&mut image, &fs.writes[safe]);
+                safe += 1;
             }
-            assert!(found > 0, "the file lost its name");
+            for attempt in 0..6 {
+                let mut image = image.clone();
+                for write in &fs.writes[safe..end] {
+                    if attempt == 0 || random.below(2) == 0 {
+                        put(&mut image, write);
+                    }
+                }
+                let mut fs = Cursor::new(image);
+                let ext = Ext::new(&mut fs).unwrap();
+                let mut found = 0;
+                for name in ["old", "new", "other"] {
+                    let Ok(entry) = ext.root_directory().lookup(&mut fs, name.as_bytes()) else {
+                        continue;
+                    };
+                    found += usize::from(name != "other");
+                    let inode = ext.inode(&mut fs, entry.inode_number).unwrap();
+                    assert!(inode.is_in_use());
+                    let size = usize::try_from(inode.size()).unwrap();
+                    let mut data = vec![0; size];
+                    let file = inode.open_file().unwrap().into_positioned();
+                    file.read_at(&ext, &mut fs, 0, &mut data).unwrap();
+                    let seed = if name == "other" { 2 } else { 1 };
+                    assert!(data == pattern(seed, size), "the data of {name}");
+                }
+                assert!(found > 0, "the file lost its name");
+            }
         }
     }
 }
@@ -217,9 +236,15 @@ fn a_removed_file_stays_open() {
             );
         }
 
-        drop(file);
+        // The end of the changes does not wait for the handle.
+        let mut volume = volume;
+        volume.finish(&mut fs, NOW).unwrap();
+        assert!(matches!(
+            volume.read(&mut fs, &file, 0, &mut data),
+            Err(ExtError::UnknownHandle)
+        ));
+        check(fs.get_ref());
         assert_eq!(volume.free_blocks(&mut fs, NOW).unwrap(), free);
-        close((volume, fs));
     }
 }
 
@@ -231,10 +256,10 @@ fn a_large_directory_keeps_its_index() {
         // More names than one level of the index can lead to are too many for a
         // small volume, so the names are links of some files.
         volume.create_directory(&mut fs, "d", &MODE, NOW).unwrap();
-        volume.create_file(&mut fs, "file", &MODE, NOW).unwrap();
+        let file = volume.create_file(&mut fs, "file", &MODE, NOW).unwrap();
         for number in 0..900 {
             let path = format!("d/{}", name(number));
-            volume.create_link(&mut fs, "file", path, NOW).unwrap();
+            volume.create_link(&mut fs, &file, path, NOW).unwrap();
         }
         for number in (0..900).step_by(2) {
             let path = format!("d/{}", name(number));
@@ -514,7 +539,7 @@ fn damaged_metadata_gives_errors_and_no_panics() {
                 image[place] = [0, 1, 2, 3, 8, 12, 0x40, 0x80, 0xF3, 0xFF][random.below(10)];
             }
             let mut fs = Cursor::new(image);
-            let Ok(volume) = ExtWriter::recover(&mut fs, checked_locks(), NOW) else {
+            let Ok(mut volume) = ExtWriter::recover(&mut fs, checked_locks(), NOW) else {
                 continue;
             };
             for (path, _) in &paths {

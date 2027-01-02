@@ -1,10 +1,10 @@
 # fs-btrfs
 
-`fs-btrfs` is a safe, read-only Btrfs parser. Its default build is `no_std`
+`fs-btrfs` reads and writes Btrfs volumes in safe Rust. Its default build is `no_std`
 with `alloc`, and it reads zlib and LZO extents. The `zstd` feature adds
 Zstandard extents. Its decoder has the license Apache-2.0 only, which is not
 compatible with GPL-2.0-only. All decoders are in Rust, and the crate forbids
-unsafe Rust.
+unsafe Rust. `Btrfs` is the reader, and `BtrfsWriter` changes a volume.
 
 ## Validation model
 
@@ -55,6 +55,29 @@ format:
 `read_file_range` performs bounded sparse, uncompressed, and compressed reads.
 The compatibility `read_file` helper still returns a complete `Vec`; mount
 backends use the bounded interface instead.
+
+## Writer
+
+`BtrfsWriter` creates, writes, links, moves and removes files and directories of
+one subvolume, and it makes subvolumes and snapshots. Many threads can use it at
+the same time.
+
+- Changes are in memory until `flush` or `finish`, or until a transaction is
+  large. A crash leaves the volume as it was at the end of a commit.
+- It has no log for single files. So `flush` for one file also writes the
+  changes of the other files.
+- It writes single, DUP, RAID0, RAID1, RAID1C3, RAID1C4 and RAID10 chunks, with
+  all checksums that Btrfs has, and it makes new chunks.
+- New data has no compression. Files with `nodatacow` or `nodatasum` stay as
+  they are, and their data changes in place.
+- It marks the numbers of quotas as old, and Linux counts them again.
+- It refuses a volume with a log tree, RAID5 or RAID6 chunks, a missing device, a
+  seed device, zones, the extent tree v2, the RAID stripe tree, simple quotas or
+  an unknown feature.
+
+`testdata/check-with-linux.sh` lets Linux and the writer change the same volumes
+one after the other, and checks each step with `btrfs check` and a scrub. It needs
+Docker and `/dev/kvm`.
 
 ## Verification
 

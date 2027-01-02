@@ -27,7 +27,7 @@ tracing-subscriber = { workspace = true }
 windows-sys = { workspace = true }
 
 [dev-dependencies]
-fsmnt-testkit = { workspace = true, features = ["device"] }
+fsmnt-testkit = { workspace = true, features = ["device", "zstd"] }
 tempfile = { workspace = true }
 
 [lints]

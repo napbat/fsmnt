@@ -2,14 +2,16 @@
 
 use dokan::{
     CreateFileRequest, CreatedFile, DirectoryFiller, DiskSpace, FileAttributes, FileInfo,
-    FileSystemHandler, FileTimeOperation, FileTimes, FindData, NtStatus, OpenFile, OperationInfo,
-    OperationResult, ReadBuffer, SecurityInformation, VolumeFeatures, VolumeInfo, WritePosition,
+    FileSystemHandler, FileTimeOperation, FileTimes, FindData, FindStreamData, NtStatus, OpenFile,
+    OperationInfo, OperationResult, ReadBuffer, SecurityInformation, StreamFiller, VolumeInfo,
+    WritePosition,
 };
 use tracing::{trace, warn};
 use widestring::U16CStr;
 
 use super::convert::{meta_to_file_info, time_change, to_internal_path};
 use super::node::FileHandle;
+use super::security;
 use super::volume::{CreateRequest, DokanFs};
 
 impl FileSystemHandler for DokanFs {
@@ -19,7 +21,7 @@ impl FileSystemHandler for DokanFs {
         &self,
         request: &CreateFileRequest<'_>,
     ) -> OperationResult<CreatedFile<Self::Context>> {
-        let path = to_internal_path(request.path);
+        let path = self.normalized(to_internal_path(request.path))?;
         trace!(%path, disposition = ?request.disposition, "create or open");
         self.create(
             path,
@@ -28,6 +30,11 @@ impl FileSystemHandler for DokanFs {
                 attributes: request.file_attributes,
                 disposition: request.disposition,
                 options: request.options,
+                security: request
+                    .security
+                    .security_descriptor()
+                    .filter(|_| request.disposition.creates_missing())
+                    .and_then(security::of_request),
             },
         )
     }
@@ -87,10 +94,10 @@ impl FileSystemHandler for DokanFs {
         filler: &mut DirectoryFiller<'_>,
     ) -> OperationResult<()> {
         trace!(path = %file.path().display(), "list directory");
-        self.list(file.context(), |entry| {
-            let info = meta_to_file_info(&entry.metadata, self.writable);
-            if let Err(error) = filler.push(&FindData::new(&entry.name, &info)) {
-                warn!(name = %entry.name, %error, "could not return a directory entry");
+        self.list(file.context(), |name, metadata| {
+            let info = meta_to_file_info(metadata, self.writable);
+            if let Err(error) = filler.push(&FindData::new(name, &info)) {
+                warn!(%name, %error, "could not return a directory entry");
             }
             !filler.is_full()
         })
@@ -133,11 +140,8 @@ impl FileSystemHandler for DokanFs {
         if new_path.as_slice().first() == Some(&u16::from(b':')) {
             return Err(NtStatus::OBJECT_NAME_INVALID);
         }
-        self.rename(
-            file.context(),
-            &to_internal_path(new_path),
-            replace_if_existing,
-        )
+        let new_path = self.normalized(to_internal_path(new_path))?;
+        self.rename(file.context(), &new_path, replace_if_existing)
     }
 
     fn set_end_of_file(&self, file: &OpenFile<'_, FileHandle>, size: u64) -> OperationResult<()> {
@@ -160,23 +164,45 @@ impl FileSystemHandler for DokanFs {
         Ok(VolumeInfo {
             name: self.volume_name.as_ref().into(),
             serial_number: 0,
-            max_component_length: 255,
-            features: if self.writable {
-                VolumeFeatures::CASE_PRESERVED_NAMES | VolumeFeatures::UNICODE_ON_DISK
-            } else {
-                VolumeFeatures::empty()
-            },
+            max_component_length: self.name_length,
+            features: self.features(),
             fs_name: self.filesystem_name.as_ref().into(),
         })
     }
 
+    fn file_security(
+        &self,
+        file: &OpenFile<'_, FileHandle>,
+        parts: SecurityInformation,
+        buffer: &mut [u8],
+    ) -> OperationResult<usize> {
+        let descriptor = self.security(file.context(), parts)?;
+        if let Some(buffer) = buffer.get_mut(..descriptor.len()) {
+            buffer.copy_from_slice(&descriptor);
+        }
+        Ok(descriptor.len())
+    }
+
     fn set_file_security(
         &self,
-        _file: &OpenFile<'_, FileHandle>,
-        _security_information: SecurityInformation,
-        _security_descriptor: &[u8],
+        file: &OpenFile<'_, FileHandle>,
+        parts: SecurityInformation,
+        descriptor: &[u8],
     ) -> OperationResult<()> {
-        // The filesystem interface has no access control lists.
-        Err(NtStatus::NOT_SUPPORTED)
+        self.set_security(file.context(), parts, descriptor)
+    }
+
+    fn find_streams(
+        &self,
+        file: &OpenFile<'_, FileHandle>,
+        filler: &mut StreamFiller<'_>,
+    ) -> OperationResult<()> {
+        self.list_streams(file.context(), |name, size| {
+            let name = name.into();
+            if let Err(error) = filler.push(&FindStreamData { size, name }) {
+                warn!(path = %file.path().display(), %error, "could not return a stream");
+            }
+            !filler.is_full()
+        })
     }
 }

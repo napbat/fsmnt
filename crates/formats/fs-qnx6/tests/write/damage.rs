@@ -84,7 +84,10 @@ fn a_damaged_superblock_needs_a_repair() {
             let image = SharedImage::new(image);
             let result = Qnx6Writer::new(image.clone(), checked_locks());
             assert!(matches!(result, Err(Qnx6Error::DamagedSuperblock(found)) if found == copy));
-            Qnx6Writer::repair_superblock(&image).expect("repair");
+            for expected in [Some(copy), None] {
+                let repaired = Qnx6Writer::repair_superblock(&image).expect("repair");
+                assert_eq!(repaired, expected);
+            }
             let volume = Qnx6Writer::new(image.clone(), checked_locks()).expect("open");
             volume.create_file(b"new", &NEW).expect("create");
             volume.flush().expect("flush");

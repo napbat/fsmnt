@@ -1,11 +1,14 @@
 //! The `extract` command: copies of files, without a mount.
 
+mod sidecar;
+
 use std::io::{self, Write};
 use std::path::Path;
 
 use fsmnt::ExtractReport;
 use serde::Serialize;
 
+use self::sidecar::Sidecar;
 use crate::args::ExtractArgs;
 use crate::output::{Output, Report, SCHEMA, Shape};
 use crate::progress::ByteProgress;
@@ -35,9 +38,22 @@ pub(crate) fn handle_extract(
     let paths: Vec<&str> = args.paths.iter().map(String::as_str).collect();
     let report = {
         let mut line = ByteProgress::new("copying");
-        fsmnt::extract(filesystem.as_ref(), &paths, &args.to, &mut |done, total| {
-            line.report(done, total)
-        })?
+        let mut report = |done, total| line.report(done, total);
+        match &args.metadata {
+            None => fsmnt::extract(filesystem.as_ref(), &paths, &args.to, &mut report)?,
+            Some(file) => {
+                let mut sidecar = Sidecar::create(file, filesystem.as_ref())?;
+                let report = fsmnt::extract_with(
+                    filesystem.as_ref(),
+                    &paths,
+                    &args.to,
+                    &mut report,
+                    &mut |entry| sidecar.add(entry),
+                )?;
+                sidecar.finish()?;
+                report
+            }
+        }
     };
     finish(&args.source, &args.to, &report, output)?;
     if let Some(stats) = substitutions {

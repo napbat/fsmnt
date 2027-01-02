@@ -18,8 +18,9 @@ zerocopy = { workspace = true, features = ["derive"] }
 
 [dev-dependencies]
 # Placeholder so `#[mutants::skip]` annotations compile under cargo-mutants.
-fsmnt-testkit = { workspace = true }
+fsmnt-testkit = { workspace = true, features = ["zstd"] }
 mutants = { workspace = true }
+sha2 = { workspace = true }
 
 [features]
 default = []

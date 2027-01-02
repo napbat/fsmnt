@@ -1,8 +1,9 @@
 use core::fmt;
 
 use super::{
-    BOOT_SECTOR_SIZE, BOOT_SIGNATURE, BootSectorHeader, DosBpb, ExFatBootSector, Fat16Ebpb,
-    Fat32Ebpb, NtfsEbpb, f2fs, probe_apfs, probe_btrfs_volume, probe_ext, qnx6,
+    BITLOCKER_IDENTIFIER, BITLOCKER_TO_GO_OFFSET, BOOT_SECTOR_SIZE, BOOT_SIGNATURE,
+    BootSectorHeader, DosBpb, ExFatBootSector, Fat16Ebpb, Fat32Ebpb, NtfsEbpb, f2fs, probe_apfs,
+    probe_btrfs_volume, probe_ext, qnx6,
 };
 use zerocopy::byteorder::LittleEndian;
 use zerocopy::{FromBytes, Immutable, KnownLayout, U16, Unaligned};
@@ -414,6 +415,9 @@ pub enum ParsedBootSector<'a> {
     /// `total_sectors` and `volume_serial_number` are read from the NTFS-style
     /// extended BPB at offsets 0x28 and 0x48 respectively. These offsets are
     /// reused by `BitLocker` volumes.
+    ///
+    /// The boot sector of a `BitLocker` To Go volume is one of FAT32 with an
+    /// identifier. These two fields then come from the FAT32 parameter block.
     BitLocker {
         /// Common jump and FVE OEM header.
         header: &'a BootSectorHeader,
@@ -553,6 +557,16 @@ fn try_parse_filesystem(data: &[u8]) -> Result<ParsedBootSector<'_>, ParseError>
     if bpb.sectors_per_fat_16.get() == 0 && bpb.root_entry_count.get() == 0 {
         let ebpb =
             Fat32Ebpb::ref_from_bytes(&data[0x24..0x5A]).map_err(|_| ParseError::ParseFailed)?;
+        // This FAT32 volume only tells how to read the encrypted one.
+        if data[BITLOCKER_TO_GO_OFFSET..].starts_with(&BITLOCKER_IDENTIFIER) {
+            return Ok(ParsedBootSector::BitLocker {
+                header,
+                bpb,
+                total_sectors: u64::from(bpb.total_sectors()),
+                volume_serial_number: u64::from(ebpb.volume_serial_number.get()),
+                boot_code: &data[0x5A..510],
+            });
+        }
         return Ok(ParsedBootSector::Fat32 {
             header,
             bpb,

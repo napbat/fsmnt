@@ -551,6 +551,11 @@ impl<'a> Mutator<'a> {
         Ok(())
     }
 
+    /// Whether the change has new content for a block.
+    pub(crate) fn has_changed(&self, block: u64) -> bool {
+        self.blocks.contains_key(&block)
+    }
+
     /// Stages a new block of attributes.
     pub(crate) fn new_xattr_block(&mut self, block: u64, content: Box<[u8]>) -> MutatorResult<()> {
         self.insert_block(block, BlockClass::XattrBlock, content)

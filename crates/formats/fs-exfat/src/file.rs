@@ -172,6 +172,20 @@ impl ExFatFile {
         Ok(file)
     }
 
+    /// Creates a file handle for a deleted file. Its clusters follow each other, or the FAT
+    /// still has all of them.
+    pub(crate) fn of_deleted<T: Read + Seek>(
+        exfat: &ExFat,
+        fs: &mut T,
+        entry: &ExFatEntrySet,
+        is_contiguous: bool,
+    ) -> Result<Self> {
+        let (first, length) = (entry.first_cluster(), entry.data_length());
+        let mut file = Self::new(exfat, fs, first, length, is_contiguous)?;
+        file.valid_length = entry.valid_data_length();
+        Ok(file)
+    }
+
     /// Creates a file handle from its stream metadata.
     ///
     /// For FAT-chained files, resolves the full cluster chain

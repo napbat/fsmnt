@@ -3,6 +3,7 @@
 mod hash;
 
 use alloc::vec::Vec;
+use core::ops::ControlFlow;
 
 use fsmnt_parser_core::bytes::{le_u16, le_u32};
 use fsmnt_parser_core::memory::try_to_vec;
@@ -63,9 +64,50 @@ impl F2fsDirEntry {
     }
 }
 
+/// A name that a listing gives. It borrows the memory of the listing.
+#[derive(Clone, Copy, Debug)]
+pub struct F2fsListedName<'b> {
+    entry: ShownEntry<'b>,
+    next: u64,
+}
+
+impl<'b> F2fsListedName<'b> {
+    /// Returns the inode number of the file.
+    #[must_use]
+    pub const fn inode(&self) -> u32 {
+        self.entry.inode
+    }
+
+    /// Returns the name.
+    #[must_use]
+    pub const fn name(&self) -> &'b [u8] {
+        self.entry.name
+    }
+
+    /// Returns the kind of the file.
+    #[must_use]
+    pub const fn file_type(&self) -> F2fsFileType {
+        self.entry.file_type
+    }
+
+    /// Returns whether the name is encrypted and its key is not registered.
+    #[must_use]
+    pub const fn is_encoded(&self) -> bool {
+        self.entry.is_encoded
+    }
+
+    /// Returns the position after this name.
+    #[must_use]
+    pub const fn next(&self) -> u64 {
+        self.next
+    }
+}
+
 /// An entry as it is on the disk.
 #[derive(Clone, Copy)]
 pub(crate) struct RawEntry<'b> {
+    /// The first slot of the name in its block.
+    pub(crate) slot: usize,
     pub(crate) hash: u32,
     pub(crate) inode: u32,
     pub(crate) file_type: F2fsFileType,
@@ -73,7 +115,7 @@ pub(crate) struct RawEntry<'b> {
 }
 
 /// An entry with the name for the caller.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct ShownEntry<'b> {
     pub(crate) inode: u32,
     pub(crate) file_type: F2fsFileType,
@@ -92,6 +134,11 @@ impl ShownEntry<'_> {
     }
 }
 
+/// The slots in an area for names: one bit, 11 bytes and 8 bytes for each slot.
+const fn slot_count(area: usize) -> usize {
+    area * 8 / ((ENTRY_SIZE + SLOT_SIZE) * 8 + 1)
+}
+
 /// Reads the entries of a directory block, or of the inline area of an inode,
 /// without `.` and `..`. Calls `visit` until it returns `false`, and returns the
 /// last result.
@@ -100,9 +147,8 @@ pub(crate) fn for_each_raw(
     area: &[u8],
     mut visit: impl FnMut(RawEntry<'_>) -> Result<bool>,
 ) -> Result<bool> {
-    // A bitmap, unused bytes, the entries and the names: one bit, 11 bytes and 8
-    // bytes for each slot.
-    let count = area.len() * 8 / ((ENTRY_SIZE + SLOT_SIZE) * 8 + 1);
+    // A bitmap, unused bytes, the entries and the names.
+    let count = slot_count(area.len());
     let names = area.len() - SLOT_SIZE * count;
     let entries = names - ENTRY_SIZE * count;
     let mut slot = 0;
@@ -113,6 +159,7 @@ pub(crate) fn for_each_raw(
             slot += 1;
             continue;
         }
+        let first = slot;
         let start = names + SLOT_SIZE * slot;
         slot += length.div_ceil(SLOT_SIZE);
         if length > MAX_NAME || slot > count {
@@ -126,6 +173,7 @@ pub(crate) fn for_each_raw(
             continue;
         }
         let entry = RawEntry {
+            slot: first,
             hash: le_u32(entry, 0),
             inode: le_u32(entry, 4),
             file_type: F2fsFileType::from_entry(entry[10]),
@@ -181,6 +229,7 @@ impl NameView {
 /// The entry of a name that `fsync` wrote.
 pub(crate) fn recovered_entry(name: &Name) -> RawEntry<'_> {
     RawEntry {
+        slot: 0,
         // An inode has the hash only if its directory needs it.
         hash: name.hash.unwrap_or_else(|| tea_hash(&name.bytes)),
         inode: name.inode,
@@ -229,7 +278,7 @@ impl<R: ReadAt> F2fs<R> {
                 return Ok(());
             }
         }
-        self.for_each_area(inode, scratch, |area| {
+        self.for_each_area(inode, scratch, 0, |_, area| {
             for_each_raw(inode.number(), area, |entry| {
                 if Recovered::has_name(newer, entry.name) {
                     return Ok(true);
@@ -239,16 +288,74 @@ impl<R: ReadAt> F2fs<R> {
         })
     }
 
-    /// Calls `visit` with each part of a directory until it returns `false`.
+    /// Lists the names of a directory from a position, without `.` and `..`, until
+    /// `visit` breaks. The first position is zero, and each name has the one after it.
+    ///
+    /// A position stays valid as long as the volume is open. The memory for a listing
+    /// does not depend on the number of names.
+    ///
+    /// # Errors
+    ///
+    /// As [`read_dir`](Self::read_dir).
+    pub fn list_dir(
+        &self,
+        directory: u32,
+        from: u64,
+        mut visit: impl FnMut(F2fsListedName<'_>) -> ControlFlow<()>,
+    ) -> Result<ControlFlow<()>> {
+        self.with_inode(directory, |inode, scratch| {
+            check_directory(&inode)?;
+            let mut view = self.name_view(&inode, scratch)?;
+            // The recovered names have the first positions, and then each slot has one.
+            let newer = self.recovered.names(directory);
+            let mut flow = ControlFlow::Continue(());
+            for (name, position) in newer.iter().zip(0_u64..) {
+                if position < from {
+                    continue;
+                }
+                let entry = view.show(recovered_entry(name))?;
+                flow = visit(F2fsListedName {
+                    entry,
+                    next: position + 1,
+                });
+                if flow.is_break() {
+                    return Ok(flow);
+                }
+            }
+            let recovered = newer.len() as u64;
+            let slots = slot_count(self.superblock().block_bytes()) as u64;
+            let from = from.saturating_sub(recovered);
+            self.for_each_area(&inode, scratch, from / slots, |index, area| {
+                for_each_raw(directory, area, |entry| {
+                    let position = index * slots + entry.slot as u64;
+                    if position < from || Recovered::has_name(newer, entry.name) {
+                        return Ok(true);
+                    }
+                    flow = visit(F2fsListedName {
+                        entry: view.show(entry)?,
+                        next: recovered + position + 1,
+                    });
+                    Ok(flow.is_continue())
+                })
+            })?;
+            Ok(flow)
+        })
+    }
+
+    /// Calls `visit` with the number and the bytes of each part of a directory, from the
+    /// part `first` on, until it returns `false`.
     fn for_each_area(
         &self,
         inode: &F2fsInode,
         scratch: &mut Scratch,
-        mut visit: impl FnMut(&[u8]) -> Result<bool>,
+        first: u64,
+        mut visit: impl FnMut(u64, &[u8]) -> Result<bool>,
     ) -> Result<()> {
         if inode.has_inline_entries() {
-            let area = inode.inline_data(scratch.inode.len());
-            visit(&scratch.inode[area])?;
+            if first == 0 {
+                let area = inode.inline_data(scratch.inode.len());
+                visit(0, &scratch.inode[area])?;
+            }
             return Ok(());
         }
         let Scratch {
@@ -260,7 +367,7 @@ impl<R: ReadAt> F2fs<R> {
             .size()
             .div_ceil(u64::from(self.superblock().block_size()));
         let mut limit = self.block_limit();
-        let mut index = 0;
+        let mut index = first;
         while index < blocks {
             let address = match self.addresses(inode, inode_block, index, nodes)? {
                 Addresses::Hole(length) => {
@@ -279,7 +386,7 @@ impl<R: ReadAt> F2fs<R> {
             })?;
             self.check_main_block(address)?;
             self.devices.read(address, 0, block)?;
-            if !visit(block)? {
+            if !visit(index - 1, block)? {
                 break;
             }
         }

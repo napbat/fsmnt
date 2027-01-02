@@ -252,7 +252,6 @@ impl Change<'_> {
             inode: child,
             file_type,
             name: try_to_vec(name)?,
-            order: 0,
             hash: 0,
         };
         let block = directory_block(self.ext, directory, dir.generation(), &[entry])?;
@@ -300,7 +299,6 @@ impl Change<'_> {
                 inode,
                 file_type,
                 name: try_to_vec(name)?,
-                order: 0,
                 hash: 0,
             };
             try_push(&mut entries, entry)?;

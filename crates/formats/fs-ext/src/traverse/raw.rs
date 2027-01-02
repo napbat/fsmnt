@@ -23,6 +23,8 @@ pub struct ExtRawDirEntry<'a> {
     /// trailer. Non-zero only for encrypted+casefolded directories;
     /// `[0, 0]` otherwise (matching the kernel's non-casefolded dirhash).
     pub(super) dirhash: [u32; 2],
+    /// The place of the entry in the directory.
+    pub(super) offset: u64,
 }
 
 impl<'a> ExtRawDirEntry<'a> {

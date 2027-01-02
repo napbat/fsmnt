@@ -164,6 +164,8 @@ pub(crate) struct FatFileGeometry {
     table_start_sector: u32,
     data_start_sector: u32,
     cluster_count: u32,
+    /// The clusters follow each other, because the table does not have them any more.
+    pub(crate) is_contiguous: bool,
 }
 
 impl FatFileGeometry {
@@ -175,7 +177,26 @@ impl FatFileGeometry {
             table_start_sector: fat.table_start_sector(),
             data_start_sector: fat.first_data_sector,
             cluster_count: fat.total_clusters,
+            is_contiguous: false,
         }
+    }
+
+    /// Reads the entry of a cluster from the table.
+    pub(crate) fn table_value<T: Read + Seek>(
+        &self,
+        fs: &mut T,
+        cluster: u32,
+        cache: &mut BlockCache,
+    ) -> Result<u32> {
+        if cluster < 2 || cluster > self.cluster_count.saturating_add(1) {
+            return Err(FatError::InvalidCluster { cluster });
+        }
+        let (offset, length) = self.kind.entry_position(cluster);
+        let start = u64::from(self.table_start_sector) * u64::from(self.sector_size);
+        let mut bytes = [0_u8; 4];
+        cache.reserve()?;
+        cache.read_exact_at(fs, start + offset, &mut bytes[..length])?;
+        Ok(self.kind.entry_value(cluster, bytes))
     }
 }
 
@@ -207,17 +228,11 @@ impl ClusterChains for FatFileGeometry {
     where
         T: Read + Seek,
     {
-        if cluster < 2 || cluster > self.cluster_count.saturating_add(1) {
-            return Err(FatError::InvalidCluster { cluster });
+        if self.is_contiguous {
+            return Ok(Some(cluster + 1));
         }
-
-        let (offset, length) = self.kind.entry_position(cluster);
-        let start = u64::from(self.table_start_sector) * u64::from(self.sector_size);
-        let mut bytes = [0_u8; 4];
-        cache.reserve()?;
-        cache.read_exact_at(fs, start + offset, &mut bytes[..length])?;
-        self.kind
-            .link(cluster, self.kind.entry_value(cluster, bytes))
+        let value = self.table_value(fs, cluster, cache)?;
+        self.kind.link(cluster, value)
     }
 
     fn check_index(&self, index: u32) -> Result<()> {

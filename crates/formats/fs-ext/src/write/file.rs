@@ -12,9 +12,11 @@ use spin::Mutex;
 use super::metadata::{Metadata, View};
 use super::{ExtWriter, path, read_at};
 use crate::error::{ExtError, Result};
+use crate::ext::Ext;
 use crate::file::Mapping;
 use crate::inode::{ExtInode, InodeFlags};
-use crate::io::{Read, Seek};
+use crate::io::{self, Read, Seek, SeekFrom};
+use crate::time::ExtTimestamp;
 use crate::traverse::ExtRawDirEntry;
 use crate::xattr::Xattr;
 
@@ -49,6 +51,8 @@ pub(super) struct Node {
 #[derive(Clone, Copy)]
 pub(super) struct FileMap {
     pub(super) size: u64,
+    /// The time of the last change of the data.
+    pub(super) modified: ExtTimestamp,
     pub(super) mapping: Mapping,
 }
 
@@ -63,6 +67,28 @@ impl FileMap {
             .mapping
             .flags
             .intersects(InodeFlags::INLINE_DATA_FL | InodeFlags::ENCRYPT_FL | InodeFlags::VERITY_FL)
+    }
+}
+
+/// The volume with all changes, also the ones that are not on the disk yet. See
+/// [`ExtWriter::with_view`].
+pub struct ExtView<'r, 'm, T>(View<'r, 'm, T>);
+
+impl<T> core::fmt::Debug for ExtView<'_, '_, T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ExtView").finish_non_exhaustive()
+    }
+}
+
+impl<T: Read + Seek> Read for ExtView<'_, '_, T> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buffer)
+    }
+}
+
+impl<T: Read + Seek> Seek for ExtView<'_, '_, T> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.0.seek(position)
     }
 }
 
@@ -124,10 +150,19 @@ impl ExtWriter {
     /// Returns a removed file that no handle uses. The caller must free it, and
     /// call [`end_leftover`](Self::end_leftover).
     pub(super) fn take_leftover(&self) -> Option<u32> {
+        self.take_left(|is_open| !is_open)
+    }
+
+    /// Returns a removed file, also if it has a handle. Nobody else has the writer.
+    pub(super) fn take_removed(&mut self) -> Option<u32> {
+        self.take_left(|_| true)
+    }
+
+    fn take_left(&self, accepts: impl Fn(bool) -> bool) -> Option<u32> {
         let mut found = None;
         self.files.for_each(|node, is_open| {
             if found.is_none()
-                && !is_open
+                && accepts(is_open)
                 && node.is_left()
                 && !node.claimed.swap(true, Ordering::AcqRel)
             {
@@ -157,15 +192,19 @@ impl ExtWriter {
     }
 
     pub(super) fn node<'h>(&self, handle: &'h ExtHandle) -> Result<&'h Node> {
-        self.files.get(&handle.0).ok_or(ExtError::UnknownHandle)
+        self.files
+            .get(&handle.0)
+            .filter(|node| !node.freed.load(Ordering::Acquire))
+            .ok_or(ExtError::UnknownHandle)
     }
 
     /// Reads the inode of an open file or directory: its size, attributes and
     /// times.
     ///
-    /// Use [`read_link`](Self::read_link), [`xattr`](Self::xattr) and
-    /// [`list`](Self::list) for the rest. The methods of the inode read from the
-    /// source, which does not have all changes.
+    /// The methods of the inode read from the source, which does not have all
+    /// changes. Use [`with_view`](Self::with_view) for them, or
+    /// [`read_link`](Self::read_link), [`xattr`](Self::xattr) and
+    /// [`list`](Self::list).
     ///
     /// # Errors
     ///
@@ -175,6 +214,27 @@ impl ExtWriter {
         let number = self.node(handle)?.inode;
         let metadata = self.metadata.share();
         self.ext.inode(&mut View::new(fs, &*metadata), number)
+    }
+
+    /// Calls `read` with the parser and a source that has all changes, so that the
+    /// methods of [`Ext`] and [`ExtInode`] work. Changes wait while it runs, and it must
+    /// not use the writer. The free counts of [`Ext`] are old.
+    pub fn with_view<T: Read + Seek, R>(
+        &self,
+        fs: &mut T,
+        read: impl FnOnce(&Ext, &mut ExtView<'_, '_, T>) -> R,
+    ) -> R {
+        let metadata = self.metadata.share();
+        read(&self.ext, &mut ExtView(View::new(fs, &*metadata)))
+    }
+
+    /// Returns the number of the inode of an open file or directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the handle belongs to another volume.
+    pub fn inode_number(&self, handle: &ExtHandle) -> Result<u32> {
+        Ok(self.node(handle)?.inode)
     }
 
     /// Reads the target of an open symbolic link.
@@ -375,6 +435,16 @@ impl ExtWriter {
             .read_at(&self.ext, &mut view, offset, buffer)
     }
 
+    /// Returns the way to the data of a file for a write. Nobody else changes the
+    /// size or the map now, because the caller has a lock of the file.
+    pub(super) fn present_map<T: Read + Seek>(&self, fs: &mut T, node: &Node) -> Result<FileMap> {
+        let map = *node.map.lock();
+        match map {
+            Some(map) => Ok(map),
+            None => self.file_map(&self.metadata.share(), fs, node),
+        }
+    }
+
     /// Returns the way to the data of a file.
     pub(super) fn file_map<T: Read + Seek>(
         &self,
@@ -389,6 +459,7 @@ impl ExtWriter {
         check_file(&inode)?;
         let map = FileMap {
             size: inode.size(),
+            modified: inode.mtime(),
             mapping: inode.mapping(),
         };
         // A change needs the lock of the metadata alone, so the map is new.

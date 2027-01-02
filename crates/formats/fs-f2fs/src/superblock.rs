@@ -41,6 +41,7 @@ pub(crate) mod feature {
     pub(crate) const FLEXIBLE_INLINE_XATTR: u32 = 0x40;
     pub(crate) const INODE_CREATION_TIME: u32 = 0x100;
     pub(crate) const SUPERBLOCK_CHECKSUM: u32 = 0x800;
+    pub(crate) const CASEFOLD: u32 = 0x1000;
     pub(crate) const COMPRESSION: u32 = 0x2000;
     pub(crate) const PACKED_SUMMARY: u32 = 0x1_0000;
 }
@@ -235,6 +236,24 @@ impl F2fsSuperblock {
     #[must_use]
     pub const fn supports_encryption(&self) -> bool {
         self.has(feature::ENCRYPTION)
+    }
+
+    /// Returns whether the volume can have compressed files.
+    #[must_use]
+    pub const fn supports_compression(&self) -> bool {
+        self.has(feature::COMPRESSION)
+    }
+
+    /// Returns whether a directory can ignore the case of its names.
+    #[must_use]
+    pub const fn supports_casefold(&self) -> bool {
+        self.has(feature::CASEFOLD)
+    }
+
+    /// Returns whether the files have the time when they were made.
+    #[must_use]
+    pub const fn has_creation_time(&self) -> bool {
+        self.has(feature::INODE_CREATION_TIME)
     }
 
     /// Returns the inode numbers of the quota files for users, groups and projects, or

@@ -41,7 +41,7 @@
 //! | `FileVault` key hierarchy and AES-XTS decryption | partial |
 //! | Encryption-rolling state v1 layout | open |
 //! | Keybag object-subtype decoding | open |
-//! | On-disk mutation / write paths | unsupported by design — read-only parser |
+//! | Changes of files and directories ([`ApfsWriter`]) | implemented — checked by `apfsck` and Linux, not by macOS |
 //! | Hardware-bound keys (T2 / Secure Enclave) | unsupported — not derivable offline |
 //!
 //! # On-disk layers
@@ -99,6 +99,7 @@ pub mod traverse;
 pub mod types;
 pub mod unicode;
 pub mod volume;
+mod write;
 pub mod xattr;
 
 pub use apfs::Apfs;
@@ -107,7 +108,7 @@ pub use catalog::{Catalog, CatalogRecord, JKey, JObjType};
 pub use checkpoint::{Checkpoint, CheckpointMapPhys, CheckpointMapping, latest_checkpoint};
 pub use clones::{ClassifiedExtent, ExtentRefs, JObjKind, PhysicalExtent, classify_extents};
 pub use container::{CheckpointArea, NxFeatures, NxFlags, NxIncompatFeatures, NxSuperblock};
-pub use directory::{DirEntry, DirEntryType, Directory, NameComparison};
+pub use directory::{DirEntry, DirEntryType, Directory, ListedName, NameComparison};
 pub use efi::{APFS_GPT_PARTITION_UUID, EfiJumpstart, is_apfs_container};
 pub use enc_rolling::{ErPhase, ErRecoveryBlock, ErState, ErStateFlags, GeneralBitmap};
 pub use error::{ApfsError, Result};
@@ -140,4 +141,7 @@ pub use traverse::{ApfsDir, ApfsTraversalEntry, Volume};
 pub use types::{ObjectType, Oid, Paddr, Prange, Uuid, Xid};
 pub use unicode::{name_hash, normalize_fold};
 pub use volume::{ApfsFeatures, ApfsFsFlags, ApfsIncompatFeatures, ApfsSuperblock, VolumeRole};
+pub use write::{
+    ApfsAttributeChange, ApfsHandle, ApfsNewKind, ApfsNewObject, ApfsObject, ApfsTimes, ApfsWriter,
+};
 pub use xattr::{Xattr, XattrFlags, XattrValue};

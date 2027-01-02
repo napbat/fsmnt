@@ -4,6 +4,7 @@ use alloc::collections::TryReserveError;
 
 use fsmnt_parser_core::error::{self as fse, ParserError};
 use fsmnt_parser_core::memory::OutOfMemory;
+use fsmnt_parser_core::sync::LockError;
 use thiserror::Error;
 
 use crate::io;
@@ -64,6 +65,62 @@ pub enum ApfsError {
         what: &'static str,
     },
 
+    /// A program stopped without closing the container. Its last checkpoint is complete.
+    #[error("the APFS container was not closed; a repair goes on from its last checkpoint")]
+    NotClosed,
+
+    /// The name exists already.
+    #[error("APFS entry already exists")]
+    AlreadyExists,
+
+    /// The directory has entries.
+    #[error("APFS directory is not empty")]
+    NotEmpty,
+
+    /// A directory operation was for another object.
+    #[error("APFS object is not a directory")]
+    NotADirectory,
+
+    /// A file operation was for a directory or a special file.
+    #[error("APFS object is not a file")]
+    NotAFile,
+
+    /// A name is empty, too long, or has bytes that APFS does not permit.
+    #[error("invalid APFS name")]
+    InvalidName,
+
+    /// The target of a symbolic link is missing, empty or too long.
+    #[error("invalid target of an APFS symbolic link")]
+    InvalidLinkTarget,
+
+    /// A directory cannot move into itself.
+    #[error("an APFS directory cannot move into itself")]
+    MoveIntoItself,
+
+    /// APFS needs this object, so nobody can remove or move it.
+    #[error("the APFS object belongs to the system")]
+    SystemObject,
+
+    /// The object has as many names as its link counter can hold.
+    #[error("the APFS file has too many links")]
+    TooManyLinks,
+
+    /// The container is full, or a value does not fit.
+    #[error("no space is left in the APFS container")]
+    NoSpace,
+
+    /// A file cannot have this size.
+    #[error("the APFS file is too large")]
+    FileTooLarge,
+
+    /// The handle belongs to another volume.
+    #[error("unknown APFS handle")]
+    UnknownHandle,
+
+    /// The system gives no lock.
+    #[error("no lock for the APFS volume: {0}")]
+    Lock(LockError),
+
     /// The system has no memory for the operation.
     #[error("out of memory")]
     OutOfMemory,
@@ -82,6 +139,15 @@ impl From<io::Error> for ApfsError {
 impl From<OutOfMemory> for ApfsError {
     fn from(_: OutOfMemory) -> Self {
         Self::OutOfMemory
+    }
+}
+
+impl From<LockError> for ApfsError {
+    fn from(error: LockError) -> Self {
+        match error {
+            LockError::OutOfMemory => Self::OutOfMemory,
+            LockError::NoSource => Self::Lock(error),
+        }
     }
 }
 

@@ -150,7 +150,7 @@ pub struct NtfsEaEntries<'s> {
 }
 
 impl<'s> NtfsEaEntries<'s> {
-    fn new(data: &'s [u8], position: NtfsPosition) -> Self {
+    pub(crate) fn new(data: &'s [u8], position: NtfsPosition) -> Self {
         Self {
             data,
             offset: 0,

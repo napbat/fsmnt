@@ -7,6 +7,7 @@ use fsmnt_parser_core::bytes::{le_u16, le_u32};
 use fsmnt_parser_core::memory::{Shared, try_push, try_to_vec};
 use spin::Once;
 
+use super::data::Segment;
 use super::journal::Shape;
 use super::superblock;
 use crate::block_group::{GroupDescriptor, SystemBlocks};
@@ -200,6 +201,15 @@ impl Metadata {
                 &self.running.freed,
                 committing.map_or(&[], |transaction| &transaction.freed),
             ],
+        }
+    }
+
+    /// Gives reserved blocks back.
+    pub(super) fn unreserve(&mut self, segments: &[Segment]) {
+        for blocks in segments.iter().filter_map(Segment::new_blocks) {
+            if let Some(index) = self.reserved.iter().position(|&other| other == blocks) {
+                self.reserved.swap_remove(index);
+            }
         }
     }
 

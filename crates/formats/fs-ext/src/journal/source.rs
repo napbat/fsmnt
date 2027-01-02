@@ -73,6 +73,8 @@ pub(crate) fn open_journal_source<T: Read + Seek>(
             locator: JournalLocator::Inode,
             used_superblock_backup: false,
         })),
+        // The journal inode can be good.
+        Err(ExtError::OutOfMemory) => Err(ExtError::OutOfMemory),
         Err(inode_err) => {
             let i_block = read_journal_backup_i_block(fs)?;
             let mapping = journal_backup_mapping(ext, fs, &i_block);
@@ -82,6 +84,7 @@ pub(crate) fn open_journal_source<T: Read + Seek>(
                     locator: JournalLocator::SuperblockBackup { i_block, mapping },
                     used_superblock_backup: true,
                 })),
+                Err(ExtError::OutOfMemory) => Err(ExtError::OutOfMemory),
                 Err(_) => Err(inode_err),
             }
         }
@@ -219,6 +222,8 @@ fn read_journal_source_from_inode<T: Read + Seek>(ext: &Ext, fs: &mut T) -> Resu
     validate_journal_source(ext, &sb_buf)
 }
 
+#[cold]
+#[inline(never)]
 fn read_journal_source_from_backup<T: Read + Seek>(
     ext: &Ext,
     fs: &mut T,

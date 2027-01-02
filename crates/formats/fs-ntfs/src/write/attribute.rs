@@ -15,6 +15,7 @@ pub(super) mod kind {
     pub(in crate::write) const FILE_NAME: u32 = 0x30;
     pub(in crate::write) const OBJECT_ID: u32 = 0x40;
     pub(in crate::write) const SECURITY_DESCRIPTOR: u32 = 0x50;
+    pub(in crate::write) const VOLUME_NAME: u32 = 0x60;
     pub(in crate::write) const VOLUME_INFORMATION: u32 = 0x70;
     pub(in crate::write) const DATA: u32 = 0x80;
     pub(in crate::write) const INDEX_ROOT: u32 = 0x90;

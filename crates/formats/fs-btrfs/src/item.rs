@@ -1,7 +1,7 @@
 //! Typed metadata items stored in root and filesystem trees.
 
 mod directory;
-mod raw;
+pub(crate) mod raw;
 
 use alloc::vec::Vec;
 
@@ -18,10 +18,11 @@ use crate::key::DiskKey;
 use crate::{BtrfsError, Result};
 pub(crate) use directory::{
     DirectoryLookup, RawDirectoryEntry, find_directory_entry, name_hash, parse_directory_entries,
+    parse_entry as parse_directory_entry,
 };
-use zerocopy::FromBytes;
 #[cfg(feature = "fuzzing")]
 use zerocopy::IntoBytes;
+use zerocopy::{FromBytes, I64, U32};
 
 pub(crate) const ROOT_TREE_OBJECT_ID: u64 = 1;
 pub(crate) const CHUNK_TREE_OBJECT_ID: u64 = 3;
@@ -30,7 +31,7 @@ pub(crate) const CHECKSUM_TREE_OBJECT_ID: u64 = 7;
 pub(crate) const ROOT_TREE_DIR_OBJECT_ID: u64 = 6;
 pub(crate) const TREE_LOG_OBJECT_ID: u64 = u64::MAX - 5;
 pub(crate) const FIRST_FREE_OBJECT_ID: u64 = 256;
-const LAST_FREE_OBJECT_ID: u64 = u64::MAX - 255;
+pub(crate) const LAST_FREE_OBJECT_ID: u64 = u64::MAX - 255;
 const FREE_INODE_OBJECT_ID: u64 = u64::MAX - 11;
 
 pub(crate) const INODE_ITEM_KEY: u8 = 1;
@@ -45,13 +46,13 @@ pub(crate) const ROOT_ITEM_KEY: u8 = 132;
 pub(crate) const ROOT_BACKREF_KEY: u8 = 144;
 pub(crate) const EXTENT_CHECKSUM_OBJECT_ID: u64 = u64::MAX - 9;
 
-const INODE_NO_DATA_SUM: u64 = 1;
+pub(crate) const INODE_NO_DATA_SUM: u64 = 1;
 const INODE_INCOMPAT_FLAG_MASK: u64 = 0x8000_0fff;
 const MODE_TYPE_MASK: u32 = 0o170_000;
 const MODE_VALID_MASK: u32 = MODE_TYPE_MASK | 0o7_777;
-const MAX_NAME_LENGTH: usize = 255;
+pub(crate) const MAX_NAME_LENGTH: usize = 255;
 const MAX_TREE_LEVEL: u8 = 8;
-const ROOT_FLAG_READ_ONLY: u64 = 1;
+pub(crate) const ROOT_FLAG_READ_ONLY: u64 = 1;
 const ROOT_FLAG_DEAD: u64 = 1_u64 << 48;
 const ROOT_FLAG_MASK: u64 = ROOT_FLAG_READ_ONLY | ROOT_FLAG_DEAD;
 
@@ -63,6 +64,19 @@ pub struct BtrfsTimestamp {
 }
 
 impl BtrfsTimestamp {
+    /// Makes a time from the seconds since the Unix epoch and the rest in
+    /// nanoseconds. Returns `None` if `nanoseconds` has a whole second.
+    #[must_use]
+    pub const fn new(seconds: i64, nanoseconds: u32) -> Option<Self> {
+        if nanoseconds >= 1_000_000_000 {
+            return None;
+        }
+        Some(Self {
+            seconds,
+            nanoseconds,
+        })
+    }
+
     /// Signed seconds from the Unix epoch.
     #[must_use]
     pub const fn seconds(self) -> i64 {
@@ -76,15 +90,14 @@ impl BtrfsTimestamp {
     }
 
     fn parse(raw: RawTimespec, key: DiskKey) -> Result<Self> {
-        let seconds = raw.seconds.get();
-        let nanoseconds = raw.nanoseconds.get();
-        if nanoseconds >= 1_000_000_000 {
-            return Err(malformed(key));
+        Self::new(raw.seconds.get(), raw.nanoseconds.get()).ok_or_else(|| malformed(key))
+    }
+
+    pub(crate) const fn to_raw(self) -> RawTimespec {
+        RawTimespec {
+            seconds: I64::new(self.seconds),
+            nanoseconds: U32::new(self.nanoseconds),
         }
-        Ok(Self {
-            seconds,
-            nanoseconds,
-        })
     }
 }
 
@@ -570,7 +583,7 @@ fn validate_compressed_extent(extent: &FileExtent) -> Result<()> {
     Ok(())
 }
 
-fn malformed(key: DiskKey) -> BtrfsError {
+pub(crate) fn malformed(key: DiskKey) -> BtrfsError {
     BtrfsError::MalformedItem {
         object_id: key.object_id,
         item_type: key.item_type,
@@ -803,7 +816,7 @@ mod tests {
             offset: 0,
         };
         let header = RawFileExtentHeader {
-            _generation: U64::new(0),
+            generation: U64::new(0),
             ram_bytes: U64::new(5),
             compression: 0,
             encryption: 0,

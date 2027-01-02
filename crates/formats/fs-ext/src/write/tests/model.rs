@@ -246,6 +246,7 @@ impl Runner {
             mode: [0o644, 0o600, 0o755, 0o4711][self.random.below(4)],
             uid: [0, 1000, 70_000][self.random.below(3)],
             gid: [0, 100, 1 << 20][self.random.below(3)],
+            ..ExtCreate::default()
         }
     }
 
@@ -327,7 +328,8 @@ impl Runner {
                 if self.model.directory(directory).contains_key(&name) {
                     return Ok(());
                 }
-                volume.create_link(fs, path, format!("{parent}/{name}"), now)?;
+                let file = volume.open(fs, path)?;
+                volume.create_link(fs, &file, format!("{parent}/{name}"), now)?;
                 self.model.directory_mut(directory).insert(name, index);
                 self.model.objects[directory].modified = now;
             }

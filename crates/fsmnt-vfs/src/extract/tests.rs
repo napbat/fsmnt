@@ -7,8 +7,8 @@ use nostdio::NoProgress;
 
 use super::{ExtractError, ExtractReport, extract, recover};
 use crate::{
-    DeletedContent, DeletedFile, DirFilesystem, FsEntry, FsEntryFlags, FsError, FsMetadata,
-    FsResult, OpenedFile, OpenedTarget, TargetFilesystem,
+    DeletedContent, DeletedEvidence, DeletedFile, DirFilesystem, FsEntry, FsEntryFlags, FsError,
+    FsMetadata, FsResult, OpenedFile, OpenedTarget, TargetFilesystem,
 };
 
 /// A filesystem of a hostile image. A directory lists its names as they are.
@@ -280,6 +280,7 @@ fn deleted_files_get_their_old_place_and_stay_in_the_target() {
             size: 0,
             modified: None,
             content: DeletedContent::Free,
+            evidence: DeletedEvidence::Last,
         })
         .collect();
     let outside = tempfile::tempdir().expect("directory");

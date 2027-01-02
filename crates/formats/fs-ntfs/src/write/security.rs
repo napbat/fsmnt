@@ -15,6 +15,7 @@ use super::inode::Inode;
 use super::volume::{Disk, Volume};
 use crate::error::{NtfsError, Result};
 use crate::io::{Read, Seek};
+use crate::types::NtfsPosition;
 
 const SECURE_RECORD: u64 = 9;
 const BY_ID: &[u8] = b"$\0S\0I\0I\0";
@@ -32,6 +33,11 @@ const CONTAINER_INHERIT: u8 = 0x02;
 const NO_PROPAGATE: u8 = 0x04;
 const INHERIT_ONLY: u8 = 0x08;
 const INHERITED: u8 = 0x10;
+
+/// The flags of a descriptor: which lists it has, and that all parts are in one block.
+const USER_LIST: u16 = 0x0004;
+const SYSTEM_LIST: u16 = 0x0010;
+const SELF_RELATIVE: u16 = 0x8000;
 
 /// `S-1-3-0` and `S-1-3-1`, which stand for the owner and the group of the file.
 const CREATOR_OWNER: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0];
@@ -173,9 +179,7 @@ fn inherit_list(
 
 /// Makes the descriptor of a new file, or `None` if it is the one of the parent.
 pub(super) fn inherit(parent: &[u8], is_directory: bool) -> Result<Option<Vec<u8>>> {
-    const SYSTEM_LIST: u16 = 0x0010;
-    const USER_LIST: u16 = 0x0004;
-    const KEPT: u16 = 0x8000 | 0x0400 | 0x0800;
+    const KEPT: u16 = 0x0400 | 0x0800;
 
     let (Some(owner), Some(group)) = (sid(parent, 4), sid(parent, 8)) else {
         return Ok(None);
@@ -190,22 +194,115 @@ pub(super) fn inherit(parent: &[u8], is_directory: bool) -> Result<Option<Vec<u8
         Some(list) => inherit_list(list, is_directory, (owner, group))?,
         None => None,
     };
-    let mut control = u16_at(parent, 2).unwrap_or(0) & KEPT | USER_LIST | 0x8000;
+    let control = u16_at(parent, 2).unwrap_or(0) & KEPT | USER_LIST;
+    let control = control | if system.is_some() { SYSTEM_LIST } else { 0 };
+    let parts = [
+        (12, system.as_deref()),
+        (16, Some(&list[..])),
+        (4, Some(owner)),
+        (8, Some(group)),
+    ];
+    Ok(Some(assemble(control, parts)?))
+}
+
+/// Makes a descriptor from its parts, each with the place of its offset.
+fn assemble(control: u16, parts: [(usize, Option<&[u8]>); 4]) -> Result<Vec<u8>> {
     let mut result = try_zeroed(20)?;
     result[0] = 1;
-    if let Some(system) = system {
-        control |= SYSTEM_LIST;
-        let start = long(result.len());
-        put(&mut result, 12, &start.to_le_bytes());
-        append(&mut result, &system)?;
-    }
-    put(&mut result, 2, &control.to_le_bytes());
-    for (at, part) in [(16, &list[..]), (4, owner), (8, group)] {
-        let start = long(result.len());
-        put(&mut result, at, &start.to_le_bytes());
+    put(&mut result, 2, &(control | SELF_RELATIVE).to_le_bytes());
+    for (at, part) in parts {
+        let Some(part) = part else {
+            continue;
+        };
+        let start = result.len().next_multiple_of(4);
+        try_resize(&mut result, start)?;
+        put(&mut result, at, &long(start).to_le_bytes());
         append(&mut result, part)?;
     }
-    Ok(Some(result))
+    Ok(result)
+}
+
+fn invalid(reason: &'static str) -> NtfsError {
+    NtfsError::InvalidSecurityDescriptor {
+        position: NtfsPosition::none(),
+        reason,
+    }
+}
+
+/// Returns an identifier of a descriptor that a program made, or `None` without one.
+fn checked_sid(descriptor: &[u8], at: usize) -> Result<Option<&[u8]>> {
+    if offset32(descriptor, at) == Some(0) {
+        return Ok(None);
+    }
+    sid(descriptor, at)
+        .filter(|sid| sid[0] == 1 && sid[1] <= 15)
+        .map(Some)
+        .ok_or_else(|| invalid("an identifier is invalid"))
+}
+
+/// Does the same for a list.
+fn checked_acl(descriptor: &[u8], at: usize) -> Result<Option<&[u8]>> {
+    let error = || invalid("an access list is invalid");
+    if offset32(descriptor, at) == Some(0) {
+        return Ok(None);
+    }
+    let list = acl(descriptor, at).filter(|list| matches!(list[0], 2..=4));
+    let list = list.ok_or_else(error)?;
+    let mut rest = &list[8..];
+    for _ in 0..u16_at(list, 4).unwrap_or(0) {
+        let length = offset16(rest, 2).filter(|length| *length >= 8 && length.is_multiple_of(4));
+        rest = length
+            .and_then(|length| rest.get(length..))
+            .ok_or_else(error)?;
+    }
+    Ok(Some(list))
+}
+
+/// Gives the descriptor `old` the parts that `new` has.
+pub(super) fn merge(old: &[u8], new: &[u8]) -> Result<Vec<u8>> {
+    /// Each list has its own flags: whether it is there, comes from a default, comes from the
+    /// parent, and is protected from it.
+    const SYSTEM_FLAGS: u16 = SYSTEM_LIST | 0x0020 | 0x0800 | 0x2000;
+    const USER_FLAGS: u16 = USER_LIST | 0x0008 | 0x0400 | 0x1000;
+    const DEFAULT_OWNER: u16 = 0x0001;
+    const DEFAULT_GROUP: u16 = 0x0002;
+
+    let control = u16_at(new, 2)
+        .filter(|control| new.len() >= 20 && new[0] == 1 && control & SELF_RELATIVE != 0);
+    let new_control = control.ok_or_else(|| invalid("the form is not self-relative"))?;
+    if new.len() > MAX_DESCRIPTOR {
+        return Err(invalid("it is too long"));
+    }
+    let old_control = u16_at(old, 2).unwrap_or(0);
+    let mut control = 0;
+    let mut identifier = |at, flag| -> Result<Option<&[u8]>> {
+        Ok(if let Some(new) = checked_sid(new, at)? {
+            control |= new_control & flag;
+            Some(new)
+        } else {
+            control |= old_control & flag;
+            sid(old, at)
+        })
+    };
+    let owner = identifier(4, DEFAULT_OWNER)?;
+    let group = identifier(8, DEFAULT_GROUP)?;
+    let mut list = |at, is_there, flags| -> Result<Option<&[u8]>> {
+        // A list that is there but has no place permits everything.
+        Ok(if new_control & is_there != 0 {
+            control |= new_control & flags;
+            checked_acl(new, at)?
+        } else {
+            control |= old_control & flags;
+            acl(old, at)
+        })
+    };
+    let system = list(12, SYSTEM_LIST, SYSTEM_FLAGS)?;
+    let user = list(16, USER_LIST, USER_FLAGS)?;
+    let merged = assemble(control, [(12, system), (16, user), (4, owner), (8, group)])?;
+    if merged.len() > MAX_DESCRIPTOR {
+        return Err(invalid("it is too long"));
+    }
+    Ok(merged)
 }
 
 impl Volume {
@@ -237,6 +334,53 @@ impl Volume {
             self.security_cache = Some((id, is_directory, result));
         }
         Ok(result)
+    }
+
+    /// Returns the identifier for a new file whose creator gives parts of its descriptor.
+    pub(super) fn explicit_security<T: Disk>(
+        &mut self,
+        fs: &mut T,
+        inherited: u32,
+        descriptor: &[u8],
+    ) -> Result<u32> {
+        let old = match inherited {
+            0 => Vec::new(),
+            id => self.descriptor(fs, id)?,
+        };
+        self.add_descriptor(fs, &merge(&old, descriptor)?)
+    }
+
+    /// Gives a file the parts that `descriptor` has. The caller stores the file.
+    pub(super) fn change_security<T: Disk>(
+        &mut self,
+        fs: &mut T,
+        inode: &mut Inode,
+        descriptor: &[u8],
+    ) -> Result<()> {
+        /// The standard information of version 1.2 ends before the identifier.
+        const OLD_INFORMATION: usize = 48;
+        const INFORMATION: usize = 72;
+
+        let old = match (
+            security_id(inode),
+            inode.find(kind::SECURITY_DESCRIPTOR, &[]),
+        ) {
+            (Some(id), _) => self.descriptor(fs, id)?,
+            (None, Some(own)) => self.load_value(fs, own, wide(MAX_DESCRIPTOR))?,
+            (None, None) => Vec::new(),
+        };
+        let id = self.add_descriptor(fs, &merge(&old, descriptor)?)?;
+        let damaged = inode.damaged("it has no standard information");
+        let information = inode.value_mut(kind::STANDARD_INFORMATION, &[]);
+        let information = information
+            .filter(|value| value.len() >= OLD_INFORMATION)
+            .ok_or(damaged)?;
+        if information.len() < INFORMATION {
+            try_resize(information, INFORMATION)?;
+        }
+        put(information, 52, &id.to_le_bytes());
+        // The shared descriptor replaces the one that an old file has for itself.
+        self.remove_attribute(inode, kind::SECURITY_DESCRIPTOR, &[])
     }
 
     fn secure_index<T: Read + Seek>(&self, fs: &mut T, name: &'static [u8]) -> Result<Index> {

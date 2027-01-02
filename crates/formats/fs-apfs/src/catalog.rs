@@ -200,12 +200,18 @@ pub struct CatalogRecord {
 /// Maximum catalog B-tree depth walked before a tree is treated as corrupt.
 const MAX_CATALOG_DEPTH: usize = MAX_BTREE_DEPTH as usize;
 
+/// A test of the key of a record.
+pub(crate) type KeyTest<'t> = dyn Fn(&[u8]) -> bool + 't;
+
 /// The records that one catalog walk looks for.
 struct RecordFilter<'a> {
     /// Selects the records that go to the visitor.
     keep: &'a dyn Fn(&JKey) -> bool,
     /// Object identifier that limits the walk, when it is set.
     bound: Option<u64>,
+    /// Tells whether a key comes before the first wanted one, when it is set. The walk
+    /// skips the subtrees that end there, and `keep` must still select the records.
+    is_before: Option<&'a KeyTest<'a>>,
 }
 
 /// A node on the way from the root to the current node of a walk.
@@ -237,11 +243,13 @@ fn subtree_ends_before(node: &BtreeNode, index: u32, target: u64) -> Result<bool
 /// A volume's catalog (file-system records) B-tree.
 ///
 /// The catalog is a *virtual* tree: its nodes are virtual objects resolved
-/// through the volume's object map.
+/// through the volume's object map. The trees of the snapshots and of the extent
+/// references have the same records, and nodes that are [physical](Self::physical).
 #[derive(Debug, Clone)]
 pub struct Catalog {
     root_oid: Oid,
-    omap: Omap,
+    /// `None` if the identifier of a node is its block.
+    omap: Option<Omap>,
     block_size: u32,
     xid: Xid,
     node_cache: BtreeNodeCache,
@@ -256,9 +264,24 @@ impl Catalog {
     pub fn new(root_oid: Oid, omap: Omap, block_size: u32, xid: Xid) -> Self {
         Self {
             root_oid,
-            omap,
+            omap: Some(omap),
             block_size,
             xid,
+            node_cache: BtreeNodeCache::new(),
+        }
+    }
+
+    /// Creates a handle for a tree whose nodes name each other by their blocks.
+    ///
+    /// `root_oid` is the `apfs_snap_meta_tree_oid` or the `apfs_extentref_tree_oid` of a
+    /// volume.
+    #[must_use]
+    pub fn physical(root_oid: Oid, block_size: u32) -> Self {
+        Self {
+            root_oid,
+            omap: None,
+            block_size,
+            xid: Xid(0),
             node_cache: BtreeNodeCache::new(),
         }
     }
@@ -268,16 +291,20 @@ impl Catalog {
         if let Some(node) = self.node_cache.get(u128::from(node_oid)) {
             return Ok(node);
         }
-        let mapping = self
-            .omap
-            .resolve(reader, self.block_size, Oid(node_oid), self.xid)?
-            .ok_or(ApfsError::NotFound {
-                what: "catalog tree node",
-            })?;
-        let address = mapping.paddr.as_block().ok_or(ApfsError::Malformed {
-            structure: "omap_val_t",
-            reason: "catalog node address is negative",
-        })?;
+        let address = match &self.omap {
+            Some(omap) => omap
+                .resolve(reader, self.block_size, Oid(node_oid), self.xid)?
+                .ok_or(ApfsError::NotFound {
+                    what: "catalog tree node",
+                })?
+                .paddr
+                .as_block()
+                .ok_or(ApfsError::Malformed {
+                    structure: "omap_val_t",
+                    reason: "catalog node address is negative",
+                })?,
+            None => node_oid,
+        };
         let node = BtreeNode::parse(read_block(reader, self.block_size, address)?)?;
         self.node_cache.insert(u128::from(node_oid), &node);
         Ok(node)
@@ -318,11 +345,35 @@ impl Catalog {
         let filter = RecordFilter {
             keep: &|header| header.obj_id == obj_id,
             bound: Some(obj_id),
+            is_before: None,
         };
         self.walk(reader, &filter, |header, key, value| {
             visitor(header, key, value)?;
             Ok(ControlFlow::Continue(()))
         })
+    }
+
+    /// Visits the records of `obj_id` from a key on, until the visitor breaks.
+    ///
+    /// `is_before` tells whether a key comes before the wanted ones in the order of the
+    /// tree. The visitor can still get some of the records before them.
+    pub(crate) fn visit_records_from<T, F>(
+        &self,
+        reader: &mut T,
+        obj_id: u64,
+        is_before: &KeyTest<'_>,
+        visitor: F,
+    ) -> Result<()>
+    where
+        T: Read + Seek,
+        F: FnMut(JKey, &[u8], &[u8]) -> Result<ControlFlow<()>>,
+    {
+        let filter = RecordFilter {
+            keep: &|header| header.obj_id == obj_id,
+            bound: Some(obj_id),
+            is_before: Some(is_before),
+        };
+        self.walk(reader, &filter, visitor)
     }
 
     /// Tests records belonging to `obj_id`, stopping at the first match.
@@ -339,6 +390,7 @@ impl Catalog {
         let filter = RecordFilter {
             keep: &|header| header.obj_id == obj_id,
             bound: Some(obj_id),
+            is_before: None,
         };
         let mut matched = false;
         self.walk(reader, &filter, |header, key, value| {
@@ -384,6 +436,7 @@ impl Catalog {
         let filter = RecordFilter {
             keep: &|header| header.kind == kind,
             bound: None,
+            is_before: None,
         };
         self.walk(reader, &filter, |header, key, value| {
             visitor(header, key, value)?;
@@ -430,7 +483,11 @@ impl Catalog {
         bound: Option<u64>,
     ) -> Result<Vec<CatalogRecord>> {
         let mut records = Vec::new();
-        let filter = RecordFilter { keep, bound };
+        let filter = RecordFilter {
+            keep,
+            bound,
+            is_before: None,
+        };
         self.walk(reader, &filter, |header, key, value| {
             let record = CatalogRecord {
                 key_header: header,
@@ -493,6 +550,12 @@ impl Catalog {
                 if subtree_ends_before(&step.node, index, target)? {
                     continue;
                 }
+            }
+            if let Some(is_before) = filter.is_before
+                && index + 1 < step.node.key_count()
+                && is_before(step.node.entry(index + 1, 0, 0)?.key)
+            {
+                continue;
             }
             let child = entry.value.ok_or(ApfsError::Malformed {
                 structure: "fstree",

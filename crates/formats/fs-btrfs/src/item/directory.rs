@@ -30,11 +30,11 @@ pub(crate) struct DirectoryLookup {
     pub(crate) file_type: BtrfsFileType,
 }
 
-struct BorrowedDirectoryEntry<'a> {
-    location: DiskKey,
-    trans_id: u64,
-    file_type: BtrfsFileType,
-    name: &'a [u8],
+pub(crate) struct BorrowedDirectoryEntry<'a> {
+    pub(crate) location: DiskKey,
+    pub(crate) trans_id: u64,
+    pub(crate) file_type: BtrfsFileType,
+    pub(crate) name: &'a [u8],
 }
 
 /// Parse every record in one directory item for a full listing.
@@ -97,7 +97,8 @@ fn validate_key(key: DiskKey) -> Result<()> {
     Ok(())
 }
 
-fn parse_entry(
+/// Parses the record at `position`, and returns the position of the next one.
+pub(crate) fn parse_entry(
     key: DiskKey,
     data: &[u8],
     position: usize,

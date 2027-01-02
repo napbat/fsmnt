@@ -11,6 +11,7 @@ mod write;
 use std::io;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
@@ -85,6 +86,8 @@ fn metadata_from_std(meta: &std::fs::Metadata) -> FsMetadata {
 pub struct DirFilesystem {
     root: PathBuf,
     writable: bool,
+    /// The device of the root. Another device can have the same file identifiers.
+    device: OnceLock<u64>,
 }
 
 impl DirFilesystem {
@@ -96,17 +99,20 @@ impl DirFilesystem {
         Self {
             root: root.into(),
             writable: false,
+            device: OnceLock::new(),
         }
     }
 
     /// Create a filesystem rooted at `root` that can also change the directory.
     ///
-    /// Like a read, a change follows a symbolic link in the directory, also to
-    /// a target outside of it.
+    /// A read and a write of a file follow a symbolic link, also to a target outside of the
+    /// directory. A removal, a rename and [`FileRef::Path`] are about the link itself, and
+    /// on Unix so is a change of the times.
     pub fn new_writable(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
             writable: true,
+            device: OnceLock::new(),
         }
     }
 

@@ -270,6 +270,11 @@ impl BtreeNode {
         })
     }
 
+    /// The bytes of the whole block.
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.block
+    }
+
     /// The node's flags.
     #[must_use]
     pub fn flags(&self) -> BtnodeFlags {
