@@ -63,13 +63,13 @@ bitflags::bitflags! {
     }
 }
 
-/// A directory entry returned by [`TargetFilesystem::read_dir`].
+/// A directory entry returned by [`TargetFilesystem::read_dir`](crate::TargetFilesystem::read_dir).
 ///
 /// The entry carries both the name/path information specific to the
 /// directory listing *and* cached file metadata.  The metadata comes from
 /// whatever the filesystem stores in its directory index (e.g. NTFS
 /// `$FILE_NAME`, FAT directory entry).  It may be slightly stale compared to
-/// the canonical metadata obtained via [`TargetFilesystem::metadata`], but
+/// the canonical metadata obtained via [`TargetFilesystem::metadata`](crate::TargetFilesystem::metadata), but
 /// for a read-only mount that is acceptable and avoids an extra I/O per
 /// entry.
 #[derive(Debug, Clone)]

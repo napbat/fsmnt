@@ -10,9 +10,10 @@
 //! | a volume of this computer, such as `C:`| [`SystemVolume`]                            |
 //! | the files of a filesystem              | [`Volume`]                                  |
 //! | all files at one time                  | [`FsTree`]                                  |
-//! | a volume on several drives or images   | [`Volume::from_members`]                    |
+//! | LVM, a RAID or dynamic disks           | [`ManagedVolume`]                           |
+//! | one filesystem on several partitions   | [`Volume::from_members`]                    |
 //! | damaged or incomplete media            | [`open_image_with_options`], [`scan_image`] |
-//! | a new filesystem format                | [`device::FilesystemDriver`]                |
+//! | a new filesystem format                | [`driver::FilesystemDriver`]                |
 //! | a filesystem of the program itself     | [`TargetFilesystem`]                        |
 //!
 //! ```rust,no_run
@@ -32,9 +33,8 @@
 //!
 //! # Features
 //!
-//! - `mount`: the mount backends, which need FUSE or Dokan. A program that only
-//!   reads can turn it off with `default-features = false`.
-//! - `cli` (default): the program `fsmnt`. It turns on `mount`.
+//! - `mount` (default): the mount backends, which need FUSE or Dokan. A program
+//!   that only reads can turn it off with `default-features = false`.
 //!
 //! # Mounting
 //!
@@ -83,7 +83,7 @@
 //! The [`drivers`] layer supplies the parser adapters: NTFS, FAT12/16/32,
 //! `exFAT`, ext2/3/4, APFS, Btrfs, QNX6 Power-Safe, and `BitLocker` (which
 //! unlocks to NTFS).
-//! [`drivers::default_registry`] returns a [`device::DriverRegistry`] with
+//! [`drivers::default_registry`] returns a [`driver::DriverRegistry`] with
 //! every driver that needs no configuration; `BitLocker` credentials ride
 //! on [`drivers::BitLockerDriver`], which
 //! [`drivers::registry_with_bitlocker`] adds.
@@ -99,8 +99,8 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! [`device::DriverRegistry`] remains the plug-in point: consumers can
-//! register their own [`device::FilesystemDriver`] implementations
+//! [`driver::DriverRegistry`] remains the plug-in point: consumers can
+//! register their own [`driver::FilesystemDriver`] implementations
 //! alongside (or instead of) the built-in ones, and
 //! [`open_device_partition`] uses whichever registry it is handed.
 //!

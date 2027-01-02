@@ -10,7 +10,7 @@ use fsmnt_vfs::FsError;
 
 use crate::{DriveLayoutError, OpenDeviceError, OpenImageError};
 
-/// Why a [`Disk`] or a [`Volume`] could not be used.
+/// Why a [`Disk`](crate::Disk) or a [`Volume`](crate::Volume) could not be used.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum DiskError {

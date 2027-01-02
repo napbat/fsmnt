@@ -2,7 +2,7 @@
 
 use std::io;
 
-/// Errors returned by [`TargetFilesystem`] operations.
+/// Errors returned by [`TargetFilesystem`](crate::TargetFilesystem) operations.
 #[derive(Debug, thiserror::Error)]
 pub enum FsError {
     /// The caller cancelled the operation through its progress function.
@@ -53,5 +53,5 @@ pub enum FsError {
     Filesystem(String),
 }
 
-/// Result alias for [`TargetFilesystem`] operations.
+/// Result alias for [`TargetFilesystem`](crate::TargetFilesystem) operations.
 pub type FsResult<T> = Result<T, FsError>;

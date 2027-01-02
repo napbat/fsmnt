@@ -117,7 +117,7 @@ impl Partition {
     }
 
     /// Opens the filesystem for changes, through
-    /// [`FilesystemDriver::open_writable`](crate::device::FilesystemDriver::open_writable).
+    /// [`FilesystemDriver::open_writable`](crate::driver::FilesystemDriver::open_writable).
     ///
     /// The drivers of this crate only read, so this is for a driver that the
     /// program adds with [`Disk::with_drivers`].
