@@ -35,8 +35,8 @@
 //!
 //! - `mount` (default): the mount backends, which need FUSE or Dokan. A program
 //!   that only reads can turn it off with `default-features = false`.
-//! - `ntfs`, `fat`, `exfat`, `ext`, `apfs`, `btrfs`, `qnx6`, `bitlocker`, `lvm`,
-//!   `md` and `ldm` (all default): the formats. Without the default features, a
+//! - `ntfs`, `fat`, `exfat`, `ext`, `apfs`, `btrfs`, `f2fs`, `qnx6`, `bitlocker`,
+//!   `lvm`, `md` and `ldm` (all default): the formats. Without the default features, a
 //!   program turns on the ones that it needs.
 //!
 //! # Mounting
@@ -84,8 +84,8 @@
 //! operating-system logical view by default; raw access is always explicit.
 //!
 //! The [`drivers`] layer supplies the parser adapters: NTFS, FAT12/16/32,
-//! `exFAT`, ext2/3/4, APFS, Btrfs, QNX6 Power-Safe, and `BitLocker` (which
-//! unlocks to NTFS).
+//! `exFAT`, ext2/3/4, APFS, Btrfs, F2FS, QNX6 Power-Safe, and `BitLocker`
+//! (which unlocks to NTFS).
 //! [`drivers::default_registry`] returns a [`driver::DriverRegistry`] with
 //! every driver that needs no configuration; `BitLocker` credentials ride
 //! on [`drivers::BitLockerDriver`], which
@@ -174,7 +174,7 @@ pub use fsmnt_driver_api as driver;
 pub use fsmnt_drivers as drivers;
 pub use fsmnt_hostfile::HostFile;
 pub use fsmnt_image::{
-    CopyError, CopyReport, ImageContainer, ImageFormat, ImageOpenError, ImageReader, ImageWriter,
+    CopyError, CopyReport, ImageContainer, ImageFormat, ImageOpenError, ImageReader, ImageWriter, NewImage,
     copy_media,
 };
 pub use fsmnt_proxy as proxy;

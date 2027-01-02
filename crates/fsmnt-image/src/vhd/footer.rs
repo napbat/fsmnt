@@ -1,13 +1,10 @@
-//! Fixed VHD files: the bytes of the disk, and then a footer.
-
-use fsmnt_parser_core::io::ReadAt;
+//! The footer of a new VHD.
 
 use super::VhdError;
 use super::format::{
-    DiskType, FOOTER_SIGNATURE, FOOTER_SIZE, Footer, SECTOR_SIZE, VERSION, checksum, is_disk_length,
+    DiskType, FOOTER_SIGNATURE, FOOTER_SIZE, SECTOR_SIZE, VERSION, checksum, is_disk_length,
 };
-use crate::ImageError;
-use crate::util::to_u64;
+use crate::util::put;
 
 /// What tells a new VHD from the others.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -23,38 +20,23 @@ pub struct VhdIdentity {
 impl VhdIdentity {
     /// Makes an identity from the clock and the random numbers of the host.
     pub(crate) fn from_host() -> Self {
-        use std::hash::{BuildHasher as _, RandomState};
-        use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-        /// The times of a VHD count from the start of the year 2000.
-        const EPOCH: Duration = Duration::from_hours(24 * 10_957);
-
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH + EPOCH)
-            .unwrap_or_default();
-        let mut unique_id = [0; 16];
-        for (half, number) in unique_id.as_chunks_mut().0.iter_mut().zip(0_u8..) {
-            *half = RandomState::new().hash_one((now, number)).to_be_bytes();
-        }
         Self {
-            created: u32::try_from(now.as_secs()).unwrap_or(u32::MAX),
-            unique_id,
+            created: vhd_time(std::time::SystemTime::now()),
+            unique_id: crate::util::random_bytes(),
         }
     }
 }
 
-/// Returns the length of the disk in a fixed VHD. Its bytes start at the start
-/// of the file.
-pub(crate) fn disk_length(reader: &impl ReadAt, file_length: u64) -> Result<u64, ImageError> {
-    let footer = Footer::load(reader, file_length)?;
-    if footer.disk_type != DiskType::Fixed {
-        return Err(VhdError::NotFixed.into());
-    }
-    // The writer must not reach the footer.
-    if footer.current_size > file_length.saturating_sub(to_u64(FOOTER_SIZE)) {
-        return Err(VhdError::OutOfBounds.into());
-    }
-    Ok(footer.current_size)
+/// Returns a time in seconds since the start of the year 2000, as a VHD states it.
+#[cfg(feature = "std")]
+pub(crate) fn vhd_time(time: std::time::SystemTime) -> u32 {
+    const EPOCH: std::time::Duration = std::time::Duration::from_hours(24 * 10_957);
+
+    let seconds = time
+        .duration_since(std::time::UNIX_EPOCH + EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    u32::try_from(seconds).unwrap_or(u32::MAX)
 }
 
 /// Checks that a VHD can have a disk of `length` bytes.
@@ -66,31 +48,33 @@ pub(crate) fn check_length(length: u64) -> Result<(), VhdError> {
     }
 }
 
-/// Makes the footer for a disk of `length` bytes.
-pub(crate) fn new_footer(
+/// Makes the footer for a disk of `length` bytes. The header of a dynamic or a
+/// differencing disk is at `header_offset`.
+pub(super) fn new_footer(
     length: u64,
     identity: VhdIdentity,
+    disk_type: DiskType,
+    header_offset: u64,
 ) -> Result<[u8; FOOTER_SIZE], VhdError> {
     check_length(length)?;
     let mut footer = [0; FOOTER_SIZE];
-    let mut put = |offset: usize, bytes: &[u8]| {
-        footer[offset..offset + bytes.len()].copy_from_slice(bytes);
-    };
+    let mut put = |offset, value: &[u8]| put(&mut footer, offset, value);
     put(0, FOOTER_SIGNATURE);
     // This bit is always set.
     put(8, &2_u32.to_be_bytes());
     put(12, &VERSION.to_be_bytes());
-    // A fixed disk has no other header.
-    put(16, &u64::MAX.to_be_bytes());
+    put(16, &header_offset.to_be_bytes());
     put(24, &identity.created.to_be_bytes());
-    put(28, b"fsmn");
+    // QEMU calculates the length from the geometry, which can be too small, except
+    // for the files of a program that it knows. This is the one of Windows.
+    put(28, b"win ");
     put(32, &0x0001_0000_u32.to_be_bytes());
     put(36, b"Wi2k");
     // The original size, and the current one.
     put(40, &length.to_be_bytes());
     put(48, &length.to_be_bytes());
     put(56, &geometry(length / SECTOR_SIZE));
-    put(60, &2_u32.to_be_bytes());
+    put(60, &disk_type.number().to_be_bytes());
     put(68, &identity.unique_id);
     let sum = checksum(&footer, 64);
     footer[64..68].copy_from_slice(&sum.to_be_bytes());

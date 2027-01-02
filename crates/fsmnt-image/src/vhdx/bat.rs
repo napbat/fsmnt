@@ -35,10 +35,6 @@ impl PayloadBlockIndex {
             .and_then(|value| value.checked_add(chunk_ratio))
             .ok_or(VhdxError::OutOfBounds)
     }
-
-    pub(super) const fn index_in_chunk(self, chunk_ratio: u64) -> u64 {
-        self.0 % chunk_ratio
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -48,6 +44,19 @@ pub(super) struct BatEntry {
 }
 
 impl BatEntry {
+    /// Returns the entry as the file has it.
+    pub(super) fn to_raw(self) -> u64 {
+        let state = match self.state {
+            PayloadState::NotPresent => 0,
+            PayloadState::Undefined => 1,
+            PayloadState::Zero => 2,
+            PayloadState::Unmapped => 3,
+            PayloadState::FullyPresent => 6,
+            PayloadState::PartiallyPresent => 7,
+        };
+        (self.file_offset / MIB) << 20 | state
+    }
+
     pub(super) fn parse(raw: u64) -> Result<Self, VhdxError> {
         if raw & 0x000f_fff8 != 0 {
             return Err(VhdxError::Invalid("reserved VHDX BAT bits are set"));
@@ -97,7 +106,8 @@ mod tests {
             ((4_u64 << 20) | 6, PayloadState::FullyPresent),
             ((4_u64 << 20) | 7, PayloadState::PartiallyPresent),
         ] {
-            assert_eq!(BatEntry::parse(raw).unwrap().state, expected);
+            let entry = BatEntry::parse(raw).unwrap();
+            assert_eq!((entry.state, entry.to_raw()), (expected, raw));
         }
         assert!(BatEntry::parse(4).is_err());
         assert!(BatEntry::parse(6).is_err());

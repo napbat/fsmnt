@@ -1,4 +1,4 @@
-//! Read-only VHDX transaction-log replay into a bounded in-memory overlay.
+//! The log of a VHDX: the writes that it holds, and new entries.
 
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
@@ -12,6 +12,8 @@ use tracing::debug;
 use super::VhdxError;
 use super::format::{Guid, Header, LOG_SECTOR_SIZE, MIB, checksum, guid_at};
 use crate::ImageError;
+use crate::pages::ChangedPage;
+use crate::util::put;
 
 const MAX_LOG_LENGTH: usize = 256 * 1024 * 1024;
 const ENTRY_HEADER_SIZE: usize = 64;
@@ -25,8 +27,62 @@ const OTHER_SECTOR_DESCRIPTOR_CAPACITY: usize = 128;
 /// would then read the whole log for each of them.
 const LOG_SEARCH_FACTOR: usize = 16;
 
+/// The most pages that one new entry can hold: the descriptors of this many are in
+/// its first sector.
+pub(super) const MAX_ENTRY_PAGES: usize = FIRST_SECTOR_DESCRIPTOR_CAPACITY;
+
+/// The fields of a new entry. It is the only one of its sequence, so its tail is its
+/// own place.
+pub(super) struct NewEntry {
+    pub(super) log_guid: Guid,
+    pub(super) sequence: u64,
+    /// Where the entry starts in the log.
+    pub(super) offset: u32,
+    /// The length of the file, which the device has.
+    pub(super) file_length: u64,
+}
+
+/// Makes a log entry with a new content for some sectors of 4096 bytes. `pages` has at
+/// most [`MAX_ENTRY_PAGES`].
+pub(super) fn new_entry(new: &NewEntry, pages: &[ChangedPage]) -> Result<Vec<u8>, OutOfMemory> {
+    let mut entry = try_zeroed((1 + pages.len()) * LOG_SECTOR_SIZE)?;
+    let length = u32::try_from(entry.len()).expect("an entry has a limit");
+    let count = u32::try_from(pages.len()).expect("an entry has a limit");
+    let (head, sectors) = entry.split_at_mut(LOG_SECTOR_SIZE);
+    put(head, 0, b"loge");
+    put(head, 8, &length.to_le_bytes());
+    put(head, 12, &new.offset.to_le_bytes());
+    put(head, 16, &new.sequence.to_le_bytes());
+    put(head, 24, &count.to_le_bytes());
+    put(head, 32, &new.log_guid.0);
+    put(head, 48, &new.file_length.to_le_bytes());
+    put(head, 56, &new.file_length.to_le_bytes());
+
+    let sequence = new.sequence.to_le_bytes();
+    for (index, (page, sector)) in pages
+        .iter()
+        .zip(sectors.as_chunks_mut::<LOG_SECTOR_SIZE>().0)
+        .enumerate()
+    {
+        // The descriptor holds the bytes that the marks of the sector replace.
+        let descriptor = ENTRY_HEADER_SIZE + index * DESCRIPTOR_SIZE;
+        put(head, descriptor, b"desc");
+        put(head, descriptor + 4, &page.bytes[LOG_SECTOR_SIZE - 4..]);
+        put(head, descriptor + 8, &page.bytes[..8]);
+        put(head, descriptor + 16, &page.start.to_le_bytes());
+        put(head, descriptor + 24, &sequence);
+        sector.copy_from_slice(&page.bytes);
+        put(sector, 0, b"data");
+        put(sector, 4, &sequence[4..]);
+        put(sector, LOG_SECTOR_SIZE - 4, &sequence[..4]);
+    }
+    let sum = checksum(&entry, 4);
+    put(&mut entry, 4, &sum.to_le_bytes());
+    Ok(entry)
+}
+
 #[derive(Debug)]
-enum OverlayRun {
+pub(super) enum OverlayRun {
     Data { offset: u64, bytes: Vec<u8> },
     Zero { offset: u64, length: u64 },
 }
@@ -44,6 +100,11 @@ impl LogOverlay {
             runs: Vec::new(),
             effective_file_length: file_length,
         }
+    }
+
+    /// Returns the writes in the order of the log.
+    pub(super) fn runs(&self) -> &[OverlayRun] {
+        &self.runs
     }
 
     pub(super) const fn effective_file_length(&self) -> u64 {
@@ -455,48 +516,7 @@ mod tests {
     use alloc::vec;
 
     use super::*;
-
-    fn data_log_entry(log_guid: Guid, file_offset: u64) -> Vec<u8> {
-        const ENTRY_LENGTH: usize = 2 * LOG_SECTOR_SIZE;
-        const SEQUENCE: u64 = 7;
-        let mut entry = vec![0_u8; ENTRY_LENGTH];
-        entry[..4].copy_from_slice(b"loge");
-        entry[8..12].copy_from_slice(
-            &u32::try_from(ENTRY_LENGTH)
-                .expect("log entry length fits u32")
-                .to_le_bytes(),
-        );
-        entry[12..16].copy_from_slice(&0_u32.to_le_bytes());
-        entry[16..24].copy_from_slice(&SEQUENCE.to_le_bytes());
-        entry[24..28].copy_from_slice(&1_u32.to_le_bytes());
-        entry[32..48].copy_from_slice(&log_guid.0);
-        entry[48..56].copy_from_slice(&(8 * MIB).to_le_bytes());
-        entry[56..64].copy_from_slice(&(8 * MIB).to_le_bytes());
-
-        let descriptor = &mut entry[ENTRY_HEADER_SIZE..ENTRY_HEADER_SIZE + DESCRIPTOR_SIZE];
-        descriptor[..4].copy_from_slice(b"desc");
-        descriptor[4..8].copy_from_slice(&[0xf1, 0xf2, 0xf3, 0xf4]);
-        descriptor[8..16].copy_from_slice(&[0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8]);
-        descriptor[16..24].copy_from_slice(&file_offset.to_le_bytes());
-        descriptor[24..32].copy_from_slice(&SEQUENCE.to_le_bytes());
-
-        let data = &mut entry[LOG_SECTOR_SIZE..2 * LOG_SECTOR_SIZE];
-        data[..4].copy_from_slice(b"data");
-        data[4..8].copy_from_slice(
-            &u32::try_from(SEQUENCE >> 32)
-                .expect("high sequence bits fit u32")
-                .to_le_bytes(),
-        );
-        data[8..LOG_SECTOR_SIZE - 4].fill(0x5a);
-        data[LOG_SECTOR_SIZE - 4..].copy_from_slice(
-            &u32::try_from(SEQUENCE & u64::from(u32::MAX))
-                .expect("low sequence bits fit u32")
-                .to_le_bytes(),
-        );
-        let sum = checksum(&entry, 4);
-        entry[4..8].copy_from_slice(&sum.to_le_bytes());
-        entry
-    }
+    use crate::pages::Pages;
 
     #[test]
     fn calculates_descriptor_sector_boundaries() {
@@ -592,32 +612,47 @@ mod tests {
     }
 
     #[test]
-    fn validates_and_reconstructs_a_data_log_entry() {
-        const FILE_OFFSET: u64 = 4 * MIB;
+    fn a_new_entry_gives_its_pages_back() {
+        let pages = Pages::new(LOG_SECTOR_SIZE);
+        let load = |start: u64, bytes: &mut [u8]| {
+            for (byte, value) in bytes.iter_mut().zip((0..=u8::MAX).cycle().skip(7)) {
+                *byte = value;
+            }
+            bytes[..8].copy_from_slice(&start.to_le_bytes());
+            Ok(())
+        };
+        for start in [4 * MIB, 5 * MIB] {
+            pages.change(start, load, |_| ()).expect("page");
+        }
+        let pages = pages.changed().expect("pages");
         let log_guid = Guid([0x42; 16]);
-        let entry = data_log_entry(log_guid, FILE_OFFSET);
-        let info = validate_entry(&entry, 0, entry.len(), log_guid).expect("valid log entry");
-        let entries = scan_valid_entries(&entry, log_guid).expect("scan the log");
-        let active = find_active_sequence(&entries, entry.len()).expect("memory");
-        assert_eq!(active.expect("active log sequence").1, 1);
+        let new = NewEntry {
+            log_guid,
+            sequence: (3 << 32) | 9,
+            offset: 4096,
+            file_length: 8 * MIB,
+        };
+        let mut log = vec![0; 8 * LOG_SECTOR_SIZE];
+        let entry = new_entry(&new, &pages).expect("entry");
+        log[LOG_SECTOR_SIZE..][..entry.len()].copy_from_slice(&entry);
 
+        let entries = scan_valid_entries(&log, log_guid).expect("scan the log");
+        let active = find_active_sequence(&entries, log.len()).expect("memory");
+        let (entry, count) = active.expect("active log sequence");
+        assert_eq!((entry.sequence, count), (new.sequence, 1));
         let mut runs = Vec::new();
-        append_entry_runs(&entry, &info, &mut runs).expect("reconstruct log write");
+        append_entry_runs(&log, entry, &mut runs).expect("reconstruct log write");
         let overlay = LogOverlay {
             runs,
-            effective_file_length: 8 * MIB,
+            effective_file_length: entry.last_file_offset,
         };
-        let mut restored = vec![0_u8; LOG_SECTOR_SIZE];
-        overlay.patch(&mut restored, FILE_OFFSET);
-        assert_eq!(
-            &restored[..8],
-            &[0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8]
-        );
-        assert!(
-            restored[8..LOG_SECTOR_SIZE - 4]
-                .iter()
-                .all(|byte| *byte == 0x5a)
-        );
-        assert_eq!(&restored[LOG_SECTOR_SIZE - 4..], &[0xf1, 0xf2, 0xf3, 0xf4]);
+        for page in &pages {
+            let mut restored = vec![0_u8; LOG_SECTOR_SIZE];
+            overlay.patch(&mut restored, page.start);
+            assert!(restored == page.bytes);
+        }
+
+        log[2 * LOG_SECTOR_SIZE + 100] ^= 1;
+        assert!(scan_valid_entries(&log, log_guid).expect("scan").is_empty());
     }
 }

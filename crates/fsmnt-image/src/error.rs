@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use fsmnt_parser_core::io::{self, ErrorKind};
 use fsmnt_parser_core::memory::OutOfMemory;
+use fsmnt_parser_core::sync::LockError;
 
 use crate::layer::CHAIN_LIMIT;
 use crate::{ImageFormat, VhdError, VhdxError};
@@ -39,6 +40,24 @@ pub enum ImageError {
     /// The parent is not the disk that the differencing disk was made from.
     #[error("the identifier or the size of the parent image does not match")]
     ParentMismatch,
+    /// The parent file has another time than the one that the differencing disk states,
+    /// so its content can be another one. Only a VHD states a time.
+    #[error("the parent image changed after the differencing image was made")]
+    ParentChanged,
+    /// A new differencing image needs a parent that does not change.
+    #[error("the parent of a new differencing image must be open only for reading")]
+    OpenParentForReading,
+    /// The image was opened without changes in mind.
+    #[error("the image is open only for reading")]
+    OpenedReadOnly,
+    /// A new image cannot have these properties.
+    #[error("a new {format} image cannot be made: {reason}")]
+    InvalidOptions {
+        /// The format of the new image.
+        format: ImageFormat,
+        /// The property that the format does not have.
+        reason: &'static str,
+    },
     /// The chain of parents is too long.
     #[error("the chain of parent images has more than {CHAIN_LIMIT} layers")]
     ParentChainTooDeep,
@@ -53,6 +72,9 @@ pub enum ImageError {
     /// Another program changes the image.
     #[error("another program changes the image")]
     InUse,
+    /// A writer without `std` needs the locks of the system.
+    #[error("{0}")]
+    Lock(#[source] LockError),
     /// The memory for a table of the image could not be allocated.
     #[error("out of memory")]
     OutOfMemory,
@@ -64,6 +86,15 @@ impl From<OutOfMemory> for ImageError {
     }
 }
 
+impl From<LockError> for ImageError {
+    fn from(error: LockError) -> Self {
+        match error {
+            LockError::OutOfMemory => Self::OutOfMemory,
+            error @ LockError::NoSource => Self::Lock(error),
+        }
+    }
+}
+
 /// The [`ImageError`] stays in the I/O error, if it has a place for a cause.
 impl From<ImageError> for io::Error {
     fn from(error: ImageError) -> Self {
@@ -72,6 +103,10 @@ impl From<ImageError> for io::Error {
             ImageError::Vhd(VhdError::OutOfBounds) | ImageError::Vhdx(VhdxError::OutOfBounds) => {
                 ErrorKind::UnexpectedEof
             }
+            ImageError::OutOfMemory => ErrorKind::OutOfMemory,
+            ImageError::OpenedReadOnly
+            | ImageError::InvalidOptions { .. }
+            | ImageError::Lock(_) => ErrorKind::InvalidInput,
             _ => ErrorKind::InvalidData,
         };
         kind.with_error(error)

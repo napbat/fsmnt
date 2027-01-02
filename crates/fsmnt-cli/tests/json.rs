@@ -399,3 +399,32 @@ fn list_refuses_what_it_cannot_list() {
         assert_eq!(output.stdout, b"", "{arguments:?}");
     }
 }
+
+#[test]
+fn an_image_becomes_a_virtual_disk_without_its_zeros() {
+    let (directory, path) = image_file();
+    let source = path.to_str().expect("UTF-8 path");
+    let length = std::fs::metadata(&path).expect("image").len();
+    let expected = document(&fsmnt(&["--json", "partitions", source]));
+    assert_ne!(expected["partitions"][0], Value::Null);
+    for (name, options, format) in [
+        ("disk.vhdx", &[][..], "VHDX"),
+        ("disk.vhd", &[], "VHD"),
+        ("fixed.vhd", &["--fixed"], "VHD"),
+    ] {
+        let target = directory.path().join(name);
+        let output = target.to_str().expect("UTF-8 path");
+        let arguments = [&["--json", "image", source, output, "--verify"], options].concat();
+        let document = document(&fsmnt(&arguments));
+        assert_eq!(document["format"], format, "{name}");
+        assert_eq!(document["verified"], true, "{name}");
+        assert_eq!(document["size_bytes"], length, "{name}");
+
+        let found = self::document(&fsmnt(&["--json", "partitions", output]));
+        assert_eq!(found["partitions"], expected["partitions"], "{name}");
+    }
+    let refused = directory.path().join("fixed.vhdx");
+    let refused = refused.to_str().expect("UTF-8 path");
+    let output = fsmnt(&["image", source, refused, "--fixed"]);
+    assert!(!output.status.success(), "a VHDX has no fixed size");
+}

@@ -17,9 +17,9 @@ pub(crate) const FOOTER_SIZE: usize = 512;
 pub(super) const FOOTER_SIGNATURE: &[u8; 8] = b"conectix";
 pub(super) const VERSION: u32 = 0x0001_0000;
 pub(super) const MAX_DISK_LENGTH: u64 = 2 * 1024 * 1024 * 1024 * 1024;
-const DYNAMIC_HEADER_SIZE: usize = 1024;
+pub(super) const DYNAMIC_HEADER_SIZE: usize = 1024;
 const MAX_BLOCK_SIZE: u32 = 256 * 1024 * 1024;
-const MAX_PARENT_LOCATOR_BYTES: u32 = 64 * 1024;
+pub(super) const MAX_PARENT_LOCATOR_BYTES: u32 = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum DiskType {
@@ -28,26 +28,40 @@ pub(super) enum DiskType {
     Differencing,
 }
 
+impl DiskType {
+    pub(super) const fn number(self) -> u32 {
+        match self {
+            Self::Fixed => 2,
+            Self::Dynamic => 3,
+            Self::Differencing => 4,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Footer {
-    data_offset: u64,
+    pub(super) data_offset: u64,
     pub(super) current_size: u64,
     pub(super) disk_type: DiskType,
     pub(super) unique_id: [u8; 16],
 }
 
 impl Footer {
-    /// Reads the footer at the end of the file, or else its copy at the start.
-    pub(super) fn load(reader: &impl ReadAt, file_length: u64) -> Result<Self, ImageError> {
+    /// Reads the footer at the end of the file, or else its copy at the start. Also
+    /// returns its bytes, and whether it is at the end.
+    pub(super) fn load(
+        reader: &impl ReadAt,
+        file_length: u64,
+    ) -> Result<(Self, Vec<u8>, bool), ImageError> {
         let start = file_length
             .checked_sub(to_u64(FOOTER_SIZE))
             .ok_or(VhdError::InvalidFooter(
                 "container is shorter than 512 bytes",
             ))?;
-        let mut bytes = [0; FOOTER_SIZE];
+        let mut bytes = try_zeroed(FOOTER_SIZE)?;
         reader.read_exact_at(start, &mut bytes)?;
         let error = match Self::parse(&bytes) {
-            Ok(footer) => return Ok(footer),
+            Ok(footer) => return Ok((footer, bytes, true)),
             Err(error) => error,
         };
         reader.read_exact_at(0, &mut bytes)?;
@@ -59,10 +73,11 @@ impl Footer {
         if footer.disk_type == DiskType::Fixed {
             return Err(error.into());
         }
-        Ok(footer)
+        Ok((footer, bytes, false))
     }
 
-    pub(super) fn parse(bytes: &[u8; FOOTER_SIZE]) -> Result<Self, VhdError> {
+    /// Reads the fields of `bytes`, which is a whole footer.
+    fn parse(bytes: &[u8]) -> Result<Self, VhdError> {
         if !bytes.starts_with(FOOTER_SIGNATURE) {
             return Err(VhdError::InvalidFooter("missing conectix cookie"));
         }
@@ -106,6 +121,8 @@ pub(super) struct DynamicHeader {
     pub(super) max_table_entries: u32,
     pub(super) block_size: u32,
     pub(super) parent_unique_id: [u8; 16],
+    /// When the parent file changed the last time. Zero if nobody knows it.
+    pub(super) parent_modified: u32,
     parent_name: String,
     locators: Vec<ParentLocator>,
 }
@@ -178,6 +195,7 @@ impl DynamicHeader {
             max_table_entries: be_u32(bytes, 28),
             block_size,
             parent_unique_id: array_at(bytes, 40),
+            parent_modified: be_u32(bytes, 56),
             parent_name: decode_utf16(&bytes[64..576], u16::from_be_bytes)?,
             locators,
         })

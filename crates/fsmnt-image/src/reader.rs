@@ -47,7 +47,7 @@ impl ImageReader {
     /// or the structures of the container are not valid.
     pub fn from_reader(reader: impl ReadAt + 'static) -> Result<Self, ImageError> {
         let inner: Box<dyn ImageContainer> = match ImageFormat::detect(&reader)? {
-            ImageFormat::Raw => Box::new(PlainMedia::with_format(reader, ImageFormat::Raw)?),
+            ImageFormat::Raw => Box::new(PlainMedia::open(reader)?),
             ImageFormat::Vhd => Box::new(VirtualDisk::new(VhdLayer::open(reader)?)?),
             ImageFormat::Vhdx => Box::new(VirtualDisk::new(VhdxLayer::open(reader)?)?),
             ImageFormat::Ewf => return Err(ImageError::NeedsPath(ImageFormat::Ewf)),
@@ -116,10 +116,10 @@ fn open_file(path: &Path) -> Result<Box<dyn ImageContainer>, ImageError> {
     let file = HostFile::open(path)?;
     lock::wait_for_writer(file.file())?;
     Ok(match detect(path, &file)? {
-        ImageFormat::Raw => Box::new(PlainMedia::with_format(file, ImageFormat::Raw)?),
+        ImageFormat::Raw => Box::new(PlainMedia::open(file)?),
         ImageFormat::Ewf => Box::new(EwfImageReader::open(path)?),
-        ImageFormat::Vhd => Box::new(chain::open(path, file, VhdLayer::open)?),
-        ImageFormat::Vhdx => Box::new(chain::open(path, file, VhdxLayer::open)?),
+        ImageFormat::Vhd => Box::new(chain::open(path, VhdLayer::open(file)?, VhdLayer::open)?),
+        ImageFormat::Vhdx => Box::new(chain::open(path, VhdxLayer::open(file)?, VhdxLayer::open)?),
     })
 }
 

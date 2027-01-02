@@ -1,27 +1,36 @@
 //! The layer of a Microsoft VHDX file.
 
 mod bat;
+mod create;
 mod format;
+mod journal;
 mod log;
+mod write;
 
-use alloc::vec::Vec;
 use core::fmt;
 
+use fsmnt_parser_core::bytes::le_u64;
 use fsmnt_parser_core::io::ReadAt;
-use fsmnt_parser_core::memory::{Spare, try_zeroed};
+use fsmnt_parser_core::memory::try_zeroed;
+use spin::Mutex;
 
-use crate::util::{in_block, sector_run, to_u64};
+use crate::pages::Pages;
+use crate::util::{BitOrder, bytes_of, in_block, read_or_zero, sectors, to_u64};
 use crate::{ImageError, ImageFormat, ImageLayer, LayerRead, ParentPath};
 use bat::{BatEntry, PayloadBlockIndex, PayloadState, SectorBitmapState};
+pub use create::NewVhdx;
 pub use format::Guid;
-use format::{HEADER_REGION_SIZE, HEADER_SIZE, MIB, ParentLocator, Region, Regions};
+use format::{HEADER_REGION_SIZE, HEADER_SIZE, Header, MIB, ParentLocator, Region, Regions};
 use log::LogOverlay;
+use write::Changes;
 
 /// The first bytes of a VHDX file.
 pub(crate) const SIGNATURE: [u8; 8] = *b"vhdxfile";
 
 const BAT_ENTRY_SIZE: u64 = 8;
 const SECTOR_BITMAP_BLOCK_SIZE: u64 = MIB;
+/// The length of a page of the tables, which is also the unit of the log.
+const PAGE: usize = format::LOG_SECTOR_SIZE;
 
 /// Why the structures of a VHDX are not valid.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -52,21 +61,27 @@ pub enum VhdxError {
 /// A fixed, a dynamic or a differencing VHDX file.
 ///
 /// If the file was not closed cleanly, its log has writes that are not in place
-/// yet. The layer replays them in memory and does not change the file.
+/// yet. [`open`](Self::open) replays them in memory and does not change the file.
+///
+/// For changes, use [`open_for_changes`](Self::open_for_changes) or
+/// [`create`](Self::create). The changes of the block table and of the sector bitmaps
+/// go through the log.
 pub struct VhdxLayer<R> {
     container: Container<R>,
     length: u64,
+    disk_id: Guid,
+    /// Changes with the content, so a differencing disk knows whether this is still
+    /// its parent.
     data_write_guid: Guid,
     block_size: u64,
     logical_sector_size: u64,
     chunk_ratio: u64,
     regions: Regions,
     log_region: Option<Region>,
-    /// Parts of the block table from the last requests.
-    table_pages: Spare<Page>,
-    /// Parts of the sector bitmaps from the last requests.
-    bitmap_pages: Spare<Page>,
+    table: Pages,
+    bitmaps: Pages,
     parent: Option<ParentLocator>,
+    changes: Option<Changes>,
 }
 
 impl<R> fmt::Debug for VhdxLayer<R> {
@@ -86,6 +101,11 @@ impl<R: ReadAt> VhdxLayer<R> {
     ///
     /// Returns an error if the reader fails or the structures are not valid.
     pub fn open(reader: R) -> Result<Self, ImageError> {
+        Self::load(reader).map(|(layer, _)| layer)
+    }
+
+    /// Opens the file. Also returns the header, which only a writer needs.
+    fn load(reader: R) -> Result<(Self, Header), ImageError> {
         let file_length = reader.size()?;
         if file_length < HEADER_REGION_SIZE {
             return Err(
@@ -103,6 +123,7 @@ impl<R: ReadAt> VhdxLayer<R> {
         let container = Container {
             reader,
             file_length,
+            end: Mutex::new(overlay.effective_file_length()),
             overlay,
         };
         let length =
@@ -111,9 +132,10 @@ impl<R: ReadAt> VhdxLayer<R> {
         container.read(regions.metadata.offset, &mut metadata)?;
         let metadata = format::parse_metadata(&metadata)?;
         format::validate_bat_capacity(regions.bat, &metadata)?;
-        Ok(Self {
+        let layer = Self {
             container,
             length: metadata.virtual_disk_size,
+            disk_id: metadata.disk_id,
             data_write_guid: header.data_write_guid,
             block_size: u64::from(metadata.block_size),
             logical_sector_size: u64::from(metadata.logical_sector_size),
@@ -123,10 +145,12 @@ impl<R: ReadAt> VhdxLayer<R> {
                 offset: header.log_offset,
                 length: header.log_length,
             }),
-            table_pages: Spare::new(),
-            bitmap_pages: Spare::new(),
+            table: Pages::new(PAGE),
+            bitmaps: Pages::new(PAGE),
             parent: metadata.parent,
-        })
+            changes: None,
+        };
+        Ok((layer, header))
     }
 
     /// Returns whether a partially present block holds the sector at `offset`, and
@@ -144,44 +168,57 @@ impl<R: ReadAt> VhdxLayer<R> {
             );
         }
         self.validate_allocated_block(data_start, self.block_size)?;
-        let block = PayloadBlockIndex(offset / self.block_size);
-        let bitmap = self.read_bat_entry(block.sector_bitmap_bat_index(self.chunk_ratio)?)?;
-        if bitmap.sector_bitmap_state()? != SectorBitmapState::Present {
-            return Err(
-                VhdxError::Invalid("partially-present VHDX block has no sector bitmap").into(),
-            );
-        }
-        self.validate_allocated_block(bitmap.file_offset, SECTOR_BITMAP_BLOCK_SIZE)?;
-
-        // One bitmap serves all blocks of a chunk.
-        let sector_size = self.logical_sector_size;
-        let disk_start = offset - offset % self.block_size;
-        let chunk_start = disk_start - block.index_in_chunk(self.chunk_ratio) * self.block_size;
-        with_page(&self.bitmap_pages, |page| {
-            sector_run(offset, length, sector_size, |offset| {
-                let sector = (offset - chunk_start) / sector_size;
-                let [byte] = page.read(&self.container, bitmap.file_offset + sector / 8)?;
-                Ok(byte & (1 << (sector % 8)) != 0)
-            })
-        })
+        let map = self.sector_map(offset)?;
+        let map = map.ok_or(VhdxError::Invalid(
+            "partially-present VHDX block has no sector bitmap",
+        ))?;
+        let wanted = sectors(offset % self.chunk_size(), length, self.logical_sector_size);
+        let (is_present, count) =
+            self.bitmaps
+                .bit_run(self.container.load(), map, wanted, BitOrder::LowFirst)?;
+        let length = bytes_of(offset, length, count, self.logical_sector_size);
+        Ok((is_present, length))
     }
 
-    fn read_bat_entry(&self, index: u64) -> Result<BatEntry, ImageError> {
+    /// Returns where the bitmap for the chunk with `offset` starts in the file, if it is
+    /// there. One bitmap serves all blocks of a chunk.
+    fn sector_map(&self, offset: u64) -> Result<Option<u64>, ImageError> {
+        let block = PayloadBlockIndex(offset / self.block_size);
+        let entry = self.bat_entry(block.sector_bitmap_bat_index(self.chunk_ratio)?)?;
+        if entry.sector_bitmap_state()? != SectorBitmapState::Present {
+            return Ok(None);
+        }
+        self.validate_allocated_block(entry.file_offset, SECTOR_BITMAP_BLOCK_SIZE)?;
+        Ok(Some(entry.file_offset))
+    }
+
+    /// Returns the number of bytes on the disk that one sector bitmap describes.
+    fn chunk_size(&self) -> u64 {
+        self.chunk_ratio * self.block_size
+    }
+
+    /// Returns the page of the table with an entry, and its place there.
+    fn entry_place(&self, index: u64) -> Result<(u64, usize), VhdxError> {
         let start = index
             .checked_mul(BAT_ENTRY_SIZE)
             .filter(|start| start + BAT_ENTRY_SIZE <= u64::from(self.regions.bat.length))
             .ok_or(VhdxError::OutOfBounds)?;
-        let bytes = with_page(&self.table_pages, |page| {
-            page.read(&self.container, self.regions.bat.offset + start)
-        })?;
-        Ok(BatEntry::parse(u64::from_le_bytes(bytes))?)
+        Ok(self.table.locate(self.regions.bat.offset + start))
+    }
+
+    fn bat_entry(&self, index: u64) -> Result<BatEntry, ImageError> {
+        let (page, place) = self.entry_place(index)?;
+        let raw = self
+            .table
+            .with(page, self.container.load(), |bytes| le_u64(bytes, place))?;
+        Ok(BatEntry::parse(raw)?)
     }
 
     /// Checks that a block is in the file, and not over a structure.
     fn validate_allocated_block(&self, offset: u64, length: u64) -> Result<(), VhdxError> {
         if offset
             .checked_add(length)
-            .is_none_or(|end| end > self.container.overlay.effective_file_length())
+            .is_none_or(|end| end > self.container.end())
         {
             return Err(VhdxError::OutOfBounds);
         }
@@ -224,7 +261,7 @@ impl<R: ReadAt> ImageLayer for VhdxLayer<R> {
     fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<LayerRead, ImageError> {
         let length = in_block(offset, buffer.len(), self.block_size);
         let block = PayloadBlockIndex(offset / self.block_size);
-        let entry = self.read_bat_entry(block.bat_index(self.chunk_ratio)?)?;
+        let entry = self.bat_entry(block.bat_index(self.chunk_ratio)?)?;
         let (is_present, length) = match entry.state {
             PayloadState::NotPresent => (false, length),
             PayloadState::Undefined | PayloadState::Zero | PayloadState::Unmapped => {
@@ -248,78 +285,40 @@ impl<R: ReadAt> ImageLayer for VhdxLayer<R> {
     }
 }
 
-/// The length of a [`Page`].
-const PAGE: usize = 4096;
-
-/// A part of a table in the file.
-struct Page {
-    /// Where the part starts in the file. `None` if the bytes are not valid.
-    start: Option<u64>,
-    bytes: Vec<u8>,
-}
-
-impl Page {
-    /// Returns a field of a table. The field is inside one page, because the
-    /// tables start at a whole MiB and the length of a field divides the page.
-    fn read<const N: usize>(
-        &mut self,
-        container: &Container<impl ReadAt>,
-        offset: u64,
-    ) -> Result<[u8; N], ImageError> {
-        let inside = offset % to_u64(PAGE);
-        let start = offset - inside;
-        if self.start != Some(start) {
-            self.start = None;
-            container.read(start, &mut self.bytes)?;
-            self.start = Some(start);
-        }
-        let field = usize::try_from(inside)
-            .ok()
-            .and_then(|inside| self.bytes.get(inside..)?.first_chunk());
-        Ok(*field.ok_or(VhdxError::OutOfBounds)?)
-    }
-}
-
-/// Lends a spare page to `work`.
-fn with_page<T>(
-    pages: &Spare<Page>,
-    work: impl FnOnce(&mut Page) -> Result<T, ImageError>,
-) -> Result<T, ImageError> {
-    let mut page = match pages.take() {
-        Some(page) => page,
-        None => Page {
-            start: None,
-            bytes: try_zeroed(PAGE)?,
-        },
-    };
-    let result = work(&mut page);
-    pages.put(page);
-    result
-}
-
 /// The file with the writes of its log in place.
 struct Container<R> {
     reader: R,
+    /// The length of the file at the open.
     file_length: u64,
+    /// Where the next block can start: the length with the log and with new blocks. The
+    /// bytes after the real end of the file are zeros.
+    end: Mutex<u64>,
     overlay: LogOverlay,
 }
 
 impl<R: ReadAt> Container<R> {
+    fn end(&self) -> u64 {
+        *self.end.lock()
+    }
+
     fn read(&self, offset: u64, buffer: &mut [u8]) -> Result<(), ImageError> {
         let end = offset.checked_add(to_u64(buffer.len()));
-        if end.is_none_or(|end| end > self.overlay.effective_file_length()) {
+        if end.is_none_or(|end| end > self.end()) {
             return Err(VhdxError::OutOfBounds.into());
         }
-        // The log can make the file longer. The new part has zeros.
+        // A file that is shorter than at the open is an error.
         let stored = self.file_length.saturating_sub(offset);
         let stored = usize::try_from(stored).map_or(buffer.len(), |left| left.min(buffer.len()));
         let (stored, added) = buffer.split_at_mut(stored);
-        if !stored.is_empty() {
-            self.reader.read_exact_at(offset, stored)?;
-        }
-        added.fill(0);
+        self.reader.read_exact_at(offset, stored)?;
+        read_or_zero(&self.reader, offset + to_u64(stored.len()), added)?;
         self.overlay.patch(buffer, offset);
         Ok(())
+    }
+
+    /// Returns the function that reads a page.
+    fn load(&self) -> impl Fn(u64, &mut [u8]) -> Result<(), ImageError> + use<'_, R> {
+        |start, bytes| self.read(start, bytes)
     }
 }
 

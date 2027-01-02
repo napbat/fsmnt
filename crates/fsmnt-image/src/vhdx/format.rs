@@ -19,14 +19,16 @@ pub(super) const HEADER_REGION_SIZE: u64 = MIB;
 /// The part of the header region that has content.
 pub(super) const HEADER_SIZE: usize = REGION_TABLE2_OFFSET + REGION_TABLE_SIZE;
 pub(super) const LOG_SECTOR_SIZE: usize = 4096;
-const ACTIVE_HEADER_SIZE: usize = 4096;
-const REGION_TABLE_SIZE: usize = 64 * 1024;
-const REGION_TABLE1_OFFSET: usize = 192 * 1024;
-const REGION_TABLE2_OFFSET: usize = 256 * 1024;
+/// Where the two copies of the header start.
+pub(super) const HEADER_OFFSETS: [usize; 2] = [64 * 1024, 128 * 1024];
+pub(super) const ACTIVE_HEADER_SIZE: usize = 4096;
+pub(super) const REGION_TABLE_SIZE: usize = 64 * 1024;
+pub(super) const REGION_TABLE1_OFFSET: usize = 192 * 1024;
+pub(super) const REGION_TABLE2_OFFSET: usize = 256 * 1024;
 const MAX_REGION_ENTRIES: usize = 2047;
 const MAX_METADATA_ENTRIES: usize = 2047;
 const MAX_METADATA_REGION_SIZE: usize = 16 * 1024 * 1024;
-const MAX_VIRTUAL_SIZE: u64 = 64 * 1024 * 1024 * 1024 * 1024;
+pub(super) const MAX_VIRTUAL_SIZE: u64 = 64 * 1024 * 1024 * 1024 * 1024;
 
 /// A GUID in the byte order of a VHDX file: the first three groups are
 /// little-endian.
@@ -34,7 +36,7 @@ const MAX_VIRTUAL_SIZE: u64 = 64 * 1024 * 1024 * 1024 * 1024;
 pub struct Guid(pub [u8; 16]);
 
 impl Guid {
-    const ZERO: Self = Self([0; 16]);
+    pub(super) const ZERO: Self = Self([0; 16]);
 
     /// Returns whether the field with this GUID is not in use.
     pub(super) fn is_zero(self) -> bool {
@@ -112,6 +114,10 @@ pub(super) const VHDX_LOCATOR_TYPE_GUID: Guid = Guid([
 
 #[derive(Clone, Debug)]
 pub(super) struct Header {
+    /// Counts the changes of the header. The newer of the two copies counts.
+    pub(super) sequence: u64,
+    /// Where this copy starts in the file.
+    pub(super) offset: usize,
     pub(super) data_write_guid: Guid,
     pub(super) log_guid: Guid,
     pub(super) log_length: u32,
@@ -154,6 +160,7 @@ pub(super) struct Regions {
 pub(super) struct Metadata {
     pub(super) block_size: u32,
     pub(super) virtual_disk_size: u64,
+    pub(super) disk_id: Guid,
     pub(super) logical_sector_size: u32,
     pub(super) parent: Option<ParentLocator>,
 }
@@ -207,7 +214,7 @@ struct MetadataFields {
     block_size: Option<u32>,
     has_parent: bool,
     virtual_disk_size: Option<u64>,
-    has_virtual_disk_id: bool,
+    virtual_disk_id: Option<Guid>,
     logical_sector_size: Option<u32>,
     physical_sector_size: Option<u32>,
     parent: Option<ParentLocator>,
@@ -218,28 +225,28 @@ pub(super) fn parse_active_header(prefix: &[u8]) -> Result<Header, VhdxError> {
     if !prefix.starts_with(&super::SIGNATURE) {
         return Err(VhdxError::Invalid("missing VHDX file signature"));
     }
-    let first = parse_header(&prefix[64 * 1024..64 * 1024 + ACTIVE_HEADER_SIZE]);
-    let second = parse_header(&prefix[128 * 1024..128 * 1024 + ACTIVE_HEADER_SIZE]);
+    let [first, second] = HEADER_OFFSETS.map(|offset| parse_header(prefix, offset));
     match (first, second) {
-        (Ok((first, first_sequence)), Ok((second, second_sequence))) => {
-            if first_sequence == second_sequence {
+        (Ok(first), Ok(second)) => {
+            if first.sequence == second.sequence {
                 return Err(VhdxError::Invalid(
                     "both VHDX headers have the same sequence number",
                 ));
             }
-            if first_sequence > second_sequence {
+            if first.sequence > second.sequence {
                 Ok(first)
             } else {
                 Ok(second)
             }
         }
-        (Ok((header, _)), Err(_)) | (Err(_), Ok((header, _))) => Ok(header),
+        (Ok(header), Err(_)) | (Err(_), Ok(header)) => Ok(header),
         (Err(first), Err(_)) => Err(first),
     }
 }
 
-fn parse_header(bytes: &[u8]) -> Result<(Header, u64), VhdxError> {
-    if bytes.len() != ACTIVE_HEADER_SIZE || bytes[..4] != *b"head" {
+fn parse_header(prefix: &[u8], offset: usize) -> Result<Header, VhdxError> {
+    let bytes = &prefix[offset..offset + ACTIVE_HEADER_SIZE];
+    if bytes[..4] != *b"head" {
         return Err(VhdxError::Invalid("invalid VHDX header signature"));
     }
     validate_crc32c(bytes, 4, "VHDX header")?;
@@ -260,15 +267,14 @@ fn parse_header(bytes: &[u8]) -> Result<(Header, u64), VhdxError> {
             "VHDX log offset or length is not 1 MiB-aligned",
         ));
     }
-    Ok((
-        Header {
-            data_write_guid: guid_at(bytes, 32),
-            log_guid,
-            log_length,
-            log_offset,
-        },
+    Ok(Header {
         sequence,
-    ))
+        offset,
+        data_write_guid: guid_at(bytes, 32),
+        log_guid,
+        log_length,
+        log_offset,
+    })
 }
 
 pub(super) fn parse_regions(
@@ -463,7 +469,9 @@ fn parse_metadata_item(
             fields.has_parent = parameters & 2 != 0;
         }
         MetadataItemKind::VirtualDiskSize => fields.virtual_disk_size = Some(le_u64(item, 0)),
-        MetadataItemKind::VirtualDiskId => fields.has_virtual_disk_id = true,
+        MetadataItemKind::VirtualDiskId => {
+            fields.virtual_disk_id = Some(guid_at(item, 0));
+        }
         MetadataItemKind::LogicalSectorSize => fields.logical_sector_size = Some(le_u32(item, 0)),
         MetadataItemKind::PhysicalSectorSize => {
             fields.physical_sector_size = Some(le_u32(item, 0));
@@ -490,9 +498,9 @@ fn finish_metadata(fields: MetadataFields) -> Result<Metadata, VhdxError> {
     let physical_sector_size = fields.physical_sector_size.ok_or(VhdxError::Invalid(
         "VHDX PhysicalSectorSize metadata is missing",
     ))?;
-    if !fields.has_virtual_disk_id {
-        return Err(VhdxError::Invalid("VHDX VirtualDiskId metadata is missing"));
-    }
+    let disk_id = fields
+        .virtual_disk_id
+        .ok_or(VhdxError::Invalid("VHDX VirtualDiskId metadata is missing"))?;
     if !matches!(logical_sector_size, 512 | 4096)
         || !matches!(physical_sector_size, 512 | 4096)
         || virtual_disk_size == 0
@@ -510,6 +518,7 @@ fn finish_metadata(fields: MetadataFields) -> Result<Metadata, VhdxError> {
     Ok(Metadata {
         block_size,
         virtual_disk_size,
+        disk_id,
         logical_sector_size,
         parent,
     })
@@ -594,24 +603,31 @@ fn decode_utf16_range(bytes: &[u8], offset: usize, length: usize) -> Result<Stri
     Ok(decode_utf16(units)?.ok_or(invalid)?)
 }
 
-pub(super) fn validate_bat_capacity(region: Region, metadata: &Metadata) -> Result<(), VhdxError> {
-    let payload_count = metadata
-        .virtual_disk_size
-        .div_ceil(u64::from(metadata.block_size));
-    let chunk_ratio = chunk_ratio(metadata)?;
-    let payload_entry_count = payload_count
-        .checked_add(payload_count.saturating_sub(1) / chunk_ratio)
-        .ok_or(VhdxError::OutOfBounds)?;
-    let entry_count = if metadata.parent.is_some() {
-        payload_count
-            .div_ceil(chunk_ratio)
-            .checked_mul(chunk_ratio + 1)
-            .ok_or(VhdxError::OutOfBounds)?
+/// Returns the number of entries in the table of a disk. `chunk_ratio` is the number
+/// of blocks with one sector bitmap.
+pub(super) fn bat_entry_count(
+    disk_size: u64,
+    block_size: u64,
+    chunk_ratio: u64,
+    has_parent: bool,
+) -> u64 {
+    let blocks = disk_size.div_ceil(block_size);
+    if has_parent {
+        blocks.div_ceil(chunk_ratio) * (chunk_ratio + 1)
     } else {
-        payload_entry_count
-    };
-    let required_bytes = entry_count.checked_mul(8).ok_or(VhdxError::OutOfBounds)?;
-    if required_bytes > u64::from(region.length) {
+        // The last chunk needs no entry for a bitmap.
+        blocks + blocks.saturating_sub(1) / chunk_ratio
+    }
+}
+
+pub(super) fn validate_bat_capacity(region: Region, metadata: &Metadata) -> Result<(), VhdxError> {
+    let count = bat_entry_count(
+        metadata.virtual_disk_size,
+        metadata.block_size.into(),
+        chunk_ratio(metadata)?,
+        metadata.parent.is_some(),
+    );
+    if count * 8 > u64::from(region.length) {
         return Err(VhdxError::Invalid(
             "VHDX BAT region is too small for the virtual disk",
         ));

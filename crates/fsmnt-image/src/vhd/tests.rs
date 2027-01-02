@@ -2,14 +2,15 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use fsmnt_parser_core::io::{self, ReadAt, WriteAt};
 
 use super::format::{checksum, decode_utf16};
 use super::*;
-use crate::{ImageReader, ParentPathKind, PlainMedia, VirtualDisk};
+use crate::util::put;
+use crate::{ImageReader, ParentPathKind, VirtualDisk};
 
 const SECTOR: usize = 512;
 const BLOCK: usize = 4096;
@@ -18,7 +19,18 @@ const DISK: usize = 2 * BLOCK;
 const PARENT_ID: [u8; 16] = [7; 16];
 
 /// Bytes that grow with a write.
-struct Memory(Mutex<Vec<u8>>);
+#[derive(Clone)]
+struct Memory(Arc<Mutex<Vec<u8>>>);
+
+impl Memory {
+    fn new(bytes: Vec<u8>) -> Self {
+        Self(Arc::new(Mutex::new(bytes)))
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        self.0.lock().expect("memory").clone()
+    }
+}
 
 impl ReadAt for Memory {
     fn read_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
@@ -55,17 +67,15 @@ fn identity(unique_id: [u8; 16]) -> VhdIdentity {
 }
 
 fn fixed(media: &[u8]) -> Vec<u8> {
-    let target = Memory(Mutex::new(media.to_vec()));
-    PlainMedia::create_vhd(target, to_u64(media.len()), identity(PARENT_ID))
-        .expect("make a VHD")
-        .into_inner()
-        .0
-        .into_inner()
-        .expect("memory")
-}
-
-fn put(bytes: &mut [u8], offset: usize, value: &[u8]) {
-    bytes[offset..offset + value.len()].copy_from_slice(value);
+    let target = Memory::new(media.to_vec());
+    VhdLayer::create_fixed(
+        target.clone(),
+        fsmnt_testkit::checked_locks(),
+        to_u64(media.len()),
+        identity(PARENT_ID),
+    )
+    .expect("make a VHD");
+    target.bytes()
 }
 
 fn finish(bytes: &mut [u8], offset: usize) {
@@ -77,10 +87,13 @@ fn finish(bytes: &mut [u8], offset: usize) {
 /// The bytes of both are 0xAA.
 fn differencing() -> Vec<u8> {
     let length = to_u64(DISK);
-    let mut footer = fixed::new_footer(length, identity([8; 16])).expect("footer");
-    put(&mut footer, 16, &to_u64(SECTOR).to_be_bytes());
-    put(&mut footer, 60, &4_u32.to_be_bytes());
-    finish(&mut footer, 64);
+    let footer = footer::new_footer(
+        length,
+        identity([8; 16]),
+        DiskType::Differencing,
+        to_u64(SECTOR),
+    )
+    .expect("footer");
 
     let mut header = [0; 1024];
     put(&mut header, 0, b"cxsparse");
@@ -116,11 +129,14 @@ fn media(length: usize) -> Vec<u8> {
 #[test]
 fn a_fixed_disk_reads_and_writes_inside_its_length() {
     let media = media(DISK);
-    let image = PlainMedia::open(Memory(Mutex::new(fixed(&media)))).expect("open");
+    let file = Memory::new(fixed(&media));
+    let layer =
+        VhdLayer::open_for_changes(file.clone(), fsmnt_testkit::checked_locks()).expect("open");
+    let image = VirtualDisk::new(layer).expect("a whole disk");
     let result = image.write_all_at(to_u64(DISK) - 2, b"end");
     assert!(result.is_err(), "the footer stays");
 
-    let reader = ImageReader::from_reader(image.into_inner()).expect("open again");
+    let reader = ImageReader::from_reader(file).expect("open again");
     assert_eq!(reader.format(), ImageFormat::Vhd);
     assert_eq!(reader.len(), to_u64(DISK));
     let mut read = vec![0; DISK];

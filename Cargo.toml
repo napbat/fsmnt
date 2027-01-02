@@ -59,6 +59,7 @@ linux-fscrypt = { path = "crates/formats/linux-fscrypt", default-features = fals
 linux-md = { path = "crates/formats/linux-md", default-features = false }
 linux-lvm = { path = "crates/formats/linux-lvm", default-features = false }
 nt-ldm = { path = "crates/formats/nt-ldm", default-features = false }
+nt-storage-spaces = { path = "crates/formats/nt-storage-spaces", default-features = false }
 nt-compression = { path = "crates/formats/nt-compression", default-features = false }
 nt-bitlocker = { path = "crates/formats/nt-bitlocker", default-features = false }
 

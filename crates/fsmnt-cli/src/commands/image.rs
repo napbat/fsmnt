@@ -50,7 +50,7 @@ pub(crate) fn handle_image(
     output: Output,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use fsmnt::device::ReadAt as _;
-    use fsmnt::{ImageFormat, ImageReader, ImageWriter, copy_media};
+    use fsmnt::{ImageFormat, ImageReader, ImageWriter, NewImage, copy_media};
     use tracing::warn;
 
     use crate::progress::ByteProgress;
@@ -74,16 +74,17 @@ pub(crate) fn handle_image(
         }
     };
     let length = source.size()?;
-    let is_vhd = args
+    let format = args
         .output
         .extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("vhd"));
-    let format = if is_vhd {
-        ImageFormat::Vhd
-    } else {
-        ImageFormat::Raw
-    };
-    let target = ImageWriter::create(&args.output, format, length)?;
+        .and_then(|extension| extension.to_str())
+        .and_then(ImageFormat::from_extension)
+        .unwrap_or(ImageFormat::Raw);
+    let mut new = NewImage::new(format, length).with_sector_size(sector_size);
+    if args.fixed {
+        new = new.fixed();
+    }
+    let target = ImageWriter::create(&args.output, &new)?;
     let report = {
         let mut line = ByteProgress::new("copying");
         copy_media(

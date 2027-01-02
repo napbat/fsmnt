@@ -303,8 +303,13 @@ pub(crate) struct ImageArgs {
     pub(crate) source: String,
 
     /// The new image. The command never replaces a file. A name that ends with
-    /// `.vhd` makes a fixed VHD, and another name a raw image.
+    /// `.vhdx` or `.vhd` makes a virtual disk that grows with its content, and another
+    /// name a raw image.
     pub(crate) output: PathBuf,
+
+    /// Give a VHD its whole size at once.
+    #[arg(long)]
+    pub(crate) fixed: bool,
 
     /// Copy only this partition, as `fsmnt partitions SOURCE` counts them. An
     /// encrypted partition stays encrypted.

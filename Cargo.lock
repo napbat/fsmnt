@@ -640,8 +640,6 @@ dependencies = [
  "spin",
  "thiserror",
  "time",
- "unicode-casefold",
- "unicode-normalization",
  "zerocopy",
  "zeroize",
 ]
@@ -658,7 +656,6 @@ dependencies = [
  "sha2",
  "structured-zstd",
  "thiserror",
- "unicode-normalization",
  "zstd",
 ]
 
@@ -707,6 +704,7 @@ version = "0.5.0"
 dependencies = [
  "fsmnt-parser-core",
  "fsmnt-testkit",
+ "spin",
  "thiserror",
 ]
 
@@ -795,6 +793,7 @@ dependencies = [
  "fs-btrfs",
  "fs-exfat",
  "fs-ext",
+ "fs-f2fs",
  "fs-fat",
  "fs-ntfs",
  "fs-qnx6",
@@ -803,6 +802,7 @@ dependencies = [
  "fsmnt-parser-core",
  "fsmnt-testkit",
  "fsmnt-vfs",
+ "linux-fscrypt",
  "linux-lvm",
  "linux-md",
  "nt-bitlocker",
@@ -907,6 +907,8 @@ dependencies = [
  "mutants",
  "nostdio",
  "spin",
+ "unicode-casefold",
+ "unicode-normalization",
  "zerocopy",
 ]
 
@@ -935,6 +937,7 @@ dependencies = [
  "fsmnt-parser-core",
  "libloading",
  "xts-mode",
+ "zstd",
 ]
 
 [[package]]
@@ -1306,6 +1309,20 @@ version = "0.5.0"
 dependencies = [
  "fsmnt-parser-core",
  "fsmnt-testkit",
+ "thiserror",
+]
+
+[[package]]
+name = "nt-storage-spaces"
+version = "0.5.0"
+dependencies = [
+ "crc32fast",
+ "fsmnt-device",
+ "fsmnt-image",
+ "fsmnt-parser-core",
+ "fsmnt-testkit",
+ "serde_json",
+ "sha2",
  "thiserror",
 ]
 

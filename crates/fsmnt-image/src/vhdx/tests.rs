@@ -11,16 +11,13 @@ use super::format::{
     VIRTUAL_DISK_SIZE_GUID, checksum,
 };
 use super::*;
+use crate::util::put;
 use crate::{ImageReader, ParentPathKind, VirtualDisk};
 
 const MEGABYTE: usize = 1024 * 1024;
 const SECTOR: usize = 512;
 const DISK: usize = 8 * SECTOR;
 const PARENT: Guid = Guid([0x71; 16]);
-
-fn put(bytes: &mut [u8], offset: usize, value: &[u8]) {
-    bytes[offset..offset + value.len()].copy_from_slice(value);
-}
 
 fn put_u32(bytes: &mut [u8], offset: usize, value: usize) {
     let value = u32::try_from(value).expect("test value");

@@ -211,7 +211,11 @@ impl Disk {
     }
 
     /// Opens all bytes of an image for reading and for changes. See
-    /// [`ImageWriter`] for the formats, and for new images.
+    /// [`ImageWriter`] for the formats, and for new images. Changes of a differencing
+    /// image go only to its top file.
+    ///
+    /// Call `flush` to make the changes durable. The drop closes the image cleanly, but it
+    /// cannot tell about an error.
     ///
     /// # Errors
     ///

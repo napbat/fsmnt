@@ -1,49 +1,29 @@
-//! Images that hold the media byte for byte.
+//! Raw images.
 
 use fsmnt_device::PartitionReader;
 use fsmnt_parser_core::io::{self, ReadAt, WriteAt};
 
-use crate::vhd::{FOOTER_SIZE, VhdIdentity, fixed};
 use crate::{ImageContainer, ImageError, ImageFormat};
 
-/// The media of an image that holds it byte for byte from its start: a raw image
-/// or a fixed VHD.
+/// The media of a raw image, which holds it byte for byte.
 ///
 /// It reads, and it writes if `S` does. The length of the media never changes: a
-/// write past the end writes zero bytes, and the footer of a VHD stays as it is.
+/// write past the end writes zero bytes.
 #[derive(Debug)]
 pub struct PlainMedia<S> {
     media: PartitionReader<S>,
-    format: ImageFormat,
 }
 
 impl<S: ReadAt> PlainMedia<S> {
-    /// Finds the format of `source`, and opens its media.
+    /// Opens all of `source` as the media.
     ///
     /// # Errors
     ///
-    /// Returns [`ImageError::ReadOnlyFormat`] if the format does not hold the
-    /// media byte for byte, and [`VhdError::NotFixed`](crate::VhdError::NotFixed)
-    /// for another type of VHD. Returns another error if the source cannot be read
-    /// or its footer is not valid.
+    /// Returns an error if the source cannot tell its length.
     pub fn open(source: S) -> Result<Self, ImageError> {
-        let format = ImageFormat::detect(&source)?;
-        Self::with_format(source, format)
-    }
-
-    /// Opens the media of `source` in a format that the caller knows.
-    pub(crate) fn with_format(source: S, format: ImageFormat) -> Result<Self, ImageError> {
-        let file_length = source.size()?;
-        let length = match format {
-            ImageFormat::Raw => file_length,
-            ImageFormat::Vhd => fixed::disk_length(&source, file_length)?,
-            ImageFormat::Ewf | ImageFormat::Vhdx => {
-                return Err(ImageError::ReadOnlyFormat(format));
-            }
-        };
+        let length = source.size()?;
         Ok(Self {
             media: PartitionReader::new(source, 0, length),
-            format,
         })
     }
 
@@ -51,27 +31,6 @@ impl<S: ReadAt> PlainMedia<S> {
     #[must_use]
     pub fn into_inner(self) -> S {
         self.media.into_inner()
-    }
-}
-
-impl<S: WriteAt> PlainMedia<S> {
-    /// Makes a fixed VHD with `length` bytes of media.
-    ///
-    /// This writes only the footer. So the first `length` bytes of `target` stay,
-    /// and a raw image becomes a VHD without a copy.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`VhdError::InvalidLength`](crate::VhdError::InvalidLength) if the
-    /// length is not a multiple of 512 bytes up to 2 TiB, or an I/O error if the
-    /// footer cannot be written.
-    pub fn create_vhd(target: S, length: u64, identity: VhdIdentity) -> Result<Self, ImageError> {
-        let footer: [u8; FOOTER_SIZE] = fixed::new_footer(length, identity)?;
-        target.write_all_at(length, &footer)?;
-        Ok(Self {
-            media: PartitionReader::new(target, 0, length),
-            format: ImageFormat::Vhd,
-        })
     }
 }
 
@@ -97,7 +56,7 @@ impl<S: WriteAt> WriteAt for PlainMedia<S> {
 
 impl<S: ReadAt> ImageContainer for PlainMedia<S> {
     fn format(&self) -> ImageFormat {
-        self.format
+        ImageFormat::Raw
     }
 
     fn len(&self) -> u64 {
