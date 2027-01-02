@@ -177,7 +177,7 @@ impl Attribute {
             encoder.skip(*run);
             vcn += run.length;
             // A compression unit is never in two records.
-            if vcn % mapped.unit_clusters() == 0 || index + 1 == mapped.runs.list().len() {
+            if vcn.is_multiple_of(mapped.unit_clusters()) || index + 1 == mapped.runs.list().len() {
                 part.runs.end = index + 1;
             }
         }
@@ -286,7 +286,9 @@ pub(super) enum RawBody<'r> {
 /// Walks over the attributes of a record. An invalid one gives `None`.
 pub(super) fn raw_attributes(record: &[u8]) -> impl Iterator<Item = Option<RawAttribute<'_>>> {
     let used = offset32(record, 24).and_then(|used| record.get(..used));
-    let mut rest = used.zip(offset16(record, 20)).and_then(|(used, start)| used.get(start..));
+    let mut rest = used
+        .zip(offset16(record, 20))
+        .and_then(|(used, start)| used.get(start..));
     let mut is_done = false;
     core::iter::from_fn(move || {
         if is_done {
@@ -315,12 +317,11 @@ fn parse(bytes: &[u8]) -> Option<RawAttribute<'_>> {
         return None;
     }
     let name_length = usize::from(bytes[9]) * 2;
-    let name = match name_length {
-        0 => &[],
-        _ => {
-            let start = offset16(bytes, 10)?;
-            bytes.get(start..start + name_length)?
-        }
+    let name = if name_length == 0 {
+        &[]
+    } else {
+        let start = offset16(bytes, 10)?;
+        bytes.get(start..start + name_length)?
     };
     let body = if bytes[8] == 0 {
         let (start, length) = (offset16(bytes, 20)?, offset32(bytes, 16)?);

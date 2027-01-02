@@ -157,10 +157,13 @@ impl Bitmap {
         self.reserved.try_reserve(self.taken.len())?;
         let number = self.next_reservation;
         self.next_reservation += 1;
-        let taken = self.taken.drain(..);
-        self.reserved.extend(taken.map(|range| (number, range)));
-        // The window has the bits, but the bitmap on the volume must not get them.
-        self.loaded = None;
+        // The bitmap on the volume must not get the bits with another change.
+        for range in self.taken.drain(..) {
+            if let Some(window) = self.loaded {
+                mark(&mut self.window, window * WINDOW_BITS, &range, false);
+            }
+            self.reserved.push((number, range));
+        }
         Ok(number)
     }
 
@@ -168,9 +171,13 @@ impl Bitmap {
     pub(super) fn claim(&mut self, number: u64) -> Result<()> {
         self.taken.try_reserve(self.reserved.len())?;
         let mine = self.reserved.iter().filter(|(owner, _)| *owner == number);
-        self.taken.extend(mine.map(|(_, range)| range.clone()));
+        for (_, range) in mine {
+            if let Some(window) = self.loaded {
+                mark(&mut self.window, window * WINDOW_BITS, range, true);
+            }
+            self.taken.push(range.clone());
+        }
         self.give_back(number);
-        self.loaded = None;
         Ok(())
     }
 
@@ -202,12 +209,8 @@ impl Bitmap {
         let start = window * WINDOW_BITS;
         let bits = narrow((self.bits - start).min(WINDOW_BITS))?;
         let bytes = bits.div_ceil(8);
-        self.runs.read(
-            fs,
-            self.cluster_size,
-            start / 8,
-            &mut self.window[..bytes],
-        )?;
+        self.runs
+            .read(fs, self.cluster_size, start / 8, &mut self.window[..bytes])?;
         self.window[bytes..].fill(0xFF);
         for range in &self.taken {
             mark(&mut self.window, start, range, true);
@@ -244,6 +247,16 @@ impl Bitmap {
             mark(&mut self.window, window * WINDOW_BITS, &found, true);
         }
         Ok(found)
+    }
+
+    /// Whether an operation can take `bit`.
+    pub(super) fn is_free<T: Read + Seek>(&mut self, fs: &mut T, bit: u64) -> Result<bool> {
+        if bit < self.floor || bit >= self.bits || self.reserved_at(bit).is_err() {
+            return Ok(false);
+        }
+        self.load(fs, bit / WINDOW_BITS)?;
+        let bit = bit % WINDOW_BITS;
+        Ok(self.window[narrow(bit / 8)?] >> (bit % 8) & 1 == 0)
     }
 
     fn search<T: Read + Seek>(

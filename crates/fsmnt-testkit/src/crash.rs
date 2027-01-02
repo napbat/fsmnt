@@ -4,9 +4,6 @@ use fsmnt_parser_core::io::{ErrorKind, Read, Result, Seek, SeekFrom, Write};
 
 use crate::{Cursor, Random};
 
-/// Bytes that a drive writes together.
-const SECTOR: usize = 512;
-
 /// A drive in memory that records its writes, and can fail one of them.
 ///
 /// [`for_each_crash`](Self::for_each_crash) gives what can be on the drive after the
@@ -16,6 +13,8 @@ const SECTOR: usize = 512;
 pub struct CrashDrive {
     inner: Cursor<Vec<u8>>,
     start: Vec<u8>,
+    /// The bytes that the drive writes together.
+    sector: usize,
     /// The writes between two flushes.
     groups: Vec<Vec<(usize, Vec<u8>)>>,
     fail_at: Option<usize>,
@@ -29,10 +28,18 @@ impl CrashDrive {
         Self {
             inner: Cursor::new(image.clone()),
             start: image,
+            sector: 512,
             groups: vec![Vec::new()],
             fail_at: None,
             count: 0,
         }
+    }
+
+    /// Changes the number of bytes that the drive writes together. It is 512 at first.
+    #[must_use]
+    pub fn with_sector_size(mut self, size: usize) -> Self {
+        self.sector = size;
+        self
     }
 
     /// Makes the write with this index fail. The next ones are successful again.
@@ -88,7 +95,7 @@ impl CrashDrive {
                     let mut rest = &data[..];
                     let mut place = *place;
                     while !rest.is_empty() {
-                        let length = (SECTOR - place % SECTOR).min(rest.len());
+                        let length = (self.sector - place % self.sector).min(rest.len());
                         if random.below(10) < share {
                             image[place..place + length].copy_from_slice(&rest[..length]);
                         }

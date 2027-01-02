@@ -73,7 +73,10 @@ enum New {
     File,
     Directory,
     /// A link with the value of its reparse point.
-    Link { value: Vec<u8>, is_directory: bool },
+    Link {
+        value: Vec<u8>,
+        is_directory: bool,
+    },
 }
 
 /// A directory on the volume, and the records on the way to it.
@@ -165,11 +168,7 @@ impl Volume {
     }
 
     /// Finds the place for a new name, which must not exist.
-    fn find_place<T: Read + Seek>(
-        &self,
-        fs: &mut T,
-        path: &str,
-    ) -> Result<(Location, Vec<u8>)> {
+    fn find_place<T: Read + Seek>(&self, fs: &mut T, path: &str) -> Result<(Location, Vec<u8>)> {
         let names = components(path)?;
         let (name, parents) = names.split_last().ok_or(NtfsError::AlreadyExists)?;
         let location = self.locate(fs, parents)?;
@@ -180,13 +179,7 @@ impl Volume {
     }
 
     /// Makes a file in `location`, and returns it stored.
-    fn create<T: Disk>(
-        &mut self,
-        fs: &mut T,
-        path: &str,
-        new: &New,
-        time: u64,
-    ) -> Result<Inode> {
+    fn create<T: Disk>(&mut self, fs: &mut T, path: &str, new: &New, time: u64) -> Result<Inode> {
         let (location, name) = self.find_place(fs, path)?;
         if self.find_in(fs, location.number(), &name)?.is_some() {
             return Err(NtfsError::AlreadyExists);
@@ -329,19 +322,19 @@ impl NtfsWriter {
             None => volume.load_inode(fs, ROOT_RECORD)?,
         };
         let name = encode_stream_name(stream)?;
-        let data = inode.attributes.iter().filter(|attribute| attribute.kind == kind::DATA);
+        let data = inode
+            .attributes
+            .iter()
+            .filter(|attribute| attribute.kind == kind::DATA);
         let mut same = data.filter(|attribute| {
-            volume.compare_names_without_case(&attribute.name, &name).is_eq()
+            volume
+                .compare_names_without_case(&attribute.name, &name)
+                .is_eq()
         });
         let name = same.next().map_or(&name, |attribute| &attribute.name);
         let content = Content::of(volume, fs, &inode, name)?;
         let is_system = is_system(&location, inode.number);
-        let node = Node::new(
-            self.locks,
-            inode.reference(),
-            (name, is_system),
-            content,
-        )?;
+        let node = Node::new(self.locks, inode.reference(), (name, is_system), content)?;
         // The guard is still there, so nobody removes the file meanwhile.
         self.files.open(Shared::try_new(node)?)
     }
@@ -361,8 +354,7 @@ impl NtfsWriter {
                 volume.time = time;
                 let inode = volume.create(fs, path, new, time)?;
                 let content = Content::of(volume, fs, &inode, &[])?;
-                let node =
-                    Node::new(self.locks, inode.reference(), (&[], false), content)?;
+                let node = Node::new(self.locks, inode.reference(), (&[], false), content)?;
                 self.files.reserve()?;
                 Ok(Shared::try_new(node)?)
             },
@@ -562,7 +554,8 @@ impl NtfsWriter {
     }
 
     fn is_open(&self, reference: u64) -> bool {
-        self.files.is_open(|node| node.place() == Place::Linked(reference))
+        self.files
+            .is_open(|node| node.place() == Place::Linked(reference))
     }
 
     /// Tells the handles of a removed file where it is now.
@@ -609,8 +602,14 @@ impl NtfsWriter {
                 touch(&mut inode, time, false);
                 let damaged = inode.damaged("it has no standard information");
                 let information = inode.value_mut(kind::STANDARD_INFORMATION, &[]);
-                let information = information.filter(|value| value.len() >= 48).ok_or(damaged)?;
-                let times = [(0, change.created), (8, change.modified), (24, change.accessed)];
+                let information = information
+                    .filter(|value| value.len() >= 48)
+                    .ok_or(damaged)?;
+                let times = [
+                    (0, change.created),
+                    (8, change.modified),
+                    (24, change.accessed),
+                ];
                 for (at, time) in times {
                     if let Some(time) = time {
                         put(information, at, &time.nt_timestamp().to_le_bytes());
@@ -670,10 +669,11 @@ impl NtfsWriter {
                         target.reference == source.reference
                             && is_same_link(&target.key, &source.key)
                     });
-                if is_same_name && let Some(found) = target.take() {
-                    if super::index::key_name(&found.key) == name {
-                        return Ok(None);
-                    }
+                if is_same_name
+                    && let Some(found) = target.take()
+                    && super::index::key_name(&found.key) == name
+                {
+                    return Ok(None);
                 }
 
                 let mut replaced = None;
@@ -737,8 +737,7 @@ impl NtfsWriter {
                 volume.add_attribute(&mut inode, data)?;
                 volume.store_streams(fs, &mut inode, time)?;
                 let content = Content::of(volume, fs, &inode, &name)?;
-                let node =
-                    Node::new(self.locks, inode.reference(), (&name, false), content)?;
+                let node = Node::new(self.locks, inode.reference(), (&name, false), content)?;
                 self.files.reserve()?;
                 Ok(Shared::try_new(node)?)
             },
@@ -769,7 +768,9 @@ impl NtfsWriter {
                 let volume = &mut metadata.volume;
                 volume.time = time;
                 let (_, mut inode) = volume.find_file(fs, path)?;
-                let index = volume.find_stream(&inode, &name).ok_or(NtfsError::NotFound)?;
+                let index = volume
+                    .find_stream(&inode, &name)
+                    .ok_or(NtfsError::NotFound)?;
                 let removed = inode.attributes.remove(index);
                 volume.store_streams(fs, &mut inode, time)?;
                 let reference = inode.reference();
@@ -813,7 +814,10 @@ impl NtfsWriter {
             (_, None) => volume.load_inode(fs, ROOT_RECORD)?,
         };
         let mut streams = Vec::new();
-        for data in inode.of_kind(kind::DATA).filter(|data| !data.name.is_empty()) {
+        for data in inode
+            .of_kind(kind::DATA)
+            .filter(|data| !data.name.is_empty())
+        {
             let stream = NtfsStream {
                 name: utf16_to_string(utf16le_units(&data.name))?,
                 size: data.size(),
@@ -836,9 +840,22 @@ impl Metadata {
     ) -> Result<()> {
         let volume = &mut self.volume;
         let mut inode = volume.load_reference(fs, source.reference)?;
-        volume.log_name(fs, &mut inode, &source.key, UsnReason::RENAME_OLD_NAME, time)?;
-        volume.remove_name(fs, &mut inode, &source.key, time)?;
-        volume.add_name(fs, parent, &mut inode, name, time)?;
+        volume.log_name(
+            fs,
+            &mut inode,
+            &source.key,
+            UsnReason::RENAME_OLD_NAME,
+            time,
+        )?;
+        if old_parent == parent {
+            volume.remove_name(fs, &mut inode, &source.key, time)?;
+            volume.add_name(fs, parent, &mut inode, name, time)?;
+        } else {
+            // The writes go in this order, so the file always has a name.
+            volume.add_name(fs, parent, &mut inode, name, time)?;
+            volume.store_inode(fs, &mut inode)?;
+            volume.remove_name(fs, &mut inode, &source.key, time)?;
+        }
         touch(&mut inode, time, false);
         let reason = UsnReason::RENAME_NEW_NAME | UsnReason::CLOSE;
         let mut names = inode.of_kind(kind::FILE_NAME).filter_map(Attribute::value);
@@ -872,7 +889,9 @@ impl Volume {
     fn find_stream(&self, inode: &Inode, name: &[u8]) -> Option<usize> {
         inode.attributes.iter().position(|attribute| {
             attribute.kind == kind::DATA
-                && self.compare_names_without_case(&attribute.name, name).is_eq()
+                && self
+                    .compare_names_without_case(&attribute.name, name)
+                    .is_eq()
         })
     }
 

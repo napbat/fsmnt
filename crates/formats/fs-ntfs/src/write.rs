@@ -7,6 +7,7 @@
 //! - `attribute` and `inode` read a file from its records and find a place for
 //!   each attribute when they store it.
 //! - `index` is the B-tree of a directory or of a system file.
+//! - `cache` keeps the structures of the last operations in memory.
 //! - `stage` collects the changes of an operation and writes them in order.
 //! - `volume` has the tables of the volume, and makes `$MFT` longer.
 //! - `marks` owns the dirty flag and empties `$LogFile`.
@@ -32,6 +33,7 @@
 //! write of data does not hold it: it reserves clusters, writes the data, and
 //! then records the clusters. `open` tells the rules for an open file.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use fsmnt_parser_core::memory::{Shared, try_push};
@@ -46,6 +48,7 @@ use crate::usn_journal::UsnReason;
 mod attribute;
 mod bitmap;
 mod bytes;
+mod cache;
 mod content;
 mod directory;
 mod file;
@@ -82,7 +85,7 @@ struct Detached {
 /// What the lock of the metadata protects.
 #[derive(Debug)]
 struct Metadata {
-    volume: Volume,
+    volume: Box<Volume>,
     marks: Marks,
     detached: Vec<Detached>,
     next_detached: u64,
@@ -168,7 +171,10 @@ impl NtfsWriter {
         let metadata = self.metadata.share();
         let mut free = metadata.volume.clusters.available();
         for file in &metadata.detached {
-            if !self.files.is_open(|node| node.place() == Place::Detached(file.number)) {
+            if !self
+                .files
+                .is_open(|node| node.place() == Place::Detached(file.number))
+            {
                 free += file.inode.allocated_clusters();
             }
         }
@@ -209,6 +215,7 @@ impl NtfsWriter {
     ///
     /// Returns an error if a write fails.
     pub fn flush<T: Read + Write + Seek>(&self, fs: &mut T) -> Result<()> {
+        let mut result = Ok(());
         while let Some(node) = self.files.find(|node| {
             let unfinished = node.unfinished();
             matches!(node.place(), Place::Linked(_))
@@ -216,10 +223,11 @@ impl NtfsWriter {
         }) {
             let mut metadata = self.metadata.lock();
             metadata.marks_set(fs)?;
-            metadata.complete(fs, &node, UsnReason::empty())?;
+            let completed = metadata.complete(fs, &node, UsnReason::empty());
+            result = result.and(completed);
         }
         fs.flush()?;
-        Ok(())
+        result
     }
 
     /// Ends the changes: it frees the clusters of all removed files, and marks
@@ -244,7 +252,11 @@ impl NtfsWriter {
                 metadata.free_stream(fs, number, &node.name);
             }
         }
-        self.flush(fs)?;
+        match self.flush(fs) {
+            // Only the time of a file is lost.
+            Ok(()) | Err(NtfsError::DiskFull) => {}
+            Err(error) => return Err(error),
+        }
         let mut metadata = self.metadata.lock();
         self.sweep(&mut metadata, fs);
         fs.flush()?;
@@ -291,7 +303,11 @@ impl NtfsWriter {
         let mut index = 0;
         while let Some(file) = metadata.detached.get(index) {
             let number = file.number;
-            if self.files.find(|node| node.place() == Place::Detached(number)).is_some() {
+            if self
+                .files
+                .find(|node| node.place() == Place::Detached(number))
+                .is_some()
+            {
                 index += 1;
             } else {
                 metadata.free_detached(fs, number);
@@ -423,3 +439,6 @@ fn end_of(offset: u64, length: usize) -> Result<u64> {
         .filter(|end| *end <= MAX_SIZE)
         .ok_or(NtfsError::FileTooLarge)
 }
+
+#[cfg(test)]
+mod tests;

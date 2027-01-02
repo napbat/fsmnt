@@ -18,7 +18,7 @@ struct Entry {
 }
 
 struct Handle {
-    handle: NtfsHandle,
+    opened: NtfsHandle,
     file: u32,
     stream: String,
 }
@@ -26,7 +26,7 @@ struct Handle {
 /// What the volume must have.
 pub(crate) struct Model {
     /// The directory that holds all files of the model.
-    root: String,
+    top: String,
     entries: BTreeMap<String, Entry>,
     /// The streams of each file, also of a removed one that is open.
     streams: BTreeMap<(u32, String), Vec<u8>>,
@@ -47,7 +47,7 @@ impl Model {
             .create_directory(&mut open.fs(), root, time(0))
             .expect("create the root of the model");
         Self {
-            root: format!("/{root}"),
+            top: format!("/{root}"),
             entries: BTreeMap::new(),
             streams: BTreeMap::new(),
             handles: Vec::new(),
@@ -59,20 +59,29 @@ impl Model {
 
     fn pick(&self, random: &mut Random, is_directory: Option<bool>) -> Option<String> {
         let fits = |entry: &Entry| is_directory.is_none_or(|wanted| entry.is_directory == wanted);
-        let paths: Vec<_> =
-            self.entries.iter().filter(|(_, entry)| fits(entry)).map(|(path, _)| path).collect();
+        let paths: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| fits(entry))
+            .map(|(path, _)| path)
+            .collect();
         (!paths.is_empty()).then(|| paths[random.below(paths.len())].clone())
     }
 
     /// Returns a path that can exist, in a directory that exists.
     fn place(&self, random: &mut Random) -> String {
         let directory = match random.below(3) {
-            0 => self.root.clone(),
-            _ => self.pick(random, Some(true)).unwrap_or_else(|| self.root.clone()),
+            0 => self.top.clone(),
+            _ => self
+                .pick(random, Some(true))
+                .unwrap_or_else(|| self.top.clone()),
         };
         let number = random.below(self.max_files);
         let length = [0, 0, 5, 30, 200][random.below(5)];
-        format!("{directory}/n{number}{}", "\u{e4}".repeat(length * (number % 2)))
+        format!(
+            "{directory}/n{number}{}",
+            "\u{e4}".repeat(length * (number % 2))
+        )
     }
 
     fn is_empty(&self, path: &str) -> bool {
@@ -95,7 +104,9 @@ impl Model {
         let (entries, handles) = (&self.entries, &self.handles);
         self.streams.retain(|(file, stream), _| {
             entries.values().any(|entry| entry.file == *file)
-                || handles.iter().any(|open| open.file == *file && open.stream == *stream)
+                || handles
+                    .iter()
+                    .any(|open| open.file == *file && open.stream == *stream)
         });
     }
 
@@ -104,7 +115,11 @@ impl Model {
             let index = random.below(self.handles.len());
             self.handles.swap_remove(index);
         }
-        self.handles.push(Handle { handle, file, stream });
+        self.handles.push(Handle {
+            opened: handle,
+            file,
+            stream,
+        });
     }
 
     /// Runs one operation, and compares its result with the one of the model.
@@ -139,26 +154,7 @@ impl Model {
             }
             5..12 => self.write(open, random),
             12..14 => self.resize(open, random),
-            14 => {
-                let Some(path) = self.pick(random, None) else {
-                    return;
-                };
-                let streams = writer.streams(fs, &path).expect("streams");
-                let file = self.entries[&path].file;
-                for stream in &streams {
-                    let content = &self.streams[&(file, stream.name.clone())];
-                    assert_eq!(content.len() as u64, stream.size);
-                }
-                let name = streams.first().map_or("", |stream| &stream.name);
-                let Ok(handle) = writer.open_stream(fs, &path, name) else {
-                    assert!(self.entries[&path].is_directory);
-                    return;
-                };
-                if name.is_empty() && self.entries[&path].is_directory {
-                    return;
-                }
-                self.keep(handle, file, name.to_owned(), random);
-            }
+            14 => self.open(open, random),
             15 => {
                 let Some(path) = self.pick(random, Some(false)) else {
                     return;
@@ -204,12 +200,36 @@ impl Model {
                 if let Err(error) = writer.set_attributes(fs, &path, &change, now) {
                     assert!(is_expected(&error), "attributes: {error:?}");
                 }
-                if random.below(4) == 0 {
-                    writer.flush(fs).expect("flush");
+                if random.below(4) == 0
+                    && let Err(error) = writer.flush(fs)
+                {
+                    assert!(is_expected(&error), "flush: {error:?}");
                 }
             }
         }
         self.clean();
+    }
+
+    fn open<S: WriteAt>(&mut self, open: &Open<S>, random: &mut Random) {
+        let (writer, fs) = (&open.writer, &mut open.fs());
+        let Some(path) = self.pick(random, None) else {
+            return;
+        };
+        let streams = writer.streams(fs, &path).expect("streams");
+        let file = self.entries[&path].file;
+        for stream in &streams {
+            let content = &self.streams[&(file, stream.name.clone())];
+            assert_eq!(content.len() as u64, stream.size);
+        }
+        let name = streams.first().map_or("", |stream| &stream.name);
+        let Ok(handle) = writer.open_stream(fs, &path, name) else {
+            assert!(self.entries[&path].is_directory);
+            return;
+        };
+        if name.is_empty() && self.entries[&path].is_directory {
+            return;
+        }
+        self.keep(handle, file, name.to_owned(), random);
     }
 
     fn write<S: WriteAt>(&mut self, open: &Open<S>, random: &mut Random) {
@@ -232,12 +252,15 @@ impl Model {
         let data = pattern(random.below(250).to_le_bytes()[0], length);
         let fs = &mut open.fs();
         if random.below(20) == 0 {
-            match open.writer.set_sparse(fs, &file.handle, time(self.clock)) {
+            match open.writer.set_sparse(fs, &file.opened, time(self.clock)) {
                 Ok(()) => {}
                 Err(error) => assert!(is_expected(&error), "sparse: {error:?}"),
             }
         }
-        match open.writer.write(fs, &file.handle, offset as u64, &data, time(self.clock)) {
+        match open
+            .writer
+            .write(fs, &file.opened, offset as u64, &data, time(self.clock))
+        {
             Ok(count) => {
                 let end = offset + count;
                 if content.len() < end {
@@ -247,7 +270,19 @@ impl Model {
             }
             Err(error) => assert!(is_expected(&error), "write: {error:?}"),
         }
-        assert!(open.content(&file.handle) == *content, "the content differs after a write");
+        let found = open.content(&file.opened);
+        let differs = found
+            .iter()
+            .zip(&*content)
+            .position(|(found, byte)| found != byte);
+        assert!(
+            found.len() == content.len() && differs.is_none(),
+            "step {}: a write of {length} bytes at {offset} gives {} bytes, which differ at \
+             {differs:?}; the model has {}",
+            self.clock,
+            found.len(),
+            content.len()
+        );
     }
 
     fn resize<S: WriteAt>(&mut self, open: &Open<S>, random: &mut Random) {
@@ -262,11 +297,17 @@ impl Model {
             1 => random.below(MAX_SIZE),
             _ => random.below(content.len() + 1),
         };
-        match open.writer.set_size(&mut open.fs(), &file.handle, size as u64, time(self.clock)) {
+        match open
+            .writer
+            .set_size(&mut open.fs(), &file.opened, size as u64, time(self.clock))
+        {
             Ok(()) => content.resize(size, 0),
             Err(error) => assert!(is_expected(&error), "resize: {error:?}"),
         }
-        assert!(open.content(&file.handle) == *content, "the content differs after a cut");
+        assert!(
+            open.content(&file.opened) == *content,
+            "the content differs after a cut"
+        );
     }
 
     fn rename<S: WriteAt>(&mut self, open: &Open<S>, random: &mut Random) {
@@ -276,7 +317,9 @@ impl Model {
         let to = self.place(random);
         let replace = random.below(3) > 0;
         let source = self.entries[&from].clone();
-        let result = open.writer.rename(&mut open.fs(), &from, &to, replace, time(self.clock));
+        let result = open
+            .writer
+            .rename(&mut open.fs(), &from, &to, replace, time(self.clock));
         let target = self.entries.get(&to).filter(|_| to != from).cloned();
         match result {
             Ok(()) if from == to => {}
@@ -286,11 +329,16 @@ impl Model {
                     assert!(self.is_empty(&to));
                 }
                 let prefix = format!("{from}/");
-                let below: Vec<_> =
-                    self.entries.keys().filter(|path| path.starts_with(&prefix)).cloned().collect();
+                let below: Vec<_> = self
+                    .entries
+                    .keys()
+                    .filter(|path| path.starts_with(&prefix))
+                    .cloned()
+                    .collect();
                 for path in below {
                     let entry = self.entries.remove(&path).expect("the path is there");
-                    self.entries.insert(format!("{to}/{}", &path[prefix.len()..]), entry);
+                    self.entries
+                        .insert(format!("{to}/{}", &path[prefix.len()..]), entry);
                 }
                 self.entries.remove(&from);
                 self.entries.insert(to, source);
@@ -313,7 +361,10 @@ impl Model {
         let key = (file, name.clone());
         let fs = &mut open.fs();
         if random.below(3) == 0 {
-            match open.writer.remove_stream(fs, &path, &name, time(self.clock)) {
+            match open
+                .writer
+                .remove_stream(fs, &path, &name, time(self.clock))
+            {
                 Ok(()) => {
                     // The handles keep their content under another file.
                     let content = self.streams.remove(&key).expect("the stream is there");
@@ -331,7 +382,10 @@ impl Model {
             }
             return;
         }
-        match open.writer.create_stream(fs, &path, &name, time(self.clock)) {
+        match open
+            .writer
+            .create_stream(fs, &path, &name, time(self.clock))
+        {
             Ok(handle) => {
                 assert!(self.streams.insert(key, Vec::new()).is_none());
                 self.keep(handle, file, name, random);
@@ -344,10 +398,10 @@ impl Model {
     /// Closes all files, and adds what the reader must find.
     pub(crate) fn finish(mut self, result: &mut Contents) {
         self.handles.clear();
-        result.directories.insert(self.root.clone(), ());
+        result.directories.insert(self.top.clone());
         for (path, entry) in &self.entries {
             if entry.is_directory {
-                result.directories.insert(path.clone(), ());
+                result.directories.insert(path.clone());
             }
             for ((file, stream), content) in &self.streams {
                 if *file == entry.file {

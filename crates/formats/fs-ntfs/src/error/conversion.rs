@@ -122,51 +122,8 @@ impl ParserError for NtfsError {
             | Self::UnsupportedLfsVersion { position, .. } => {
                 position.value().map(core::num::NonZero::get)
             }
-            Self::BufferTooSmall { .. }
-            | Self::AlreadyExists
-            | Self::CompressedFile
-            | Self::Damaged { .. }
-            | Self::DirectoryNotEmpty
-            | Self::DiskFull
-            | Self::EncryptedFile
-            | Self::FileTooLarge
-            | Self::Hibernated
-            | Self::InvalidName
-            | Self::IsADirectory
-            | Self::LogNotClean
-            | Self::MoveIntoItself
-            | Self::NoLock
-            | Self::NotFound
-            | Self::NotWritable { .. }
-            | Self::SystemFile
-            | Self::TooManyLinks
-            | Self::UnknownHandle
-            | Self::UnsupportedVersion { .. }
-            | Self::VolumeDirty
-            | Self::WofFile
-            | Self::Cancelled
-            | Self::InvalidFileRecordNumber { .. }
-            | Self::InvalidMftLcn
-            | Self::InvalidMftMirrLcn
-            | Self::InvalidRecordSizeInfo { .. }
-            | Self::InvalidSectorsPerCluster { .. }
-            | Self::InvalidTime
-            | Self::InvalidUpcaseTableSize { .. }
-            | Self::Io(..)
-            | Self::LcnTooBig { .. }
-            | Self::TotalSectorsTooBig { .. }
-            | Self::UnsupportedClusterSize { .. }
-            | Self::UnsupportedSectorSize { .. }
-            | Self::ClusterOutOfRange { .. }
-            | Self::OutOfMemory
-            | Self::InvalidCompressionUnit
-            | Self::InvalidWofData { .. }
-            | Self::UnsupportedFeature { .. }
-            | Self::CompressedAttributeNotSupported
-            | Self::MftRecordParseFailed { .. }
-            | Self::VcnTooBig { .. } => None,
-            #[cfg(feature = "compression")]
-            Self::DecompressionError(..) => None,
+            // The others have no place on the volume.
+            _ => None,
         }
     }
 }

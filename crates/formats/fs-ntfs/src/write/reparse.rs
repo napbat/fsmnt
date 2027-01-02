@@ -21,7 +21,11 @@ fn encode(parts: &[&str], ends_with_zero: bool) -> Result<Vec<u8>> {
     let mut result = Vec::new();
     for unit in parts.iter().flat_map(|part| part.encode_utf16()) {
         // A Windows program only knows one separator.
-        let unit = if unit == u16::from(b'/') { u16::from(b'\\') } else { unit };
+        let unit = if unit == u16::from(b'/') {
+            u16::from(b'\\')
+        } else {
+            unit
+        };
         append(&mut result, &unit.to_le_bytes())?;
     }
     if ends_with_zero {
@@ -40,12 +44,19 @@ fn absolute(target: &str) -> Option<(&'static str, &str)> {
         return Some(("\\??\\UNC\\", server));
     }
     let bytes = target.as_bytes();
-    let has_drive = bytes.first().is_some_and(u8::is_ascii_alphabetic) && bytes.get(1) == Some(&b':');
+    let has_drive =
+        bytes.first().is_some_and(u8::is_ascii_alphabetic) && bytes.get(1) == Some(&b':');
     has_drive.then_some(("\\??\\", target))
 }
 
 /// Makes the value of `$REPARSE_POINT` for a link.
-fn link_value(tag: u32, flags: Option<u32>, real: &[u8], shown: &[u8], zero: usize) -> Result<Vec<u8>> {
+fn link_value(
+    tag: u32,
+    flags: Option<u32>,
+    real: &[u8],
+    shown: &[u8],
+    zero: usize,
+) -> Result<Vec<u8>> {
     let header = 8 + if flags.is_some() { 4 } else { 0 };
     let length = header + real.len() + shown.len();
     if real.len() <= zero || shown.len() <= zero || length + 8 > MAX_VALUE {
@@ -123,7 +134,9 @@ impl Volume {
     /// Removes a file from the indexes of the object identifiers and of the
     /// reparse points.
     pub(super) fn forget_file<T: Disk>(&mut self, fs: &mut T, inode: &Inode) -> Result<()> {
-        let tag = inode.value(kind::REPARSE_POINT).and_then(|value| u32_at(value, 0));
+        let tag = inode
+            .value(kind::REPARSE_POINT)
+            .and_then(|value| u32_at(value, 0));
         let tag = match (tag, inode.find(kind::REPARSE_POINT, &[])) {
             (None, Some(point)) => {
                 let mut tag = [0; 4];
@@ -136,7 +149,9 @@ impl Volume {
             let key = reparse_key(tag, inode.reference());
             self.remove_key(fs, number, REPARSE_POINTS, &key)?;
         }
-        let id = inode.value(kind::OBJECT_ID).and_then(|value| value.get(..16));
+        let id = inode
+            .value(kind::OBJECT_ID)
+            .and_then(|value| value.get(..16));
         if let (Some(id), Some(number)) = (id, self.services.object_ids) {
             self.remove_key(fs, number, OBJECT_IDS, id)?;
         }

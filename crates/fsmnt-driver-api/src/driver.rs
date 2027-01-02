@@ -339,5 +339,20 @@ pub fn reject_unsupported_recovery(
     Ok(())
 }
 
+/// Reject a repair, for a driver that writes but cannot repair a volume.
+///
+/// # Errors
+///
+/// Returns [`OpenError::UnsupportedRepair`] if the options ask for a repair.
+pub fn reject_unsupported_repair(
+    driver: &'static str,
+    options: &FilesystemOpenOptions,
+) -> FsResult<()> {
+    if options.repair() {
+        return Err(OpenError::UnsupportedRepair { driver }.into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests;

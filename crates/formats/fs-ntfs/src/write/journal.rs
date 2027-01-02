@@ -30,7 +30,9 @@ impl Volume {
             reason: "the form of its change journal is unknown",
         };
         let inode = self.load_inode(fs, number)?;
-        let settings = inode.find(kind::DATA, SETTINGS).and_then(|data| data.value());
+        let settings = inode
+            .find(kind::DATA, SETTINGS)
+            .and_then(|data| data.value());
         let records = inode.find(kind::DATA, RECORDS).ok_or_else(unknown)?;
         if settings.is_none_or(|settings| settings.len() != 32) {
             return Err(unknown());
@@ -112,7 +114,9 @@ impl Volume {
         journal: &mut Inode,
         record: &mut [u8],
     ) -> Result<u64> {
-        let settings = journal.find(kind::DATA, SETTINGS).and_then(|data| data.value());
+        let settings = journal
+            .find(kind::DATA, SETTINGS)
+            .and_then(|data| data.value());
         let limit = settings.and_then(|settings| {
             let (size, step) = (u64_at(settings, 0)?, u64_at(settings, 8)?);
             Some((size, size.checked_add(step)?))
@@ -141,9 +145,7 @@ impl Volume {
         self.allocate(fs, &mut mapped.runs, missing)?;
         // The stream does not reach these bytes yet.
         let gap = mapped.initialized.min(old_end);
-        mapped
-            .runs
-            .clear(fs, self.cluster_size, gap, start - gap)?;
+        mapped.runs.clear(fs, self.cluster_size, gap, start - gap)?;
         mapped.runs.write(fs, self.cluster_size, start, record)?;
         mapped.size = end;
         mapped.initialized = end;

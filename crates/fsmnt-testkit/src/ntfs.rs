@@ -1,4 +1,4 @@
-//! A checker that reads the structures of a volume without the library.
+//! A checker for NTFS volumes, which reads their structures without the library.
 //!
 //! It compares all that the volume stores two times: the bitmaps and the data
 //! runs, the directories and the names in the file records, `$MFT` and
@@ -58,7 +58,8 @@ impl File {
     }
 }
 
-pub(crate) struct Checker<'i> {
+/// Checks an NTFS volume in memory, and keeps what it found.
+pub struct Checker<'i> {
     image: &'i [u8],
     cluster: u64,
     record: usize,
@@ -67,9 +68,19 @@ pub(crate) struct Checker<'i> {
     files: BTreeMap<u64, File>,
     /// The user of each cluster.
     owners: BTreeMap<u64, (u64, u64)>,
-    pub(crate) problems: Vec<String>,
+    /// What is wrong, one text for each problem.
+    pub problems: Vec<String>,
     /// Clusters and records in use that no file leads to.
-    pub(crate) lost: Vec<String>,
+    pub lost: Vec<String>,
+}
+
+impl std::fmt::Debug for Checker<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Checker")
+            .field("problems", &self.problems)
+            .field("lost", &self.lost)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Takes the update sequence out of a record.
@@ -94,7 +105,11 @@ fn unprotect(record: &mut [u8], signature: &[u8]) -> Result<(), String> {
 
 fn decode(mut pairs: &[u8]) -> Runs {
     let signed = |bytes: &[u8]| {
-        let fill = if bytes.last().is_some_and(|last| last & 0x80 != 0) { 0xFF } else { 0 };
+        let fill = if bytes.last().is_some_and(|last| last & 0x80 != 0) {
+            0xFF
+        } else {
+            0
+        };
         let mut value = [fill; 8];
         value[..bytes.len()].copy_from_slice(bytes);
         i64::from_le_bytes(value)
@@ -174,7 +189,12 @@ fn attributes(record: &[u8]) -> Result<Vec<Attribute>, String> {
 
 impl<'i> Checker<'i> {
     /// Checks the whole volume.
-    pub(crate) fn run(image: &'i [u8]) -> Self {
+    ///
+    /// # Panics
+    ///
+    /// Panics if the volume is too damaged to read, such as without a `$MFT`.
+    #[must_use]
+    pub fn run(image: &'i [u8]) -> Self {
         let per_cluster = match image[13] {
             count @ 0..=128 => u64::from(count),
             exponent => 1 << exponent.wrapping_neg(),
@@ -237,8 +257,14 @@ impl<'i> Checker<'i> {
         let mut first = self.image[start..start + self.record].to_vec();
         unprotect(&mut first, b"FILE").expect("the first record");
         let table = attributes(&first).expect("the attributes of $MFT");
-        let data = table.iter().find(|attribute| attribute.kind == 0x80).unwrap();
-        let bitmap = table.iter().find(|attribute| attribute.kind == 0xB0).unwrap();
+        let data = table
+            .iter()
+            .find(|attribute| attribute.kind == 0x80)
+            .unwrap();
+        let bitmap = table
+            .iter()
+            .find(|attribute| attribute.kind == 0xB0)
+            .unwrap();
         let bitmap = self.value(bitmap);
         let count = data.size / self.record as u64;
         let mut records = BTreeMap::new();
@@ -266,7 +292,12 @@ impl<'i> Checker<'i> {
         }
         self.load_files(&records);
         let upcase = self.value(self.files[&10].find(0x80, "").unwrap());
-        self.upcase = upcase.as_chunks::<2>().0.iter().map(|unit| u16::from_le_bytes(*unit)).collect();
+        self.upcase = upcase
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|unit| u16::from_le_bytes(*unit))
+            .collect();
         self.check_mirror();
         self.check_attributes();
         self.check_bitmap();
@@ -300,9 +331,7 @@ impl<'i> Checker<'i> {
                 continue;
             };
             let own_list = list.clone();
-            let list = {
-                self.value(list)
-            };
+            let list = { self.value(list) };
             let mut at = 0;
             let mut named = BTreeSet::new();
             while at < list.len() {
@@ -317,17 +346,22 @@ impl<'i> Checker<'i> {
                 let base = u64_at(other, 32);
                 let expected = if source == *number { 0 } else { reference };
                 if base != expected || u16_at(other, 16) as u64 != place >> 48 {
-                    self.problem(format!("file {number} lists the record {source} of another"));
+                    self.problem(format!(
+                        "file {number} lists the record {source} of another"
+                    ));
                     continue;
                 }
                 listed.insert(source);
                 let instance = u16_at(entry, 24);
                 named.insert((source, instance));
-                let found = attributes(other).unwrap_or_default().into_iter().find(|attribute| {
-                    attribute.instance == instance
-                        && attribute.kind == u32_at(entry, 0)
-                        && attribute.lowest == u64_at(entry, 8)
-                });
+                let found = attributes(other)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|attribute| {
+                        attribute.instance == instance
+                            && attribute.kind == u32_at(entry, 0)
+                            && attribute.lowest == u64_at(entry, 8)
+                    });
                 let Some(found) = found else {
                     self.problem(format!("file {number} lists an absent attribute"));
                     continue;
@@ -354,7 +388,10 @@ impl<'i> Checker<'i> {
                     }
                 }
             }
-            let place = file.attributes.iter().position(|attribute| attribute.kind > 0x20);
+            let place = file
+                .attributes
+                .iter()
+                .position(|attribute| attribute.kind > 0x20);
             file.attributes.insert(place.unwrap_or(0), own_list);
             self.files.insert(*number, file);
         }
@@ -381,7 +418,10 @@ impl<'i> Checker<'i> {
         };
         let (left, right) = (units(left), units(right));
         let upper = |units: &[u16]| -> Vec<u16> {
-            units.iter().map(|unit| self.upcase[usize::from(*unit)]).collect()
+            units
+                .iter()
+                .map(|unit| self.upcase[usize::from(*unit)])
+                .collect()
         };
         upper(&left).cmp(&upper(&right)).then(left.cmp(&right))
     }
@@ -396,9 +436,16 @@ impl<'i> Checker<'i> {
                     problems.push(format!("file {number} has attributes in a wrong order"));
                 }
             }
-            let names = file.attributes.iter().filter(|attribute| attribute.kind == 0x30).count();
+            let names = file
+                .attributes
+                .iter()
+                .filter(|attribute| attribute.kind == 0x30)
+                .count();
             if names != file.links {
-                problems.push(format!("file {number} has {names} names and {} links", file.links));
+                problems.push(format!(
+                    "file {number} has {names} names and {} links",
+                    file.links
+                ));
             }
             for attribute in &file.attributes {
                 if attribute.value.is_some() {
@@ -406,8 +453,12 @@ impl<'i> Checker<'i> {
                 }
                 let what = format!("file {number}, attribute {:#x}", attribute.kind);
                 let count: u64 = attribute.runs.iter().map(|run| run.1).sum();
-                let stored: u64 =
-                    attribute.runs.iter().filter(|run| run.0.is_some()).map(|run| run.1).sum();
+                let stored: u64 = attribute
+                    .runs
+                    .iter()
+                    .filter(|run| run.0.is_some())
+                    .map(|run| run.1)
+                    .sum();
                 if attribute.allocated != count * self.cluster
                     || attribute.size > attribute.allocated
                     || attribute.valid > attribute.size
@@ -459,13 +510,20 @@ impl<'i> Checker<'i> {
         let file = &self.files[&number];
         let root = file.find(0x90, name).and_then(|root| root.value.clone());
         let allocation = file.find(0xA0, name).cloned();
-        let bitmap = file.find(0xB0, name).cloned().map(|bitmap| self.value(&bitmap));
+        let bitmap = file
+            .find(0xB0, name)
+            .cloned()
+            .map(|bitmap| self.value(&bitmap));
         let Some(root) = root else {
             self.problem(format!("file {number} has no index {name}"));
             return Vec::new();
         };
         let size = u32_at(&root, 8);
-        let unit = if self.cluster > size as u64 { 512 } else { self.cluster };
+        let unit = if self.cluster > size as u64 {
+            512
+        } else {
+            self.cluster
+        };
         let mut walk = Walk {
             result: Vec::new(),
             blocks: BTreeSet::new(),
@@ -483,7 +541,9 @@ impl<'i> Checker<'i> {
         let used = bitmap.iter().flatten().enumerate();
         let used: BTreeSet<u64> = used
             .flat_map(|(byte, bits)| {
-                (0..8).filter(move |bit| bits >> bit & 1 == 1).map(move |bit| 8 * byte as u64 + bit)
+                (0..8)
+                    .filter(move |bit| bits >> bit & 1 == 1)
+                    .map(move |bit| 8 * byte as u64 + bit)
             })
             .collect();
         if used != walk.blocks {
@@ -512,7 +572,8 @@ impl<'i> Checker<'i> {
             at += entry.len();
             let flags = u16_at(entry, 12);
             if (flags & 1 == 1) != has_children {
-                walk.problems.push("has a node with and without children".into());
+                walk.problems
+                    .push("has a node with and without children".into());
                 return;
             }
             if has_children {
@@ -525,7 +586,8 @@ impl<'i> Checker<'i> {
                 if bytes.len() != size || (block + 1) * unit > allocation.valid {
                     walk.problems.push(format!("has no block {block}"));
                 } else if let Err(error) = unprotect(&mut bytes, b"INDX") {
-                    walk.problems.push(format!("has a block {block} that {error}"));
+                    walk.problems
+                        .push(format!("has a block {block} that {error}"));
                 } else if !walk.blocks.insert(block * unit / size as u64) || depth > 20 {
                     walk.problems.push("has a loop".into());
                 } else {
@@ -549,8 +611,12 @@ impl<'i> Checker<'i> {
     }
 
     fn check_names(&mut self) {
-        let directories: Vec<u64> = self.files.iter().filter(|(_, file)| file.flags & 2 != 0)
-            .map(|(number, _)| *number).collect();
+        let directories: Vec<u64> = self
+            .files
+            .iter()
+            .filter(|(_, file)| file.flags & 2 != 0)
+            .map(|(number, _)| *number)
+            .collect();
         let mut found = BTreeSet::new();
         for number in directories {
             let entries = self.entries(number, "$I30");
@@ -570,7 +636,9 @@ impl<'i> Checker<'i> {
                 }
                 let file = self.files.get(&(reference & 0xFFFF_FFFF_FFFF));
                 let Some(file) = file.filter(|file| file.reference == reference) else {
-                    self.problem(format!("the directory {number} has an entry without a file"));
+                    self.problem(format!(
+                        "the directory {number} has an entry without a file"
+                    ));
                     continue;
                 };
                 found.insert((reference, parent, text, key[65]));
@@ -587,7 +655,11 @@ impl<'i> Checker<'i> {
         }
         let mut names = BTreeSet::new();
         for file in self.files.values() {
-            for attribute in file.attributes.iter().filter(|attribute| attribute.kind == 0x30) {
+            for attribute in file
+                .attributes
+                .iter()
+                .filter(|attribute| attribute.kind == 0x30)
+            {
                 let key = attribute.value.clone().unwrap();
                 let name = key[66..66 + 2 * usize::from(key[64])].to_vec();
                 names.insert((file.reference, u64_at(&key, 0), name, key[65]));
@@ -600,11 +672,17 @@ impl<'i> Checker<'i> {
         };
         for (reference, _, name, _) in names.difference(&found) {
             let number = reference & 0xFFFF_FFFF_FFFF;
-            self.problem(format!("no directory has the name {} of {number}", text(name)));
+            self.problem(format!(
+                "no directory has the name {} of {number}",
+                text(name)
+            ));
         }
         for (reference, _, name, _) in found.difference(&names) {
             let number = reference & 0xFFFF_FFFF_FFFF;
-            self.problem(format!("the file {number} does not have the name {}", text(name)));
+            self.problem(format!(
+                "the file {number} does not have the name {}",
+                text(name)
+            ));
         }
     }
 
@@ -656,9 +734,13 @@ impl<'i> Checker<'i> {
             let data = &entry[u16_at(entry, 0)..][..20];
             let (offset, length) = (index(u64_at(data, 8)), u32_at(data, 16));
             let stored = &stream[offset..offset + length];
-            let hash = stored[20..].as_chunks::<4>().0.iter().fold(0_u32, |hash, word| {
-                hash.rotate_left(3).wrapping_add(u32::from_le_bytes(*word))
-            });
+            let hash = stored[20..]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .fold(0_u32, |hash, word| {
+                    hash.rotate_left(3).wrapping_add(u32::from_le_bytes(*word))
+                });
             if stored[..20] != *data
                 || stream[offset + 0x40000..][..length] != *stored
                 || hash as usize != u32_at(data, 0)
@@ -668,8 +750,10 @@ impl<'i> Checker<'i> {
             }
             ids.insert((u32_at(data, 0), u32_at(data, 4)));
         }
-        let hashes: BTreeSet<_> =
-            by_hash.iter().map(|entry| (u32_at(entry, 16), u32_at(entry, 20))).collect();
+        let hashes: BTreeSet<_> = by_hash
+            .iter()
+            .map(|entry| (u32_at(entry, 16), u32_at(entry, 20)))
+            .collect();
         if hashes != ids {
             self.problem("the indexes of $Secure are different".into());
         }
@@ -688,6 +772,7 @@ impl<'i> Checker<'i> {
         }
 
         let extend = self.entries(11, "$I30");
+        self.check_object_ids(&extend);
         let named = |name: &str| -> Option<u64> {
             let name: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
             let found = extend.iter().find(|entry| entry[82..].starts_with(&name))?;
@@ -708,18 +793,59 @@ impl<'i> Checker<'i> {
                 })
                 .collect();
             if listed != real {
-                self.problem(format!("$Reparse lists {listed:x?}, but there are {real:x?}"));
+                self.problem(format!(
+                    "$Reparse lists {listed:x?}, but there are {real:x?}"
+                ));
             }
         }
     }
 }
 
 impl Checker<'_> {
-    /// The content of each stream, by the reference and the name.
-    pub(crate) fn streams(&self) -> BTreeMap<(u64, String), Vec<u8>> {
+    /// Compares `$Extend/$ObjId` with the files.
+    fn check_object_ids(&mut self, extend: &[Vec<u8>]) {
+        let name: Vec<u8> = "$ObjId".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let Some(index) = extend.iter().find(|entry| entry[82..].starts_with(&name)) else {
+            return;
+        };
+        let entries = self.entries(u64_at(index, 0) & 0xFFFF_FFFF_FFFF, "$O");
+        let listed: BTreeSet<(Vec<u8>, u64)> = entries
+            .iter()
+            .map(|entry| (entry[16..32].to_vec(), u64_at(entry, u16_at(entry, 0))))
+            .collect();
+        let files = self.files.values();
+        let real: BTreeSet<_> = files
+            // mkntfs gives the volume an identifier without an entry.
+            .filter(|file| file.reference & 0xFFFF_FFFF_FFFF >= 24)
+            .filter_map(|file| {
+                let id = file.find(0x40, "")?.value.as_ref()?;
+                Some((id[..16].to_vec(), file.reference))
+            })
+            .collect();
+        if listed != real {
+            self.problem(format!("$ObjId lists {listed:x?}, but there are {real:x?}"));
+        }
+    }
+
+    /// The content of each stream of a user, by the reference to its file and by the
+    /// UTF-16LE bytes of its name.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a data run leaves the volume.
+    #[must_use]
+    pub fn streams(&self) -> BTreeMap<(u64, String), Vec<u8>> {
         let mut result = BTreeMap::new();
-        for file in self.files.values().filter(|file| file.reference & 0xFFFF_FFFF >= 24) {
-            for data in file.attributes.iter().filter(|attribute| attribute.kind == 0x80) {
+        for file in self
+            .files
+            .values()
+            .filter(|file| file.reference & 0xFFFF_FFFF >= 24)
+        {
+            for data in file
+                .attributes
+                .iter()
+                .filter(|attribute| attribute.kind == 0x80)
+            {
                 let name = String::from_utf8_lossy(&data.name).into_owned();
                 if data.size < 1 << 30 {
                     result.insert((file.reference, name), self.value(data));
@@ -729,8 +855,13 @@ impl Checker<'_> {
         result
     }
 
-    /// The places of the clusters of a file, in bytes.
-    pub(crate) fn places(&self, path: &str) -> Vec<std::ops::Range<u64>> {
+    /// The places of the clusters of the file with the name `path`, in bytes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no file has the name.
+    #[must_use]
+    pub fn places(&self, path: &str) -> Vec<std::ops::Range<u64>> {
         let name: Vec<u8> = path.encode_utf16().flat_map(u16::to_le_bytes).collect();
         let has_name = |file: &&File| {
             file.attributes.iter().any(|attribute| {
@@ -753,9 +884,17 @@ struct Walk {
     problems: Vec<String>,
 }
 
-/// Panics if the volume has a problem or if it lost space.
-pub(crate) fn check(image: &[u8]) {
+/// Checks that the volume has no problem and lost no space.
+///
+/// # Panics
+///
+/// Panics if it has one.
+pub fn check(image: &[u8]) {
     let checker = Checker::run(image);
     assert!(checker.problems.is_empty(), "{:#?}", checker.problems);
-    assert!(checker.lost.is_empty(), "the volume lost {:?}", checker.lost);
+    assert!(
+        checker.lost.is_empty(),
+        "the volume lost {:?}",
+        checker.lost
+    );
 }

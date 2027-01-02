@@ -1,6 +1,6 @@
 //! Test volumes, and functions that read them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
 
 use fs_ntfs::indexes::NtfsFileNameIndex;
@@ -49,7 +49,7 @@ impl Open {
     pub(crate) fn close(self) -> Vec<u8> {
         self.writer.finish(&mut self.fs()).expect("finish");
         let image = self.image();
-        crate::check::check(&image);
+        fsmnt_testkit::ntfs::check(&image);
         image
     }
 }
@@ -67,8 +67,14 @@ impl<S: WriteAt> Open<S> {
 
     pub(crate) fn create(&self, path: &str, content: &[u8]) -> fs_ntfs::NtfsHandle {
         let fs = &mut self.fs();
-        let file = self.writer.create_file(fs, path, time(1)).expect("create a file");
-        let count = self.writer.write(fs, &file, 0, content, time(2)).expect("write");
+        let file = self
+            .writer
+            .create_file(fs, path, time(1))
+            .expect("create a file");
+        let count = self
+            .writer
+            .write(fs, &file, 0, content, time(2))
+            .expect("write");
         assert_eq!(count, content.len());
         file
     }
@@ -76,7 +82,10 @@ impl<S: WriteAt> Open<S> {
     pub(crate) fn content(&self, handle: &fs_ntfs::NtfsHandle) -> Vec<u8> {
         let size = self.writer.size(handle).expect("size");
         let mut content = vec![0xEE; usize::try_from(size).expect("a small file") + 1];
-        let count = self.writer.read(&mut self.fs(), handle, 0, &mut content).expect("read");
+        let count = self
+            .writer
+            .read(&mut self.fs(), handle, 0, &mut content)
+            .expect("read");
         assert_eq!(count + 1, content.len());
         content.truncate(count);
         content
@@ -104,7 +113,7 @@ pub(crate) fn pattern(seed: u8, length: usize) -> Vec<u8> {
 pub(crate) struct Contents {
     /// The content of each stream, by its path.
     pub(crate) files: BTreeMap<String, Vec<u8>>,
-    pub(crate) directories: BTreeMap<String, ()>,
+    pub(crate) directories: BTreeSet<String>,
 }
 
 pub(crate) fn contents(image: &[u8]) -> Contents {
@@ -138,7 +147,7 @@ fn walk(
         let file = entry.to_file(ntfs, fs)?;
         if file.is_directory() {
             walk(ntfs, fs, &file, &path, result)?;
-            result.directories.insert(path.clone(), ());
+            result.directories.insert(path.clone());
         }
         let mut attributes = file.attributes();
         while let Some(item) = attributes.next(fs) {
@@ -176,7 +185,10 @@ pub(crate) fn with_file<R>(
         let index = file.directory_index(fs).expect("a directory");
         let mut finder = index.finder();
         let entry = NtfsFileNameIndex::find_case_insensitive(&mut finder, &ntfs, fs, name);
-        let next = entry.expect("the name").expect("an entry").to_file(&ntfs, fs);
+        let next = entry
+            .expect("the name")
+            .expect("an entry")
+            .to_file(&ntfs, fs);
         file = next.expect("the file");
     }
     read(&file, fs)

@@ -19,6 +19,7 @@ pub mod fat;
 mod fixture;
 pub mod ldm;
 mod locks;
+pub mod ntfs;
 pub mod qnx6;
 mod reader;
 mod shared_image;

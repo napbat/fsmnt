@@ -78,7 +78,9 @@ fn sid(descriptor: &[u8], at: usize) -> Option<&[u8]> {
 fn acl(descriptor: &[u8], at: usize) -> Option<&[u8]> {
     let start = offset32(descriptor, at).filter(|start| *start != 0)?;
     let length = offset16(descriptor, start + 2)?;
-    descriptor.get(start..start + length).filter(|acl| acl.len() >= 8)
+    descriptor
+        .get(start..start + length)
+        .filter(|acl| acl.len() >= 8)
 }
 
 /// Adds the entries that a new file inherits from one entry of its parent.
@@ -94,7 +96,13 @@ fn inherit_entry(
 
     let flags = entry[1];
     let goes_on = is_directory && flags & NO_PROPAGATE == 0;
-    let applies = flags & if is_directory { CONTAINER_INHERIT } else { OBJECT_INHERIT } != 0;
+    let applies = flags
+        & if is_directory {
+            CONTAINER_INHERIT
+        } else {
+            OBJECT_INHERIT
+        }
+        != 0;
     let only_passes = is_directory && !applies && flags & OBJECT_INHERIT != 0 && goes_on;
     if !applies && !only_passes {
         return Ok(0);
@@ -164,7 +172,7 @@ fn inherit_list(
 }
 
 /// Makes the descriptor of a new file, or `None` if it is the one of the parent.
-fn inherit(parent: &[u8], is_directory: bool) -> Result<Option<Vec<u8>>> {
+pub(super) fn inherit(parent: &[u8], is_directory: bool) -> Result<Option<Vec<u8>>> {
     const SYSTEM_LIST: u16 = 0x0010;
     const USER_LIST: u16 = 0x0004;
     const KEPT: u16 = 0x8000 | 0x0400 | 0x0800;
@@ -238,8 +246,14 @@ impl Volume {
     /// Reads the descriptor of an identifier.
     fn descriptor<T: Read + Seek>(&self, fs: &mut T, id: u32) -> Result<Vec<u8>> {
         let index = self.secure_index(fs, BY_ID)?;
-        let damaged = || index.inode.damaged("it has no descriptor for an identifier");
-        let entry = index.get(self, fs, &id.to_le_bytes())?.ok_or_else(damaged)?;
+        let damaged = || {
+            index
+                .inode
+                .damaged("it has no descriptor for an identifier")
+        };
+        let entry = index
+            .get(self, fs, &id.to_le_bytes())?
+            .ok_or_else(damaged)?;
         let header = entry_data(&entry).ok_or_else(damaged)?;
         self.stored_descriptor(fs, &index.inode, header)
     }
