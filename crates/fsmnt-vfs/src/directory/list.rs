@@ -84,16 +84,17 @@ pub(super) fn file_kind(file_type: FileType) -> Option<FileKind> {
     None
 }
 
-/// The hard links of a file share its number.
-#[cfg(unix)]
+/// Returns the number that the hard links of a file share. Windows tells it only for an open
+/// file.
 fn file_id(metadata: &Metadata) -> Option<u64> {
-    Some(std::os::unix::fs::MetadataExt::ino(metadata))
-}
-
-/// Windows tells the number only for an open file.
-#[cfg(not(unix))]
-const fn file_id(_metadata: &Metadata) -> Option<u64> {
-    None
+    #[cfg(unix)]
+    let id = Some(std::os::unix::fs::MetadataExt::ino(metadata));
+    #[cfg(not(unix))]
+    let id = {
+        let _ = metadata;
+        None
+    };
+    id
 }
 
 /// Reads a whole directory.

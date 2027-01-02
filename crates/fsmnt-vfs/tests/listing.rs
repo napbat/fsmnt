@@ -40,10 +40,14 @@ fn a_host_directory_changes_during_a_listing() {
         let filesystem = DirFilesystem::new(directory.path());
         let mut round = 0;
         check_changing_listing(&filesystem, "", batch, &mut |taken| {
+            // Most files stay, and the listing must come to an end.
+            if round == FILES / 5 {
+                return;
+            }
             // The entry with the position goes, one that is perhaps not listed yet too,
             // and a new one comes.
-            fs::remove_file(path(taken.last().expect("an entry"))).expect("remove");
-            // This file can be gone already.
+            // Each of both can be gone already.
+            let _ = fs::remove_file(path(taken.last().expect("an entry")));
             let _ = fs::remove_file(path(&format!("file {}", FILES - 1 - round)));
             fs::write(path(&format!("new {round}")), b"").expect("new file");
             round += 1;
@@ -55,7 +59,9 @@ fn a_host_directory_changes_during_a_listing() {
 #[test]
 fn a_namespace_lists_its_mounts_one_time() {
     let root = directory(300);
-    fs::create_dir(root.path().join("home")).expect("covered directory");
+    for name in ["home", "mnt/first", "mnt/second"] {
+        fs::create_dir_all(root.path().join(name)).expect("mount point");
+    }
     let home = directory(3);
     let mut namespace = MountNamespace::new(Box::new(DirFilesystem::new(root.path())));
     for mount_point in ["/home", "/mnt/first", "/mnt/second"] {
@@ -63,6 +69,11 @@ fn a_namespace_lists_its_mounts_one_time() {
         namespace.attach(mount_point, filesystem).expect("attach");
     }
     for path in ["", "home", "mnt", "mnt/first"] {
+        check_listing(&namespace, path);
+    }
+    // Now only the mounts know this directory.
+    fs::remove_dir_all(root.path().join("mnt")).expect("remove the mount points");
+    for path in ["", "mnt"] {
         check_listing(&namespace, path);
     }
     let mut round = 0;

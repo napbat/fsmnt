@@ -153,7 +153,7 @@ pub fn check_changing_listing(
         assert_eq!(seen.get(name), Some(&1), "{name} was there all the time");
     }
     for (name, count) in &seen {
+        // An entry can also come and go during the pass.
         assert_eq!(*count, 1, "{name}");
-        assert!(before.contains(name) || after.contains(name), "{name}");
     }
 }

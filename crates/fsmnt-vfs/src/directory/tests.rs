@@ -24,7 +24,7 @@ fn reads_file_contents() {
 fn the_allocated_size_is_the_one_of_the_host() {
     use std::os::unix::fs::MetadataExt;
 
-    let (dir, mut fs) = fixture();
+    let (dir, fs) = fixture();
     let sparse = std::fs::File::create(dir.path().join("sparse")).expect("create");
     sparse.set_len(1 << 30).expect("a hole");
     let entries = fs.read_dir("").expect("list");

@@ -17,6 +17,7 @@ fn namespace() -> (TempDir, MountNamespace) {
         fs::create_dir(directory.path().join(name)).expect("directory");
         fs::write(directory.path().join(name).join("file"), b"data").expect("file");
     }
+    fs::create_dir(directory.path().join("root/home")).expect("mount point");
     let filesystem = |name| Box::new(DirFilesystem::new_writable(directory.path().join(name)));
     let mut namespace = MountNamespace::new(filesystem("root"));
     namespace
@@ -269,7 +270,7 @@ mod windows {
 #[cfg(unix)]
 mod unix {
     use std::ops::ControlFlow;
-    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+    use std::os::unix::fs::MetadataExt as _;
 
     use fsmnt_vfs::AttributeWrite;
 
@@ -340,6 +341,8 @@ mod unix {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_pipe_says_what_it_is() {
+        use std::os::unix::fs::FileTypeExt as _;
+
         let (directory, namespace) = namespace();
         let writer = writer(&namespace);
         writer
