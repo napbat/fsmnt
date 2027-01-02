@@ -2,11 +2,16 @@
 
 mod raid;
 
-use std::io::{Error, ErrorKind, Read, Result, Seek, SeekFrom};
+use alloc::vec::Vec;
+use core::fmt;
 
 use fsmnt_parser_core::block_map::{BlockMap, Mapping, Place, Segment, Syndrome};
+use fsmnt_parser_core::io::{self, ErrorKind, ReadAt};
+use fsmnt_parser_core::io_error_kind;
+use fsmnt_parser_core::memory::{OutOfMemory, Spare};
 
 use super::DeviceMember;
+use crate::reader::{RangeError, clamp};
 
 /// The bytes of a volume that a volume manager or a RAID puts together.
 ///
@@ -19,11 +24,16 @@ pub struct AssembledVolume {
     map: BlockMap,
     members: Vec<Option<DeviceMember>>,
     sector_size: u32,
-    position: u64,
+    /// The buffers of the reads that get back lost bytes.
+    scratch: Spare<Vec<u8>>,
 }
 
-impl std::fmt::Debug for AssembledVolume {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+/// The most bytes that one step gets back from the parity. It limits the memory,
+/// because a chunk can have any size.
+const REBUILD_LENGTH: usize = 64 * 1024;
+
+impl fmt::Debug for AssembledVolume {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AssembledVolume")
             .field("length", &self.map.length())
             .field("members", &self.members)
@@ -53,6 +63,23 @@ pub enum AssemblyError {
     },
 }
 
+/// Why an [`AssembledVolume`] cannot read some of its bytes, if the cause is
+/// not an error of a member.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum VolumeReadError {
+    /// The bytes are on a member that is missing, and no other member has what
+    /// is necessary to get them back.
+    #[error("a member of the volume is missing")]
+    MissingMember,
+}
+
+impl From<VolumeReadError> for io::Error {
+    fn from(error: VolumeReadError) -> Self {
+        ErrorKind::Other.with_error(error)
+    }
+}
+
 impl AssembledVolume {
     /// Puts a volume together. `members` has the order that the map uses, with
     /// `None` for a member that is missing.
@@ -62,10 +89,7 @@ impl AssembledVolume {
     /// Returns an error if a part of the volume cannot be read without the
     /// missing members. Use [`new_incomplete`](Self::new_incomplete) to read the
     /// rest.
-    pub fn new(
-        map: BlockMap,
-        members: Vec<Option<DeviceMember>>,
-    ) -> std::result::Result<Self, AssemblyError> {
+    pub fn new(map: BlockMap, members: Vec<Option<DeviceMember>>) -> Result<Self, AssemblyError> {
         let volume = Self::new_incomplete(map, members)?;
         match volume.lost_bytes() {
             0 => Ok(volume),
@@ -85,7 +109,7 @@ impl AssembledVolume {
     pub fn new_incomplete(
         map: BlockMap,
         members: Vec<Option<DeviceMember>>,
-    ) -> std::result::Result<Self, AssemblyError> {
+    ) -> Result<Self, AssemblyError> {
         for segment in map.segments() {
             for place in segment.mapping.columns().iter().flatten() {
                 if place.member >= members.len() {
@@ -102,7 +126,7 @@ impl AssembledVolume {
             sector_size: sizes.max().unwrap_or(512),
             map,
             members,
-            position: 0,
+            scratch: Spare::new(),
         })
     }
 
@@ -152,8 +176,8 @@ impl AssembledVolume {
     }
 
     /// Reads from one piece of one segment, and returns the number of bytes.
-    fn read_piece(&mut self, buffer: &mut [u8]) -> Result<usize> {
-        let Some(segment) = self.map.segment_at(self.position) else {
+    fn read_piece(&self, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
+        let Some(segment) = self.map.segment_at(offset) else {
             return Ok(0);
         };
         let Segment {
@@ -161,199 +185,227 @@ impl AssembledVolume {
             length,
             mapping,
         } = segment;
-        let offset = self.position - start;
-        let buffer = at_most(buffer, length - offset);
-        let count = read_mapping(&mut self.members, mapping, offset, buffer)?;
-        self.position += u64::try_from(count).expect("a buffer length fits u64");
-        Ok(count)
+        let offset = offset - start;
+        self.read_mapping(mapping, offset, at_most(buffer, length - offset))
     }
 }
 
-fn common_divisor(left: usize, right: usize) -> usize {
-    if right == 0 {
-        left
-    } else {
-        common_divisor(right, left % right)
+fn common_divisor(mut left: usize, mut right: usize) -> usize {
+    while right != 0 {
+        (left, right) = (right, left % right);
     }
+    left
 }
 
 /// Cuts `buffer` to `length`.
 fn at_most(buffer: &mut [u8], length: u64) -> &mut [u8] {
-    let length = usize::try_from(length).map_or(buffer.len(), |length| length.min(buffer.len()));
+    let length = clamp(buffer.len(), length);
     &mut buffer[..length]
 }
 
-/// Reads from the start of `buffer` to the end of the chunk, and returns the
-/// number of bytes. `offset` counts from the start of the segment.
-fn read_mapping(
-    members: &mut [Option<DeviceMember>],
-    mapping: &Mapping,
-    offset: u64,
-    buffer: &mut [u8],
-) -> Result<usize> {
-    let in_chunk = |chunk: u64| (offset / chunk, offset % chunk);
-    match mapping {
-        Mapping::Zero => {
-            buffer.fill(0);
-            Ok(buffer.len())
-        }
-        Mapping::Linear(place) => {
-            read_column(members, *place, offset, buffer)?;
-            Ok(buffer.len())
-        }
-        Mapping::Mirrored(columns) => read_first(
-            members,
-            columns.iter().map(|place| (*place, offset)),
-            buffer,
-        ),
-        Mapping::Striped { chunk, columns } => {
-            let (index, within) = in_chunk(*chunk);
-            let (row, column) = raid::divide(index, columns.len());
-            let buffer = at_most(buffer, chunk - within);
-            read_column(members, columns[column], row * chunk + within, buffer)?;
-            Ok(buffer.len())
-        }
-        Mapping::StripedCopies {
-            chunk,
-            copies,
-            columns,
-        } => {
-            let (index, within) = in_chunk(*chunk);
-            let buffer = at_most(buffer, chunk - within);
-            let (rows, start) = raid::divide(index, columns.len());
-            let places = (0..*copies).map(|copy| {
-                let (more_rows, column) = raid::divide(
-                    u64::try_from(start * copies + copy).unwrap_or(u64::MAX),
-                    columns.len(),
-                );
-                let copies = u64::try_from(*copies).unwrap_or(u64::MAX);
-                let row = rows.saturating_mul(copies).saturating_add(more_rows);
-                let offset = row.saturating_mul(*chunk).saturating_add(within);
-                (columns[column], offset)
-            });
-            read_first(members, places, buffer)
-        }
-        Mapping::Parity {
-            chunk,
-            layout,
-            first_stripe,
-            columns,
-        } => {
-            let (index, within) = in_chunk(*chunk);
-            let rotation = raid::Rotation {
-                layout: *layout,
-                first_stripe: *first_stripe,
-                columns: columns.len(),
-            };
-            let stripe = rotation.with_parity(index);
-            let buffer = at_most(buffer, chunk - within);
-            read_stripe(
-                members,
-                columns,
-                (stripe, Syndrome::AfterQ),
-                stripe.row * chunk + within,
-                buffer,
-            )
-        }
-        Mapping::DoubleParity {
-            chunk,
-            layout,
-            second,
-            syndrome,
-            first_stripe,
-            columns,
-        } => {
-            let (index, within) = in_chunk(*chunk);
-            let rotation = raid::Rotation {
-                layout: *layout,
-                first_stripe: *first_stripe,
-                columns: columns.len(),
-            };
-            let stripe = rotation.with_double_parity(*second, index);
-            let buffer = at_most(buffer, chunk - within);
-            read_stripe(
-                members,
-                columns,
-                (stripe, *syndrome),
-                stripe.row * chunk + within,
-                buffer,
-            )
+/// Why a column cannot give its bytes. A volume without a member gets this for
+/// many reads, so it needs no allocation.
+enum Lost {
+    Missing,
+    Overflow,
+    Source(io::Error),
+}
+
+impl Lost {
+    /// Gives an error if the bytes can still be there, because only the system
+    /// has no memory.
+    fn check(self) -> io::Result<Self> {
+        match self {
+            Self::Source(error) if io_error_kind(&error) == ErrorKind::OutOfMemory => Err(error),
+            lost => Ok(lost),
         }
     }
 }
 
-/// Reads the first copy that is good.
-fn read_first(
-    members: &mut [Option<DeviceMember>],
-    places: impl Iterator<Item = (Option<Place>, u64)>,
-    buffer: &mut [u8],
-) -> Result<usize> {
-    let mut first_error = None;
-    for (place, offset) in places {
-        match read_column(members, place, offset, buffer) {
-            Ok(()) => return Ok(buffer.len()),
-            Err(error) => first_error = first_error.or(Some(error)),
+impl From<Lost> for io::Error {
+    fn from(lost: Lost) -> Self {
+        match lost {
+            Lost::Missing => VolumeReadError::MissingMember.into(),
+            Lost::Overflow => RangeError::Overflow.into(),
+            Lost::Source(error) => error,
         }
     }
-    Err(first_error.unwrap_or_else(missing))
 }
 
-fn read_stripe(
-    members: &mut [Option<DeviceMember>],
-    columns: &[Option<Place>],
-    (stripe, syndrome): (raid::Stripe, Syndrome),
-    offset: u64,
-    buffer: &mut [u8],
-) -> Result<usize> {
-    let Err(error) = read_column(members, columns[stripe.data], offset, buffer) else {
-        return Ok(buffer.len());
-    };
-    let others: Vec<Option<Vec<u8>>> = columns
-        .iter()
-        .enumerate()
-        .map(|(column, place)| {
-            if column == stripe.data {
-                return None;
+impl AssembledVolume {
+    /// Reads from the start of `buffer` to the end of the chunk, and returns the
+    /// number of bytes. `offset` counts from the start of the segment.
+    fn read_mapping(&self, mapping: &Mapping, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
+        let in_chunk = |chunk: u64| (offset / chunk, offset % chunk);
+        match mapping {
+            Mapping::Zero => {
+                buffer.fill(0);
+                Ok(buffer.len())
             }
-            let mut bytes = vec![0; buffer.len()];
-            read_column(members, *place, offset, &mut bytes).ok()?;
-            Some(bytes)
-        })
-        .collect();
-    raid::rebuild(stripe, syndrome, &others, buffer).ok_or(error)?;
-    Ok(buffer.len())
+            Mapping::Linear(place) => {
+                self.read_column(*place, offset, buffer)?;
+                Ok(buffer.len())
+            }
+            Mapping::Mirrored(columns) => {
+                self.read_first(columns.iter().map(|place| (*place, offset)), buffer)
+            }
+            Mapping::Striped { chunk, columns } => {
+                let (index, within) = in_chunk(*chunk);
+                let (row, column) = raid::divide(index, columns.len());
+                let buffer = at_most(buffer, chunk - within);
+                self.read_column(columns[column], row * chunk + within, buffer)?;
+                Ok(buffer.len())
+            }
+            Mapping::StripedCopies {
+                chunk,
+                copies,
+                columns,
+            } => {
+                let (index, within) = in_chunk(*chunk);
+                let buffer = at_most(buffer, chunk - within);
+                let (rows, start) = raid::divide(index, columns.len());
+                let places = (0..*copies).map(|copy| {
+                    let (more_rows, column) = raid::divide(
+                        u64::try_from(start * copies + copy).unwrap_or(u64::MAX),
+                        columns.len(),
+                    );
+                    let copies = u64::try_from(*copies).unwrap_or(u64::MAX);
+                    let row = rows.saturating_mul(copies).saturating_add(more_rows);
+                    let offset = row.saturating_mul(*chunk).saturating_add(within);
+                    (columns[column], offset)
+                });
+                self.read_first(places, buffer)
+            }
+            Mapping::Parity {
+                chunk,
+                layout,
+                first_stripe,
+                columns,
+            } => {
+                let (index, within) = in_chunk(*chunk);
+                let rotation = raid::Rotation {
+                    layout: *layout,
+                    first_stripe: *first_stripe,
+                    columns: columns.len(),
+                };
+                let stripe = rotation.with_parity(index);
+                let buffer = at_most(buffer, chunk - within);
+                self.read_stripe(
+                    columns,
+                    (stripe, Syndrome::AfterQ),
+                    stripe.row * chunk + within,
+                    buffer,
+                )
+            }
+            Mapping::DoubleParity {
+                chunk,
+                layout,
+                second,
+                syndrome,
+                first_stripe,
+                columns,
+            } => {
+                let (index, within) = in_chunk(*chunk);
+                let rotation = raid::Rotation {
+                    layout: *layout,
+                    first_stripe: *first_stripe,
+                    columns: columns.len(),
+                };
+                let stripe = rotation.with_double_parity(*second, index);
+                let buffer = at_most(buffer, chunk - within);
+                self.read_stripe(
+                    columns,
+                    (stripe, *syndrome),
+                    stripe.row * chunk + within,
+                    buffer,
+                )
+            }
+        }
+    }
+
+    /// Reads the first copy that is good.
+    fn read_first(
+        &self,
+        places: impl Iterator<Item = (Option<Place>, u64)>,
+        buffer: &mut [u8],
+    ) -> io::Result<usize> {
+        let mut first_error = None;
+        for (place, offset) in places {
+            match self.read_column(place, offset, buffer) {
+                Ok(()) => return Ok(buffer.len()),
+                Err(error) => first_error = first_error.or(Some(error.check()?)),
+            }
+        }
+        Err(first_error.unwrap_or(Lost::Missing).into())
+    }
+
+    fn read_stripe(
+        &self,
+        columns: &[Option<Place>],
+        (stripe, syndrome): (raid::Stripe, Syndrome),
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> io::Result<usize> {
+        let Err(error) = self.read_column(columns[stripe.data], offset, buffer) else {
+            return Ok(buffer.len());
+        };
+        let error = error.check()?;
+        let buffer = at_most(buffer, REBUILD_LENGTH as u64);
+        let mut column = self.take_scratch(buffer.len())?;
+        let mut sum = self.take_scratch(buffer.len())?;
+        let result = raid::rebuild(
+            stripe,
+            syndrome,
+            columns.len(),
+            |index, bytes| match self.read_column(columns[index], offset, bytes) {
+                Ok(()) => Ok(true),
+                Err(error) => error.check().map(|_| false),
+            },
+            raid::Scratch {
+                column: &mut column[..buffer.len()],
+                sum: &mut sum[..buffer.len()],
+            },
+            buffer,
+        );
+        self.scratch.put(column);
+        self.scratch.put(sum);
+        if result? {
+            Ok(buffer.len())
+        } else {
+            Err(error.into())
+        }
+    }
+
+    /// Returns a buffer of at least `length` bytes.
+    fn take_scratch(&self, length: usize) -> Result<Vec<u8>, OutOfMemory> {
+        let mut bytes = self.scratch.take().unwrap_or_default();
+        if let Some(more) = length.checked_sub(bytes.len()) {
+            bytes.try_reserve_exact(more)?;
+            bytes.resize(length, 0);
+        }
+        Ok(bytes)
+    }
+
+    /// Fills `buffer` from one column.
+    fn read_column(
+        &self,
+        place: Option<Place>,
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> Result<(), Lost> {
+        let place = place.ok_or(Lost::Missing)?;
+        let member = self.members.get(place.member).and_then(Option::as_ref);
+        let member = member.ok_or(Lost::Missing)?;
+        let start = place.offset.checked_add(offset).ok_or(Lost::Overflow)?;
+        member.read_exact_at(start, buffer).map_err(Lost::Source)
+    }
 }
 
-/// Fills `buffer` from one column.
-fn read_column(
-    members: &mut [Option<DeviceMember>],
-    place: Option<Place>,
-    offset: u64,
-    buffer: &mut [u8],
-) -> Result<()> {
-    let place = place.ok_or_else(missing)?;
-    let member = members
-        .get_mut(place.member)
-        .and_then(Option::as_mut)
-        .ok_or_else(missing)?;
-    let start = place
-        .offset
-        .checked_add(offset)
-        .ok_or(ErrorKind::InvalidData)?;
-    let reader = member.reader_mut();
-    reader.seek(SeekFrom::Start(start))?;
-    reader.read_exact(buffer)
-}
-
-fn missing() -> Error {
-    Error::new(ErrorKind::NotFound, "a member of the volume is missing")
-}
-
-impl Read for AssembledVolume {
-    fn read(&mut self, buffer: &mut [u8]) -> Result<usize> {
+impl ReadAt for AssembledVolume {
+    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
         let mut filled = 0;
         while filled < buffer.len() {
-            match self.read_piece(&mut buffer[filled..]) {
+            match self.read_piece(offset + filled as u64, &mut buffer[filled..]) {
                 Ok(0) => break,
                 Ok(count) => filled += count,
                 // The next read starts at the bad piece, and reports it.
@@ -363,18 +415,9 @@ impl Read for AssembledVolume {
         }
         Ok(filled)
     }
-}
 
-impl Seek for AssembledVolume {
-    fn seek(&mut self, position: SeekFrom) -> Result<u64> {
-        let target = match position {
-            SeekFrom::Start(offset) => Some(offset),
-            SeekFrom::Current(offset) => self.position.checked_add_signed(offset),
-            SeekFrom::End(offset) => self.length().checked_add_signed(offset),
-        };
-        self.position =
-            target.ok_or_else(|| Error::new(ErrorKind::InvalidInput, "a seek before the start"))?;
-        Ok(self.position)
+    fn size(&self) -> io::Result<u64> {
+        Ok(self.length())
     }
 }
 

@@ -1,350 +1,298 @@
-//! Arbitrary byte reads over a sector-constrained block source.
+//! Access to any bytes of a source that takes only whole sectors.
 
-use std::io::{Error, ErrorKind, Result};
+use alloc::vec::Vec;
+use core::fmt;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
-use nostdio::{Read, Seek, SeekFrom};
+use fsmnt_parser_core::io::{self, ErrorKind, ReadAt, WriteAt};
+use fsmnt_parser_core::memory::{Spare, try_zeroed};
+use thiserror::Error;
 
-/// A reader that translates arbitrary byte reads into sector-aligned I/O.
+use super::clamp;
+
+/// Why a [`SectorReader`] cannot be made.
+#[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum SectorError {
+    /// The sector size is not a power of two.
+    #[error("invalid logical sector size {0}")]
+    Size(u32),
+    /// The source does not end at the end of a sector.
+    #[error("device length {length} is not a multiple of logical sector size {sector_size}")]
+    Length {
+        /// The length in bytes.
+        length: u64,
+        /// The sector size in bytes.
+        sector_size: u32,
+    },
+}
+
+impl From<SectorError> for io::Error {
+    fn from(error: SectorError) -> Self {
+        ErrorKind::InvalidInput.with_error(error)
+    }
+}
+
+/// Reads and writes any bytes of a source with requests for whole sectors.
 ///
-/// Raw block-device handles on platforms such as Windows can reject reads
-/// whose offset or length is not a multiple of the device's logical sector
-/// size. Filesystem parsers, however, legitimately read smaller structures
-/// such as 256-byte ext inodes. `SectorReader` bridges those contracts by
-/// reading complete sectors and copying only the requested bytes.
+/// A raw device of Windows, and each device in a kernel, refuses a request whose
+/// offset or length is not a multiple of its sector size. A parser reads smaller
+/// structures, such as an inode of 256 bytes.
+///
+/// The whole sectors of a request go straight between the device and the buffer
+/// of the caller, without an allocation. For a part of a sector, the reader uses
+/// a buffer of its own. It keeps some of them, so the next small read from the
+/// same sector needs no request.
+///
+/// # Writes at the same time
+///
+/// A write of a part of a sector reads the sector, changes it, and writes it
+/// back. The caller must not run two such writes to the same sector at the same
+/// time, also if their bytes are different: one of them can be lost.
 pub struct SectorReader<S> {
     inner: S,
     length: u64,
-    position: u64,
     sector_size: u32,
-    sector: Vec<u8>,
-    cached_sector: Option<u64>,
+    buffers: Spare<Buffer>,
+    /// The number of writes. A buffer from before the last write can be old.
+    writes: AtomicUsize,
 }
 
-impl<S> std::fmt::Debug for SectorReader<S> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+/// The bytes of one sector.
+struct Buffer {
+    bytes: Vec<u8>,
+    /// The offset of the sector, and the number of writes before the read.
+    content: Option<(u64, usize)>,
+}
+
+impl<S> fmt::Debug for SectorReader<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SectorReader")
             .field("length", &self.length)
-            .field("position", &self.position)
             .field("sector_size", &self.sector_size)
             .finish_non_exhaustive()
     }
 }
 
-impl<S: Read + Seek> SectorReader<S> {
-    /// Create a sector-aligning view over `inner`.
-    ///
-    /// `length` is the readable logical length exposed by this view.
+impl<S> SectorReader<S> {
+    /// Makes a view of the first `length` bytes of `inner`.
     ///
     /// # Errors
     ///
-    /// Returns an error when the sector size is zero or not a power of two,
-    /// the logical length is not sector-aligned, the sector size does not fit
-    /// the current platform, or the sector buffer cannot be allocated.
-    pub fn new(inner: S, length: u64, sector_size: u32) -> Result<Self> {
-        if sector_size == 0 || !sector_size.is_power_of_two() {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                format!("invalid logical sector size {sector_size}"),
-            ));
+    /// Returns an error if the sector size is not a power of two, or if `length`
+    /// is not a multiple of it.
+    pub fn new(inner: S, length: u64, sector_size: u32) -> Result<Self, SectorError> {
+        if !sector_size.is_power_of_two() {
+            return Err(SectorError::Size(sector_size));
         }
-
-        let sector_length = u64::from(sector_size);
-        if !length.is_multiple_of(sector_length) {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                format!(
-                    "device length {length} is not a multiple of logical sector size {sector_size}"
-                ),
-            ));
+        if !length.is_multiple_of(u64::from(sector_size)) {
+            return Err(SectorError::Length {
+                length,
+                sector_size,
+            });
         }
-
-        let buffer_length = usize::try_from(sector_size).map_err(|_| {
-            Error::new(
-                ErrorKind::InvalidInput,
-                "logical sector size does not fit this platform",
-            )
-        })?;
-        let mut sector = Vec::new();
-        sector.try_reserve_exact(buffer_length).map_err(|error| {
-            Error::new(
-                ErrorKind::OutOfMemory,
-                format!("cannot allocate logical-sector buffer: {error}"),
-            )
-        })?;
-        sector.resize(buffer_length, 0);
-
         Ok(Self {
             inner,
             length,
-            position: 0,
             sector_size,
-            sector,
-            cached_sector: None,
+            buffers: Spare::new(),
+            writes: AtomicUsize::new(0),
         })
     }
 
-    /// Return the readable logical length.
+    /// Returns the length in bytes.
     #[must_use]
-    pub const fn len(&self) -> u64 {
+    pub const fn length(&self) -> u64 {
         self.length
     }
 
-    /// Return whether the readable logical view is empty.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.length == 0
-    }
-
-    /// Return the logical sector size in bytes.
+    /// Returns the sector size in bytes.
     #[must_use]
     pub const fn sector_size(&self) -> u32 {
         self.sector_size
     }
 
-    /// Return the current logical byte position.
-    #[must_use]
-    pub const fn position(&self) -> u64 {
-        self.position
-    }
-
-    /// Consume this adapter and return its underlying reader.
+    /// Returns the source.
     #[must_use]
     pub fn into_inner(self) -> S {
         self.inner
     }
 
-    fn load_sector(&mut self, sector_start: u64) -> Result<()> {
-        if self.cached_sector == Some(sector_start) {
-            return Ok(());
+    /// Cuts a request at `offset` for `wanted` bytes to one that needs no buffer,
+    /// or to one that stays in its first sector.
+    fn piece(&self, offset: u64, wanted: usize) -> Piece {
+        let sector = self.sector_size as usize;
+        let within = offset % u64::from(self.sector_size);
+        if within == 0 && wanted >= sector {
+            return Piece::Whole(wanted - wanted % sector);
         }
-
-        let sector_length = u64::from(self.sector_size);
-        let sector_end = sector_start
-            .checked_add(sector_length)
-            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "sector end overflow"))?;
-        if !sector_start.is_multiple_of(sector_length) || sector_end > self.length {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                "sector read is outside the aligned device extent",
-            ));
+        let start = clamp(sector, within);
+        Piece::Part {
+            sector: offset - within,
+            start,
+            end: start + wanted.min(sector - start),
         }
-
-        self.cached_sector = None;
-        self.inner.seek(SeekFrom::Start(sector_start))?;
-        self.inner.read_exact(&mut self.sector)?;
-        self.cached_sector = Some(sector_start);
-        Ok(())
-    }
-
-    fn advance(&mut self, amount: usize) -> Result<()> {
-        let amount = u64::try_from(amount)
-            .map_err(|_| Error::new(ErrorKind::InvalidData, "read length exceeds u64"))?;
-        self.position = self
-            .position
-            .checked_add(amount)
-            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "reader position overflow"))?;
-        Ok(())
     }
 }
 
-impl<S: Read + Seek> Read for SectorReader<S> {
-    fn read(&mut self, output: &mut [u8]) -> Result<usize> {
-        if output.is_empty() || self.position >= self.length {
-            return Ok(0);
+/// A part of a request.
+enum Piece {
+    /// So many bytes in whole sectors.
+    Whole(usize),
+    /// The bytes from `start` to `end` of the sector at the offset `sector`.
+    Part {
+        sector: u64,
+        start: usize,
+        end: usize,
+    },
+}
+
+impl<S: ReadAt> SectorReader<S> {
+    /// Returns a buffer with the sector at the offset `sector`. Put it back after
+    /// use.
+    fn load(&self, sector: u64) -> io::Result<Buffer> {
+        let content = Some((sector, self.writes.load(Ordering::Acquire)));
+        let mut buffer = match self.buffers.take() {
+            Some(buffer) => buffer,
+            None => Buffer {
+                bytes: try_zeroed(self.sector_size as usize)?,
+                content: None,
+            },
+        };
+        if buffer.content != content {
+            buffer.content = None;
+            let result = self.inner.read_exact_at(sector, &mut buffer.bytes);
+            if let Err(error) = result {
+                self.buffers.put(buffer);
+                return Err(error);
+            }
+            buffer.content = content;
         }
-
-        let remaining = self.length - self.position;
-        let output_length = u64::try_from(output.len()).unwrap_or(u64::MAX);
-        let wanted = usize::try_from(remaining.min(output_length)).unwrap_or(output.len());
-        let sector_length = usize::try_from(self.sector_size).map_err(|_| {
-            Error::new(
-                ErrorKind::InvalidInput,
-                "logical sector size does not fit this platform",
-            )
-        })?;
-        let sector_length_u64 = u64::from(self.sector_size);
-        let mut written = 0;
-
-        let head_offset_u64 = self.position % sector_length_u64;
-        if head_offset_u64 != 0 {
-            let sector_start = self.position - head_offset_u64;
-            self.load_sector(sector_start)?;
-            let head_offset = usize::try_from(head_offset_u64).map_err(|_| {
-                Error::new(
-                    ErrorKind::InvalidInput,
-                    "sector-relative offset does not fit this platform",
-                )
-            })?;
-            let count = (sector_length - head_offset).min(wanted);
-            output[..count].copy_from_slice(&self.sector[head_offset..head_offset + count]);
-            self.advance(count)?;
-            written = count;
-        }
-
-        let remaining = wanted - written;
-        let aligned_length = remaining - (remaining % sector_length);
-        if aligned_length != 0 {
-            self.inner.seek(SeekFrom::Start(self.position))?;
-            self.inner
-                .read_exact(&mut output[written..written + aligned_length])?;
-            self.advance(aligned_length)?;
-            written += aligned_length;
-        }
-
-        let tail_length = wanted - written;
-        if tail_length != 0 {
-            self.load_sector(self.position)?;
-            output[written..wanted].copy_from_slice(&self.sector[..tail_length]);
-            self.advance(tail_length)?;
-            written = wanted;
-        }
-
-        Ok(written)
+        Ok(buffer)
     }
 }
 
-impl<S: Read + Seek> Seek for SectorReader<S> {
-    fn seek(&mut self, position: SeekFrom) -> Result<u64> {
-        let next = match position {
-            SeekFrom::Start(position) => Some(position),
-            SeekFrom::End(offset) => offset_position(self.length, offset),
-            SeekFrom::Current(offset) => offset_position(self.position, offset),
+impl<S: ReadAt> ReadAt for SectorReader<S> {
+    fn read_at(&self, mut offset: u64, output: &mut [u8]) -> io::Result<usize> {
+        let wanted = clamp(output.len(), self.length.saturating_sub(offset));
+        let mut output = &mut output[..wanted];
+        while !output.is_empty() {
+            let count = match self.piece(offset, output.len()) {
+                Piece::Whole(count) => {
+                    self.inner.read_exact_at(offset, &mut output[..count])?;
+                    count
+                }
+                Piece::Part { sector, start, end } => {
+                    let buffer = self.load(sector)?;
+                    output[..end - start].copy_from_slice(&buffer.bytes[start..end]);
+                    self.buffers.put(buffer);
+                    end - start
+                }
+            };
+            offset += count as u64;
+            output = &mut output[count..];
         }
-        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "invalid seek position"))?;
+        Ok(wanted)
+    }
 
-        self.position = next;
-        Ok(next)
+    fn size(&self) -> io::Result<u64> {
+        Ok(self.length)
     }
 }
 
-fn offset_position(base: u64, offset: i64) -> Option<u64> {
-    if offset.is_negative() {
-        base.checked_sub(offset.unsigned_abs())
-    } else {
-        base.checked_add(offset.unsigned_abs())
+impl<S: WriteAt> WriteAt for SectorReader<S> {
+    fn write_at(&self, mut offset: u64, data: &[u8]) -> io::Result<usize> {
+        let wanted = clamp(data.len(), self.length.saturating_sub(offset));
+        let mut data = &data[..wanted];
+        while !data.is_empty() {
+            let (count, result) = match self.piece(offset, data.len()) {
+                Piece::Whole(count) => (count, self.inner.write_all_at(offset, &data[..count])),
+                Piece::Part { sector, start, end } => {
+                    let mut buffer = self.load(sector)?;
+                    buffer.content = None;
+                    buffer.bytes[start..end].copy_from_slice(&data[..end - start]);
+                    let result = self.inner.write_all_at(sector, &buffer.bytes);
+                    self.buffers.put(buffer);
+                    (end - start, result)
+                }
+            };
+            // A write that failed can also have changed the device.
+            self.writes.fetch_add(1, Ordering::Release);
+            result?;
+            offset += count as u64;
+            data = &data[count..];
+        }
+        Ok(wanted)
+    }
+
+    fn flush(&self) -> io::Result<()> {
+        self.inner.flush()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
-
     use super::*;
+    use crate::reader::test_support::Memory;
 
-    struct StrictSectorDevice {
-        inner: Cursor<Vec<u8>>,
-        sector_size: u64,
-    }
-
-    impl StrictSectorDevice {
-        fn new(data: Vec<u8>, sector_size: u64) -> Self {
-            Self {
-                inner: Cursor::new(data),
-                sector_size,
-            }
-        }
-    }
-
-    impl Read for StrictSectorDevice {
-        fn read(&mut self, output: &mut [u8]) -> Result<usize> {
-            let output_length = u64::try_from(output.len()).map_err(|_| {
-                Error::new(ErrorKind::InvalidInput, "test buffer length exceeds u64")
-            })?;
-            if !self.inner.position().is_multiple_of(self.sector_size)
-                || !output_length.is_multiple_of(self.sector_size)
-            {
-                return Err(Error::new(
-                    ErrorKind::InvalidInput,
-                    "underlying read was not sector-aligned",
-                ));
-            }
-            self.inner.read(output)
-        }
-    }
-
-    impl Seek for StrictSectorDevice {
-        fn seek(&mut self, position: SeekFrom) -> Result<u64> {
-            self.inner.seek(position)
-        }
-    }
-
-    fn reader() -> SectorReader<StrictSectorDevice> {
-        let data: Vec<u8> = (0_u8..32).collect();
-        SectorReader::new(StrictSectorDevice::new(data, 4), 32, 4).expect("test geometry is valid")
+    /// A disk of 32 bytes with sectors of 4 bytes.
+    fn reader() -> SectorReader<Memory> {
+        let bytes: Vec<u8> = (0_u8..32).collect();
+        SectorReader::new(Memory::new(&bytes, 4), 32, 4).expect("the geometry is valid")
     }
 
     #[test]
-    fn reads_unaligned_range_across_a_sector_boundary() {
-        let mut reader = reader();
-        reader.seek(SeekFrom::Start(1)).unwrap();
-        let mut output = [0_u8; 6];
-
-        assert_eq!(reader.read(&mut output).unwrap(), output.len());
-        assert_eq!(output, [1, 2, 3, 4, 5, 6]);
-        assert_eq!(reader.position(), 7);
-    }
-
-    #[test]
-    fn reads_aligned_multi_sector_range_directly() {
-        let mut reader = reader();
-        reader.seek(SeekFrom::Start(8)).unwrap();
-        let mut output = [0_u8; 12];
-
-        assert_eq!(reader.read(&mut output).unwrap(), output.len());
-        assert_eq!(output, [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
-    }
-
-    #[test]
-    fn sequential_small_reads_share_sector_sized_io() {
-        let mut reader = reader();
-        reader.seek(SeekFrom::Start(2)).unwrap();
-        let mut first = [0_u8; 2];
-        let mut second = [0_u8; 2];
-
-        reader.read_exact(&mut first).unwrap();
-        reader.read_exact(&mut second).unwrap();
-
-        assert_eq!(first, [2, 3]);
-        assert_eq!(second, [4, 5]);
-        assert_eq!(reader.position(), 6);
-    }
-
-    #[test]
-    fn read_is_clamped_at_the_logical_end() {
-        let mut reader = reader();
-        reader.seek(SeekFrom::Start(30)).unwrap();
-        let mut output = [0_u8; 8];
-
-        assert_eq!(reader.read(&mut output).unwrap(), 2);
-        assert_eq!(&output[..2], &[30, 31]);
-        assert_eq!(reader.read(&mut output).unwrap(), 0);
-    }
-
-    #[test]
-    fn seek_is_logical_and_checked() {
-        let mut reader = reader();
-
-        assert_eq!(reader.seek(SeekFrom::End(-2)).unwrap(), 30);
-        assert_eq!(reader.seek(SeekFrom::Current(1)).unwrap(), 31);
-        assert!(reader.seek(SeekFrom::Current(-32)).is_err());
-        assert!(reader.seek(SeekFrom::End(i64::MIN)).is_err());
-    }
-
-    #[test]
-    fn rejects_invalid_geometry() {
-        assert!(SectorReader::new(Cursor::new(vec![0_u8; 8]), 8, 0).is_err());
-        assert!(SectorReader::new(Cursor::new(vec![0_u8; 8]), 8, 3).is_err());
-        assert!(SectorReader::new(Cursor::new(vec![0_u8; 7]), 7, 4).is_err());
-    }
-
-    #[test]
-    fn accessors_and_into_inner_preserve_geometry() {
+    fn each_range_reads_as_from_memory() {
         let reader = reader();
+        let expected: Vec<u8> = (0_u8..32).collect();
+        for start in 0..=33_u64 {
+            for length in 0..=33 {
+                let mut output = alloc::vec![0; length];
+                let count = reader.read_at(start, &mut output).expect("read");
+                let from = usize::try_from(start).expect("offset").min(32);
+                assert_eq!(output[..count], expected[from..(from + length).min(32)]);
+            }
+        }
+    }
 
-        assert_eq!(reader.len(), 32);
-        assert!(!reader.is_empty());
-        assert_eq!(reader.sector_size(), 4);
-        assert_eq!(reader.position(), 0);
-        assert_eq!(reader.into_inner().inner.into_inner().len(), 32);
+    #[test]
+    fn each_write_changes_only_its_bytes() {
+        for start in 0..32 {
+            for length in 1..=32 - start {
+                let reader = reader();
+                let mut expected = reader.inner.bytes();
+                let mut before = [0; 32];
+                // The reader keeps a sector from before the write.
+                reader.read_exact_at(1, &mut before[..2]).expect("read");
+                expected[start..start + length].fill(0xff);
+                let data = alloc::vec![0xff; length];
+                reader.write_all_at(start as u64, &data).expect("write");
+                assert_eq!(reader.inner.bytes(), expected);
+                reader.read_exact_at(1, &mut before[..2]).expect("read");
+                assert_eq!(before[..2], expected[1..3]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_write_stops_at_the_end() {
+        let reader = reader();
+        assert_eq!(reader.write_at(30, &[1; 8]).expect("write"), 2);
+        assert_eq!(reader.write_at(32, &[1; 8]).expect("write"), 0);
+    }
+
+    #[test]
+    fn invalid_geometry_is_refused() {
+        let error =
+            |length, sector_size| SectorReader::new(Vec::<u8>::new(), length, sector_size).err();
+        assert_eq!(error(8, 0), Some(SectorError::Size(0)));
+        assert_eq!(error(8, 3), Some(SectorError::Size(3)));
+        assert_eq!(
+            error(7, 4),
+            Some(SectorError::Length {
+                length: 7,
+                sector_size: 4
+            })
+        );
     }
 }

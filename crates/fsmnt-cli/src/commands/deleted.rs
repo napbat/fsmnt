@@ -48,7 +48,7 @@ pub(crate) fn handle_deleted(
     let result = if let Some(target) = &args.to {
         let report = {
             let mut line = ByteProgress::new("copying");
-            fsmnt::recover(filesystem.as_mut(), &files, target, &mut |done, total| {
+            fsmnt::recover(filesystem.as_ref(), &files, target, &mut |done, total| {
                 line.report(done, total)
             })?
         };

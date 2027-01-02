@@ -16,8 +16,8 @@ use std::sync::Arc;
 use tracing::debug;
 
 use fsmnt_device::{
-    AbsentHead, DetectedBootSector, DeviceReader, LeadingGapReader, PartitionReader,
-    ReadSubstitutions, TolerantReader,
+    AbsentHead, DetectedBootSector, LeadingGapReader, PartitionReader, ReadAt, ReadSubstitutions,
+    TolerantReader,
 };
 use fsmnt_driver_api::{DriverRegistry, FilesystemOpenOptions, FilesystemRoot};
 use fsmnt_image::{ImageFormat, ImageOpenError, ImageReader};
@@ -535,7 +535,7 @@ pub fn open_image_with_options(
         return open_image_head_absent(path, drivers, head_absent, best_effort_reads, &filesystem);
     }
     let layout::LocatedImagePartition {
-        mut image,
+        image,
         offset,
         declared_bytes,
         available_bytes,
@@ -545,7 +545,7 @@ pub fn open_image_with_options(
     // Bounded to the declared extent so a dead primary can still be
     // classified from format-defined recovery metadata. A truncated
     // acquisition cannot move an end-relative probe to its premature EOF.
-    let detected = fsmnt_device::detect_boot_sector_within(&mut image, offset, declared_bytes)
+    let detected = fsmnt_device::detect_boot_sector_within(&image, offset, declared_bytes)
         .map_err(|source| OpenImageError::Detection {
             path: path.to_path_buf(),
             offset,
@@ -569,7 +569,7 @@ pub fn open_image_with_options(
         });
     }
     if detected == DetectedBootSector::Unknown {
-        explain_unknown(&mut image, path, offset, available_bytes)?;
+        explain_unknown(&image, path, offset, available_bytes)?;
     }
 
     let format = image.format();
@@ -577,23 +577,20 @@ pub fn open_image_with_options(
     // missing tail reads as zeros (and is counted) instead of ending the
     // media early, so a filesystem whose data runs past the dump's end can
     // still be walked for what is there.
-    let (source, window, substitutions): (
-        Box<dyn DeviceReader>,
-        u64,
-        Option<Arc<ReadSubstitutions>>,
-    ) = if best_effort_reads {
-        let declared_end = offset.saturating_add(declared_bytes);
-        let (tolerant, stats) = TolerantReader::new(image, declared_end).map_err(|source| {
-            OpenImageError::Detection {
-                path: path.to_path_buf(),
-                offset,
-                source,
-            }
-        })?;
-        (Box::new(tolerant), declared_bytes, Some(stats))
-    } else {
-        (Box::new(image), available_bytes, None)
-    };
+    let (source, window, substitutions): (Box<dyn ReadAt>, u64, Option<Arc<ReadSubstitutions>>) =
+        if best_effort_reads {
+            let declared_end = offset.saturating_add(declared_bytes);
+            let (tolerant, stats) = TolerantReader::new(image, declared_end).map_err(|source| {
+                OpenImageError::Detection {
+                    path: path.to_path_buf(),
+                    offset,
+                    source,
+                }
+            })?;
+            (Box::new(tolerant), declared_bytes, Some(stats))
+        } else {
+            (Box::new(image), available_bytes, None)
+        };
     let reader = PartitionReader::new(source, offset, window);
     let filesystem = drivers
         .open_with_options(Box::new(reader), detected, &filesystem)
@@ -671,7 +668,7 @@ fn open_image_head_absent(
     // ordinary path does: with best-effort reads the absent head is zeros
     // from the first probe onwards, which is what lets a small gap — one
     // that stops short of the superblock at byte 1024 — still classify.
-    let (mut source, substitutions): (Box<dyn DeviceReader>, Option<Arc<ReadSubstitutions>>) =
+    let (source, substitutions): (Box<dyn ReadAt>, Option<Arc<ReadSubstitutions>>) =
         if best_effort_reads {
             let (tolerant, stats) =
                 TolerantReader::new(gapped, volume_bytes).map_err(detection_error)?;
@@ -680,7 +677,7 @@ fn open_image_head_absent(
             (Box::new(gapped), None)
         };
 
-    let detected = match fsmnt_device::detect_boot_sector_within(&mut source, 0, volume_bytes) {
+    let detected = match fsmnt_device::detect_boot_sector_within(&source, 0, volume_bytes) {
         Ok(detected) => detected,
         Err(error) if AbsentHead::in_error(&error).is_some() => DetectedBootSector::Unknown,
         Err(error) => return Err(detection_error(error)),
@@ -805,7 +802,7 @@ fn open_image_tail(
 /// group-1 backup one block group in, naming this offset as its start; that
 /// is reported with the `--backup-superblock` way in.
 fn explain_unknown(
-    image: &mut ImageReader,
+    image: &ImageReader,
     path: &std::path::Path,
     offset: u64,
     available_bytes: u64,

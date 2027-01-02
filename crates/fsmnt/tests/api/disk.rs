@@ -1,12 +1,12 @@
 //! The short way into the library: `Disk`, `Partition` and `Volume`.
 
-use std::io::{Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{Cursor, Read as _};
 
-use fsmnt::device::{DetectedBootSector, DeviceReader, DeviceWriter};
+use fsmnt::device::{DetectedBootSector, ReadAt, ReadCursor, WriteAt};
 use fsmnt::driver::{DriverRegistry, FilesystemDriver, FilesystemOpenOptions};
 use fsmnt::{
-    DirFilesystem, Disk, DiskError, FsError, FsResult, Partition, TargetFilesystem, TreeEntry,
-    Volume, drivers,
+    DirFilesystem, Disk, DiskError, FsError, FsResult, OpenedTarget, Partition, TargetFilesystem,
+    TreeEntry, Volume, drivers,
 };
 use fsmnt_testkit::fat::{THREE_CLUSTER_FILE_PATH, three_cluster_fat16_image};
 use fsmnt_testkit::{fixture_path, single_partition_mbr};
@@ -26,11 +26,13 @@ fn a_disk_leads_to_its_files_and_to_its_bytes() {
     assert_eq!(partition.layout().offset, 8 * 512);
     assert_eq!(partition.system_volumes().expect("no volume"), []);
 
+    let reader = partition.reader().expect("raw partition");
     let mut raw = Vec::new();
-    let mut reader = partition.reader().expect("raw partition");
-    reader.read_to_end(&mut raw).expect("read all");
+    ReadCursor::new(&reader)
+        .read_to_end(&mut raw)
+        .expect("read all");
     assert!(raw == bytes, "the reader gives the partition and no more");
-    let end = disk.reader().expect("raw disk").seek(SeekFrom::End(0));
+    let end = disk.reader().expect("raw disk").size();
     assert_eq!(
         end.expect("length"),
         partition.layout().offset + partition.layout().size_bytes
@@ -125,7 +127,7 @@ impl FilesystemDriver for LastBytesDriver {
 
     fn open(
         &self,
-        _reader: Box<dyn DeviceReader>,
+        _reader: Box<dyn ReadAt>,
         _detected: DetectedBootSector,
     ) -> FsResult<Box<dyn TargetFilesystem>> {
         Err(FsError::Unsupported("read"))
@@ -133,12 +135,11 @@ impl FilesystemDriver for LastBytesDriver {
 
     fn open_writable(
         &self,
-        mut device: Box<dyn DeviceWriter>,
+        device: Box<dyn WriteAt>,
         _detected: DetectedBootSector,
         _options: &FilesystemOpenOptions,
     ) -> FsResult<Box<dyn TargetFilesystem>> {
-        device.seek(SeekFrom::End(-4))?;
-        device.write_all(b"last")?;
+        device.write_all_at(device.size()? - 4, b"last")?;
         Ok(Box::new(DirFilesystem::new(".")))
     }
 }
@@ -157,9 +158,12 @@ fn a_partition_of_an_image_can_be_written_and_nothing_else() {
         .partitions()
         .expect("partitions")
         .remove(0);
-    let mut writer = partition.writer().expect("writer");
-    writer.seek(SeekFrom::End(-2)).expect("seek");
-    assert!(writer.write_all(b"1234").is_err(), "the partition ends");
+    let writer = partition.writer().expect("writer");
+    let size = writer.size().expect("size");
+    assert!(
+        writer.write_all_at(size - 2, b"1234").is_err(),
+        "the partition ends"
+    );
     drop(writer);
     media[end - 2..end].copy_from_slice(b"12");
     assert!(std::fs::read(&path).expect("image") == media);
@@ -177,4 +181,31 @@ fn a_partition_of_an_image_can_be_written_and_nothing_else() {
         Disk::drive("0").writer(),
         Err(DiskError::ReadOnlyDrive { .. })
     ));
+}
+
+#[test]
+fn threads_read_one_volume_and_one_file_at_the_same_time() {
+    let (image, content) = three_cluster_fat16_image();
+    let volume =
+        Volume::from_reader(Cursor::new(image), &drivers::default_registry()).expect("open");
+    let file = volume
+        .open(THREE_CLUSTER_FILE_PATH)
+        .and_then(OpenedTarget::into_file)
+        .expect("open the file");
+    std::thread::scope(|scope| {
+        for thread in 0..8 {
+            let (volume, file, content) = (&volume, &file, &content);
+            scope.spawn(move || {
+                let mut buffer = [0; 33];
+                for step in 0..200 {
+                    let start = (thread * 211 + step * 37) % (content.len() - buffer.len());
+                    let count = volume
+                        .read_open_file(file, start as u64, &mut buffer)
+                        .expect("read");
+                    assert_eq!(buffer[..count], content[start..start + count]);
+                    assert_eq!(volume.read_dir("").expect("list").len(), 1);
+                }
+            });
+        }
+    });
 }

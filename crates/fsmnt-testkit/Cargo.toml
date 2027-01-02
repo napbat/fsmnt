@@ -7,7 +7,7 @@ authors.workspace = true
 license.workspace = true
 
 [dependencies]
-fsmnt-device = { workspace = true, optional = true }
+fsmnt-device = { workspace = true, features = ["std"], optional = true }
 fsmnt-parser-core = { workspace = true, default-features = false }
 libloading = { workspace = true, optional = true }
 

@@ -14,14 +14,15 @@
 //! - LBA 1: GPT Header
 //! - LBA 2-33: Partition entries (typically 128 entries × 128 bytes)
 
-use alloc::{format, string::String, vec, vec::Vec};
+use alloc::{format, string::String, vec::Vec};
 use core::fmt;
 
 use zerocopy::byteorder::LittleEndian;
 use zerocopy::{FromBytes, Immutable, KnownLayout, U16, U32, U64, Unaligned};
 
 use crate::error::ErrorKind;
-use crate::io::{self, Read, Seek, SeekFrom};
+use crate::io::{self, ReadAt};
+use crate::memory::try_push;
 
 /// MBR boot signature
 pub const MBR_SIGNATURE: u16 = 0xAA55;
@@ -532,10 +533,12 @@ impl From<GptError> for io::Error {
 /// # Errors
 ///
 /// Returns an error if the header cannot be read or a check fails.
-pub fn read_gpt_header<R: Read + Seek>(reader: &mut R, offset: u64) -> Result<GptHeader, GptError> {
-    reader.seek(SeekFrom::Start(offset))?;
+pub fn read_gpt_header(
+    source: &(impl ReadAt + ?Sized),
+    offset: u64,
+) -> Result<GptHeader, GptError> {
     let mut bytes = [0; size_of::<GptHeader>()];
-    reader.read_exact(&mut bytes)?;
+    source.read_exact_at(offset, &mut bytes)?;
     let header: GptHeader = zerocopy::transmute!(bytes);
     if !header.is_valid() {
         return Err(GptError::Signature);
@@ -550,25 +553,22 @@ pub fn read_gpt_header<R: Read + Seek>(reader: &mut R, offset: u64) -> Result<Gp
 ///
 /// Returns an error if the header describes an invalid entry array, or if the
 /// array cannot be read.
-pub fn read_gpt_partitions<R: Read + Seek>(
-    reader: &mut R,
+pub fn read_gpt_partitions(
+    source: &(impl ReadAt + ?Sized),
     header: &GptHeader,
     sector_size: u32,
 ) -> Result<Vec<GptPartitionEntry>, GptError> {
     header.check_entry_array()?;
-    let array = header
-        .entry_offset(0, sector_size)
-        .ok_or(GptError::Overflow)?;
-    reader.seek(SeekFrom::Start(array))?;
-
     let mut partitions = Vec::new();
-    let mut buffer = vec![0; header.partition_entry_size.get() as usize];
-    for _ in 0..header.num_partition_entries.get() {
-        reader.read_exact(&mut buffer)?;
-        if let Some(entry) = GptPartitionEntry::from_bytes(&buffer)
-            && !entry.is_empty()
-        {
-            partitions.push(*entry);
+    for index in 0..header.num_partition_entries.get() {
+        let offset = header
+            .entry_offset(index, sector_size)
+            .ok_or(GptError::Overflow)?;
+        let mut bytes = [0; GPT_ENTRY_SIZE];
+        source.read_exact_at(offset, &mut bytes)?;
+        let entry: GptPartitionEntry = zerocopy::transmute!(bytes);
+        if !entry.is_empty() {
+            try_push(&mut partitions, entry).map_err(io::Error::from)?;
         }
     }
     Ok(partitions)

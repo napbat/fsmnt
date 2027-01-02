@@ -7,14 +7,24 @@ rust-version.workspace = true
 [dependencies]
 # GPT header checksums (CRC-32/IEEE), used to validate a backup header
 # before trusting it over a damaged primary.
-crc32fast = { workspace = true, features = ["std"] }
-fsmnt-parser-core = { workspace = true, features = ["std"] }
-nostdio = { workspace = true, features = ["std"] }
+crc32fast = { workspace = true }
+fsmnt-parser-core = { workspace = true }
+# The counters that a reader shares with the code that reports them.
+spin = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-tempfile = { workspace = true }
+fsmnt-testkit = { workspace = true }
+
+[features]
+default = []
+std = [
+    "crc32fast/std",
+    "fsmnt-parser-core/std",
+    "thiserror/std",
+    "tracing/std",
+]
 
 [lints]
 workspace = true

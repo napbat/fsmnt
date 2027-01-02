@@ -35,7 +35,7 @@ pub(crate) fn handle_extract(
     let paths: Vec<&str> = args.paths.iter().map(String::as_str).collect();
     let report = {
         let mut line = ByteProgress::new("copying");
-        fsmnt::extract(filesystem.as_mut(), &paths, &args.to, &mut |done, total| {
+        fsmnt::extract(filesystem.as_ref(), &paths, &args.to, &mut |done, total| {
             line.report(done, total)
         })?
     };

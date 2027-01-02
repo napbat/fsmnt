@@ -16,15 +16,15 @@ use std::path::PathBuf;
 
 use crate::support::{EmptyFilesystem, image_file};
 use fsmnt::device::{
-    DetectedBootSector, DeviceReader, HostDriveEnumerator, HostDriveError, HostDriveId,
-    HostDriveInfo, HostDriveResult, HostVolumeResolver, LogicalVolume, LogicalVolumeId,
-    PhysicalExtent, SourceSelection,
+    DetectedBootSector, HostDriveEnumerator, HostDriveError, HostDriveId, HostDriveInfo,
+    HostDriveResult, HostVolumeResolver, LogicalVolume, LogicalVolumeId, PhysicalExtent, ReadAt,
+    SourceSelection,
 };
 use fsmnt::driver::{DriverRegistry, FilesystemDriver};
 use fsmnt::{
-    DriveLayoutOptions, FsError, FsResult, LayoutKind, LayoutOrigin, PartitionOpenOptions,
-    ScanOptions, TargetFilesystem, drive_layout, image_layout, open_device_at_offset,
-    open_device_partition_with_options, scan_drive, scan_image,
+    DriveLayoutOptions, FsError, FsResult, LayoutKind, LayoutOrigin, OpenDeviceError,
+    PartitionOpenOptions, ScanOptions, TargetFilesystem, drive_layout, image_layout,
+    open_device_at_offset, open_device_partition_with_options, scan_drive, scan_image,
 };
 use fsmnt_testkit::write_mbr_partition_entry as write_mbr_entry;
 
@@ -169,16 +169,16 @@ impl FilesystemDriver for InspectingNtfsDriver {
 
     fn open(
         &self,
-        mut reader: Box<dyn DeviceReader>,
+        reader: Box<dyn ReadAt>,
         _detected: DetectedBootSector,
     ) -> FsResult<Box<dyn TargetFilesystem>> {
         let mut sector = [0_u8; SECTOR_SIZE];
         reader
-            .read_exact(&mut sector)
-            .map_err(|error| FsError::Filesystem(error.to_string()))?;
+            .read_exact_at(0, &mut sector)
+            .map_err(FsError::from)?;
         if sector[3..11] != *b"NTFS    " || sector[MARKER_OFFSET] != MARKER {
-            return Err(FsError::Filesystem(
-                "driver was not positioned at the selected filesystem".to_string(),
+            return Err(FsError::damaged(
+                "driver was not positioned at the selected filesystem",
             ));
         }
         Ok(Box::new(EmptyFilesystem))
@@ -354,8 +354,8 @@ fn a_scanned_ordinal_refuses_an_explicit_logical_volume() {
     .expect_err("a scanned offset is not a logical volume");
 
     assert!(
-        error.to_string().contains("no logical volume"),
-        "{error}, which does not explain why the combination is impossible"
+        matches!(error, OpenDeviceError::ScanInLogicalVolume { .. }),
+        "{error:?}"
     );
 }
 
@@ -428,8 +428,8 @@ fn a_byte_offset_refuses_an_explicit_logical_volume() {
     .expect_err("a byte offset is not a logical volume");
 
     assert!(
-        error.to_string().contains("no logical volume"),
-        "{error}, which does not explain why the combination is impossible"
+        matches!(error, OpenDeviceError::OffsetInLogicalVolume { .. }),
+        "{error:?}"
     );
 }
 

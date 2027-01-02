@@ -28,14 +28,15 @@ fsmnt-device = { path = "crates/fsmnt-device", default-features = false }
 fsmnt-driver-api = { path = "crates/fsmnt-driver-api", default-features = false }
 fsmnt-drivers = { path = "crates/fsmnt-drivers", default-features = false }
 fsmnt-host = { path = "crates/fsmnt-host" }
+fsmnt-hostfile = { path = "crates/fsmnt-hostfile" }
 fsmnt-image = { path = "crates/fsmnt-image", default-features = false }
 fsmnt-mount = { path = "crates/fsmnt-mount" }
 fsmnt-parser-core = { path = "crates/fsmnt-parser-core", default-features = false }
 fsmnt-proxy = { path = "crates/fsmnt-proxy" }
 fsmnt-testkit = { path = "crates/fsmnt-testkit" }
 fsmnt-vfs = { path = "crates/fsmnt-vfs", default-features = false }
-# Version 0.2.1 is not on crates.io until the audit of the crate is complete.
-nostdio = { git = "https://github.com/coconutbird/nostdio", rev = "c847bb91b9910a800f50d3832c1c30f2ca1d787c", default-features = false }
+# Version 0.3.0 is not on crates.io until the audit of the crate is complete.
+nostdio = { git = "https://github.com/coconutbird/nostdio", rev = "c702596885d8837ac07637902b68360f7461b1ff", default-features = false }
 
 # Vendored filesystem-format crates (crates/formats/). Their manifests
 # reference these entries with `<name> = { workspace = true }`.
@@ -153,7 +154,7 @@ sm4 = { version = "0.5", default-features = false }
 # Without `std` there is no lock in the standard library.
 # `race::OnceBox`, a cell that never makes a thread wait.
 once_cell = { version = "1.21", default-features = false, features = ["alloc", "race"] }
-spin = { version = "0.12", default-features = false, features = ["spin_mutex"] }
+spin = { version = "0.12", default-features = false, features = ["rwlock", "spin_mutex"] }
 subtle = { version = "2.5", default-features = false }
 xts-mode = { version = "0.5", default-features = false }
 zeroize = { version = "1.7", default-features = false, features = [

@@ -12,11 +12,11 @@ use std::path::PathBuf;
 
 use crate::support::image_file;
 use fsmnt::ImageFormat;
-use fsmnt::device::{DetectedBootSector, DeviceReader};
+use fsmnt::device::{DetectedBootSector, ReadAt};
 use fsmnt::driver::{DriverRegistry, FilesystemDriver};
 use fsmnt::{
-    FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, ImageOpenOptions, LayoutOrigin,
-    TargetFilesystem, open_image_with_fstab,
+    FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, FstabError, FstabMountError,
+    ImageOpenOptions, LayoutOrigin, TargetFilesystem, open_image_with_fstab,
 };
 use fsmnt_testkit::write_mbr_partition_entry as write_mbr_entry;
 
@@ -99,13 +99,13 @@ impl FilesystemDriver for MarkerDriver {
 
     fn open(
         &self,
-        mut reader: Box<dyn DeviceReader>,
+        reader: Box<dyn ReadAt>,
         _detected: DetectedBootSector,
     ) -> FsResult<Box<dyn TargetFilesystem>> {
         let mut sector = [0_u8; SECTOR_SIZE];
         reader
-            .read_exact(&mut sector)
-            .map_err(|error| FsError::Filesystem(error.to_string()))?;
+            .read_exact_at(0, &mut sector)
+            .map_err(FsError::from)?;
         Ok(Box::new(MarkerFilesystem::new(sector[MARKER_OFFSET])?))
     }
 }
@@ -140,7 +140,7 @@ impl MarkerFilesystem {
                 "UUID=child-uuid /boot ntfs defaults 0 2\n",
             ))),
             ROOT_OVERSIZED => Ok(Self::root("#".repeat((1 << 20) + 1).leak())),
-            other => Err(FsError::Filesystem(format!("unknown marker {other}"))),
+            other => Err(FsError::damaged(format!("unknown marker {other}"))),
         }
     }
 
@@ -170,7 +170,7 @@ impl MarkerFilesystem {
 }
 
 impl TargetFilesystem for MarkerFilesystem {
-    fn read(&mut self, path: &str) -> FsResult<Vec<u8>> {
+    fn read(&self, path: &str) -> FsResult<Vec<u8>> {
         let path = Self::normalize(path);
         self.files
             .get(path)
@@ -184,20 +184,20 @@ impl TargetFilesystem for MarkerFilesystem {
             })
     }
 
-    fn try_exists(&mut self, path: &str) -> FsResult<bool> {
+    fn try_exists(&self, path: &str) -> FsResult<bool> {
         let path = Self::normalize(path);
         Ok(self.is_directory(path) || self.files.contains_key(path))
     }
 
-    fn try_is_dir(&mut self, path: &str) -> FsResult<bool> {
+    fn try_is_dir(&self, path: &str) -> FsResult<bool> {
         Ok(self.is_directory(Self::normalize(path)))
     }
 
-    fn try_is_file(&mut self, path: &str) -> FsResult<bool> {
+    fn try_is_file(&self, path: &str) -> FsResult<bool> {
         Ok(self.files.contains_key(Self::normalize(path)))
     }
 
-    fn metadata(&mut self, path: &str) -> FsResult<FsMetadata> {
+    fn metadata(&self, path: &str) -> FsResult<FsMetadata> {
         let path = Self::normalize(path);
         if self.is_directory(path) {
             return Ok(FsMetadata {
@@ -217,7 +217,7 @@ impl TargetFilesystem for MarkerFilesystem {
 
     /// The files directly in `path`; the fixture's directories are listed
     /// by [`try_is_dir`](TargetFilesystem::try_is_dir), not by this.
-    fn read_dir(&mut self, path: &str) -> FsResult<Vec<FsEntry>> {
+    fn read_dir(&self, path: &str) -> FsResult<Vec<FsEntry>> {
         let path = Self::normalize(path);
         if !self.is_directory(path) {
             return Err(FsError::NotADirectory(path.to_string()));
@@ -327,12 +327,14 @@ fn a_required_entry_no_partition_carries_is_an_error() {
     ) else {
         panic!("no partition of the image carries that UUID");
     };
-    let error = error.to_string();
-
-    assert!(
-        error.contains("/spare") && error.contains("absent-uuid"),
-        "the error names the mount point and the UUID it could not find: {error}"
-    );
+    let FstabError::Mount {
+        mount_point,
+        source: FstabMountError::UuidNotFound(uuid),
+    } = error
+    else {
+        panic!("{error:?}");
+    };
+    assert_eq!((&*mount_point, &*uuid), ("/spare", "absent-uuid"));
 }
 
 #[test]
@@ -347,12 +349,10 @@ fn an_fstab_describing_another_root_is_refused() {
     ) else {
         panic!("an fstab describing another machine's root must not compose");
     };
-    let error = error.to_string();
-
-    assert!(
-        error.contains("another-machine") && error.contains("root-uuid"),
-        "the error contrasts the UUID fstab expects with the one opened: {error}"
-    );
+    let FstabError::OtherRoot { expected, actual } = error else {
+        panic!("{error:?}");
+    };
+    assert_eq!((&*expected, &*actual), ("another-machine", "root-uuid"));
 }
 
 /// A hostile image can state a sparse fstab of any size, so the size decides
@@ -370,5 +370,5 @@ fn an_oversized_fstab_is_refused_before_it_is_read() {
         panic!("an fstab above the limit must not compose");
     };
 
-    assert!(error.to_string().contains("too large"), "{error}");
+    assert!(matches!(error, FstabError::TooLarge { .. }), "{error:?}");
 }

@@ -15,7 +15,7 @@ pub fn memory_device_member(
     let length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     fsmnt_device::DeviceMember::new(
         fsmnt_device::SourceMemberId::Synthetic(id.into()),
-        Box::new(crate::Cursor::new(bytes)),
+        Box::new(bytes),
         length,
         sector_size,
     )
@@ -157,10 +157,10 @@ mod tests {
     #[cfg(feature = "device")]
     #[test]
     fn memory_member_reads_its_bytes() {
-        let mut member =
+        let member =
             super::memory_device_member("memory", vec![1, 2, 3], 512).expect("memory member");
         let mut bytes = [0_u8; 3];
-        member.reader_mut().read_exact(&mut bytes).expect("read");
+        fsmnt_device::ReadAt::read_exact_at(&member, 0, &mut bytes).expect("read");
         assert_eq!(bytes, [1, 2, 3]);
     }
 

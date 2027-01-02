@@ -66,6 +66,27 @@ pub trait WriteAt: ReadAt {
     /// Returns the error of the device.
     fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize>;
 
+    /// Writes all of `data` at `offset`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the device, or an error if the device does not take
+    /// all bytes. The start of `data` can then be on the device.
+    fn write_all_at(&self, mut offset: u64, mut data: &[u8]) -> Result<()> {
+        while !data.is_empty() {
+            match self.write_at(offset, data) {
+                Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                Ok(count) => {
+                    data = &data[count..];
+                    offset += count as u64;
+                }
+                Err(error) if crate::io_error_kind(&error) == ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
     /// Waits until the device has all bytes that were written before.
     ///
     /// # Errors
@@ -93,6 +114,10 @@ macro_rules! forward {
         impl<S: WriteAt + ?Sized> WriteAt for $pointer {
             fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
                 (**self).write_at(offset, data)
+            }
+
+            fn write_all_at(&self, offset: u64, data: &[u8]) -> Result<()> {
+                (**self).write_all_at(offset, data)
             }
 
             fn flush(&self) -> Result<()> {

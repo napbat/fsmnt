@@ -8,27 +8,27 @@ use fsmnt::{FsEntry, FsError, FsMetadata, FsResult, TargetFilesystem};
 pub(crate) struct EmptyFilesystem;
 
 impl TargetFilesystem for EmptyFilesystem {
-    fn read(&mut self, path: &str) -> FsResult<Vec<u8>> {
+    fn read(&self, path: &str) -> FsResult<Vec<u8>> {
         Err(FsError::NotFound(path.to_string()))
     }
 
-    fn try_exists(&mut self, _path: &str) -> FsResult<bool> {
+    fn try_exists(&self, _path: &str) -> FsResult<bool> {
         Ok(false)
     }
 
-    fn try_is_dir(&mut self, _path: &str) -> FsResult<bool> {
+    fn try_is_dir(&self, _path: &str) -> FsResult<bool> {
         Ok(false)
     }
 
-    fn try_is_file(&mut self, _path: &str) -> FsResult<bool> {
+    fn try_is_file(&self, _path: &str) -> FsResult<bool> {
         Ok(false)
     }
 
-    fn metadata(&mut self, path: &str) -> FsResult<FsMetadata> {
+    fn metadata(&self, path: &str) -> FsResult<FsMetadata> {
         Err(FsError::NotFound(path.to_string()))
     }
 
-    fn read_dir(&mut self, _path: &str) -> FsResult<Vec<FsEntry>> {
+    fn read_dir(&self, _path: &str) -> FsResult<Vec<FsEntry>> {
         Ok(Vec::new())
     }
 }

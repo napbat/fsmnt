@@ -1,9 +1,8 @@
 //! One partition of a disk.
 
 use fsmnt_device::{
-    DetectedBootSector, DeviceMember, DeviceReader, DeviceWriter, HostVolumeResolver as _,
-    LogicalVolume, LogicalVolumeId, PartitionReader, PhysicalExtent, SourceMemberId,
-    SourceSelection,
+    DetectedBootSector, DeviceMember, HostVolumeResolver as _, LogicalVolume, LogicalVolumeId,
+    PartitionReader, PhysicalExtent, ReadAt, SourceMemberId, SourceSelection, WriteAt,
 };
 use fsmnt_driver_api::FilesystemOpenOptions;
 
@@ -93,7 +92,7 @@ impl Partition {
     /// # Errors
     ///
     /// Returns an error if the disk cannot be opened.
-    pub fn reader(&self) -> Result<Box<dyn DeviceReader>, DiskError> {
+    pub fn reader(&self) -> Result<Box<dyn ReadAt>, DiskError> {
         Ok(Box::new(PartitionReader::new(
             self.disk.reader()?,
             self.layout.offset,
@@ -108,7 +107,7 @@ impl Partition {
     ///
     /// Returns an error if the disk is a drive, or if the image cannot be
     /// written.
-    pub fn writer(&self) -> Result<Box<dyn DeviceWriter>, DiskError> {
+    pub fn writer(&self) -> Result<Box<dyn WriteAt>, DiskError> {
         Ok(Box::new(PartitionReader::new(
             self.disk.writer()?,
             self.layout.offset,

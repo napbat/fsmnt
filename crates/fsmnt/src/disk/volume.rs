@@ -1,11 +1,10 @@
 use std::fmt;
-use std::io::{self, SeekFrom};
+use std::io;
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
 
 use fsmnt_device::{
-    DetectedBootSector, DeviceMember, DeviceReader, DeviceSet, SourceMemberId,
-    detect_boot_sector_within,
+    DetectedBootSector, DeviceMember, DeviceSet, ReadAt, SourceMemberId, detect_boot_sector_within,
 };
 use fsmnt_driver_api::{DriverRegistry, FilesystemOpenOptions};
 use fsmnt_vfs::TargetFilesystem;
@@ -90,7 +89,7 @@ impl Volume {
     /// Returns an error if the bytes cannot be read, or if no driver can open
     /// the filesystem.
     pub fn from_reader(
-        reader: impl DeviceReader + 'static,
+        reader: impl ReadAt + 'static,
         drivers: &DriverRegistry,
     ) -> Result<Self, DiskError> {
         Self::from_reader_with_options(reader, drivers, &FilesystemOpenOptions::new())
@@ -104,12 +103,11 @@ impl Volume {
     /// Returns an error if the bytes cannot be read, if the driver does not
     /// have an option, or if no driver can open the filesystem.
     pub fn from_reader_with_options(
-        mut reader: impl DeviceReader + 'static,
+        reader: impl ReadAt + 'static,
         drivers: &DriverRegistry,
         options: &FilesystemOpenOptions,
     ) -> Result<Self, DiskError> {
-        let length = reader.seek(SeekFrom::End(0))?;
-        reader.seek(SeekFrom::Start(0))?;
+        let length = reader.size()?;
         let member = DeviceMember::new(
             SourceMemberId::Synthetic("reader".to_string()),
             Box::new(reader),
@@ -120,15 +118,13 @@ impl Volume {
     }
 
     fn from_devices(
-        mut devices: DeviceSet,
+        devices: DeviceSet,
         drivers: &DriverRegistry,
         options: &FilesystemOpenOptions,
     ) -> Result<Self, DiskError> {
         let is_single = devices.len() == 1;
-        let primary = devices.primary_mut();
-        let length = primary.length();
-        let detected = detect_boot_sector_within(primary.reader_mut(), 0, length)?;
-        primary.reader_mut().seek(SeekFrom::Start(0))?;
+        let length = devices.primary().length();
+        let detected = detect_boot_sector_within(devices.primary().reader(), 0, length)?;
         let opened = drivers.open_devices_with_options_resolved(devices, detected, options)?;
         Ok(Self {
             size_bytes: if is_single {

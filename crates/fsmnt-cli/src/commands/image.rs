@@ -49,8 +49,7 @@ pub(crate) fn handle_image(
     args: &ImageArgs,
     output: Output,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    use std::io::{Seek as _, SeekFrom};
-
+    use fsmnt::device::ReadAt as _;
     use fsmnt::{ImageFormat, ImageReader, ImageWriter, copy_media};
     use tracing::warn;
 
@@ -59,7 +58,7 @@ pub(crate) fn handle_image(
 
     let disk = resolve(&args.source, SourceKind::Auto)?.disk()?;
     let sector_size = disk.sector_size()?;
-    let mut source = match args.partition {
+    let source = match args.partition {
         None => disk.reader()?,
         Some(index) => {
             let partitions = disk.partitions()?;
@@ -74,7 +73,7 @@ pub(crate) fn handle_image(
             partition.reader()?
         }
     };
-    let length = source.seek(SeekFrom::End(0))?;
+    let length = source.size()?;
     let is_vhd = args
         .output
         .extension()
@@ -84,14 +83,14 @@ pub(crate) fn handle_image(
     } else {
         ImageFormat::Raw
     };
-    let mut target = ImageWriter::create(&args.output, format, length)?;
+    let target = ImageWriter::create(&args.output, format, length)?;
     let report = {
         let mut line = ByteProgress::new("copying");
         copy_media(
-            source.as_mut(),
+            source.as_ref(),
             length,
             sector_size,
-            &mut target,
+            Some(&target),
             true,
             &mut |done, total| line.report(done, total),
         )?
@@ -101,10 +100,10 @@ pub(crate) fn handle_image(
     let verified = if args.verify {
         let mut line = ByteProgress::new("verifying");
         let again = copy_media(
-            &mut ImageReader::open(&args.output)?,
+            &ImageReader::open(&args.output)?,
             length,
             sector_size,
-            &mut Nowhere,
+            None,
             false,
             &mut |done, total| line.report(done, total),
         )?;
@@ -150,25 +149,6 @@ pub(crate) fn handle_image(
     _output: Output,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     Err(crate::source::NO_DRIVE_SUPPORT.into())
-}
-
-/// Takes bytes and forgets them, so that only their hash stays.
-struct Nowhere;
-
-impl Write for Nowhere {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        Ok(buffer.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-impl io::Seek for Nowhere {
-    fn seek(&mut self, _position: io::SeekFrom) -> io::Result<u64> {
-        Ok(0)
-    }
 }
 
 fn hex(bytes: &[u8]) -> String {

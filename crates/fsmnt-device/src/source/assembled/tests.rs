@@ -1,10 +1,14 @@
-use std::io::{Cursor, Read, Seek, SeekFrom};
+use alloc::boxed::Box;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
 
 use fsmnt_parser_core::block_map::{
     BlockMap, Mapping, ParityLayout, Place, SecondParity, Segment, Syndrome,
 };
+use fsmnt_parser_core::io::ReadAt;
 
-use super::{AssembledVolume, AssemblyError, raid};
+use super::{AssembledVolume, AssemblyError, VolumeReadError, raid};
 use crate::source::{DeviceMember, SourceMemberId};
 
 const CHUNK: usize = 16;
@@ -15,7 +19,7 @@ const START: usize = 5;
 fn member(index: usize, bytes: Vec<u8>) -> DeviceMember {
     let length = u64::try_from(bytes.len()).expect("length");
     let identity = SourceMemberId::Synthetic(index.to_string());
-    DeviceMember::new(identity, Box::new(Cursor::new(bytes)), length, 512).expect("member")
+    DeviceMember::new(identity, Box::new(bytes), length, 512).expect("member")
 }
 
 fn data(length: usize) -> Vec<u8> {
@@ -49,9 +53,11 @@ fn read(map: &BlockMap, disks: &[Vec<u8>], lost: &[usize]) -> Result<Vec<u8>, As
         .iter()
         .enumerate()
         .map(|(index, disk)| (!lost.contains(&index)).then(|| member(index, disk.clone())));
-    let mut volume = AssembledVolume::new(map.clone(), members.collect())?;
-    let mut bytes = Vec::new();
-    volume.read_to_end(&mut bytes).expect("read the volume");
+    let volume = AssembledVolume::new(map.clone(), members.collect())?;
+    let mut bytes = vec![0; usize::try_from(map.length()).expect("length")];
+    volume
+        .read_exact_at(0, &mut bytes)
+        .expect("read the volume");
     Ok(bytes)
 }
 
@@ -339,13 +345,23 @@ fn a_part_without_its_member_gives_an_error_and_the_rest_can_be_read() {
             length: 12
         })
     ));
-    let mut volume = AssembledVolume::new_incomplete(map.clone(), members()).expect("a part");
+    let volume = AssembledVolume::new_incomplete(map.clone(), members()).expect("a part");
     let mut bytes = [1; 12];
-    assert_eq!(volume.read(&mut bytes).expect("the good part"), 8);
+    assert_eq!(volume.read_at(0, &mut bytes).expect("the good part"), 8);
     assert_eq!(&bytes[..8], b"abcd\0\0\0\0");
-    assert!(volume.read(&mut bytes).is_err());
-    volume.seek(SeekFrom::Start(2)).expect("seek");
-    volume.read_exact(&mut bytes[..2]).expect("read again");
+    let error = volume.read_at(8, &mut bytes).expect_err("the lost part");
+    assert_eq!(
+        error.to_string(),
+        fsmnt_parser_core::io::Error::from(VolumeReadError::MissingMember).to_string()
+    );
+    #[cfg(feature = "std")]
+    assert_eq!(
+        error.get_ref().and_then(|cause| cause.downcast_ref()),
+        Some(&VolumeReadError::MissingMember)
+    );
+    volume
+        .read_exact_at(2, &mut bytes[..2])
+        .expect("read again");
     assert_eq!(&bytes[..2], b"cd");
 
     assert!(matches!(

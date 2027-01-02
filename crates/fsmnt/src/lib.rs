@@ -35,6 +35,9 @@
 //!
 //! - `mount` (default): the mount backends, which need FUSE or Dokan. A program
 //!   that only reads can turn it off with `default-features = false`.
+//! - `ntfs`, `fat`, `exfat`, `ext`, `apfs`, `btrfs`, `qnx6`, `bitlocker`, `lvm`,
+//!   `md` and `ldm` (all default): the formats. Without the default features, a
+//!   program turns on the ones that it needs.
 //!
 //! # Mounting
 //!
@@ -190,10 +193,10 @@ pub use layout::{
     image_layout_with_sector_size,
 };
 pub use open::{
-    FstabError, ImageOpenOptions, OpenDeviceError, OpenImageError, OpenedImage, OpenedPartition,
-    PartitionOpenOptions, missing_filesystem_bytes, open_device_at_offset, open_device_partition,
-    open_device_partition_with_fstab, open_device_partition_with_options, open_image,
-    open_image_with_fstab, open_image_with_options,
+    FstabError, FstabMountError, ImageOpenOptions, OpenDeviceError, OpenImageError, OpenedImage,
+    OpenedPartition, PartitionOpenOptions, missing_filesystem_bytes, open_device_at_offset,
+    open_device_partition, open_device_partition_with_fstab, open_device_partition_with_options,
+    open_image, open_image_with_fstab, open_image_with_options,
 };
 pub use scan::{
     DEFAULT_STRIDE, ExtBackupSuperblock, MediaScanError, ScanError, ScanHit, ScanHitKind,

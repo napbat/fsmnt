@@ -23,6 +23,7 @@ pub mod iter;
 
 pub mod boot_sector;
 pub mod memory;
+pub mod open_files;
 pub mod partition;
 pub mod simd;
 pub mod traverse;

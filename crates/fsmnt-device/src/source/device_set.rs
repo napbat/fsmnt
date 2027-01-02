@@ -1,6 +1,11 @@
-use thiserror::Error;
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
 
-use crate::DeviceReader;
+use fsmnt_parser_core::io::{ReadAt, Result as IoResult};
+use fsmnt_parser_core::memory::{OutOfMemory, try_push};
+use thiserror::Error;
 
 use super::{BlockZoneReporter, LogicalVolumeId, PhysicalExtent};
 
@@ -18,14 +23,14 @@ pub enum SourceMemberId {
 /// One readable member of a filesystem or storage volume.
 pub struct DeviceMember {
     identity: SourceMemberId,
-    reader: Box<dyn DeviceReader>,
+    reader: Box<dyn ReadAt>,
     length: u64,
     sector_size: u32,
     zone_reporter: Option<Box<dyn BlockZoneReporter>>,
 }
 
-impl std::fmt::Debug for DeviceMember {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for DeviceMember {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DeviceMember")
             .field("identity", &self.identity)
             .field("length", &self.length)
@@ -43,11 +48,11 @@ impl DeviceMember {
     /// zero or not a power of two.
     pub fn new(
         identity: SourceMemberId,
-        reader: Box<dyn DeviceReader>,
+        reader: Box<dyn ReadAt>,
         length: u64,
         sector_size: u32,
     ) -> Result<Self, DeviceSetError> {
-        if sector_size == 0 || !sector_size.is_power_of_two() {
+        if !sector_size.is_power_of_two() {
             return Err(DeviceSetError::InvalidSectorSize { sector_size });
         }
         Ok(Self {
@@ -90,21 +95,31 @@ impl DeviceMember {
         self.zone_reporter.as_deref()
     }
 
-    /// Shared reader access.
+    /// The source of the bytes.
     #[must_use]
-    pub fn reader(&self) -> &dyn DeviceReader {
+    pub fn reader(&self) -> &dyn ReadAt {
         self.reader.as_ref()
-    }
-
-    /// Mutable reader access.
-    pub fn reader_mut(&mut self) -> &mut dyn DeviceReader {
-        self.reader.as_mut()
     }
 
     /// Consume the member and return its reader.
     #[must_use]
-    pub fn into_reader(self) -> Box<dyn DeviceReader> {
+    pub fn into_reader(self) -> Box<dyn ReadAt> {
         self.reader
+    }
+}
+
+/// Reads the source of the member. The size is [`length`](Self::length).
+impl ReadAt for DeviceMember {
+    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> IoResult<usize> {
+        self.reader.read_at(offset, buffer)
+    }
+
+    fn size(&self) -> IoResult<u64> {
+        Ok(self.length)
+    }
+
+    fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> IoResult<()> {
+        self.reader.read_exact_at(offset, buffer)
     }
 }
 
@@ -130,18 +145,17 @@ impl DeviceSet {
     /// # Errors
     ///
     /// Returns [`DeviceSetError::DuplicateMember`] if the same source
-    /// identity is already present.
+    /// identity is already present, or [`DeviceSetError::OutOfMemory`].
     pub fn push(&mut self, member: DeviceMember) -> Result<(), DeviceSetError> {
         if self
             .members()
             .any(|existing| existing.identity() == member.identity())
         {
             return Err(DeviceSetError::DuplicateMember {
-                identity: member.identity().clone(),
+                identity: member.identity,
             });
         }
-        self.additional.push(member);
-        Ok(())
+        Ok(try_push(&mut self.additional, member)?)
     }
 
     /// Number of members in the set.
@@ -162,23 +176,21 @@ impl DeviceSet {
         &self.primary
     }
 
-    /// Mutable access to the primary member.
-    pub const fn primary_mut(&mut self) -> &mut DeviceMember {
-        &mut self.primary
-    }
-
     /// Iterate over all members, with the primary member first.
     pub fn members(&self) -> impl Iterator<Item = &DeviceMember> {
-        std::iter::once(&self.primary).chain(self.additional.iter())
+        core::iter::once(&self.primary).chain(self.additional.iter())
     }
 
-    /// Consume the set and return all members.
-    #[must_use]
-    pub fn into_members(self) -> Vec<DeviceMember> {
-        let mut members = Vec::with_capacity(self.len());
-        members.push(self.primary);
-        members.extend(self.additional);
-        members
+    /// Consume the set and return all members, with the primary member first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no memory for the list.
+    pub fn into_members(self) -> Result<Vec<DeviceMember>, OutOfMemory> {
+        let mut members = self.additional;
+        members.try_reserve(1)?;
+        members.insert(0, self.primary);
+        Ok(members)
     }
 
     /// Consume a single-member set and return its reader.
@@ -187,7 +199,7 @@ impl DeviceSet {
     ///
     /// Returns [`DeviceSetError::MultipleMembers`] when additional members
     /// are present and the consumer has not implemented multi-device access.
-    pub fn into_single_reader(self) -> Result<Box<dyn DeviceReader>, DeviceSetError> {
+    pub fn into_single_reader(self) -> Result<Box<dyn ReadAt>, DeviceSetError> {
         if !self.additional.is_empty() {
             return Err(DeviceSetError::MultipleMembers { actual: self.len() });
         }
@@ -216,11 +228,17 @@ pub enum DeviceSetError {
         /// Repeated source identity.
         identity: SourceMemberId,
     },
+    /// The system has no memory for the list of members.
+    #[error("out of memory")]
+    OutOfMemory(#[from] OutOfMemory),
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
+    use alloc::string::ToString;
+    use alloc::vec;
+
+    use fsmnt_parser_core::io::Cursor;
 
     use super::*;
 
@@ -247,6 +265,15 @@ mod tests {
             devices.into_single_reader().err(),
             Some(DeviceSetError::MultipleMembers { actual: 2 })
         );
+    }
+
+    #[test]
+    fn the_primary_member_stays_the_first() {
+        let mut devices = DeviceSet::new(member("one"));
+        devices.push(member("two")).expect("second member");
+        let members = devices.into_members().expect("memory");
+        let names: Vec<_> = members.iter().map(DeviceMember::identity).collect();
+        assert_eq!(names, [member("one").identity(), member("two").identity()]);
     }
 
     #[test]

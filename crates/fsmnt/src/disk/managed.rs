@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use fsmnt_device::{AssembledVolume, BlockMap, DeviceMember, DeviceReader, SourceMemberId};
+use fsmnt_device::{AssembledVolume, BlockMap, DeviceMember, ReadAt, SourceMemberId};
 use fsmnt_driver_api::{DriverRegistry, FilesystemOpenOptions};
 use fsmnt_drivers::{SourceKind, UnreadableVolume, VolumeManager, VolumeSource, find_volumes};
 
@@ -144,16 +144,16 @@ impl ManagedVolume {
                 Err(error) => return Err(error),
             }
         }
-        let mut readers: Vec<_> = members
-            .iter_mut()
+        let readers: Vec<_> = members
+            .iter()
             .map(|(member, kind)| VolumeSource {
                 length: member.length(),
                 sector_size: member.sector_size(),
                 kind: *kind,
-                reader: member.reader_mut(),
+                reader: member.reader(),
             })
             .collect();
-        let found = find_volumes(&mut readers);
+        let found = find_volumes(&readers);
         unreadable.extend(found.unreadable);
         let sources: Arc<[Source]> = kept.into();
         Ok(found
@@ -227,7 +227,7 @@ impl ManagedVolume {
     ///
     /// Returns an error if a disk cannot be read, or if so many disks are
     /// missing that a part of the volume is lost.
-    pub fn reader(&self) -> Result<Box<dyn DeviceReader>, DiskError> {
+    pub fn reader(&self) -> Result<Box<dyn ReadAt>, DiskError> {
         Ok(Box::new(self.assemble()?))
     }
 

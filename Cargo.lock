@@ -616,6 +616,7 @@ dependencies = [
  "fsmnt-parser-core",
  "fsmnt-testkit",
  "mutants",
+ "spin",
  "thiserror",
  "time",
  "zerocopy",
@@ -633,6 +634,7 @@ dependencies = [
  "fsmnt-testkit",
  "linux-fscrypt",
  "mutants",
+ "once_cell",
  "sha2",
  "thiserror",
  "time",
@@ -652,6 +654,7 @@ dependencies = [
  "fsmnt-parser-core",
  "fsmnt-testkit",
  "mutants",
+ "spin",
  "thiserror",
  "time",
  "zerocopy",
@@ -741,6 +744,7 @@ version = "0.5.0"
 dependencies = [
  "crc32fast",
  "fsmnt-parser-core",
+ "fsmnt-testkit",
  "spin",
  "thiserror",
  "tracing",
@@ -799,6 +803,7 @@ name = "fsmnt-host"
 version = "0.5.0"
 dependencies = [
  "fsmnt-device",
+ "fsmnt-hostfile",
  "fsmnt-proxy",
  "libc",
  "linux-raw-sys",
@@ -808,11 +813,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "fsmnt-hostfile"
+version = "0.5.0"
+dependencies = [
+ "fsmnt-parser-core",
+ "tempfile",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "fsmnt-image"
 version = "0.5.0"
 dependencies = [
  "ewf",
  "fsmnt-device",
+ "fsmnt-hostfile",
  "fsmnt-parser-core",
  "sha2",
  "tempfile",
@@ -844,6 +859,7 @@ version = "0.5.0"
 dependencies = [
  "cpufeatures 0.3.1",
  "crc32c",
+ "fsmnt-testkit",
  "mutants",
  "nostdio",
  "spin",
@@ -854,6 +870,8 @@ dependencies = [
 name = "fsmnt-proxy"
 version = "0.5.0"
 dependencies = [
+ "fsmnt-hostfile",
+ "fsmnt-parser-core",
  "libc",
  "tempfile",
  "thiserror",
@@ -1060,6 +1078,7 @@ dependencies = [
  "chacha20",
  "hkdf",
  "hmac",
+ "once_cell",
  "poly1305",
  "polyval",
  "sha2",
@@ -1195,8 +1214,8 @@ dependencies = [
 
 [[package]]
 name = "nostdio"
-version = "0.2.1"
-source = "git+https://github.com/coconutbird/nostdio?rev=c847bb91b9910a800f50d3832c1c30f2ca1d787c#c847bb91b9910a800f50d3832c1c30f2ca1d787c"
+version = "0.3.0"
+source = "git+https://github.com/coconutbird/nostdio?rev=c702596885d8837ac07637902b68360f7461b1ff#c702596885d8837ac07637902b68360f7461b1ff"
 
 [[package]]
 name = "nt-bitlocker"
@@ -1224,6 +1243,7 @@ dependencies = [
  "fsmnt-testkit",
  "proptest",
  "thiserror",
+ "zerocopy",
 ]
 
 [[package]]

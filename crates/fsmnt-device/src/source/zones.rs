@@ -1,4 +1,6 @@
-use std::io;
+use alloc::vec::Vec;
+
+use fsmnt_parser_core::io;
 
 /// Write-ordering model reported for one block-device zone.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

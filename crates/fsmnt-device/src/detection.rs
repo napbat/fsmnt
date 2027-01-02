@@ -1,10 +1,15 @@
-//! Staged filesystem detection over a seekable byte source.
+//! Staged filesystem detection over a byte source.
 
 mod dos;
 mod qnx6;
 
-use nostdio::{Read, Seek, SeekFrom};
+use alloc::vec::Vec;
 
+use fsmnt_parser_core::io::{self, ErrorKind, ReadAt};
+use fsmnt_parser_core::io_error_kind;
+use fsmnt_parser_core::memory::try_zeroed;
+
+use crate::reader::RangeError;
 use crate::{
     BTRFS_PRIMARY_SUPERBLOCK_OFFSET, BTRFS_SUPERBLOCK_PROBE_SIZE, DetectedBootSector,
     ExtBackupSuperblock, FS_DETECT_PROBE_SIZE, is_btrfs_primary_superblock,
@@ -18,22 +23,22 @@ pub(crate) struct DetectionProbe {
 /// Detect a filesystem or partition table at `offset`.
 ///
 /// Common formats are classified from a short prefix. If that prefix is
-/// unknown, the reader seeks directly to Btrfs's primary superblock rather
+/// unknown, the probe goes directly to Btrfs's primary superblock rather
 /// than reading the intervening bytes.
 ///
 /// # Errors
 ///
-/// Returns an error when a required seek or read operation fails, or when
+/// Returns an error when a required read fails, or when
 /// adding the Btrfs superblock offset would overflow.
 pub fn detect_boot_sector_at(
-    reader: &mut (impl Read + Seek + ?Sized),
+    source: &(impl ReadAt + ?Sized),
     offset: u64,
-) -> std::io::Result<DetectedBootSector> {
-    let detected = probe_at(reader, offset)?.detected;
+) -> io::Result<DetectedBootSector> {
+    let detected = probe_at(source, offset)?.detected;
     if detected != DetectedBootSector::Unknown {
         return Ok(detected);
     }
-    Ok(detect_backup_boot_sector_at(reader, offset, None)?.unwrap_or(DetectedBootSector::Unknown))
+    Ok(detect_backup_boot_sector_at(source, offset, None)?.unwrap_or(DetectedBootSector::Unknown))
 }
 
 /// Like [`detect_boot_sector_at`], for a volume known to span exactly
@@ -43,23 +48,23 @@ pub fn detect_boot_sector_at(
 ///
 /// # Errors
 ///
-/// Returns an error when a required seek or read operation fails.
+/// Returns an error when a required read fails.
 pub fn detect_boot_sector_within(
-    reader: &mut (impl Read + Seek + ?Sized),
+    source: &(impl ReadAt + ?Sized),
     offset: u64,
     length: u64,
-) -> std::io::Result<DetectedBootSector> {
-    let probe = probe_at(reader, offset)?;
+) -> io::Result<DetectedBootSector> {
+    let probe = probe_at(source, offset)?;
     let detected = probe.detected;
     if let Some(recovered) =
-        qnx6::detect_backup_over_primary(reader, offset, length, detected, &probe.prefix)?
+        qnx6::detect_backup_over_primary(source, offset, length, detected, &probe.prefix)?
     {
         return Ok(recovered);
     }
     if detected != DetectedBootSector::Unknown {
         return Ok(detected);
     }
-    Ok(dos::detect_backup(reader, offset, Some(length))?.unwrap_or(DetectedBootSector::Unknown))
+    Ok(dos::detect_backup(source, offset, Some(length))?.unwrap_or(DetectedBootSector::Unknown))
 }
 
 /// Classify a volume whose primary metadata is unreadable by consulting the
@@ -74,18 +79,18 @@ pub fn detect_boot_sector_within(
 ///
 /// # Errors
 ///
-/// Returns an error when a required seek or read operation fails.
+/// Returns an error when a required read fails.
 pub fn detect_backup_boot_sector_at(
-    reader: &mut (impl Read + Seek + ?Sized),
+    source: &(impl ReadAt + ?Sized),
     offset: u64,
     length: Option<u64>,
-) -> std::io::Result<Option<DetectedBootSector>> {
+) -> io::Result<Option<DetectedBootSector>> {
     if let Some(length) = length
-        && let Some(detected) = qnx6::detect_backup(reader, offset, length)?
+        && let Some(detected) = qnx6::detect_backup(source, offset, length)?
     {
         return Ok(Some(detected));
     }
-    dos::detect_backup(reader, offset, length)
+    dos::detect_backup(source, offset, length)
 }
 
 /// If `offset` holds an ext **backup** superblock, return the block group
@@ -101,12 +106,12 @@ pub fn detect_backup_boot_sector_at(
 ///
 /// # Errors
 ///
-/// Returns an error when the seek or read at `offset` fails.
+/// Returns an error when the read at `offset` fails.
 pub fn ext_backup_superblock_at(
-    reader: &mut (impl Read + Seek + ?Sized),
+    source: &(impl ReadAt + ?Sized),
     offset: u64,
-) -> std::io::Result<Option<u16>> {
-    Ok(ext_backup_superblock_info_at(reader, offset)?.map(|info| info.group))
+) -> io::Result<Option<u16>> {
+    Ok(ext_backup_superblock_info_at(source, offset)?.map(|info| info.group))
 }
 
 /// Like [`ext_backup_superblock_at`], but also reports the geometry the
@@ -115,27 +120,22 @@ pub fn ext_backup_superblock_at(
 ///
 /// # Errors
 ///
-/// Returns an error when the seek or read at `offset` fails.
+/// Returns an error when the read at `offset` fails.
 pub fn ext_backup_superblock_info_at(
-    reader: &mut (impl Read + Seek + ?Sized),
+    source: &(impl ReadAt + ?Sized),
     offset: u64,
-) -> std::io::Result<Option<ExtBackupSuperblock>> {
-    let prefix = read_at(reader, offset, FS_DETECT_PROBE_SIZE)?;
+) -> io::Result<Option<ExtBackupSuperblock>> {
+    let prefix = prefix_at(source, offset, FS_DETECT_PROBE_SIZE)?;
     Ok(fsmnt_parser_core::ext_backup_superblock_info(&prefix))
 }
 
-pub(crate) fn probe_at(
-    reader: &mut (impl Read + Seek + ?Sized),
-    offset: u64,
-) -> std::io::Result<DetectionProbe> {
-    let prefix = read_at(reader, offset, FS_DETECT_PROBE_SIZE)?;
+pub(crate) fn probe_at(source: &(impl ReadAt + ?Sized), offset: u64) -> io::Result<DetectionProbe> {
+    let prefix = prefix_at(source, offset, FS_DETECT_PROBE_SIZE)?;
     let mut detected = DetectedBootSector::from_bytes(&prefix);
 
     if detected == DetectedBootSector::Unknown {
-        let superblock_offset = offset
-            .checked_add(BTRFS_PRIMARY_SUPERBLOCK_OFFSET)
-            .ok_or(std::io::ErrorKind::InvalidInput)?;
-        let superblock = read_at(reader, superblock_offset, BTRFS_SUPERBLOCK_PROBE_SIZE)?;
+        let superblock_offset = add(offset, BTRFS_PRIMARY_SUPERBLOCK_OFFSET)?;
+        let superblock = prefix_at(source, superblock_offset, BTRFS_SUPERBLOCK_PROBE_SIZE)?;
         if is_btrfs_primary_superblock(&superblock) {
             detected = DetectedBootSector::Btrfs;
         }
@@ -144,19 +144,20 @@ pub(crate) fn probe_at(
     Ok(DetectionProbe { detected, prefix })
 }
 
-fn read_at(
-    reader: &mut (impl Read + Seek + ?Sized),
-    offset: u64,
-    length: usize,
-) -> std::io::Result<Vec<u8>> {
-    reader.seek(SeekFrom::Start(offset))?;
-    let mut buffer = vec![0_u8; length];
+fn add(base: u64, relative: u64) -> Result<u64, RangeError> {
+    base.checked_add(relative).ok_or(RangeError::Overflow)
+}
+
+/// Reads up to `length` bytes at `offset`. At the end of the source, the result
+/// is shorter.
+fn prefix_at(source: &(impl ReadAt + ?Sized), offset: u64, length: usize) -> io::Result<Vec<u8>> {
+    let mut buffer = try_zeroed(length)?;
     let mut filled = 0;
     while filled < buffer.len() {
-        match reader.read(&mut buffer[filled..]) {
+        match source.read_at(add(offset, filled as u64)?, &mut buffer[filled..]) {
             Ok(0) => break,
             Ok(read) => filled += read,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) if io_error_kind(&error) == ErrorKind::Interrupted => {}
             Err(error) => return Err(error),
         }
     }
@@ -166,9 +167,10 @@ fn read_at(
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+
     use super::*;
     use crate::BTRFS_SUPERBLOCK_MAGIC;
-    use std::io::Cursor;
 
     fn btrfs_image() -> Vec<u8> {
         let offset = usize::try_from(BTRFS_PRIMARY_SUPERBLOCK_OFFSET).expect("offset fits usize");
@@ -186,10 +188,10 @@ mod tests {
 
     #[test]
     fn staged_probe_detects_btrfs() {
-        let mut reader = Cursor::new(btrfs_image());
+        let source = btrfs_image();
 
         assert_eq!(
-            detect_boot_sector_at(&mut reader, 0).expect("detect"),
+            detect_boot_sector_at(&source, 0).expect("detect"),
             DetectedBootSector::Btrfs
         );
     }
@@ -206,10 +208,10 @@ mod tests {
         fat[0x16..0x18].copy_from_slice(&9u16.to_le_bytes());
         fat[510] = 0x55;
         fat[511] = 0xaa;
-        let mut reader = Cursor::new(fat);
+        let source = fat;
 
         assert_eq!(
-            detect_boot_sector_at(&mut reader, 0).expect("detect"),
+            detect_boot_sector_at(&source, 0).expect("detect"),
             DetectedBootSector::Fat12
         );
     }

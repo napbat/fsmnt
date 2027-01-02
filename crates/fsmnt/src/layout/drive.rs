@@ -5,11 +5,11 @@
 //! they get the same answers and the same provenance
 //! ([`LayoutOrigin`]).
 
-use std::io::{Seek, SeekFrom};
-
 use tracing::debug;
 
-use fsmnt_device::{DiskReader, HostDriveEnumerator, HostDriveError, HostDriveId, HostDriveInfo};
+use fsmnt_device::{
+    DiskReader, HostDriveEnumerator, HostDriveError, HostDriveId, HostDriveInfo, ReadAt,
+};
 
 use super::media::{self, MediaEntries};
 use super::{
@@ -227,9 +227,9 @@ fn layout_at_sector_size<E: HostDriveEnumerator>(
     sector_size: u32,
     auto_detected: bool,
 ) -> Result<DriveLayout, DriveLayoutError> {
-    let mut reader = E::open_drive(drive)?;
-    let size_bytes = drive_length(info, &mut reader);
-    let mut disk = DiskReader::with_sector_size(reader, sector_size).map_err(|source| {
+    let reader = E::open_drive(drive)?;
+    let size_bytes = drive_length(info, &reader);
+    let disk = DiskReader::with_sector_size(reader, sector_size).map_err(|source| {
         DriveLayoutError::Layout {
             drive: drive.clone(),
             source,
@@ -240,7 +240,7 @@ fn layout_at_sector_size<E: HostDriveEnumerator>(
         origin,
         kind,
         partitions,
-    } = media::media_layout(&mut disk, size_bytes);
+    } = media::media_layout(&disk, size_bytes);
 
     Ok(DriveLayout {
         sector_size,
@@ -261,10 +261,7 @@ fn scanned_drive_layout<E: HostDriveEnumerator>(
     let stride = options.scan_stride;
     // Measured the same way the scan bounds itself, so the entries it
     // produces and the drive they sit on agree about where the end is.
-    let size_bytes = {
-        let mut reader = E::open_drive(drive)?;
-        drive_length(info, &mut reader)
-    };
+    let size_bytes = drive_length(info, &E::open_drive(drive)?);
     let hits = crate::scan::scan_drive::<E>(drive, crate::ScanOptions::new().with_stride(stride))
         .map_err(|source| DriveLayoutError::Scan {
         drive: drive.clone(),
@@ -283,12 +280,17 @@ fn scanned_drive_layout<E: HostDriveEnumerator>(
     })
 }
 
-/// How long the drive is: what it reported, else what seeking to its end
-/// says, else unknown.
-pub(crate) fn drive_length(info: Option<&HostDriveInfo>, reader: &mut impl Seek) -> Option<u64> {
+/// How long the drive is: what the system reported, else what its handle says,
+/// else unknown.
+pub(crate) fn drive_length(info: Option<&HostDriveInfo>, reader: &impl ReadAt) -> Option<u64> {
     info.and_then(|info| info.size_bytes)
         .filter(|size| *size > 0)
-        .or_else(|| reader.seek(SeekFrom::End(0)).ok().filter(|size| *size > 0))
+        .or_else(|| {
+            reader
+                .size()
+                .ok()
+                .filter(|size| (1..u64::MAX).contains(size))
+        })
 }
 
 /// Resolve the ordinal `partition` against a drive layout, returning the

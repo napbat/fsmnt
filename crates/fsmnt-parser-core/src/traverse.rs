@@ -1,17 +1,15 @@
-//! Directory traversal traits and a generic recursive walker.
+//! Directory traversal traits and a generic walker.
 //!
 //! Provides [`FsDirEntry`] and [`FsDirectory`] for filesystem-agnostic
-//! directory enumeration, plus [`walk_dir`] for recursive traversal with
+//! directory enumeration, plus [`walk_dir`] for the traversal of a tree with
 //! cycle detection.
 
-#[cfg(not(feature = "std"))]
-use alloc::collections::BTreeSet;
-#[cfg(feature = "std")]
-use std::collections::BTreeSet;
+use alloc::vec::Vec;
 
 use crate::error::ParserError;
-use crate::io::{Read, Seek};
+use crate::io::{self, Read, Seek};
 use crate::iter::{FsTryIterator, FsTryIteratorType};
+use crate::memory::{OutOfMemory, try_push};
 
 /// Whether a directory entry is a file, directory, or something else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +44,56 @@ pub enum EntryKind {
 /// - APFS: object identifier
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FsId(pub u64);
+
+/// The identifiers that a traversal met.
+///
+/// The number of comparisons for an identifier does not depend on the order in
+/// which they come, so an image cannot make the set slow. A set of the standard
+/// library stops the program when it has no memory. This one returns an error.
+#[derive(Clone, Debug, Default)]
+pub struct FsIdSet {
+    /// Sorted runs, one for each bit of the length, with the largest run first.
+    ids: Vec<FsId>,
+}
+
+impl FsIdSet {
+    /// Makes an empty set.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { ids: Vec::new() }
+    }
+
+    /// Returns whether the set has `id`.
+    #[must_use]
+    pub fn contains(&self, id: FsId) -> bool {
+        let mut rest = self.ids.as_slice();
+        while let Some(bit) = rest.len().checked_ilog2() {
+            let (run, smaller) = rest.split_at(1 << bit);
+            if run.binary_search(&id).is_ok() {
+                return true;
+            }
+            rest = smaller;
+        }
+        false
+    }
+
+    /// Adds `id`, and returns whether it is new.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the set cannot grow. It is then as before.
+    pub fn insert(&mut self, id: FsId) -> Result<bool, OutOfMemory> {
+        if self.contains(id) {
+            return Ok(false);
+        }
+        try_push(&mut self.ids, id)?;
+        // The new run takes in each run of its size, as a carry does.
+        let length = self.ids.len();
+        let run = 1 << length.trailing_zeros();
+        self.ids[length - run..].sort_unstable();
+        Ok(true)
+    }
+}
 
 /// A single entry in a directory listing.
 ///
@@ -129,24 +177,21 @@ pub trait FsDirectory<R: Read + Seek> {
     }
 }
 
-/// Maximum recursion depth for [`walk_dir`]. Prevents stack overflow
-/// when [`FsDirEntry::id`] returns `None` in cyclic directory graphs.
-/// Set to 4096 to avoid truncating legitimate deep trees in forensic
-/// collection (~800 KB stack at worst, well within default limits).
+/// The deepest directory that [`walk_dir`] enters. It ends a walk through a cycle
+/// of directories for which [`FsDirEntry::id`] returns `None`.
 const MAX_WALK_DEPTH: usize = 4096;
 
-/// Recursively walks a directory tree, calling `on_entry` for each entry.
+/// Walks a directory tree, and calls `on_entry` for each entry. A directory comes
+/// before its entries.
 ///
-/// Uses [`BTreeSet<FsId>`] for cycle detection (avoids `hashbrown`
-/// dependency). The recursive `Dir = D` constraint is expressed here,
-/// not in the trait definitions.
+/// The open directories are on the heap, so the depth of the tree does not change
+/// the stack that the walk needs. The `Dir = D` constraint is expressed here, not
+/// in the trait definitions.
 ///
 /// # Cycle detection
 ///
-/// Cycle breaking relies on [`FsDirEntry::id`] returning `Some(id)`.
-/// Implementations that return `None` bypass id-based detection; a
-/// hard depth limit of `MAX_WALK_DEPTH` (4096) prevents stack
-/// overflow in that case.
+/// The walk enters a directory only if [`FsDirEntry::id`] is not in `seen`. For an
+/// implementation that returns `None`, only the depth limit of 4096 ends a cycle.
 ///
 /// # Supertrait split avoids `'static` forcing
 ///
@@ -160,11 +205,13 @@ const MAX_WALK_DEPTH: usize = 4096;
 ///
 /// # Errors
 ///
-/// Returns the first directory-open or iteration error encountered during traversal.
+/// Returns the first directory-open or iteration error encountered during
+/// traversal, or an I/O error of the kind
+/// [`OutOfMemory`](crate::ErrorKind::OutOfMemory).
 pub fn walk_dir<R, D, F>(
     r: &mut R,
     dir: &mut D,
-    seen: &mut BTreeSet<FsId>,
+    seen: &mut FsIdSet,
     on_entry: &mut F,
 ) -> Result<(), D::Error>
 where
@@ -177,56 +224,32 @@ where
     // child entries pointing back to root (e.g. FAT "." entries)
     // are detected as cycles immediately.
     if let Some(id) = dir.id() {
-        seen.insert(id);
+        seen.insert(id).map_err(io::Error::from)?;
     }
-    walk_dir_inner(r, dir, seen, on_entry, 0)
-}
+    let mut open = Vec::new();
+    try_push(&mut open, dir.entries(r)?).map_err(io::Error::from)?;
 
-fn walk_dir_inner<R, D, F>(
-    r: &mut R,
-    dir: &mut D,
-    seen: &mut BTreeSet<FsId>,
-    on_entry: &mut F,
-    depth: usize,
-) -> Result<(), D::Error>
-where
-    R: Read + Seek,
-    D: FsDirectory<R>,
-    for<'a> <D::EntryIter as FsTryIteratorType>::Item<'a>: FsDirEntry<R, Error = D::Error, Dir = D>,
-    F: for<'a> FnMut(<D::EntryIter as FsTryIteratorType>::Item<'a>),
-{
-    if depth >= MAX_WALK_DEPTH {
-        return Ok(());
-    }
-    let mut it = dir.entries(r)?;
-    while let Some(entry) = it.try_next(r)? {
-        let kind = entry.kind();
-        let id = entry.id();
-
-        // Cycle-check before open_dir to avoid wasted work on
-        // duplicates.
-        let mut should_recurse = kind == EntryKind::Directory;
-        if should_recurse
-            && let Some(id) = id
-            && !seen.insert(id)
-        {
-            should_recurse = false;
-        }
-
-        // Open child dir while entry is still alive (before the
-        // by-value callback consumes it). If open_dir returns Err,
-        // the error propagates and on_entry is NOT called for this
-        // entry — correct for a forensic walker (fail fast on I/O).
-        let child_dir = if should_recurse {
-            entry.open_dir(r)?
-        } else {
-            None
+    while let Some(entries) = open.last_mut() {
+        let Some(entry) = entries.try_next(r)? else {
+            open.pop();
+            continue;
         };
-
+        // Cycle-check before open_dir to avoid wasted work on duplicates.
+        let is_new = entry.kind() == EntryKind::Directory
+            && match entry.id() {
+                Some(id) => seen.insert(id).map_err(io::Error::from)?,
+                None => true,
+            };
+        // Open child dir while entry is still alive (before the by-value
+        // callback consumes it). If open_dir returns Err, the error
+        // propagates and on_entry is NOT called for this entry — correct
+        // for a forensic walker (fail fast on I/O).
+        let child = if is_new { entry.open_dir(r)? } else { None };
         on_entry(entry);
-
-        if let Some(mut child) = child_dir {
-            walk_dir_inner(r, &mut child, seen, on_entry, depth + 1)?;
+        if let Some(mut child) = child
+            && open.len() < MAX_WALK_DEPTH
+        {
+            try_push(&mut open, child.entries(r)?).map_err(io::Error::from)?;
         }
     }
     Ok(())
@@ -338,6 +361,17 @@ mod tests {
     }
 
     #[test]
+    fn a_set_has_each_identifier_one_time() {
+        let mut set = FsIdSet::new();
+        let mut reference = alloc::collections::BTreeSet::new();
+        for id in (0..200_u64).map(|index| FsId(index * 77 % 101)) {
+            assert_eq!(set.contains(id), reference.contains(&id));
+            assert_eq!(set.insert(id).expect("memory"), reference.insert(id));
+        }
+        assert_eq!(set.ids.len(), 101);
+    }
+
+    #[test]
     fn walk_visits_all_entries() {
         let mut root = MockDir {
             children: vec![
@@ -358,7 +392,7 @@ mod tests {
         };
 
         let mut reader = Cursor::new(Vec::new());
-        let mut seen = BTreeSet::new();
+        let mut seen = FsIdSet::new();
         let mut visited = Vec::new();
 
         walk_dir(&mut reader, &mut root, &mut seen, &mut |entry| {
@@ -397,7 +431,7 @@ mod tests {
         };
 
         let mut reader = Cursor::new(Vec::new());
-        let mut seen = BTreeSet::new();
+        let mut seen = FsIdSet::new();
         let mut visited = Vec::new();
 
         walk_dir(&mut reader, &mut root, &mut seen, &mut |entry| {
@@ -444,7 +478,7 @@ mod tests {
         };
 
         let mut reader = Cursor::new(Vec::new());
-        let mut seen = BTreeSet::new();
+        let mut seen = FsIdSet::new();
         let mut visited = Vec::new();
 
         walk_dir(&mut reader, &mut root, &mut seen, &mut |entry| {
@@ -463,62 +497,6 @@ mod tests {
             !visited.iter().any(|n| n == b"should_not_reach"),
             "cycle detection failed: walked into already-seen directory"
         );
-    }
-
-    #[test]
-    fn walk_respects_depth_limit_when_id_is_none() {
-        // Use walk_dir_inner directly with a small depth limit
-        // to verify the depth guard truncates traversal.
-        // Build a 5-level deep chain (all id=None) and walk
-        // with max_depth starting at 3. Levels 4+ should be
-        // skipped.
-        fn make_chain(depth: usize) -> MockChild {
-            if depth == 0 {
-                return MockChild {
-                    name: b"leaf".to_vec(),
-                    kind: EntryKind::File,
-                    id: None,
-                    subdir_children: Vec::new(),
-                };
-            }
-            let mut name = b"dir_".to_vec();
-            name.push(b'0' + u8::try_from(depth).expect("test depth fits u8"));
-            MockChild {
-                name,
-                kind: EntryKind::Directory,
-                id: None,
-                subdir_children: vec![make_chain(depth - 1)],
-            }
-        }
-
-        let mut root = MockDir {
-            children: vec![make_chain(5)],
-            id: None,
-        };
-
-        let mut reader = Cursor::new(Vec::new());
-        let mut seen = BTreeSet::new();
-        let mut visited = Vec::new();
-
-        // Start at depth 0, limit effectively at 3
-        walk_dir_inner(
-            &mut reader,
-            &mut root,
-            &mut seen,
-            &mut |entry: MockChild| {
-                visited.push(entry.name_bytes().to_vec());
-            },
-            MAX_WALK_DEPTH - 3,
-        )
-        .expect("walk_dir_inner should not fail");
-
-        // With 3 levels allowed: dir_5 (depth 0), dir_4 (depth 1),
-        // dir_3 (depth 2) — then depth 3 hits the limit, so
-        // dir_2 and below are NOT visited.
-        assert_eq!(visited.len(), 3);
-        assert_eq!(visited[0], b"dir_5");
-        assert_eq!(visited[1], b"dir_4");
-        assert_eq!(visited[2], b"dir_3");
     }
 
     #[test]
@@ -551,7 +529,7 @@ mod tests {
         };
 
         let mut reader = Cursor::new(Vec::new());
-        let mut seen = BTreeSet::new();
+        let mut seen = FsIdSet::new();
         let mut visited = Vec::new();
 
         walk_dir(&mut reader, &mut root, &mut seen, &mut |entry| {

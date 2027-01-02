@@ -4,6 +4,8 @@
 //! I/O here prevents integration-test utilities from entering the parsers'
 //! normal or `no_std` dependency graphs.
 
+mod allocation;
+mod blocking;
 #[cfg(feature = "compression")]
 pub mod compression;
 mod disk;
@@ -13,10 +15,14 @@ pub mod fat;
 mod fixture;
 pub mod qnx6;
 mod reader;
+mod stack;
 
+pub use allocation::{FailingAllocator, count_allocations, fail_each_allocation, is_out_of_memory};
+pub use blocking::{BlockingSource, Gate};
 #[cfg(feature = "device")]
 pub use disk::memory_device_member;
 pub use disk::{single_partition_mbr, write_mbr_partition_entry, write_ntfs_boot_sector};
 pub use fixture::{fixture_path, live_device_id, read_optional_fixture, read_required_fixture};
 pub use fsmnt_parser_core::io::Cursor;
 pub use reader::{CountingReader, IoStats, MutatingReader};
+pub use stack::stack_depth;

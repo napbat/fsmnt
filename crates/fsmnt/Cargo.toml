@@ -10,17 +10,42 @@ repository.workspace = true
 readme = "../../README.md"
 
 [features]
-default = ["mount"]
+default = [
+    "mount",
+    "apfs",
+    "bitlocker",
+    "btrfs",
+    "exfat",
+    "ext",
+    "fat",
+    "ldm",
+    "lvm",
+    "md",
+    "ntfs",
+    "qnx6",
+]
 # A program that only reads drives, images and filesystems does not need FUSE or
 # Dokan.
 mount = ["dep:fsmnt-mount"]
+# The formats. A program can leave out the ones that it does not need.
+apfs = ["fsmnt-drivers/apfs"]
+bitlocker = ["fsmnt-drivers/bitlocker"]
+btrfs = ["fsmnt-drivers/btrfs"]
+exfat = ["fsmnt-drivers/exfat"]
+ext = ["fsmnt-drivers/ext"]
+fat = ["fsmnt-drivers/fat"]
+ldm = ["fsmnt-drivers/ldm"]
+lvm = ["fsmnt-drivers/lvm"]
+md = ["fsmnt-drivers/md"]
+ntfs = ["fsmnt-drivers/ntfs"]
+qnx6 = ["fsmnt-drivers/qnx6"]
 
 [dependencies]
-fsmnt-device = { workspace = true }
-fsmnt-driver-api = { workspace = true }
-fsmnt-drivers = { workspace = true }
+fsmnt-device = { workspace = true, features = ["std"] }
+fsmnt-driver-api = { workspace = true, features = ["std"] }
+fsmnt-drivers = { workspace = true, features = ["std"] }
 fsmnt-host = { workspace = true }
-fsmnt-image = { workspace = true }
+fsmnt-image = { workspace = true, features = ["std"] }
 fsmnt-mount = { workspace = true, optional = true }
 fsmnt-proxy = { workspace = true }
 fsmnt-vfs = { workspace = true, features = ["std"] }

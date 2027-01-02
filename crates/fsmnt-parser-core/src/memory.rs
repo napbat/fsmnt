@@ -10,7 +10,9 @@ use alloc::collections::TryReserveError;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
+use core::ops::Deref;
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use spin::Mutex;
 
@@ -35,8 +37,9 @@ impl From<TryReserveError> for OutOfMemory {
 }
 
 impl From<OutOfMemory> for io::Error {
-    fn from(error: OutOfMemory) -> Self {
-        ErrorKind::Other.with_error(error)
+    /// The result has no cause, because that would need an allocation.
+    fn from(_: OutOfMemory) -> Self {
+        ErrorKind::OutOfMemory.into()
     }
 }
 
@@ -72,9 +75,19 @@ pub fn try_box<T>(value: T) -> Result<Box<T>, OutOfMemory> {
 /// Returns an error if the allocation fails.
 pub fn try_zeroed(length: usize) -> Result<Vec<u8>, OutOfMemory> {
     let mut bytes = Vec::new();
-    bytes.try_reserve_exact(length)?;
-    bytes.resize(length, 0);
+    try_resize(&mut bytes, length)?;
     Ok(bytes)
+}
+
+/// Changes the length of a buffer. New bytes are zero.
+///
+/// # Errors
+///
+/// Returns an error if the allocation fails. The buffer is then as before.
+pub fn try_resize(bytes: &mut Vec<u8>, length: usize) -> Result<(), OutOfMemory> {
+    bytes.try_reserve_exact(length.saturating_sub(bytes.len()))?;
+    bytes.resize(length, 0);
+    Ok(())
 }
 
 /// Copies a slice to a new vector.
@@ -101,6 +114,72 @@ pub fn try_to_string(text: &str) -> Result<String, OutOfMemory> {
     Ok(copy)
 }
 
+/// Makes a string from characters.
+///
+/// # Errors
+///
+/// Returns an error if the allocation fails.
+pub fn try_string(chars: impl IntoIterator<Item = char>) -> Result<String, OutOfMemory> {
+    let mut text = String::new();
+    for character in chars {
+        text.try_reserve(character.len_utf8())?;
+        text.push(character);
+    }
+    Ok(text)
+}
+
+/// Makes a string from bytes that are usually UTF-8. U+FFFD replaces the other
+/// ones, as in [`String::from_utf8_lossy`].
+///
+/// # Errors
+///
+/// Returns an error if the allocation fails.
+pub fn try_lossy_string(bytes: &[u8]) -> Result<String, OutOfMemory> {
+    let mut text = String::new();
+    text.try_reserve_exact(bytes.len())?;
+    for chunk in bytes.utf8_chunks() {
+        text.try_reserve(chunk.valid().len() + char::REPLACEMENT_CHARACTER.len_utf8())?;
+        text.push_str(chunk.valid());
+        if !chunk.invalid().is_empty() {
+            text.push(char::REPLACEMENT_CHARACTER);
+        }
+    }
+    Ok(text)
+}
+
+/// Makes a vector from the values of an iterator.
+///
+/// # Errors
+///
+/// Returns an error if the allocation fails.
+pub fn try_collect<T>(values: impl IntoIterator<Item = T>) -> Result<Vec<T>, OutOfMemory> {
+    let mut collected = Vec::new();
+    for value in values {
+        try_push(&mut collected, value)?;
+    }
+    Ok(collected)
+}
+
+/// Splits a path at `separators` into its names. `..` goes up, and stays at the
+/// root. `.` and an empty name mean nothing.
+///
+/// # Errors
+///
+/// Returns an error if the allocation fails.
+pub fn try_path_names<'p>(path: &'p str, separators: &[char]) -> Result<Vec<&'p str>, OutOfMemory> {
+    let mut names = Vec::new();
+    for name in path.split(separators) {
+        match name {
+            "" | "." => {}
+            ".." => {
+                names.pop();
+            }
+            name => try_push(&mut names, name)?,
+        }
+    }
+    Ok(names)
+}
+
 /// Adds a value to the end of a vector.
 ///
 /// # Errors
@@ -110,6 +189,99 @@ pub fn try_push<T>(values: &mut Vec<T>, value: T) -> Result<(), OutOfMemory> {
     values.try_reserve(1)?;
     values.push(value);
     Ok(())
+}
+
+/// A value with several owners, as in an [`Arc`](alloc::sync::Arc).
+///
+/// The standard library has no `Arc::new` that returns an error if the
+/// allocation fails.
+pub struct Shared<T>(NonNull<SharedValue<T>>);
+
+struct SharedValue<T> {
+    owners: AtomicUsize,
+    value: T,
+}
+
+// SAFETY: Each owner can read the value from its thread, and the last one drops
+// it there. Thus the value must permit both, as for `Arc`.
+#[expect(unsafe_code, reason = "a raw pointer is never `Send`")]
+unsafe impl<T: Send + Sync> Send for Shared<T> {}
+// SAFETY: See the implementation of `Send`.
+#[expect(unsafe_code, reason = "a raw pointer is never `Sync`")]
+unsafe impl<T: Send + Sync> Sync for Shared<T> {}
+
+impl<T> Shared<T> {
+    /// Moves `value` to the heap, with one owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the allocation fails. `value` is then dropped.
+    pub fn try_new(value: T) -> Result<Self, OutOfMemory> {
+        let value = try_box(SharedValue {
+            owners: AtomicUsize::new(1),
+            value,
+        })?;
+        Ok(Self(NonNull::from(Box::leak(value))))
+    }
+
+    #[expect(unsafe_code, reason = "the owners share one allocation")]
+    fn inner(&self) -> &SharedValue<T> {
+        // SAFETY: The allocation exists until its last owner is gone, and `self`
+        // is an owner. Nobody gets a mutable reference before that.
+        unsafe { self.0.as_ref() }
+    }
+
+    /// Returns whether both have the same value in memory.
+    #[must_use]
+    pub fn is_same(left: &Self, right: &Self) -> bool {
+        left.0 == right.0
+    }
+
+    /// Returns whether `this` is the only owner. Another owner can go at the same
+    /// time, so `false` can be old.
+    #[must_use]
+    pub fn is_only_owner(this: &Self) -> bool {
+        this.inner().owners.load(Ordering::Acquire) == 1
+    }
+}
+
+impl<T> Clone for Shared<T> {
+    fn clone(&self) -> Self {
+        let owners = self.inner().owners.fetch_add(1, Ordering::Relaxed);
+        // Only a program that forgets its clones gets here. An overflow would
+        // free the value while it is in use.
+        assert!(
+            owners < usize::MAX / 2,
+            "a shared value has too many owners"
+        );
+        Self(self.0)
+    }
+}
+
+impl<T> Deref for Shared<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.inner().value
+    }
+}
+
+impl<T> Drop for Shared<T> {
+    #[expect(unsafe_code, reason = "the last owner frees the allocation")]
+    fn drop(&mut self) {
+        // The work of each other owner comes before the drop of the value.
+        if self.inner().owners.fetch_sub(1, Ordering::AcqRel) == 1 {
+            // SAFETY: The pointer comes from `Box::leak`, and this was the last
+            // owner.
+            drop(unsafe { Box::from_raw(self.0.as_ptr()) });
+        }
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for Shared<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&**self, f)
+    }
 }
 
 /// The number of values that a [`Spare`] keeps.
@@ -154,6 +326,15 @@ impl<T> Spare<T> {
                 return;
             }
         }
+    }
+}
+
+impl<T> Spare<T> {
+    /// Drops all values, because a change made them invalid.
+    ///
+    /// The caller makes sure that no request puts an old value back later.
+    pub fn clear(&self) {
+        while self.take().is_some() {}
     }
 }
 

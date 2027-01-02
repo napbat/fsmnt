@@ -41,7 +41,6 @@
 pub(crate) mod ext_backup;
 mod hit;
 
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use tracing::debug;
@@ -49,7 +48,7 @@ use tracing::debug;
 use fsmnt_device::{
     BTRFS_PRIMARY_SUPERBLOCK_OFFSET, BTRFS_SUPERBLOCK_PROBE_SIZE, DetectedBootSector,
     ExtStartCheck, FS_DETECT_PROBE_SIZE, HostDriveEnumerator, HostDriveError, HostDriveId, Mbr,
-    SectorReader, ext_root_inode_location, ext_root_inode_plausible, ext_start_check,
+    ReadAt, SectorReader, ext_root_inode_location, ext_root_inode_plausible, ext_start_check,
     ext_superblock_info, is_btrfs_primary_superblock,
 };
 use fsmnt_image::{ImageOpenError, ImageReader};
@@ -181,9 +180,9 @@ pub fn scan_image_with_options(
     options: ScanOptions,
 ) -> Result<Vec<ScanHit>, ScanError> {
     let path = path.as_ref();
-    let mut image = ImageReader::open(path)?;
+    let image = ImageReader::open(path)?;
     let length = image.len();
-    scan_media(&mut image, length, options).map_err(|error| ScanError::from_media(error, path))
+    scan_media(&image, length, options).map_err(|error| ScanError::from_media(error, path))
 }
 
 /// Scan a physical drive for filesystem starts.
@@ -206,8 +205,8 @@ pub fn scan_drive<E: HostDriveEnumerator>(
     options: ScanOptions,
 ) -> Result<Vec<ScanHit>, ScanError> {
     let info = E::get_drive_info(drive).ok();
-    let mut reader = E::open_drive(drive)?;
-    let length = crate::layout::drive_length(info.as_ref(), &mut reader).ok_or_else(|| {
+    let reader = E::open_drive(drive)?;
+    let length = crate::layout::drive_length(info.as_ref(), &reader).ok_or_else(|| {
         ScanError::UnknownDriveSize {
             drive: drive.clone(),
         }
@@ -221,13 +220,13 @@ pub fn scan_drive<E: HostDriveEnumerator>(
     // The readable length has to be a whole number of sectors; a drive whose
     // reported size is not is reported as the sectors it does hold.
     let aligned = length - length % u64::from(sector_size);
-    let mut media =
+    let media =
         SectorReader::new(reader, aligned, sector_size).map_err(|source| ScanError::Read {
             path: path.clone(),
             offset: 0,
-            source,
+            source: source.into(),
         })?;
-    scan_media(&mut media, aligned, options).map_err(|error| ScanError::from_media(error, &path))
+    scan_media(&media, aligned, options).map_err(|error| ScanError::from_media(error, &path))
 }
 
 /// Why a scan of an unnamed medium could not complete.
@@ -264,7 +263,7 @@ pub enum MediaScanError {
 ///
 /// Returns an error if the stride is zero or reading the media fails.
 pub fn scan_media(
-    media: &mut (impl Read + Seek),
+    media: &(impl ReadAt + ?Sized),
     length: u64,
     options: ScanOptions,
 ) -> Result<Vec<ScanHit>, MediaScanError> {
@@ -306,15 +305,13 @@ pub fn scan_media(
         }
         // Some candidates can only be settled by reading somewhere else
         // entirely — an ext root inode lies megabytes past the chunk that
-        // found its superblock. `read_chunk` seeks before every chunk it
-        // fills, so a read taken out of line here costs one seek and leaves
-        // the sequential pass exactly where it was.
-        let mut read_media = |offset: u64, into: &mut [u8]| read_chunk(media, offset, into);
+        // found its superblock.
+        let read_media = |offset: u64, into: &mut [u8]| read_chunk(media, offset, into);
         while position < last_position {
             let Ok(offset) = usize::try_from(position - read_at) else {
                 break;
             };
-            state.classify(&mut read_media, length, &buffer[..filled], offset, position);
+            state.classify(&read_media, length, &buffer[..filled], offset, position);
             position = position.saturating_add(options.stride);
         }
     }
@@ -343,14 +340,13 @@ fn chunk_capacity(length: u64, probe_tail: u64, stride: u64) -> usize {
 
 /// Fill `buffer` from `offset`, tolerating a short read at end of media.
 fn read_chunk(
-    media: &mut (impl Read + Seek),
+    media: &(impl ReadAt + ?Sized),
     offset: u64,
     buffer: &mut [u8],
 ) -> std::io::Result<usize> {
-    media.seek(SeekFrom::Start(offset))?;
     let mut filled = 0;
     while filled < buffer.len() {
-        match media.read(&mut buffer[filled..]) {
+        match media.read_at(offset.saturating_add(filled as u64), &mut buffer[filled..]) {
             Ok(0) => break,
             Ok(read) => filled += read,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
@@ -367,7 +363,7 @@ fn read_chunk(
 /// chunk in hand — where an ext descriptor table says the root inode is —
 /// and this is how it gets asked without threading the medium's concrete
 /// type through every classifier.
-type MediaRead<'a> = dyn FnMut(u64, &mut [u8]) -> std::io::Result<usize> + 'a;
+type MediaRead<'a> = dyn Fn(u64, &mut [u8]) -> std::io::Result<usize> + 'a;
 
 /// Hits gathered so far, plus what is needed to fold and filter new ones.
 #[derive(Default)]
@@ -399,7 +395,7 @@ impl ScanState {
     /// ext descriptor table points at is really there.
     fn classify(
         &mut self,
-        read_at: &mut MediaRead<'_>,
+        read_at: &MediaRead<'_>,
         length: u64,
         chunk: &[u8],
         offset: usize,
@@ -439,7 +435,7 @@ impl ScanState {
     /// rest of the medium, for the ext evidence that lies outside the chunk.
     fn record_detected(
         &mut self,
-        read_at: &mut MediaRead<'_>,
+        read_at: &MediaRead<'_>,
         length: u64,
         position: u64,
         detected: DetectedBootSector,
@@ -503,7 +499,7 @@ impl ScanState {
     /// it would hide the very things a scan is run to find.
     fn record_ext(
         &mut self,
-        read_at: &mut MediaRead<'_>,
+        read_at: &MediaRead<'_>,
         length: u64,
         position: u64,
         window: &[u8],
@@ -761,7 +757,7 @@ const EXT_INODE_BASE_LEN: usize = 128;
 /// look" as "not a filesystem" would drop truncated images — where the front
 /// is intact and the only mountable volume in the file starts at byte zero.
 fn root_inode_reads_as_a_directory(
-    read_at: &mut MediaRead<'_>,
+    read_at: &MediaRead<'_>,
     length: u64,
     position: u64,
     tail: &[u8],

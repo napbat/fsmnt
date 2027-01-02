@@ -1,6 +1,7 @@
 //! Where a RAID puts each chunk, and how it gets back a lost one.
 
 use fsmnt_parser_core::block_map::{ParityLayout, SecondParity, Syndrome};
+use fsmnt_parser_core::io::Result;
 
 /// The columns that one piece of data needs in its stripe.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -110,55 +111,62 @@ pub(super) fn divide(value: u64, columns: usize) -> (u64, usize) {
     (value / divisor, rest)
 }
 
-/// Gets back the data of `stripe` from the same bytes of the other columns. A
-/// column without bytes is lost.
+/// The space for two columns while [`rebuild`] works.
+pub(super) struct Scratch<'b> {
+    pub(super) column: &'b mut [u8],
+    pub(super) sum: &'b mut [u8],
+}
+
+/// Gets back the data of `stripe` from the same bytes of the other columns.
 ///
-/// Returns `None` if too many columns are lost.
+/// `read` fills a slice from a column, and returns `false` if the column is lost.
+/// All slices have the same length. Returns `false` if too many columns are lost.
+///
+/// # Errors
+///
+/// Returns the error of `read`, which is not one of the column.
 pub(super) fn rebuild(
     stripe: Stripe,
     syndrome: Syndrome,
-    columns: &[Option<Vec<u8>>],
+    columns: usize,
+    mut read: impl FnMut(usize, &mut [u8]) -> Result<bool>,
+    scratch: Scratch<'_>,
     output: &mut [u8],
-) -> Option<()> {
+) -> Result<bool> {
+    let Scratch { column: bytes, sum } = scratch;
     let is_parity = |column: usize| column == stripe.p || Some(column) == stripe.q;
-    let mut other_lost = (0..columns.len()).filter(|column| {
-        *column != stripe.data && !is_parity(*column) && columns[*column].is_none()
-    });
-    let second = other_lost.next();
-    if other_lost.next().is_some() {
-        return None;
-    }
 
-    let p = columns[stripe.p].as_deref();
-    if let (None, Some(p)) = (second, p) {
-        // The parity is the XOR of all data.
-        output.copy_from_slice(p);
-        for (column, bytes) in columns.iter().enumerate() {
-            if let Some(bytes) = bytes
-                && !is_parity(column)
-                && column != stripe.data
-            {
-                add(output, bytes);
+    // The parity is the XOR of all data.
+    let has_p = read(stripe.p, output)?;
+    if has_p {
+        let mut is_complete = true;
+        for column in (0..columns).filter(|column| !is_parity(*column) && *column != stripe.data) {
+            if !read(column, bytes)? {
+                is_complete = false;
+                break;
             }
+            add(output, bytes);
         }
-        return Some(());
+        if is_complete {
+            return Ok(true);
+        }
     }
 
-    // Q is the sum of g^i * D(i).
-    let q_column = stripe.q?;
-    let q = columns[q_column].as_deref()?;
-    let mut sum_q = q.to_vec();
-    let mut sum_p = match second {
-        Some(_) => Some(p?.to_vec()),
-        None => None,
+    // Q is the sum of g^i * D(i). With P, it gives back a second column y:
+    // the sums below become P = D(x) + D(y) and Q = g^x * D(x) + g^y * D(y).
+    let Some(q) = stripe.q else {
+        return Ok(false);
     };
-    let (mut power, mut lost_power, mut second_power) = (1, 0, 0);
+    if !read(q, sum)? || has_p && !read(stripe.p, output)? {
+        return Ok(false);
+    }
+    let (mut power, mut lost_power, mut second_power) = (1, 0, None);
     let first = match syndrome {
-        Syndrome::AfterQ => q_column + 1,
+        Syndrome::AfterQ => q + 1,
         Syndrome::ByColumn => 0,
     };
-    for step in 0..columns.len() {
-        let column = (first + step) % columns.len();
+    for step in 0..columns {
+        let column = (first + step) % columns;
         if is_parity(column) {
             if syndrome == Syndrome::ByColumn {
                 power = multiply(power, 2);
@@ -167,23 +175,24 @@ pub(super) fn rebuild(
         }
         if column == stripe.data {
             lost_power = power;
-        } else if Some(column) == second {
-            second_power = power;
-        } else if let Some(bytes) = &columns[column] {
-            add_product(&mut sum_q, bytes, power);
-            if let Some(sum) = &mut sum_p {
-                add(sum, bytes);
-            }
+        } else if read(column, bytes)? {
+            add_product(sum, bytes, power);
+            add(output, bytes);
+        } else if has_p && second_power.is_none() {
+            second_power = Some(power);
+        } else {
+            return Ok(false);
         }
         power = multiply(power, 2);
     }
-    if let Some(sum) = &sum_p {
-        // sum_p = D(x) + D(y) and sum_q = g^x * D(x) + g^y * D(y)
-        add_product(&mut sum_q, sum, second_power);
+    let mut factor = lost_power;
+    if let Some(second_power) = second_power {
+        add_product(sum, output, second_power);
+        factor ^= second_power;
     }
     output.fill(0);
-    add_product(output, &sum_q, inverse(lost_power ^ second_power));
-    Some(())
+    add_product(output, sum, inverse(factor));
+    Ok(true)
 }
 
 /// Adds in the field of 256 elements, which is an XOR.

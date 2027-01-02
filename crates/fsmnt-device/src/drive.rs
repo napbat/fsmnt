@@ -1,13 +1,9 @@
-//! Host drive enumeration abstraction.
-//!
-//! Provides a platform-agnostic interface for enumerating and accessing
-//! physical drives on the host machine.  Platform crates implement
-//! [`HostDriveEnumerator`]; consumers use it to discover what drives are
-//! available for mounting.
+//! The names of drives and the errors of the code that opens them.
 
-use std::path::PathBuf;
+use alloc::string::String;
+use core::fmt;
 
-use nostdio::{Read, Seek};
+use fsmnt_parser_core::io;
 use thiserror::Error;
 
 /// Error type for host drive operations.
@@ -19,7 +15,7 @@ pub enum HostDriveError {
 
     /// I/O error.
     #[error("I/O error: {0}")]
-    Io(#[from] std::io::Error),
+    Io(#[from] io::Error),
 
     /// Access denied.
     #[error("Access denied (start fsmnt-proxy-server with elevated privileges)")]
@@ -64,9 +60,9 @@ impl<T: Into<String>> From<T> for HostDriveId {
     }
 }
 
-impl std::fmt::Display for HostDriveId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
+impl fmt::Display for HostDriveId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
     }
 }
 
@@ -115,180 +111,37 @@ pub enum HostDriveBusType {
     Ufs,
 }
 
-impl std::fmt::Display for HostDriveBusType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Unknown => write!(f, "Unknown"),
-            Self::Scsi => write!(f, "SCSI"),
-            Self::Atapi => write!(f, "ATAPI"),
-            Self::Ata => write!(f, "ATA"),
-            Self::Ieee1394 => write!(f, "IEEE 1394"),
-            Self::Ssa => write!(f, "SSA"),
-            Self::FibreChannel => write!(f, "Fibre Channel"),
-            Self::Usb => write!(f, "USB"),
-            Self::Raid => write!(f, "RAID"),
-            Self::Iscsi => write!(f, "iSCSI"),
-            Self::Sas => write!(f, "SAS"),
-            Self::Sata => write!(f, "SATA"),
-            Self::Sd => write!(f, "SD"),
-            Self::Mmc => write!(f, "MMC"),
-            Self::Virtual => write!(f, "Virtual"),
-            Self::FileBackedVirtual => write!(f, "File-backed Virtual"),
-            Self::Spaces => write!(f, "Storage Spaces"),
-            Self::Nvme => write!(f, "NVMe"),
-            Self::Scm => write!(f, "SCM"),
-            Self::Ufs => write!(f, "UFS"),
-        }
+impl fmt::Display for HostDriveBusType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Unknown => "Unknown",
+            Self::Scsi => "SCSI",
+            Self::Atapi => "ATAPI",
+            Self::Ata => "ATA",
+            Self::Ieee1394 => "IEEE 1394",
+            Self::Ssa => "SSA",
+            Self::FibreChannel => "Fibre Channel",
+            Self::Usb => "USB",
+            Self::Raid => "RAID",
+            Self::Iscsi => "iSCSI",
+            Self::Sas => "SAS",
+            Self::Sata => "SATA",
+            Self::Sd => "SD",
+            Self::Mmc => "MMC",
+            Self::Virtual => "Virtual",
+            Self::FileBackedVirtual => "File-backed Virtual",
+            Self::Spaces => "Storage Spaces",
+            Self::Nvme => "NVMe",
+            Self::Scm => "SCM",
+            Self::Ufs => "UFS",
+        })
     }
-}
-
-/// Information about a physical drive on the host.
-#[derive(Debug, Clone)]
-pub struct HostDriveInfo {
-    /// Platform-agnostic drive identifier.
-    pub id: HostDriveId,
-    /// Full path to the drive device (e.g. `\\.\PhysicalDrive0` or
-    /// `/dev/sda`).
-    pub path: PathBuf,
-    /// Total size in bytes (`None` if not accessible).
-    pub size_bytes: Option<u64>,
-    /// Logical sector size in bytes (typically 512 or 4096).
-    pub sector_size: Option<u32>,
-    /// Device model (if available).
-    pub model: Option<String>,
-    /// Device serial number (if available).
-    pub serial_number: Option<String>,
-    /// Bus type (SATA, `NVMe`, USB, …).
-    pub bus_type: Option<HostDriveBusType>,
-    /// Whether the drive has removable media.
-    pub removable: Option<bool>,
-    /// Whether we have read access to this drive.
-    pub accessible: bool,
-    /// Error message if access was denied or failed.
-    pub access_error: Option<String>,
-}
-
-impl HostDriveInfo {
-    /// Create a new [`HostDriveInfo`] with required fields.
-    #[must_use]
-    pub fn new(id: HostDriveId, path: PathBuf) -> Self {
-        Self {
-            id,
-            path,
-            size_bytes: None,
-            sector_size: None,
-            model: None,
-            serial_number: None,
-            bus_type: None,
-            removable: None,
-            accessible: false,
-            access_error: None,
-        }
-    }
-
-    /// Mark the drive as accessible with the given size.
-    #[must_use]
-    pub fn with_access(mut self, size_bytes: u64) -> Self {
-        self.size_bytes = Some(size_bytes);
-        self.accessible = true;
-        self
-    }
-
-    /// Mark the drive as inaccessible with an error message.
-    #[must_use]
-    pub fn with_error(mut self, error: &str) -> Self {
-        self.accessible = false;
-        self.access_error = Some(error.to_string());
-        self
-    }
-
-    /// Set the device model.
-    #[must_use]
-    pub fn with_model(mut self, model: impl Into<String>) -> Self {
-        self.model = Some(model.into());
-        self
-    }
-
-    /// Set the serial number.
-    #[must_use]
-    pub fn with_serial(mut self, serial: impl Into<String>) -> Self {
-        self.serial_number = Some(serial.into());
-        self
-    }
-
-    /// Set the bus type.
-    #[must_use]
-    pub fn with_bus_type(mut self, bus_type: HostDriveBusType) -> Self {
-        self.bus_type = Some(bus_type);
-        self
-    }
-
-    /// Set whether the drive has removable media.
-    #[must_use]
-    pub fn with_removable(mut self, removable: bool) -> Self {
-        self.removable = Some(removable);
-        self
-    }
-
-    /// Set the size (for inaccessible drives where the size is still known,
-    /// e.g. from sysfs).
-    #[must_use]
-    pub fn with_size(mut self, size_bytes: u64) -> Self {
-        self.size_bytes = Some(size_bytes);
-        self
-    }
-
-    /// Set the logical sector size in bytes.
-    #[must_use]
-    pub fn with_sector_size(mut self, sector_size: u32) -> Self {
-        self.sector_size = Some(sector_size);
-        self
-    }
-}
-
-/// Trait for platform-specific host drive enumeration.
-///
-/// Each platform crate implements this trait to provide drive enumeration
-/// functionality specific to that operating system.
-///
-/// All open methods provide **read-only** access with platform-specific
-/// flags to prevent kernel side-effects (e.g. automount on macOS).
-pub trait HostDriveEnumerator {
-    /// The reader type returned by [`open_drive`](Self::open_drive).
-    type Reader: Read + Seek + Send + 'static;
-
-    /// Enumerate all physical drives on the host.
-    ///
-    /// Returns info for all drives found, including those with access
-    /// denied (with `accessible = false`).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if drive enumeration itself failed (individual
-    /// inaccessible drives are not an error).
-    fn enumerate_drives() -> HostDriveResult<Vec<HostDriveInfo>>;
-
-    /// Get information about a specific drive by ID.
-    ///
-    /// Returns info even if access is denied (with `accessible = false`).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the drive does not exist or could not be
-    /// queried.
-    fn get_drive_info(id: &HostDriveId) -> HostDriveResult<HostDriveInfo>;
-
-    /// Open a drive for **read-only** raw access.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the drive does not exist or cannot be opened
-    /// (e.g. insufficient privileges).
-    fn open_drive(id: &HostDriveId) -> HostDriveResult<Self::Reader>;
 }
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::ToString;
+
     use super::*;
 
     #[test]
@@ -303,45 +156,6 @@ mod tests {
         let a = HostDriveId::new("nvme0n1");
         let b = HostDriveId::new("nvme0n1");
         assert_eq!(a, b);
-    }
-
-    #[test]
-    fn host_drive_info_new_defaults() {
-        let info = HostDriveInfo::new(HostDriveId::new("0"), PathBuf::from("/dev/sda"));
-        assert!(!info.accessible);
-        assert!(info.size_bytes.is_none());
-        assert!(info.model.is_none());
-        assert!(info.serial_number.is_none());
-        assert!(info.bus_type.is_none());
-        assert!(info.access_error.is_none());
-    }
-
-    #[test]
-    fn host_drive_info_builder_chain() {
-        let info = HostDriveInfo::new(HostDriveId::new("0"), PathBuf::from("/dev/sda"))
-            .with_access(500_000_000_000)
-            .with_model("Samsung SSD 980")
-            .with_serial("S123456")
-            .with_bus_type(HostDriveBusType::Nvme)
-            .with_removable(false)
-            .with_sector_size(512);
-
-        assert!(info.accessible);
-        assert_eq!(info.size_bytes, Some(500_000_000_000));
-        assert_eq!(info.model.as_deref(), Some("Samsung SSD 980"));
-        assert_eq!(info.serial_number.as_deref(), Some("S123456"));
-        assert_eq!(info.bus_type, Some(HostDriveBusType::Nvme));
-        assert_eq!(info.removable, Some(false));
-        assert_eq!(info.sector_size, Some(512));
-    }
-
-    #[test]
-    fn host_drive_info_with_error() {
-        let info = HostDriveInfo::new(HostDriveId::new("1"), PathBuf::from("/dev/sdb"))
-            .with_error("access denied");
-
-        assert!(!info.accessible);
-        assert_eq!(info.access_error.as_deref(), Some("access denied"));
     }
 
     #[test]

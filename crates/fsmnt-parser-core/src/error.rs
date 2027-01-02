@@ -15,10 +15,14 @@ pub enum ErrorKind {
     Interrupted,
     /// Reached end-of-file before the expected amount of data was read.
     UnexpectedEof,
+    /// The device took none of the bytes of a write.
+    WriteZero,
     /// Data was syntactically or semantically invalid.
     InvalidData,
     /// A parameter was incorrect.
     InvalidInput,
+    /// The system has no memory for an allocation.
+    OutOfMemory,
     /// Any I/O error not covered by the other variants.
     Other,
 }
@@ -48,9 +52,6 @@ impl fmt::Display for ErrorKind {
 }
 
 /// Makes an I/O error that has only a category.
-///
-/// The `no_std` error of `nostdio` has no variant for [`ErrorKind::Other`].
-/// In `no_std` mode, that category becomes [`ErrorKind::InvalidData`].
 impl From<ErrorKind> for io::Error {
     fn from(kind: ErrorKind) -> Self {
         #[cfg(feature = "std")]
@@ -61,8 +62,11 @@ impl From<ErrorKind> for io::Error {
         match kind {
             ErrorKind::Interrupted => Self::Interrupted,
             ErrorKind::UnexpectedEof => Self::UnexpectedEof,
+            ErrorKind::WriteZero => Self::WriteZero,
             ErrorKind::InvalidInput => Self::InvalidSeek,
-            ErrorKind::InvalidData | ErrorKind::Other => Self::InvalidData,
+            ErrorKind::InvalidData => Self::InvalidData,
+            ErrorKind::OutOfMemory => Self::OutOfMemory,
+            ErrorKind::Other => Self::Other,
         }
     }
 }
@@ -72,8 +76,10 @@ const fn std_kind(kind: ErrorKind) -> std::io::ErrorKind {
     match kind {
         ErrorKind::Interrupted => std::io::ErrorKind::Interrupted,
         ErrorKind::UnexpectedEof => std::io::ErrorKind::UnexpectedEof,
+        ErrorKind::WriteZero => std::io::ErrorKind::WriteZero,
         ErrorKind::InvalidData => std::io::ErrorKind::InvalidData,
         ErrorKind::InvalidInput => std::io::ErrorKind::InvalidInput,
+        ErrorKind::OutOfMemory => std::io::ErrorKind::OutOfMemory,
         ErrorKind::Other => std::io::ErrorKind::Other,
     }
 }
@@ -85,8 +91,10 @@ pub fn io_error_kind(error: &io::Error) -> ErrorKind {
     match error.kind() {
         std::io::ErrorKind::Interrupted => ErrorKind::Interrupted,
         std::io::ErrorKind::UnexpectedEof => ErrorKind::UnexpectedEof,
+        std::io::ErrorKind::WriteZero => ErrorKind::WriteZero,
         std::io::ErrorKind::InvalidData => ErrorKind::InvalidData,
         std::io::ErrorKind::InvalidInput => ErrorKind::InvalidInput,
+        std::io::ErrorKind::OutOfMemory => ErrorKind::OutOfMemory,
         _ => ErrorKind::Other,
     }
     #[cfg(not(feature = "std"))]
@@ -95,7 +103,10 @@ pub fn io_error_kind(error: &io::Error) -> ErrorKind {
         io::Error::UnexpectedEof => ErrorKind::UnexpectedEof,
         io::Error::InvalidData => ErrorKind::InvalidData,
         io::Error::InvalidSeek => ErrorKind::InvalidInput,
-        io::Error::WriteZero => ErrorKind::Other,
+        io::Error::WriteZero => ErrorKind::WriteZero,
+        io::Error::OutOfMemory => ErrorKind::OutOfMemory,
+        // A code of the system, for example.
+        _ => ErrorKind::Other,
     }
 }
 
@@ -163,13 +174,6 @@ mod tests {
         }
     }
 
-    /// The category that remains of [`ErrorKind::Other`] in an [`io::Error`].
-    const OTHER: ErrorKind = if cfg!(feature = "std") {
-        ErrorKind::Other
-    } else {
-        ErrorKind::InvalidData
-    };
-
     #[test]
     fn an_io_error_carries_a_typed_error() {
         let error = ErrorKind::InvalidInput.with_error(io::Error::from(ErrorKind::Interrupted));
@@ -198,14 +202,16 @@ mod tests {
 
     #[test]
     fn error_kind_survives_the_io_error() {
-        for (kind, expected) in [
-            (ErrorKind::Interrupted, ErrorKind::Interrupted),
-            (ErrorKind::UnexpectedEof, ErrorKind::UnexpectedEof),
-            (ErrorKind::InvalidData, ErrorKind::InvalidData),
-            (ErrorKind::InvalidInput, ErrorKind::InvalidInput),
-            (ErrorKind::Other, OTHER),
+        for kind in [
+            ErrorKind::Interrupted,
+            ErrorKind::UnexpectedEof,
+            ErrorKind::WriteZero,
+            ErrorKind::InvalidData,
+            ErrorKind::InvalidInput,
+            ErrorKind::OutOfMemory,
+            ErrorKind::Other,
         ] {
-            assert_eq!(io_error_kind(&kind.into()), expected);
+            assert_eq!(io_error_kind(&kind.into()), kind);
         }
     }
 
@@ -215,7 +221,7 @@ mod tests {
         assert_eq!(io_error_kind(&io), ErrorKind::Interrupted);
 
         let parse = TestError::Parse { offset: 7 }.into_io_error();
-        assert_eq!(io_error_kind(&parse), OTHER);
+        assert_eq!(io_error_kind(&parse), ErrorKind::Other);
     }
 
     #[cfg(feature = "std")]

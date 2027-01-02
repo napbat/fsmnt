@@ -180,7 +180,7 @@ impl BlockMap {
     /// Returns an error if the segments or their geometry are not valid, so a
     /// reader can use each value of a map without a check.
     pub fn new(mut segments: Vec<Segment>) -> Result<Self, BlockMapError> {
-        segments.sort_by_key(|segment| segment.start);
+        segments.sort_unstable_by_key(|segment| segment.start);
         let mut length = 0_u64;
         for segment in &segments {
             if segment.start != length || segment.length == 0 {
