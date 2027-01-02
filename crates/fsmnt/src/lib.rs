@@ -171,6 +171,7 @@ pub use fsmnt_vfs::{
 pub use fsmnt_device as device;
 pub use fsmnt_driver_api as driver;
 pub use fsmnt_drivers as drivers;
+pub use fsmnt_hostfile::HostFile;
 pub use fsmnt_image::{
     CopyError, CopyReport, ImageContainer, ImageFormat, ImageOpenError, ImageReader, ImageWriter,
     copy_media,

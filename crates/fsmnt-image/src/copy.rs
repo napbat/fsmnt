@@ -1,15 +1,16 @@
 //! Copies all bytes of a drive, a partition or an image, also from a disk with
 //! bad sectors.
 
-use std::io::{self, SeekFrom, Write};
+use std::io;
 use std::ops::Range;
 use std::sync::mpsc;
 use std::thread;
 
-use fsmnt_device::DeviceReader;
-use nostdio::Progress;
+use fsmnt_parser_core::io::{Progress, ReadAt, WriteAt};
 use sha2::{Digest as _, Sha256};
 use tracing::debug;
+
+use crate::util::to_u64;
 
 /// The bytes of one read from the source.
 const BLOCK: usize = 4 * 1024 * 1024;
@@ -51,7 +52,8 @@ pub enum CopyError {
     Cancelled,
 }
 
-/// Copies `length` bytes from `source` to `target`, and makes their SHA-256.
+/// Copies `length` bytes from `source` to `target`, and makes their SHA-256. Without
+/// a target, it only makes the SHA-256.
 ///
 /// If the source cannot read a part, this tries smaller and smaller pieces down
 /// to `sector_size`. What is still bad becomes zeros in the copy, and an entry in
@@ -68,10 +70,10 @@ pub enum CopyError {
 ///
 /// Returns an error if `target` cannot be written, or if `progress` cancels.
 pub fn copy_media(
-    source: &mut dyn DeviceReader,
+    source: &dyn ReadAt,
     length: u64,
     sector_size: u32,
-    target: &mut (impl Write + io::Seek),
+    target: Option<&dyn WriteAt>,
     skip_zeros: bool,
     progress: &mut dyn Progress,
 ) -> Result<CopyReport, CopyError> {
@@ -99,22 +101,16 @@ pub fn copy_media(
         let mut hash = Sha256::new();
         let mut unreadable: Vec<Range<u64>> = Vec::new();
         let mut done = 0;
-        let mut is_seek_needed = true;
         if !progress.report(0, length) {
             return Err(CopyError::Cancelled);
         }
         for (block, bad) in blocks {
             hash.update(&block);
-            if skip_zeros && block.iter().all(|byte| *byte == 0) {
-                is_seek_needed = true;
-            } else {
-                if is_seek_needed {
-                    target
-                        .seek(SeekFrom::Start(done))
-                        .map_err(CopyError::Write)?;
-                    is_seek_needed = false;
-                }
-                target.write_all(&block).map_err(CopyError::Write)?;
+            let is_skipped = skip_zeros && block.iter().all(|byte| *byte == 0);
+            if let Some(target) = target.filter(|_| !is_skipped) {
+                target
+                    .write_all_at(done, &block)
+                    .map_err(CopyError::Write)?;
             }
             for range in bad {
                 match unreadable.last_mut() {
@@ -129,7 +125,9 @@ pub fn copy_media(
             // The reading thread can already be done.
             let _ = empty.send(block);
         }
-        target.flush().map_err(CopyError::Write)?;
+        if let Some(target) = target {
+            target.flush().map_err(CopyError::Write)?;
+        }
         Ok(CopyReport {
             length,
             sha256: hash.finalize().into(),
@@ -141,16 +139,13 @@ pub fn copy_media(
 /// Fills `buffer` from `position`. A part that cannot be read becomes zeros and
 /// goes to `bad`.
 fn read_piece(
-    source: &mut dyn DeviceReader,
+    source: &dyn ReadAt,
     position: u64,
     buffer: &mut [u8],
     sector: usize,
     bad: &mut Vec<Range<u64>>,
 ) {
-    let result = source
-        .seek(SeekFrom::Start(position))
-        .and_then(|_| source.read_exact(buffer));
-    let Err(error) = result else {
+    let Err(error) = source.read_exact_at(position, buffer) else {
         return;
     };
     if buffer.len() <= sector {
@@ -164,10 +159,6 @@ fn read_piece(
     let (left, right) = buffer.split_at_mut(middle.min(buffer.len() - 1));
     read_piece(source, position, left, sector, bad);
     read_piece(source, position + to_u64(left.len()), right, sector, bad);
-}
-
-fn to_u64(length: usize) -> u64 {
-    u64::try_from(length).expect("a buffer length fits u64")
 }
 
 #[cfg(test)]

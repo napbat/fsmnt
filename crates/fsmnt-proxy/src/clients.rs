@@ -1,10 +1,11 @@
 //! The threads that serve the connected clients.
 
-use std::io;
 use std::sync::Arc;
 use std::thread;
 
 use tracing::{info, warn};
+
+use crate::ProxyError;
 
 /// Maximum number of clients that the server serves at the same time.
 ///
@@ -36,7 +37,7 @@ impl Clients {
     ///
     /// `serve` owns the connection. If the limit is reached or the system
     /// cannot start a thread, this drops `serve`, which disconnects the client.
-    pub(crate) fn spawn(&self, serve: impl FnOnce() -> io::Result<()> + Send + 'static) {
+    pub(crate) fn spawn(&self, serve: impl FnOnce() -> Result<(), ProxyError> + Send + 'static) {
         // One count belongs to `self`. Only this thread adds clones, so the
         // number of clients cannot grow between the check and the clone.
         if Arc::strong_count(&self.slot) > self.limit {

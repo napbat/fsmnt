@@ -2,20 +2,22 @@
 
 use std::ffi::OsStr;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use fsmnt_vfs::{MountConfig, TargetFilesystem};
+use fsmnt_vfs::{FsError, MountConfig, TargetFilesystem};
 use fuser::{
     BsdFileFlags, Errno, FileHandle, Filesystem, FopenFlags, Generation, INodeNo, IoctlFlags,
     LockOwner, OpenAccMode, OpenFlags, RenameFlags, ReplyAttr, ReplyCreate, ReplyData,
     ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyIoctl, ReplyOpen, ReplyStatfs, ReplyWrite,
     ReplyXattr, Request, TimeOrNow, WriteFlags,
 };
-use tracing::{trace, warn};
+use tracing::trace;
 
 use super::errno::errno;
 use super::volume::{AttributeChange, Volume, current_gid, current_uid};
+use super::workers::Pool;
+use crate::volume::log_failure;
 
 /// How long the kernel can keep the attributes of a read-only volume.  Nothing
 /// changes there, so this is long.
@@ -38,24 +40,37 @@ const REGULAR_FILE: u32 = 0o100_000;
 
 /// FUSE filesystem backed by a [`TargetFilesystem`].
 pub(super) struct FuseFs {
-    volume: Mutex<Volume>,
+    volume: Arc<Volume>,
     ttl: Duration,
+    /// The threads that answer the slow requests, if `fuser` has only one thread.
+    pool: Option<Pool>,
 }
 
 impl FuseFs {
-    pub(super) fn new(fs: Box<dyn TargetFilesystem>, config: &MountConfig) -> Self {
+    pub(super) fn new(
+        fs: Box<dyn TargetFilesystem>,
+        config: &MountConfig,
+        pool: Option<Pool>,
+    ) -> Self {
         Self {
-            volume: Mutex::new(Volume::new(fs, config)),
+            volume: Arc::new(Volume::new(fs, config)),
             ttl: if config.is_writable() {
                 WRITABLE_TTL
             } else {
                 READ_ONLY_TTL
             },
+            pool,
         }
     }
 
-    fn volume(&self) -> MutexGuard<'_, Volume> {
-        self.volume.lock().unwrap()
+    /// Answers a request that only reads, at the same time as others.
+    fn serve(&self, answer: impl FnOnce(&Volume) + Send + 'static) {
+        if let Some(pool) = &self.pool {
+            let volume = Arc::clone(&self.volume);
+            pool.run(move || answer(&volume));
+        } else {
+            answer(&self.volume);
+        }
     }
 }
 
@@ -67,6 +82,15 @@ fn new_name(name: &OsStr) -> Result<&str, Errno> {
 /// Return the name of an existing file. No file has a name that is not UTF-8.
 fn known_name(name: &OsStr) -> Result<&str, Errno> {
     name.to_str().ok_or(Errno::ENOENT)
+}
+
+/// Makes a function for `map_err` that returns the number of an error, and logs the
+/// error if it tells about the source.
+fn failed(operation: &'static str, inode: INodeNo) -> impl Fn(FsError) -> Errno {
+    move |error| {
+        log_failure(operation, format_args!("inode {}", inode.0), &error);
+        errno(&error)
+    }
 }
 
 fn reply_empty(reply: ReplyEmpty, result: Result<(), Errno>) {
@@ -101,35 +125,44 @@ fn time(value: TimeOrNow) -> SystemTime {
 impl Filesystem for FuseFs {
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         trace!(parent = parent.0, name = %name.to_string_lossy(), "look up entry");
-        let found = known_name(name).and_then(|name| {
-            self.volume()
-                .lookup(parent.0, name)
-                .map_err(|error| errno(&error))
+        let name = match known_name(name) {
+            Ok(name) => name.to_string(),
+            Err(error) => return reply.error(error),
+        };
+        let ttl = self.ttl;
+        self.serve(move |volume| {
+            let found = volume.lookup(parent.0, &name);
+            match found.map_err(failed("look up an entry of", parent)) {
+                Ok(attr) => reply.entry(&ttl, &attr, Generation(0)),
+                Err(error) => reply.error(error),
+            }
         });
-        match found {
-            Ok(attr) => reply.entry(&self.ttl, &attr, Generation(0)),
-            Err(error) => reply.error(error),
-        }
     }
 
     fn forget(&self, _req: &Request, i: INodeNo, nlookup: u64) {
-        self.volume().forget(i.0, nlookup);
+        self.volume.forget(i.0, nlookup);
     }
 
     fn getattr(&self, _req: &Request, i: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
         trace!(ino = i.0, "file attributes");
-        match self.volume().attributes(i.0) {
-            Ok(attr) => reply.attr(&self.ttl, &attr),
-            Err(error) => reply.error(errno(&error)),
-        }
+        let ttl = self.ttl;
+        self.serve(move |volume| {
+            let attributes = volume.attributes(i.0);
+            match attributes.map_err(failed("read the attributes of", i)) {
+                Ok(attr) => reply.attr(&ttl, &attr),
+                Err(error) => reply.error(error),
+            }
+        });
     }
 
     fn readlink(&self, _req: &Request, i: INodeNo, reply: ReplyData) {
         trace!(ino = i.0, "read symbolic link");
-        match self.volume().read_link(i.0) {
-            Ok(target) => reply.data(&target),
-            Err(error) => reply.error(errno(&error)),
-        }
+        self.serve(
+            move |volume| match volume.read_link(i.0).map_err(failed("read the link", i)) {
+                Ok(target) => reply.data(&target),
+                Err(error) => reply.error(error),
+            },
+        );
     }
 
     fn setattr(
@@ -169,9 +202,13 @@ impl Filesystem for FuseFs {
             modified: mtime.map(time),
             accessed: atime.map(time),
         };
-        match self.volume().set_attributes(i.0, &change) {
+        match self
+            .volume
+            .set_attributes(i.0, &change)
+            .map_err(failed("change the attributes of", i))
+        {
             Ok(attr) => reply.attr(&self.ttl, &attr),
-            Err(error) => reply.error(errno(&error)),
+            Err(error) => reply.error(error),
         }
     }
 
@@ -191,11 +228,11 @@ impl Filesystem for FuseFs {
             return;
         }
         let created = new_name(name).and_then(|name| {
-            let mut volume = self.volume();
-            let attr = volume
+            let attr = self
+                .volume
                 .create(parent.0, name, mode, true)
-                .map_err(|error| errno(&error))?;
-            volume.release(attr.ino.0);
+                .map_err(failed("create a file in", parent))?;
+            self.volume.release(attr.ino.0);
             Ok(attr)
         });
         match created {
@@ -215,9 +252,9 @@ impl Filesystem for FuseFs {
     ) {
         trace!(parent = parent.0, name = %name.to_string_lossy(), "create directory");
         let created = new_name(name).and_then(|name| {
-            self.volume()
+            self.volume
                 .create_directory(parent.0, name)
-                .map_err(|error| errno(&error))
+                .map_err(failed("create a directory in", parent))
         });
         match created {
             Ok(attr) => reply.entry(&self.ttl, &attr, Generation(0)),
@@ -228,9 +265,9 @@ impl Filesystem for FuseFs {
     fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         trace!(parent = parent.0, name = %name.to_string_lossy(), "remove file");
         let result = known_name(name).and_then(|name| {
-            self.volume()
+            self.volume
                 .remove_file(parent.0, name)
-                .map_err(|error| errno(&error))
+                .map_err(failed("remove a file of", parent))
         });
         reply_empty(reply, result);
     }
@@ -238,9 +275,9 @@ impl Filesystem for FuseFs {
     fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         trace!(parent = parent.0, name = %name.to_string_lossy(), "remove directory");
         let result = known_name(name).and_then(|name| {
-            self.volume()
+            self.volume
                 .remove_directory(parent.0, name)
-                .map_err(|error| errno(&error))
+                .map_err(failed("remove a directory of", parent))
         });
         reply_empty(reply, result);
     }
@@ -288,19 +325,21 @@ impl Filesystem for FuseFs {
         let result = replaces(flags).and_then(|replace| {
             let from = (parent.0, known_name(name)?);
             let to = (newparent.0, new_name(newname)?);
-            self.volume()
+            self.volume
                 .rename(from, to, replace)
-                .map_err(|error| errno(&error))
+                .map_err(failed("rename an entry of", parent))
         });
         reply_empty(reply, result);
     }
 
     fn open(&self, _req: &Request, i: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
         let write = flags.acc_mode() != OpenAccMode::O_RDONLY;
-        match self.volume().open(i.0, write) {
-            Ok(()) => reply.opened(FileHandle(0), FopenFlags::empty()),
-            Err(error) => reply.error(errno(&error)),
-        }
+        self.serve(
+            move |volume| match volume.open(i.0, write).map_err(failed("open", i)) {
+                Ok(()) => reply.opened(FileHandle(0), FopenFlags::empty()),
+                Err(error) => reply.error(error),
+            },
+        );
     }
 
     fn create(
@@ -315,9 +354,9 @@ impl Filesystem for FuseFs {
     ) {
         trace!(parent = parent.0, name = %name.to_string_lossy(), "create file");
         let created = new_name(name).and_then(|name| {
-            self.volume()
+            self.volume
                 .create(parent.0, name, mode, flags & libc::O_EXCL != 0)
-                .map_err(|error| errno(&error))
+                .map_err(failed("create a file in", parent))
         });
         match created {
             Ok(attr) => reply.created(
@@ -341,7 +380,7 @@ impl Filesystem for FuseFs {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
-        self.volume().release(i.0);
+        self.volume.release(i.0);
         reply.ok();
     }
 
@@ -357,24 +396,21 @@ impl Filesystem for FuseFs {
         reply: ReplyData,
     ) {
         trace!(ino = i.0, offset, len = size, "read");
-        let Ok(requested) = usize::try_from(size) else {
-            reply.error(Errno::EOVERFLOW);
-            return;
-        };
-        let mut data = Vec::new();
-        if data.try_reserve_exact(requested).is_err() {
-            reply.error(Errno::ENOMEM);
-            return;
-        }
-        data.resize(requested, 0);
-        let read = self.volume().read(i.0, offset, &mut data);
-        match read {
-            Ok(count) => reply.data(&data[..count]),
-            Err(error) => {
-                warn!(ino = i.0, offset, %error, "failed to read from the mounted volume");
-                reply.error(errno(&error));
+        self.serve(move |volume| {
+            let Ok(requested) = usize::try_from(size) else {
+                return reply.error(Errno::EOVERFLOW);
+            };
+            let mut data = Vec::new();
+            if data.try_reserve_exact(requested).is_err() {
+                return reply.error(Errno::ENOMEM);
             }
-        }
+            data.resize(requested, 0);
+            let read = volume.read(i.0, offset, &mut data);
+            match read.map_err(failed("read", i)) {
+                Ok(count) => reply.data(&data[..count]),
+                Err(error) => reply.error(error),
+            }
+        });
     }
 
     fn write(
@@ -390,14 +426,11 @@ impl Filesystem for FuseFs {
         reply: ReplyWrite,
     ) {
         trace!(ino = i.0, offset, len = data.len(), "write");
-        let written = self.volume().write(i.0, offset, data);
+        let written = self.volume.write(i.0, offset, data);
         match written.map(u32::try_from) {
             Ok(Ok(count)) => reply.written(count),
             Ok(Err(_)) => reply.error(Errno::EOVERFLOW),
-            Err(error) => {
-                warn!(ino = i.0, offset, %error, "failed to write to the mounted volume");
-                reply.error(errno(&error));
-            }
+            Err(error) => reply.error(failed("write", i)(error)),
         }
     }
 
@@ -421,7 +454,7 @@ impl Filesystem for FuseFs {
         _datasync: bool,
         reply: ReplyEmpty,
     ) {
-        let result = self.volume().sync(i.0).map_err(|error| errno(&error));
+        let result = self.volume.sync(i.0).map_err(failed("flush", i));
         reply_empty(reply, result);
     }
 
@@ -438,7 +471,7 @@ impl Filesystem for FuseFs {
     }
 
     fn opendir(&self, _req: &Request, _i: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
-        let handle = self.volume().open_directory();
+        let handle = self.volume.open_directory();
         reply.opened(FileHandle(handle), FopenFlags::empty());
     }
 
@@ -450,7 +483,7 @@ impl Filesystem for FuseFs {
         _flags: OpenFlags,
         reply: ReplyEmpty,
     ) {
-        self.volume().release_directory(fh.0);
+        self.volume.release_directory(fh.0);
         reply.ok();
     }
 
@@ -463,25 +496,27 @@ impl Filesystem for FuseFs {
         mut reply: ReplyDirectory,
     ) {
         trace!(ino = i.0, offset, "list directory");
-        let skip = usize::try_from(offset).unwrap_or(usize::MAX);
-        let mut volume = self.volume();
-        match volume.list(i.0, fh.0, skip) {
-            Ok(entries) => {
-                for (entry, position) in entries.iter().zip(offset..) {
-                    let next = position.saturating_add(1);
-                    if reply.add(INodeNo(entry.ino), next, entry.kind, &entry.name) {
-                        break;
+        self.serve(move |volume| {
+            let skip = usize::try_from(offset).unwrap_or(usize::MAX);
+            let listing = volume.list(i.0, fh.0, skip);
+            match listing.map_err(failed("list", i)) {
+                Ok(listing) => {
+                    for (entry, position) in listing.iter().skip(skip).zip(offset..) {
+                        let next = position.saturating_add(1);
+                        if reply.add(INodeNo(entry.ino), next, entry.kind, &entry.name) {
+                            break;
+                        }
                     }
+                    reply.ok();
                 }
-                reply.ok();
+                Err(error) => reply.error(error),
             }
-            Err(error) => reply.error(errno(&error)),
-        }
+        });
     }
 
     fn statfs(&self, _req: &Request, _i: INodeNo, reply: ReplyStatfs) {
         let block = u64::from(BLOCK_SIZE);
-        let (total, free) = self.volume().space().unwrap_or_default();
+        let (total, free) = self.volume.space().unwrap_or_default();
         let (total, free) = (total / block, free / block);
         reply.statfs(total, free, free, 0, 0, BLOCK_SIZE, 255, 0);
     }

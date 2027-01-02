@@ -1,46 +1,43 @@
 //! The error numbers that programs see.
 
-use std::io::ErrorKind;
-
-use fsmnt_vfs::FsError;
+use fsmnt_vfs::{FsError, FsErrorKind};
 use fuser::Errno;
 
-/// Map a filesystem error to the error number that fits best.
+/// The number for content without a key.
+///
+/// This is the number of fscrypt, so programs print "required key not available".
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const KEY_REQUIRED: i32 = libc::ENOKEY;
+/// The number for content without a key.
+///
+/// Only Linux has `ENOKEY`. This is what macOS returns for a file that its data
+/// protection has locked.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const KEY_REQUIRED: i32 = libc::EPERM;
+
+/// Returns the error number that fits an error best.
 ///
 /// An I/O error without a more precise meaning becomes `EIO`. Its own number
 /// can belong to the image file, so it would mislead a program.
 pub(super) fn errno(error: &FsError) -> Errno {
-    match error {
-        FsError::NotFound(_) => Errno::ENOENT,
-        FsError::NotADirectory(_) => Errno::ENOTDIR,
-        FsError::NotAFile(_) => Errno::EISDIR,
-        FsError::PermissionDenied(_) => Errno::EACCES,
-        FsError::InvalidPath(_) => Errno::EINVAL,
-        FsError::AlreadyExists(_) => Errno::EEXIST,
-        FsError::DirectoryNotEmpty(_) => Errno::ENOTEMPTY,
-        FsError::ReadOnly(_) => Errno::EROFS,
-        FsError::Unsupported(_) => Errno::EOPNOTSUPP,
-        FsError::Io(error) => io_errno(error.kind()),
-        FsError::Cancelled => Errno::ECANCELED,
-        FsError::Filesystem(_) => Errno::EIO,
-    }
-}
-
-fn io_errno(kind: ErrorKind) -> Errno {
-    match kind {
-        ErrorKind::CrossesDevices => Errno::EXDEV,
-        ErrorKind::StorageFull => Errno::ENOSPC,
-        ErrorKind::ResourceBusy => Errno::EBUSY,
-        ErrorKind::FileTooLarge => Errno::EFBIG,
-        ErrorKind::InvalidFilename => Errno::ENAMETOOLONG,
-        ErrorKind::InvalidInput => Errno::EINVAL,
-        ErrorKind::IsADirectory => Errno::EISDIR,
-        ErrorKind::NotADirectory => Errno::ENOTDIR,
-        ErrorKind::PermissionDenied => Errno::EACCES,
-        ErrorKind::ReadOnlyFilesystem => Errno::EROFS,
-        ErrorKind::OutOfMemory => Errno::ENOMEM,
-        ErrorKind::Unsupported => Errno::EOPNOTSUPP,
-        _ => Errno::EIO,
+    match error.kind() {
+        FsErrorKind::Cancelled => Errno::ECANCELED,
+        FsErrorKind::NotFound => Errno::ENOENT,
+        FsErrorKind::NotADirectory => Errno::ENOTDIR,
+        FsErrorKind::NotAFile => Errno::EISDIR,
+        FsErrorKind::PermissionDenied => Errno::EACCES,
+        FsErrorKind::InvalidPath | FsErrorKind::InvalidArgument => Errno::EINVAL,
+        FsErrorKind::AlreadyExists => Errno::EEXIST,
+        FsErrorKind::DirectoryNotEmpty => Errno::ENOTEMPTY,
+        FsErrorKind::ReadOnly => Errno::EROFS,
+        FsErrorKind::Unsupported => Errno::EOPNOTSUPP,
+        FsErrorKind::CrossesDevices => Errno::EXDEV,
+        FsErrorKind::NoSpace => Errno::ENOSPC,
+        FsErrorKind::FileTooLarge => Errno::EFBIG,
+        FsErrorKind::Busy => Errno::EBUSY,
+        FsErrorKind::OutOfMemory => Errno::ENOMEM,
+        FsErrorKind::KeyRequired => Errno::from_i32(KEY_REQUIRED),
+        FsErrorKind::Device | FsErrorKind::Corrupt => Errno::EIO,
     }
 }
 

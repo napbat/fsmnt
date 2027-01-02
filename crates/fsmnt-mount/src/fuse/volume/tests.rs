@@ -20,7 +20,7 @@ fn writable() -> (TempDir, Volume) {
 }
 
 /// Create a file with `content`, close it, and return its number.
-fn create(volume: &mut Volume, parent: u64, name: &str, content: &[u8]) -> u64 {
+fn create(volume: &Volume, parent: u64, name: &str, content: &[u8]) -> u64 {
     let attr = volume
         .create(parent, name, 0o644, true)
         .expect("create a file");
@@ -34,9 +34,11 @@ fn create(volume: &mut Volume, parent: u64, name: &str, content: &[u8]) -> u64 {
 }
 
 /// Read a file the way that the kernel does.
-fn read(volume: &mut Volume, ino: u64) -> Vec<u8> {
+fn read(volume: &Volume, ino: u64) -> Vec<u8> {
     let mut buffer = vec![0; 64];
+    volume.open(ino, false).expect("open a file");
     let count = volume.read(ino, 0, &mut buffer).expect("read a file");
+    volume.release(ino);
     buffer.truncate(count);
     buffer
 }
@@ -47,7 +49,7 @@ fn host(directory: &TempDir, path: impl AsRef<Path>) -> Vec<u8> {
 
 #[test]
 fn a_file_is_created_written_and_truncated() {
-    let (directory, mut volume) = writable();
+    let (directory, volume) = writable();
     let created = volume
         .create(ROOT_INO, "file", 0o644, true)
         .expect("create a file");
@@ -68,7 +70,7 @@ fn a_file_is_created_written_and_truncated() {
         let attr = volume.set_attributes(ino, &change).expect("set the size");
         assert_eq!(attr.size, size);
     }
-    assert_eq!(read(&mut volume, ino), b"he\0\0");
+    assert_eq!(read(&volume, ino), b"he\0\0");
     volume.release(ino);
 
     let error = volume.create(ROOT_INO, "file", 0o644, true);
@@ -77,8 +79,8 @@ fn a_file_is_created_written_and_truncated() {
 
 #[test]
 fn a_reader_sees_the_writes_of_another_program() {
-    let (_directory, mut volume) = writable();
-    let ino = create(&mut volume, ROOT_INO, "file", b"old");
+    let (_directory, volume) = writable();
+    let ino = create(&volume, ROOT_INO, "file", b"old");
 
     volume.open(ino, false).expect("open for reads");
     let error = volume.write(ino, 0, b"x");
@@ -87,16 +89,16 @@ fn a_reader_sees_the_writes_of_another_program() {
     volume.open(ino, true).expect("open for writes");
     volume.write(ino, 0, b"newer").expect("write");
     volume.release(ino);
-    assert_eq!(read(&mut volume, ino), b"newer");
+    assert_eq!(read(&volume, ino), b"newer");
     volume.release(ino);
-    assert!(volume.open_files.is_empty());
+    assert!(volume.state().open_files.is_empty());
 }
 
 #[test]
 fn a_rename_replaces_a_file_that_is_still_open() {
-    let (directory, mut volume) = writable();
-    let new = create(&mut volume, ROOT_INO, "new", b"new content");
-    let old = create(&mut volume, ROOT_INO, "file", b"old");
+    let (directory, volume) = writable();
+    let new = create(&volume, ROOT_INO, "new", b"new content");
+    let old = create(&volume, ROOT_INO, "file", b"old");
     volume.open(old, true).expect("keep the old file open");
 
     let refused = volume.rename((ROOT_INO, "new"), (ROOT_INO, "file"), false);
@@ -116,7 +118,7 @@ fn a_rename_replaces_a_file_that_is_still_open() {
 
     // The old file has no name, and its handle still works.
     volume.write(old, 3, b"er").expect("write the old file");
-    assert_eq!(read(&mut volume, old), b"older");
+    assert_eq!(read(&volume, old), b"older");
     let attr = volume.attributes(old).expect("attributes");
     assert_eq!((attr.size, attr.nlink), (5, 0));
     volume.release(old);
@@ -124,12 +126,12 @@ fn a_rename_replaces_a_file_that_is_still_open() {
 
 #[test]
 fn a_renamed_directory_moves_the_open_files_in_it() {
-    let (directory, mut volume) = writable();
+    let (directory, volume) = writable();
     let folder = volume
         .create_directory(ROOT_INO, "folder")
         .expect("create a directory");
     assert_eq!((folder.kind, folder.perm), (FileType::Directory, 0o755));
-    let file = create(&mut volume, folder.ino.0, "file", b"one");
+    let file = create(&volume, folder.ino.0, "file", b"one");
     volume.open(file, true).expect("open the file");
 
     volume
@@ -143,14 +145,14 @@ fn a_renamed_directory_moves_the_open_files_in_it() {
     volume.release(file);
 
     volume.open(file, false).expect("open at the new path");
-    assert_eq!(read(&mut volume, file), b"one two");
+    assert_eq!(read(&volume, file), b"one two");
     volume.release(file);
 }
 
 #[test]
 fn a_removed_file_works_until_it_is_closed() {
-    let (directory, mut volume) = writable();
-    let ino = create(&mut volume, ROOT_INO, "file", b"data");
+    let (directory, volume) = writable();
+    let ino = create(&volume, ROOT_INO, "file", b"data");
     volume.open(ino, true).expect("open the file");
     volume.remove_file(ROOT_INO, "file").expect("remove");
     assert!(!directory.path().join("file").exists());
@@ -162,22 +164,22 @@ fn a_removed_file_works_until_it_is_closed() {
     };
     let attr = volume.set_attributes(ino, &change).expect("truncate");
     assert_eq!((attr.size, attr.nlink), (6, 0));
-    assert_eq!(read(&mut volume, ino), b"databa");
+    assert_eq!(read(&volume, ino), b"databa");
     volume.release(ino);
 
-    let again = create(&mut volume, ROOT_INO, "file", b"");
+    let again = create(&volume, ROOT_INO, "file", b"");
     assert_ne!(again, ino, "a new file gets a new number");
 }
 
 #[test]
 fn only_an_empty_directory_is_removed() {
-    let (_directory, mut volume) = writable();
+    let (_directory, volume) = writable();
     let folder = volume
         .create_directory(ROOT_INO, "folder")
         .expect("create a directory")
         .ino
         .0;
-    create(&mut volume, folder, "file", b"");
+    create(&volume, folder, "file", b"");
 
     let error = volume.remove_directory(ROOT_INO, "folder");
     assert!(
@@ -194,35 +196,36 @@ fn only_an_empty_directory_is_removed() {
 /// `rm -r` removes the entries of a directory while it reads them.
 #[test]
 fn a_listing_stays_the_same_until_it_is_rewound() {
-    let (_directory, mut volume) = writable();
+    let (_directory, volume) = writable();
     for name in ["a", "b", "c"] {
-        create(&mut volume, ROOT_INO, name, b"");
+        create(&volume, ROOT_INO, name, b"");
     }
     let handle = volume.open_directory();
-    let names = |volume: &mut Volume, offset| -> Vec<String> {
+    let names = |volume: &Volume, offset: usize| -> Vec<String> {
         volume
             .list(ROOT_INO, handle, offset)
             .expect("list the directory")
             .iter()
+            .skip(offset)
             .map(|entry| entry.name.clone())
             .collect()
     };
-    let all = names(&mut volume, 0);
+    let all = names(&volume, 0);
     assert_eq!(all.len(), 5);
     volume.remove_file(ROOT_INO, "a").expect("remove");
     volume.remove_file(ROOT_INO, "b").expect("remove");
 
-    assert_eq!(names(&mut volume, 3), all[3..]);
-    assert_eq!(names(&mut volume, 9), Vec::<String>::new());
-    assert_eq!(names(&mut volume, 0), [".", "..", "c"]);
+    assert_eq!(names(&volume, 3), all[3..]);
+    assert_eq!(names(&volume, 9), Vec::<String>::new());
+    assert_eq!(names(&volume, 0), [".", "..", "c"]);
     volume.release_directory(handle);
-    assert!(volume.listings.is_empty());
+    assert!(volume.state().listings.is_empty());
 }
 
 #[test]
 fn attributes_change() {
-    let (_directory, mut volume) = writable();
-    let ino = create(&mut volume, ROOT_INO, "file", b"");
+    let (_directory, volume) = writable();
+    let ino = create(&volume, ROOT_INO, "file", b"");
     let modified = UNIX_EPOCH + Duration::from_secs(1_000_000);
     let change = AttributeChange {
         mode: Some(0o555),
@@ -255,13 +258,13 @@ fn a_read_only_volume_refuses_each_change() {
     fs::create_dir(directory.path().join("folder")).expect("create a directory");
     // The source can change, so only the configuration refuses.
     let fs = DirFilesystem::new_writable(directory.path());
-    let mut volume = Volume::new(Box::new(fs), &MountConfig::new("dir", "test"));
+    let volume = Volume::new(Box::new(fs), &MountConfig::new("dir", "test"));
 
     let file = volume.lookup(ROOT_INO, "file").expect("find the file");
     assert_eq!(file.perm, 0o444);
     let ino = file.ino.0;
     volume.open(ino, false).expect("open for reads");
-    assert_eq!(read(&mut volume, ino), b"data");
+    assert_eq!(read(&volume, ino), b"data");
 
     let change = AttributeChange {
         size: Some(0),

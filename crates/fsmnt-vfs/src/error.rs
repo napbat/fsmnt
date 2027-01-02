@@ -1,9 +1,11 @@
 //! Why an operation on a filesystem failed.
 
+use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::string::String;
 use core::error::Error;
 
+use fsmnt_parser_core::memory::{OutOfMemory, try_box, try_to_string};
 use nostdio::IoError;
 
 /// Errors returned by [`TargetFilesystem`](crate::TargetFilesystem) operations.
@@ -95,16 +97,50 @@ pub enum FsError {
     Format(Box<dyn Error + Send + Sync>),
 }
 
-impl From<fsmnt_parser_core::memory::OutOfMemory> for FsError {
-    fn from(_: fsmnt_parser_core::memory::OutOfMemory) -> Self {
+impl From<OutOfMemory> for FsError {
+    fn from(_: OutOfMemory) -> Self {
         Self::OutOfMemory
     }
 }
 
 impl FsError {
-    /// Makes an [`FsError::Format`] from the error of a parser, or from a text.
-    pub fn format(error: impl Into<Box<dyn Error + Send + Sync>>) -> Self {
-        Self::Format(error.into())
+    /// Makes an [`FsError::Format`] from the error of a parser, or
+    /// [`FsError::OutOfMemory`] if there is no memory for it.
+    pub fn format(error: impl Error + Send + Sync + 'static) -> Self {
+        match try_box(error) {
+            Ok(error) => Self::Format(error),
+            Err(error) => error.into(),
+        }
+    }
+
+    /// Makes an [`FsError::KeyRequired`] from the error that names the key, or
+    /// [`FsError::OutOfMemory`] if there is no memory for it.
+    pub fn key_required(error: impl Error + Send + Sync + 'static) -> Self {
+        match try_box(error) {
+            Ok(error) => Self::KeyRequired(error),
+            Err(error) => error.into(),
+        }
+    }
+
+    /// Makes an [`FsError::Format`] from a text that tells what is damaged.
+    pub fn damaged(reason: impl Into<Cow<'static, str>>) -> Self {
+        Self::format(Damaged(reason.into()))
+    }
+
+    /// Makes an error about `path`, or [`FsError::OutOfMemory`] if there is no
+    /// memory for the path.
+    ///
+    /// ```
+    /// use fsmnt_vfs::FsError;
+    ///
+    /// let error = FsError::with_path(FsError::NotFound, "etc/fstab");
+    /// assert!(matches!(error, FsError::NotFound(path) if path == "etc/fstab"));
+    /// ```
+    pub fn with_path(kind: fn(String) -> Self, path: &str) -> Self {
+        match try_to_string(path) {
+            Ok(path) => kind(path),
+            Err(error) => error.into(),
+        }
     }
 
     /// Returns the kind of the failure.
@@ -133,6 +169,11 @@ impl FsError {
         }
     }
 }
+
+/// Damage without an error type of its own.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct Damaged(Cow<'static, str>);
 
 /// The kind of an [`FsError`], to choose a status code.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

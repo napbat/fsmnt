@@ -1,17 +1,20 @@
 //! The operations of a mounted volume, without the FUSE protocol.
 
 use std::collections::HashMap;
-use std::io;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
 use fsmnt_vfs::{
     FsError, FsMetadata, FsResult, MetadataChange, MountConfig, OpenedFile, TargetFilesystem,
-    WritableFilesystem, filter_entries, from_system_time, to_system_time,
+    filter_entries, from_system_time, to_system_time,
 };
 use fuser::{FileAttr, FileType, INodeNo};
 use tracing::warn;
 
 use super::inodes::{Inodes, ROOT_INO};
+use crate::volume::{
+    Changing, SharedFilesystem, advance, read_all, total_bytes, write_all, writer,
+};
 
 /// The mode bits that let someone write.
 const WRITE_BITS: u32 = 0o222;
@@ -33,77 +36,49 @@ pub(super) struct AttributeChange {
     pub(super) accessed: Option<SystemTime>,
 }
 
-/// A file that programs have open on a writable volume.
+/// A file that programs have open.
 ///
 /// All programs share one handle for each file. So each of them sees the
 /// writes of the others, and a file stays usable after its name is gone.
 struct OpenFile {
-    file: OpenedFile,
+    file: Arc<OpenedFile>,
     /// What the file looked like last. This counts after its name is gone.
     metadata: FsMetadata,
     writable: bool,
     users: u64,
 }
 
-/// All state that the FUSE callbacks change.
+/// What the FUSE callbacks share.
+///
+/// An operation takes the filesystem first and the state after it. It holds the
+/// state only for a moment, and not while the filesystem works.
 pub(super) struct Volume {
-    fs: Box<dyn TargetFilesystem>,
-    inodes: Inodes,
-    /// The open files of a writable volume, by inode number.
-    open_files: HashMap<u64, OpenFile>,
-    /// The listing of each open directory. A program can remove entries while
-    /// it reads a directory, and the offsets must stay valid.
-    listings: HashMap<u64, Option<Vec<ListedEntry>>>,
-    next_listing: u64,
+    fs: SharedFilesystem,
+    state: Mutex<State>,
     writable: bool,
     total_bytes: u64,
 }
 
-impl Volume {
-    pub(super) fn new(fs: Box<dyn TargetFilesystem>, config: &MountConfig) -> Self {
-        let total_bytes = match config.total_bytes {
-            0 => fs.total_size().unwrap_or(0),
-            total_bytes => total_bytes,
-        };
-        Self {
-            fs,
-            inodes: Inodes::new(),
-            open_files: HashMap::new(),
-            listings: HashMap::new(),
-            next_listing: 1,
-            writable: config.is_writable(),
-            total_bytes,
-        }
-    }
+/// The names, the open files and the listings that the kernel knows.
+struct State {
+    inodes: Inodes,
+    /// The open files, by inode number.
+    open_files: HashMap<u64, OpenFile>,
+    /// The listing of each open directory. A program can remove entries while
+    /// it reads a directory, and the offsets must stay valid.
+    listings: HashMap<u64, Option<Arc<[ListedEntry]>>>,
+    next_listing: u64,
+}
 
-    // ── Names ──────────────────────────────────────────────────
-
-    /// Find `name` in `parent`, and give the kernel a reference to it.
-    pub(super) fn lookup(&mut self, parent: u64, name: &str) -> FsResult<FileAttr> {
-        let path = self.child_path(parent, name)?;
-        let metadata = self.fs.metadata(&path).map_err(|error| match error {
-            // A name that cannot exist does not exist.
-            FsError::InvalidPath(path) => FsError::NotFound(path),
-            error => error,
-        });
-        if matches!(metadata, Err(FsError::NotFound(_))) {
-            self.inodes.remove(parent, name);
-        }
-        self.entry(parent, name, &metadata?)
-    }
-
-    pub(super) fn forget(&mut self, ino: u64, count: u64) {
-        self.inodes.forget(ino, count);
-    }
-
+impl State {
     /// Give `name` an inode number and the kernel a reference to it.
-    fn entry(&mut self, parent: u64, name: &str, metadata: &FsMetadata) -> FsResult<FileAttr> {
+    fn entry(&mut self, parent: u64, name: &str) -> FsResult<u64> {
         let ino = self
             .inodes
             .insert(parent, name)
             .ok_or_else(|| unknown_inode(parent))?;
         self.inodes.remember(ino);
-        Ok(self.file_attr(ino, metadata))
+        Ok(ino)
     }
 
     fn path(&self, ino: u64) -> FsResult<String> {
@@ -119,27 +94,114 @@ impl Volume {
         Ok(path)
     }
 
+    /// Add a user to a file that is open already, if its handle is good enough.
+    fn join(&mut self, ino: u64, write: bool) -> bool {
+        let Some(open) = self.open_files.get_mut(&ino) else {
+            return false;
+        };
+        let is_usable = open.writable || !write;
+        if is_usable {
+            open.users += 1;
+        }
+        is_usable
+    }
+
+    /// Add a user to a file, with `file` as its new shared handle.
+    fn insert_open(&mut self, ino: u64, file: OpenedFile, writable: bool) {
+        let users = self.open_files.get(&ino).map_or(0, |open| open.users);
+        self.open_files.insert(
+            ino,
+            OpenFile {
+                metadata: file.metadata().clone(),
+                file: Arc::new(file),
+                writable,
+                users: users + 1,
+            },
+        );
+    }
+
+    /// Return the handle of a file that a program opened for writes.
+    fn writable_file(&self, ino: u64) -> Option<Arc<OpenedFile>> {
+        let open = self.open_files.get(&ino)?;
+        open.writable.then(|| Arc::clone(&open.file))
+    }
+}
+
+impl Volume {
+    pub(super) fn new(fs: Box<dyn TargetFilesystem>, config: &MountConfig) -> Self {
+        let total_bytes = total_bytes(&*fs, config);
+        Self {
+            fs: SharedFilesystem::new(fs, config),
+            state: Mutex::new(State {
+                inodes: Inodes::new(),
+                open_files: HashMap::new(),
+                listings: HashMap::new(),
+                next_listing: 1,
+            }),
+            writable: config.is_writable(),
+            total_bytes,
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap()
+    }
+
+    /// Return the filesystem for a change to `ino` or to an entry in it, when no
+    /// other request uses it.
+    fn change(&self, ino: u64) -> FsResult<Changing<'_>> {
+        if self.writable {
+            self.fs.change()
+        } else {
+            let path = self.state().inodes.path(ino);
+            Err(FsError::ReadOnly(path.unwrap_or_default()))
+        }
+    }
+
+    // ── Names ──────────────────────────────────────────────────
+
+    /// Find `name` in `parent`, and give the kernel a reference to it.
+    pub(super) fn lookup(&self, parent: u64, name: &str) -> FsResult<FileAttr> {
+        let fs = self.fs.read();
+        let path = self.state().child_path(parent, name)?;
+        let metadata = fs.metadata(&path).map_err(|error| match error {
+            // A name that cannot exist does not exist.
+            FsError::InvalidPath(path) => FsError::NotFound(path),
+            error => error,
+        });
+        let mut state = self.state();
+        if matches!(metadata, Err(FsError::NotFound(_))) {
+            state.inodes.remove(parent, name);
+        }
+        let metadata = metadata?;
+        let ino = state.entry(parent, name)?;
+        Ok(self.file_attr(&state, ino, &metadata))
+    }
+
+    pub(super) fn forget(&self, ino: u64, count: u64) {
+        self.state().inodes.forget(ino, count);
+    }
+
     // ── Attributes ─────────────────────────────────────────────
 
-    pub(super) fn attributes(&mut self, ino: u64) -> FsResult<FileAttr> {
+    pub(super) fn attributes(&self, ino: u64) -> FsResult<FileAttr> {
         if ino == ROOT_INO && !self.writable {
             let root = FsMetadata {
                 is_dir: true,
                 ..FsMetadata::default()
             };
-            return Ok(self.file_attr(ino, &root));
+            return Ok(self.file_attr(&self.state(), ino, &root));
         }
-        let metadata = self.metadata(ino)?;
-        Ok(self.file_attr(ino, &metadata))
+        let metadata = self.metadata(&*self.fs.read(), ino)?;
+        Ok(self.file_attr(&self.state(), ino, &metadata))
     }
 
     /// Return the metadata of a file, also of an open file without a name.
-    fn metadata(&mut self, ino: u64) -> FsResult<FsMetadata> {
-        let current = match self.path(ino) {
-            Ok(path) => self.fs.metadata(&path),
-            Err(error) => Err(error),
-        };
-        match (current, self.open_files.get_mut(&ino)) {
+    fn metadata(&self, fs: &dyn TargetFilesystem, ino: u64) -> FsResult<FsMetadata> {
+        let path = self.state().path(ino);
+        let current = path.and_then(|path| fs.metadata(&path));
+        let mut state = self.state();
+        match (current, state.open_files.get_mut(&ino)) {
             (Ok(metadata), Some(open)) => {
                 open.metadata.clone_from(&metadata);
                 Ok(metadata)
@@ -149,7 +211,7 @@ impl Volume {
         }
     }
 
-    fn file_attr(&self, ino: u64, metadata: &FsMetadata) -> FileAttr {
+    fn file_attr(&self, state: &State, ino: u64, metadata: &FsMetadata) -> FileAttr {
         // Only a file shows its read-only state. On many formats the state of
         // a directory does not protect the entries in it.
         let perm = match (metadata.is_dir, self.writable && !metadata.readonly) {
@@ -169,7 +231,7 @@ impl Volume {
             crtime: to_system_time(metadata.created),
             kind: file_type(metadata),
             perm,
-            nlink: match (ino == ROOT_INO, self.inodes.path(ino)) {
+            nlink: match (ino == ROOT_INO, state.inodes.path(ino)) {
                 (false, None) => 0,
                 _ if metadata.is_dir => 2,
                 _ => 1,
@@ -182,19 +244,16 @@ impl Volume {
         }
     }
 
-    pub(super) fn read_link(&mut self, ino: u64) -> FsResult<Vec<u8>> {
-        let path = self.path(ino)?;
-        self.fs.read_link(&path)
+    pub(super) fn read_link(&self, ino: u64) -> FsResult<Vec<u8>> {
+        let fs = self.fs.read();
+        let path = self.state().path(ino)?;
+        fs.read_link(&path)
     }
 
-    pub(super) fn set_attributes(
-        &mut self,
-        ino: u64,
-        change: &AttributeChange,
-    ) -> FsResult<FileAttr> {
-        self.check_writable(ino)?;
+    pub(super) fn set_attributes(&self, ino: u64, change: &AttributeChange) -> FsResult<FileAttr> {
+        let mut fs = self.change(ino)?;
         if let Some(size) = change.size {
-            self.set_size(ino, size)?;
+            self.set_size(&mut fs, ino, size)?;
         }
 
         let mut update = MetadataChange {
@@ -205,81 +264,72 @@ impl Volume {
         };
         if let Some(mode) = change.mode {
             // The write bits are the only ones that a format can store.
-            let current = self.metadata(ino)?;
+            let current = self.metadata(&**fs, ino)?;
             let readonly = mode & WRITE_BITS == 0;
             update.readonly = (!current.is_dir && current.readonly != readonly).then_some(readonly);
         }
         if update != MetadataChange::default() {
-            let path = self.path(ino)?;
-            writer(&mut *self.fs)?.set_metadata(&path, &update)?;
+            let path = self.state().path(ino)?;
+            writer(&mut **fs)?.set_metadata(&path, &update)?;
         }
-        self.attributes(ino)
+        let metadata = self.metadata(&**fs, ino)?;
+        Ok(self.file_attr(&self.state(), ino, &metadata))
     }
 
-    fn set_size(&mut self, ino: u64, size: u64) -> FsResult<()> {
-        let fs = writer(&mut *self.fs)?;
-        match self.open_files.get_mut(&ino) {
-            Some(open) if open.writable => {
-                fs.set_open_file_size(&mut open.file, size)?;
+    fn set_size(&self, fs: &mut Changing<'_>, ino: u64, size: u64) -> FsResult<()> {
+        let fs = writer(&mut ***fs)?;
+        let file = self.state().writable_file(ino);
+        if let Some(file) = file {
+            fs.set_open_file_size(&file, size)?;
+            if let Some(open) = self.state().open_files.get_mut(&ino) {
                 open.metadata.size = size;
-                Ok(())
             }
-            _ => {
-                let path = self.inodes.path(ino).ok_or_else(|| unknown_inode(ino))?;
-                fs.set_file_size(&path, size)
-            }
+            return Ok(());
         }
+        let path = self.state().path(ino)?;
+        fs.set_file_size(&path, size)
     }
 
     // ── Open files ─────────────────────────────────────────────
 
     /// Open a file. Each success needs one [`release`](Self::release).
-    pub(super) fn open(&mut self, ino: u64, write: bool) -> FsResult<()> {
-        if !self.writable {
-            // Reads of a read-only volume go through the path.
-            return if write {
-                self.check_writable(ino)
-            } else {
-                Ok(())
-            };
-        }
-        if let Some(open) = self.open_files.get_mut(&ino)
-            && (open.writable || !write)
-        {
-            open.users += 1;
+    pub(super) fn open(&self, ino: u64, write: bool) -> FsResult<()> {
+        if write {
+            let mut fs = self.change(ino)?;
+            if self.state().join(ino, true) {
+                return Ok(());
+            }
+            let path = self.state().path(ino)?;
+            let file = writer(&mut **fs)?.open_writable(&path)?;
+            self.state().insert_open(ino, file, true);
             return Ok(());
         }
 
-        let path = self.path(ino)?;
-        let file = if write {
-            writer(&mut *self.fs)?.open_writable(&path)?
-        } else {
-            self.fs.open(&path)?.into_file()?
-        };
-        self.insert_open(ino, file, write);
+        let fs = self.fs.read();
+        if self.state().join(ino, false) {
+            return Ok(());
+        }
+        let path = self.state().path(ino)?;
+        let file = fs.open(&path)?.into_file()?;
+        let mut state = self.state();
+        // Another request can have opened it in between.
+        if !state.join(ino, false) {
+            state.insert_open(ino, file, false);
+        }
         Ok(())
     }
 
-    /// Add a user to a file, with `file` as its new shared handle.
-    fn insert_open(&mut self, ino: u64, file: OpenedFile, writable: bool) {
-        let users = self.open_files.get(&ino).map_or(0, |open| open.users);
-        self.open_files.insert(
-            ino,
-            OpenFile {
-                metadata: file.metadata().clone(),
-                file,
-                writable,
-                users: users + 1,
-            },
-        );
-    }
-
-    pub(super) fn release(&mut self, ino: u64) {
-        if let Some(open) = self.open_files.get_mut(&ino) {
-            open.users -= 1;
-            if open.users == 0 {
-                self.open_files.remove(&ino);
-            }
+    pub(super) fn release(&self, ino: u64) {
+        let mut state = self.state();
+        let Some(open) = state.open_files.get_mut(&ino) else {
+            return;
+        };
+        open.users -= 1;
+        if open.users == 0 {
+            let file = state.open_files.remove(&ino);
+            // The filesystem can have work to do when it closes the file.
+            drop(state);
+            drop(file);
         }
     }
 
@@ -287,69 +337,40 @@ impl Volume {
     ///
     /// The count is short only at the end of the file, because the kernel takes
     /// a short read for the end.
-    pub(super) fn read(&mut self, ino: u64, offset: u64, buffer: &mut [u8]) -> FsResult<usize> {
-        let path = self.inodes.path(ino);
-        let mut open = self.open_files.get_mut(&ino);
-        let mut filled = 0;
-        while filled < buffer.len() {
-            let offset = advance(offset, filled)?;
-            let rest = &mut buffer[filled..];
-            let limit = rest.len();
-            let count = match (&mut open, &path) {
-                (Some(open), _) => self.fs.read_open_file(&mut open.file, offset, rest)?,
-                (None, Some(path)) => self.fs.read_at(path, offset, rest)?,
-                (None, None) => return Err(unknown_inode(ino)),
-            };
-            if count == 0 {
-                break;
-            }
-            filled += checked_count(count, limit)?;
-        }
-        Ok(filled)
+    pub(super) fn read(&self, ino: u64, offset: u64, buffer: &mut [u8]) -> FsResult<usize> {
+        let fs = self.fs.read();
+        let file = {
+            let state = self.state();
+            let open = state.open_files.get(&ino);
+            Arc::clone(&open.ok_or_else(|| unknown_inode(ino))?.file)
+        };
+        read_all(offset, buffer, |offset, rest| {
+            fs.read_open_file(&file, offset, rest)
+        })
     }
 
     /// Write `data` at `offset`, and return the number of bytes written.
     ///
     /// The count is short only if an error follows the bytes that it counts.
-    pub(super) fn write(&mut self, ino: u64, offset: u64, data: &[u8]) -> FsResult<usize> {
-        self.check_writable(ino)?;
-        let fs = writer(&mut *self.fs)?;
-        let open = self
-            .open_files
-            .get_mut(&ino)
-            .filter(|open| open.writable)
-            .ok_or_else(|| unknown_inode(ino))?;
-
-        let mut written = 0;
-        while written < data.len() {
-            let rest = &data[written..];
-            let result = advance(offset, written)
-                .and_then(|offset| fs.write_open_file(&mut open.file, offset, rest))
-                .and_then(|count| checked_count(count, rest.len()))
-                .and_then(|count| match count {
-                    0 => Err(FsError::Io(io::ErrorKind::WriteZero.into())),
-                    count => Ok(count),
-                });
-            match result {
-                Ok(count) => written += count,
-                Err(error) if written == 0 => return Err(error),
-                Err(error) => {
-                    warn!(ino, offset, %error, "a write to the volume stopped early");
-                    break;
-                }
-            }
+    pub(super) fn write(&self, ino: u64, offset: u64, data: &[u8]) -> FsResult<usize> {
+        let mut fs = self.change(ino)?;
+        let file = self.state().writable_file(ino);
+        let file = file.ok_or_else(|| unknown_inode(ino))?;
+        let written = write_all(writer(&mut **fs)?, &file, offset, data)?;
+        let end = advance(offset, written)?;
+        if let Some(open) = self.state().open_files.get_mut(&ino) {
+            open.metadata.size = open.metadata.size.max(end);
         }
-        open.metadata.size = open.metadata.size.max(advance(offset, written)?);
         Ok(written)
     }
 
     /// Make the written data of a file durable.
-    pub(super) fn sync(&mut self, ino: u64) -> FsResult<()> {
-        match self.open_files.get_mut(&ino) {
-            Some(open) if open.writable => writer(&mut *self.fs)?.sync_open_file(&mut open.file),
-            // Nothing was written through this mount.
-            _ => Ok(()),
-        }
+    pub(super) fn sync(&self, ino: u64) -> FsResult<()> {
+        // Without such a file, nothing was written through this mount.
+        let Some(file) = self.state().writable_file(ino) else {
+            return Ok(());
+        };
+        writer(&mut **self.change(ino)?)?.sync_open_file(&file)
     }
 
     // ── Changes to the tree ────────────────────────────────────
@@ -358,15 +379,15 @@ impl Volume {
     ///
     /// Success also opens the file for writes.
     pub(super) fn create(
-        &mut self,
+        &self,
         parent: u64,
         name: &str,
         mode: u32,
         exclusive: bool,
     ) -> FsResult<FileAttr> {
-        let path = self.child_path(parent, name)?;
-        self.check_writable(parent)?;
-        let fs = writer(&mut *self.fs)?;
+        let mut guard = self.change(parent)?;
+        let path = self.state().child_path(parent, name)?;
+        let fs = writer(&mut **guard)?;
         let (file, created) = match fs.create_file(&path) {
             Ok(file) => (file, true),
             // Another program added the file to the source after the lookup.
@@ -382,102 +403,109 @@ impl Volume {
                 warn!(%path, %error, "could not make a new file read-only");
             }
         }
-        let metadata = self.fs.metadata(&path)?;
-        let attr = self.entry(parent, name, &metadata)?;
-        self.insert_open(attr.ino.0, file, true);
-        Ok(attr)
+        let metadata = guard.metadata(&path)?;
+        let mut state = self.state();
+        let ino = state.entry(parent, name)?;
+        state.insert_open(ino, file, true);
+        Ok(self.file_attr(&state, ino, &metadata))
     }
 
-    pub(super) fn create_directory(&mut self, parent: u64, name: &str) -> FsResult<FileAttr> {
-        let path = self.child_path(parent, name)?;
-        self.check_writable(parent)?;
-        writer(&mut *self.fs)?.create_directory(&path)?;
-        let metadata = self.fs.metadata(&path)?;
-        self.entry(parent, name, &metadata)
+    pub(super) fn create_directory(&self, parent: u64, name: &str) -> FsResult<FileAttr> {
+        let mut fs = self.change(parent)?;
+        let path = self.state().child_path(parent, name)?;
+        writer(&mut **fs)?.create_directory(&path)?;
+        let metadata = fs.metadata(&path)?;
+        let mut state = self.state();
+        let ino = state.entry(parent, name)?;
+        Ok(self.file_attr(&state, ino, &metadata))
     }
 
-    pub(super) fn remove_file(&mut self, parent: u64, name: &str) -> FsResult<()> {
-        let path = self.child_path(parent, name)?;
-        self.check_writable(parent)?;
-        self.refresh_open(parent, name);
-        writer(&mut *self.fs)?.remove_file(&path)?;
-        self.inodes.remove(parent, name);
+    pub(super) fn remove_file(&self, parent: u64, name: &str) -> FsResult<()> {
+        let mut fs = self.change(parent)?;
+        let path = self.state().child_path(parent, name)?;
+        self.refresh_open(&**fs, parent, name);
+        writer(&mut **fs)?.remove_file(&path)?;
+        self.state().inodes.remove(parent, name);
         Ok(())
     }
 
-    pub(super) fn remove_directory(&mut self, parent: u64, name: &str) -> FsResult<()> {
-        let path = self.child_path(parent, name)?;
-        self.check_writable(parent)?;
-        writer(&mut *self.fs)?.remove_directory(&path)?;
-        self.inodes.remove(parent, name);
+    pub(super) fn remove_directory(&self, parent: u64, name: &str) -> FsResult<()> {
+        let mut fs = self.change(parent)?;
+        let path = self.state().child_path(parent, name)?;
+        writer(&mut **fs)?.remove_directory(&path)?;
+        self.state().inodes.remove(parent, name);
         Ok(())
     }
 
-    pub(super) fn rename(
-        &mut self,
-        from: (u64, &str),
-        to: (u64, &str),
-        replace: bool,
-    ) -> FsResult<()> {
-        let source = self.child_path(from.0, from.1)?;
-        let target = self.child_path(to.0, to.1)?;
-        self.check_writable(from.0)?;
-        self.refresh_open(to.0, to.1);
-        writer(&mut *self.fs)?.rename(&source, &target, replace)?;
-        self.inodes.rename(from, to);
+    pub(super) fn rename(&self, from: (u64, &str), to: (u64, &str), replace: bool) -> FsResult<()> {
+        let mut fs = self.change(from.0)?;
+        let (source, target) = {
+            let state = self.state();
+            (
+                state.child_path(from.0, from.1)?,
+                state.child_path(to.0, to.1)?,
+            )
+        };
+        self.refresh_open(&**fs, to.0, to.1);
+        writer(&mut **fs)?.rename(&source, &target, replace)?;
+        self.state().inodes.rename(from, to);
         Ok(())
     }
 
     /// Store the metadata of an open file that is about to lose its name.
-    fn refresh_open(&mut self, parent: u64, name: &str) {
-        if let Some(ino) = self.inodes.child(parent, name)
-            && self.open_files.contains_key(&ino)
-        {
+    fn refresh_open(&self, fs: &dyn TargetFilesystem, parent: u64, name: &str) {
+        let ino = {
+            let state = self.state();
+            let ino = state.inodes.child(parent, name);
+            ino.filter(|ino| state.open_files.contains_key(ino))
+        };
+        if let Some(ino) = ino {
             // An error leaves the last known metadata.
-            let _ = self.metadata(ino);
+            let _ = self.metadata(fs, ino);
         }
     }
 
     // ── Directories ────────────────────────────────────────────
 
     /// Open a directory and return the handle of its listing.
-    pub(super) fn open_directory(&mut self) -> u64 {
-        let handle = self.next_listing;
-        self.next_listing += 1;
-        self.listings.insert(handle, None);
+    pub(super) fn open_directory(&self) -> u64 {
+        let mut state = self.state();
+        let handle = state.next_listing;
+        state.next_listing += 1;
+        state.listings.insert(handle, None);
         handle
     }
 
-    pub(super) fn release_directory(&mut self, handle: u64) {
-        self.listings.remove(&handle);
+    pub(super) fn release_directory(&self, handle: u64) {
+        self.state().listings.remove(&handle);
     }
 
-    /// Return the entries from `offset` on.
+    /// Return the listing of an open directory. The entries from `offset` on are
+    /// still to send.
     ///
     /// Offset zero reads the directory again, as `rewinddir` expects.
     pub(super) fn list(
-        &mut self,
+        &self,
         ino: u64,
         handle: u64,
         offset: usize,
-    ) -> FsResult<&[ListedEntry]> {
-        if offset == 0 || !matches!(self.listings.get(&handle), Some(Some(_))) {
-            let listing = self.load_listing(ino)?;
-            self.listings.insert(handle, Some(listing));
+    ) -> FsResult<Arc<[ListedEntry]>> {
+        if offset != 0
+            && let Some(Some(listing)) = self.state().listings.get(&handle)
+        {
+            return Ok(Arc::clone(listing));
         }
-        Ok(self
+        let listing = self.load_listing(ino)?;
+        self.state()
             .listings
-            .get(&handle)
-            .and_then(Option::as_deref)
-            .and_then(|entries| entries.get(offset..))
-            .unwrap_or_default())
+            .insert(handle, Some(Arc::clone(&listing)));
+        Ok(listing)
     }
 
-    fn load_listing(&mut self, ino: u64) -> FsResult<Vec<ListedEntry>> {
-        let path = self.path(ino)?;
-        let entries = self.fs.read_dir(&path).inspect_err(|error| {
-            warn!(%path, %error, "failed to list the contents of a directory");
-        })?;
+    fn load_listing(&self, ino: u64) -> FsResult<Arc<[ListedEntry]>> {
+        let fs = self.fs.read();
+        let path = self.state().path(ino)?;
+        let entries = fs.read_dir(&path)?;
 
         let mut listing = Vec::with_capacity(entries.len() + 2);
         for name in [".", ".."] {
@@ -487,8 +515,9 @@ impl Volume {
                 kind: FileType::Directory,
             });
         }
+        let mut state = self.state();
         for entry in filter_entries(&entries) {
-            let ino = self
+            let ino = state
                 .inodes
                 .insert(ino, &entry.name)
                 .ok_or_else(|| unknown_inode(ino))?;
@@ -498,59 +527,26 @@ impl Volume {
                 kind: file_type(&entry.metadata),
             });
         }
-        Ok(listing)
+        Ok(listing.into())
     }
 
     // ── Volume ─────────────────────────────────────────────────
 
     /// Return the total and the free size in bytes of a writable volume.
-    pub(super) fn space(&mut self) -> Option<(u64, u64)> {
-        self.writable
-            .then(|| (self.total_bytes, self.fs.free_space().unwrap_or(0)))
+    pub(super) fn space(&self) -> Option<(u64, u64)> {
+        self.writable.then(|| {
+            let free = self.fs.read().free_space();
+            (self.total_bytes, free.unwrap_or(0))
+        })
     }
-
-    fn check_writable(&self, ino: u64) -> FsResult<()> {
-        if self.writable {
-            return Ok(());
-        }
-        Err(FsError::ReadOnly(self.inodes.path(ino).unwrap_or_default()))
-    }
-}
-
-/// Return the write side. `MountConfig::check_access` ensured that it exists.
-fn writer(fs: &mut dyn TargetFilesystem) -> FsResult<&mut dyn WritableFilesystem> {
-    fs.writer()
-        .ok_or(FsError::Unsupported("change this filesystem"))
 }
 
 fn unknown_inode(ino: u64) -> FsError {
     FsError::NotFound(format!("inode {ino}"))
 }
 
-fn invalid_input() -> FsError {
-    FsError::Io(io::ErrorKind::InvalidInput.into())
-}
-
-/// Return the offset after `count` bytes.
-fn advance(offset: u64, count: usize) -> FsResult<u64> {
-    u64::try_from(count)
-        .ok()
-        .and_then(|count| offset.checked_add(count))
-        .ok_or_else(invalid_input)
-}
-
-/// Reject a count that a filesystem cannot have transferred.
-fn checked_count(count: usize, limit: usize) -> FsResult<usize> {
-    if count <= limit {
-        return Ok(count);
-    }
-    Err(FsError::Filesystem(format!(
-        "the filesystem reported {count} bytes for a request of {limit}"
-    )))
-}
-
 fn checked_time(time: SystemTime) -> FsResult<chrono::DateTime<chrono::Utc>> {
-    from_system_time(time).ok_or_else(invalid_input)
+    from_system_time(time).ok_or(FsError::InvalidArgument)
 }
 
 fn file_type(metadata: &FsMetadata) -> FileType {

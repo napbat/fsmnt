@@ -53,7 +53,7 @@ impl MountNamespace {
             path,
             metadata,
             NamespaceFile { mount_point, file },
-        ))
+        )?)
     }
 }
 

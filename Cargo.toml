@@ -129,7 +129,7 @@ zstd = { version = "0.13", default-features = false }
 
 # Crypto stack (ext4 fscrypt, BitLocker). The majors below are pinned and
 # must be bumped in lockstep — see the individual comments.
-aes = { version = "0.8", default-features = false }
+aes = { version = "0.8", default-features = false, features = ["zeroize"] }
 ccm = { version = "0.5", default-features = false }
 chacha20 = { version = "0.9", default-features = false, features = ["zeroize"] }
 hkdf = { version = "0.12", default-features = false }
@@ -139,7 +139,7 @@ poly1305 = { version = "0.8", default-features = false, features = ["zeroize"] }
 # generation, which conflicts with the project's pinned aes 0.8 / sha2
 # 0.10 (see the sha2 comment below). Bump in lockstep with the sha2 /
 # aes ecosystem.
-polyval = { version = "0.6", default-features = false }
+polyval = { version = "0.6", default-features = false, features = ["zeroize"] }
 # Pinned to 0.10 — sha2 0.11 returns `hybrid_array::Array` from
 # `digest`, which doesn't satisfy the `GenericArray`-based traits in
 # the aes 0.8 / cipher 0.4 ecosystem that nt-bitlocker still depends
@@ -150,7 +150,7 @@ sha2 = { version = "0.10", default-features = false }
 siphasher = { version = "1.0", default-features = false }
 # Pinned to 0.5 — sm4 0.6 requires Rust 1.85 and the cipher 0.5 / digest
 # 0.11 generation, same conflict.
-sm4 = { version = "0.5", default-features = false }
+sm4 = { version = "0.5", default-features = false, features = ["zeroize"] }
 # Without `std` there is no lock in the standard library.
 # `race::OnceBox`, a cell that never makes a thread wait.
 once_cell = { version = "1.21", default-features = false, features = ["alloc", "race"] }

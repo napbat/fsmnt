@@ -8,6 +8,7 @@ rust-version.workspace = true
 bitflags = { workspace = true }
 chrono = { workspace = true }
 fsmnt-parser-core = { workspace = true }
+fsmnt-hostfile = { workspace = true, optional = true }
 fs4 = { workspace = true, optional = true }
 nostdio = { workspace = true }
 once_cell = { workspace = true }
@@ -16,7 +17,7 @@ thiserror = { workspace = true }
 [features]
 default = []
 # `DirFilesystem`, `extract` and `recover`, which need a host.
-std = ["chrono/std", "dep:fs4", "fsmnt-parser-core/std", "nostdio/std", "thiserror/std"]
+std = ["chrono/std", "dep:fs4", "dep:fsmnt-hostfile", "fsmnt-parser-core/std", "nostdio/std", "thiserror/std"]
 
 [dev-dependencies]
 tempfile = { workspace = true }

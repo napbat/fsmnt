@@ -9,27 +9,24 @@
 //! [`HostDriveEnumerator`](fsmnt_device::HostDriveEnumerator) trait for
 //! Windows.
 
-use std::ffi::c_void;
-use std::fs::File;
-use std::io::{BufReader, ErrorKind};
-use std::os::windows::io::AsRawHandle;
 use std::path::PathBuf;
 
 use fsmnt_device::{
     HostDriveBusType, HostDriveEnumerator, HostDriveError, HostDriveId, HostDriveInfo,
     HostDriveResult, HostVolumeResolver, LogicalVolume, LogicalVolumeId, PhysicalExtent,
 };
-use fsmnt_proxy::open_with_proxy_fallback;
-use tracing::debug;
-use windows::Win32::Foundation::HANDLE;
-use windows::Win32::System::IO::DeviceIoControl;
+use fsmnt_hostfile::HostFile;
 use windows::Win32::System::Ioctl::{
-    DISK_GEOMETRY, GET_LENGTH_INFORMATION, IOCTL_DISK_GET_DRIVE_GEOMETRY,
-    IOCTL_DISK_GET_LENGTH_INFO, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery,
-    STORAGE_PROPERTY_QUERY, StorageDeviceProperty,
+    IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_QUERY,
+    StorageDeviceProperty,
 };
 
-use crate::windows::volumes;
+use super::{ioctl, volumes};
+use crate::HostDrives;
+use crate::common::{
+    DriveProperties, log_drives, log_volumes, open_device, open_volume, set_access_error,
+    with_sizes,
+};
 
 /// Maximum number of physical drives to probe during enumeration.
 const MAX_PHYSICAL_DRIVES: u32 = 16;
@@ -48,14 +45,6 @@ const SDD_SERIAL_NUMBER_OFFSET: usize = 24;
 /// Byte offset of `BusType` within `STORAGE_DEVICE_DESCRIPTOR`.
 const SDD_BUS_TYPE: usize = 28;
 
-/// Windows host drive enumerator.
-///
-/// Implements the [`HostDriveEnumerator`] trait for Windows systems.
-/// Drive IDs are numeric strings (`"0"`, `"1"`, `"2"`, ...) corresponding
-/// to `\\.\PhysicalDrive0`, `\\.\PhysicalDrive1`, etc.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct HostDrives;
-
 impl HostDrives {
     /// Open a raw volume by drive letter for **read-only** access
     /// (e.g. `"C"` or `"C:"`).
@@ -70,7 +59,7 @@ impl HostDrives {
     /// Returns an error if `letter` is not a single ASCII drive letter,
     /// the volume does not exist, or it cannot be opened (e.g.
     /// insufficient privileges and no privileged proxy is available).
-    pub fn open_raw_volume(letter: &str) -> HostDriveResult<BufReader<File>> {
+    pub fn open_raw_volume(letter: &str) -> HostDriveResult<HostFile> {
         let letter = letter
             .trim_end_matches([':', '\\', '/'])
             .chars()
@@ -83,12 +72,12 @@ impl HostDrives {
 
         let letter = letter.to_ascii_uppercase();
         let path = format!("\\\\.\\{letter}:");
-        Ok(BufReader::new(open_device(&path)?))
+        open_device(&path)
     }
 }
 
 impl HostDriveEnumerator for HostDrives {
-    type Reader = BufReader<File>;
+    type Reader = HostFile;
 
     fn enumerate_drives() -> HostDriveResult<Vec<HostDriveInfo>> {
         let mut drives = Vec::new();
@@ -102,16 +91,7 @@ impl HostDriveEnumerator for HostDrives {
             }
         }
 
-        debug!(count = drives.len(), "enumerated physical drives");
-        for drive in &drives {
-            debug!(
-                drive = %drive.id,
-                size_bytes = ?drive.size_bytes,
-                accessible = drive.accessible,
-                "physical drive"
-            );
-        }
-
+        log_drives(&drives);
         Ok(drives)
     }
 
@@ -121,43 +101,33 @@ impl HostDriveEnumerator for HostDrives {
 
     fn open_drive(id: &HostDriveId) -> HostDriveResult<Self::Reader> {
         let path = physical_drive_path(id)?;
-        Ok(BufReader::new(open_device(&path)?))
+        open_device(&path)
     }
 }
 
 impl HostVolumeResolver for HostDrives {
-    type VolumeReader = BufReader<File>;
+    type VolumeReader = HostFile;
 
     fn logical_volumes(extent: &PhysicalExtent) -> HostDriveResult<Vec<LogicalVolume>> {
-        Ok(volumes::find_volumes_for_extent(extent)
+        let volumes: Vec<_> = volumes::find_volumes_for_extent(extent)
             .into_iter()
             .map(|volume| {
-                let length = volume.length;
-                let sector_size = volume.sector_size;
                 let device_path = volume.volume_guid_path.trim_end_matches('\\');
-                let mut logical = LogicalVolume::new(
+                let logical = LogicalVolume::new(
                     LogicalVolumeId::new(&volume.volume_guid_path),
                     PathBuf::from(device_path),
                     volume.extents,
                 )
                 .with_mount_points(volume.mount_points.into_iter().map(PathBuf::from).collect());
-                if let Some(length) = length {
-                    logical = logical.with_length(length);
-                }
-                if let Some(sector_size) = sector_size {
-                    logical = logical.with_sector_size(sector_size);
-                }
-                logical
+                with_sizes(logical, volume.length, volume.sector_size)
             })
-            .collect())
+            .collect();
+        log_volumes(extent, &volumes);
+        Ok(volumes)
     }
 
     fn open_logical_volume(volume: &LogicalVolume) -> HostDriveResult<Self::VolumeReader> {
-        let path = volume
-            .device_path()
-            .to_str()
-            .ok_or_else(|| HostDriveError::Parse("volume path is not valid UTF-8".to_string()))?;
-        Ok(BufReader::new(open_device(path)?))
+        open_volume(volume)
     }
 }
 
@@ -171,200 +141,52 @@ fn physical_drive_path(id: &HostDriveId) -> HostDriveResult<String> {
     Ok(format!("\\\\.\\PhysicalDrive{index}"))
 }
 
-/// Open a device path for read-only access.
-///
-/// Tries a direct open first and, on access denial, asks the
-/// `fsmnt-proxy-server` at its default endpoint for a duplicated read-only
-/// handle.
-pub(crate) fn open_device(path: &str) -> HostDriveResult<File> {
-    open_with_proxy_fallback(path).map_err(|error| {
-        if error.kind() == ErrorKind::PermissionDenied {
-            HostDriveError::AccessDenied
-        } else if error.kind() == ErrorKind::NotFound {
-            HostDriveError::NotFound(path.to_string())
-        } else {
-            HostDriveError::Io(error)
-        }
-    })
-}
-
 /// Query drive info for one physical drive, reporting inaccessible drives
 /// as `Ok` with `accessible = false` rather than as errors.
 fn query_drive_info(id: &HostDriveId) -> HostDriveResult<HostDriveInfo> {
-    let path_str = physical_drive_path(id)?;
-    let path = PathBuf::from(&path_str);
-
-    match open_device(&path_str) {
-        Ok(file) => {
-            let size = get_disk_size(&file).unwrap_or(0);
-            let mut info = HostDriveInfo::new(id.clone(), path).with_access(size);
-
-            if let Some(sector_size) = get_disk_sector_size(&file) {
-                info = info.with_sector_size(sector_size);
+    let path = physical_drive_path(id)?;
+    let mut info = HostDriveInfo::new(id.clone(), PathBuf::from(&path));
+    match open_device(&path) {
+        Ok(drive) => {
+            info = info.with_access(ioctl::length(&drive).unwrap_or(0));
+            info.sector_size = ioctl::sector_size(&drive);
+            if let Some(properties) = drive_properties(&drive) {
+                properties.add_to(&mut info);
             }
-
-            if let Some(props) = get_disk_properties(&file) {
-                if let Some(model) = props.model {
-                    info = info.with_model(model);
-                }
-                if let Some(serial) = props.serial_number {
-                    info = info.with_serial(serial);
-                }
-                if let Some(bus_type) = props.bus_type {
-                    info = info.with_bus_type(bus_type);
-                }
-                info = info.with_removable(props.removable);
-            }
-
-            Ok(info)
         }
-        Err(HostDriveError::AccessDenied) => Ok(HostDriveInfo::new(id.clone(), path)
-            .with_error("Access denied (start fsmnt-proxy-server as Administrator)")),
-        Err(HostDriveError::Io(ref e)) if e.kind() != ErrorKind::NotFound => {
-            Ok(HostDriveInfo::new(id.clone(), path).with_error(&format!("I/O error: {e}")))
-        }
-        Err(e) => Err(e),
+        Err(error @ HostDriveError::NotFound(_)) => return Err(error),
+        Err(error) => set_access_error(&mut info, &error),
     }
+    Ok(info)
 }
 
-/// Get the size of a disk in bytes using `IOCTL_DISK_GET_LENGTH_INFO`.
-#[expect(unsafe_code, reason = "`DeviceIoControl` is a raw Win32 call")]
-pub(crate) fn get_disk_size(file: &File) -> Option<u64> {
-    let mut length_info = GET_LENGTH_INFORMATION::default();
-    let mut bytes_returned: u32 = 0;
-
-    let handle = HANDLE(file.as_raw_handle());
-
-    // SAFETY: `handle` is a valid disk handle owned by `file` for the
-    // duration of the call.  The output pointer refers to a live
-    // `GET_LENGTH_INFORMATION` whose size matches the length argument, and
-    // `bytes_returned` is a valid out pointer.
-    let result = unsafe {
-        DeviceIoControl(
-            handle,
-            IOCTL_DISK_GET_LENGTH_INFO,
-            None,
-            0,
-            Some(std::ptr::from_mut(&mut length_info).cast::<c_void>()),
-            ioctl_len(size_of::<GET_LENGTH_INFORMATION>()),
-            Some(&raw mut bytes_returned),
-            None,
-        )
-    };
-
-    if result.is_ok() {
-        u64::try_from(length_info.Length).ok()
-    } else {
-        None
+/// Asks a drive for its identity.
+fn drive_properties(drive: &HostFile) -> Option<DriveProperties> {
+    // The input is a `STORAGE_PROPERTY_QUERY`. All of its fields are zero.
+    const {
+        assert!(StorageDeviceProperty.0 == 0 && PropertyStandardQuery.0 == 0);
     }
+    let input = [0; size_of::<STORAGE_PROPERTY_QUERY>()];
+    let mut output = [0; PROPERTY_BUFFER_LEN];
+    let descriptor = ioctl::query(drive, IOCTL_STORAGE_QUERY_PROPERTY, &input, &mut output)?;
+    parse_descriptor(descriptor)
 }
 
-/// Get the logical sector size of a disk using
-/// `IOCTL_DISK_GET_DRIVE_GEOMETRY`.
-#[expect(unsafe_code, reason = "`DeviceIoControl` is a raw Win32 call")]
-pub(crate) fn get_disk_sector_size(file: &File) -> Option<u32> {
-    let mut geometry = DISK_GEOMETRY::default();
-    let mut bytes_returned: u32 = 0;
-
-    let handle = HANDLE(file.as_raw_handle());
-
-    // SAFETY: `handle` is a valid disk handle owned by `file` for the
-    // duration of the call.  The output pointer refers to a live
-    // `DISK_GEOMETRY` whose size matches the length argument, and
-    // `bytes_returned` is a valid out pointer.
-    let result = unsafe {
-        DeviceIoControl(
-            handle,
-            IOCTL_DISK_GET_DRIVE_GEOMETRY,
-            None,
-            0,
-            Some(std::ptr::from_mut(&mut geometry).cast::<c_void>()),
-            ioctl_len(size_of::<DISK_GEOMETRY>()),
-            Some(&raw mut bytes_returned),
-            None,
-        )
+/// Reads the fields of a `STORAGE_DEVICE_DESCRIPTOR`.
+fn parse_descriptor(descriptor: &[u8]) -> Option<DriveProperties> {
+    let text = |field| {
+        let offset = ioctl::read_u32_le(descriptor, field)?;
+        string_at_offset(descriptor, offset)
     };
-
-    if result.is_ok() && geometry.BytesPerSector > 0 {
-        Some(geometry.BytesPerSector)
-    } else {
-        None
-    }
-}
-
-/// Identity properties retrieved via `IOCTL_STORAGE_QUERY_PROPERTY`.
-struct DiskProperties {
-    /// Device model (vendor + product), if reported.
-    model: Option<String>,
-    /// Device serial number, if reported.
-    serial_number: Option<String>,
-    /// Bus type, if the reported value is recognized.
-    bus_type: Option<HostDriveBusType>,
-    /// Whether the device reports removable media.
-    removable: bool,
-}
-
-/// Get disk identity properties using `IOCTL_STORAGE_QUERY_PROPERTY`.
-#[expect(unsafe_code, reason = "`DeviceIoControl` is a raw Win32 call")]
-fn get_disk_properties(file: &File) -> Option<DiskProperties> {
-    let query = STORAGE_PROPERTY_QUERY {
-        PropertyId: StorageDeviceProperty,
-        QueryType: PropertyStandardQuery,
-        AdditionalParameters: [0],
-    };
-
-    let mut buffer = [0u8; PROPERTY_BUFFER_LEN];
-    let mut bytes_returned: u32 = 0;
-
-    let handle = HANDLE(file.as_raw_handle());
-
-    // SAFETY: `handle` is a valid disk handle owned by `file` for the
-    // duration of the call.  The input pointer refers to `query` (live
-    // across the call) with a matching length; the output pointer/length
-    // describe `buffer`, and `bytes_returned` is a valid out pointer.
-    let result = unsafe {
-        DeviceIoControl(
-            handle,
-            IOCTL_STORAGE_QUERY_PROPERTY,
-            Some(std::ptr::from_ref(&query).cast::<c_void>()),
-            ioctl_len(size_of::<STORAGE_PROPERTY_QUERY>()),
-            Some(buffer.as_mut_ptr().cast::<c_void>()),
-            ioctl_len(buffer.len()),
-            Some(&raw mut bytes_returned),
-            None,
-        )
-    };
-    result.ok()?;
-
-    // Parse the `STORAGE_DEVICE_DESCRIPTOR` fields straight from the byte
-    // buffer.  The descriptor is variable-length and the buffer is only
-    // byte-aligned, so reading through a `#[repr(C)]` struct pointer would
-    // be an unaligned (undefined-behavior) read.
-    let removable = *buffer.get(SDD_REMOVABLE_MEDIA)? != 0;
-    let vendor_offset = read_u32_le(&buffer, SDD_VENDOR_ID_OFFSET)?;
-    let product_offset = read_u32_le(&buffer, SDD_PRODUCT_ID_OFFSET)?;
-    let serial_offset = read_u32_le(&buffer, SDD_SERIAL_NUMBER_OFFSET)?;
-    let bus_type_raw = read_u32_le(&buffer, SDD_BUS_TYPE)?;
-
-    // Build the model string from vendor + product.
-    let mut model_parts = Vec::new();
-    if let Some(vendor) = string_at_offset(&buffer, vendor_offset) {
-        model_parts.push(vendor);
-    }
-    if let Some(product) = string_at_offset(&buffer, product_offset) {
-        model_parts.push(product);
-    }
-    let model = if model_parts.is_empty() {
-        None
-    } else {
-        Some(model_parts.join(" "))
-    };
-
-    Some(DiskProperties {
-        model,
-        serial_number: string_at_offset(&buffer, serial_offset),
-        bus_type: bus_type_from_raw(bus_type_raw),
-        removable,
+    let model: Vec<_> = [SDD_VENDOR_ID_OFFSET, SDD_PRODUCT_ID_OFFSET]
+        .into_iter()
+        .filter_map(text)
+        .collect();
+    Some(DriveProperties {
+        model: (!model.is_empty()).then(|| model.join(" ")),
+        serial_number: text(SDD_SERIAL_NUMBER_OFFSET),
+        bus_type: bus_type_from_raw(ioctl::read_u32_le(descriptor, SDD_BUS_TYPE)?),
+        removable_medium: Some(*descriptor.get(SDD_REMOVABLE_MEDIA)? != 0),
     })
 }
 
@@ -420,33 +242,10 @@ fn extract_string(buffer: &[u8], offset: usize) -> Option<String> {
     }
 }
 
-/// Convert a buffer length to the `u32` expected by `DeviceIoControl`.
-///
-/// # Panics
-///
-/// Panics if `len` exceeds `u32::MAX`; all buffers used in this crate are
-/// small fixed-size stack buffers, so this cannot happen in practice.
-pub(crate) fn ioctl_len(len: usize) -> u32 {
-    u32::try_from(len).expect("IOCTL buffer length fits in u32")
-}
-
-/// Read a little-endian `u32` from `buffer` at `offset`.
-pub(crate) fn read_u32_le(buffer: &[u8], offset: usize) -> Option<u32> {
-    let bytes = buffer.get(offset..offset.checked_add(4)?)?;
-    Some(u32::from_le_bytes(bytes.try_into().ok()?))
-}
-
-/// Read a little-endian `i64` from `buffer` at `offset`.
-pub(crate) fn read_i64_le(buffer: &[u8], offset: usize) -> Option<i64> {
-    let bytes = buffer.get(offset..offset.checked_add(8)?)?;
-    Some(i64::from_le_bytes(bytes.try_into().ok()?))
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        bus_type_from_raw, extract_string, physical_drive_path, read_i64_le, read_u32_le,
-        string_at_offset,
+        bus_type_from_raw, extract_string, parse_descriptor, physical_drive_path, string_at_offset,
     };
     use fsmnt_device::{HostDriveBusType, HostDriveError, HostDriveId};
 
@@ -496,11 +295,18 @@ mod tests {
     }
 
     #[test]
-    fn read_le_helpers() {
-        let buf = [0x78, 0x56, 0x34, 0x12, 0, 0, 0, 0, 0, 0, 0, 0x80];
-        assert_eq!(read_u32_le(&buf, 0), Some(0x1234_5678));
-        assert_eq!(read_i64_le(&buf, 4), Some(i64::MIN));
-        assert_eq!(read_u32_le(&buf, 9), None);
-        assert_eq!(read_i64_le(&buf, 5), None);
+    fn a_descriptor_gives_the_identity_of_the_drive() {
+        let mut descriptor = [0; 64];
+        descriptor[10] = 1;
+        descriptor[12..16].copy_from_slice(&40_u32.to_le_bytes());
+        descriptor[16..20].copy_from_slice(&44_u32.to_le_bytes());
+        descriptor[28..32].copy_from_slice(&11_u32.to_le_bytes());
+        descriptor[40..48].copy_from_slice(b"WD\0\0Blue");
+        let properties = parse_descriptor(&descriptor).expect("a whole descriptor");
+        assert_eq!(properties.model.as_deref(), Some("WD Blue"));
+        assert_eq!(properties.serial_number, None);
+        assert_eq!(properties.bus_type, Some(HostDriveBusType::Sata));
+        assert_eq!(properties.removable_medium, Some(true));
+        assert!(parse_descriptor(&descriptor[..30]).is_none());
     }
 }

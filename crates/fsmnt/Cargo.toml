@@ -45,6 +45,7 @@ fsmnt-device = { workspace = true, features = ["std"] }
 fsmnt-driver-api = { workspace = true, features = ["std"] }
 fsmnt-drivers = { workspace = true, features = ["std"] }
 fsmnt-host = { workspace = true }
+fsmnt-hostfile = { workspace = true }
 fsmnt-image = { workspace = true, features = ["std"] }
 fsmnt-mount = { workspace = true, optional = true }
 fsmnt-proxy = { workspace = true }

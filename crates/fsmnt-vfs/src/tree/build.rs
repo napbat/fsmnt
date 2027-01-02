@@ -1,12 +1,13 @@
 //! Puts entries in any order together to a tree.
 
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
+use fsmnt_parser_core::memory::{OutOfMemory, try_collect};
+
 use super::{FsTree, Info, MAX_DEPTH, NO_PARENT, Node, TreeMetadata, UNKNOWN, to_usize};
-use crate::FsEntryFlags;
+use crate::{FsEntryFlags, FsError, FsResult};
 
 /// The parent of an entry in the root, while the tree is built.
 const ROOT: u32 = u32::MAX - 1;
@@ -28,6 +29,8 @@ pub struct FsTreeBuilder {
     infos: Vec<Info>,
     links: Vec<Link>,
     unreadable: u64,
+    /// Whether an entry is missing because there was no memory for it.
+    is_short: bool,
 }
 
 impl fmt::Debug for FsTreeBuilder {
@@ -49,11 +52,14 @@ impl FsTreeBuilder {
             infos: Vec::new(),
             links: Vec::new(),
             unreadable: 0,
+            is_short: false,
         }
     }
 
     /// Adds the entry `name` of the directory `parent`. Only the `id` of a
     /// directory has a use: links to one file can have the same one.
+    ///
+    /// If an allocation fails, [`finish`](Self::finish) returns the error.
     ///
     /// # Panics
     ///
@@ -63,6 +69,14 @@ impl FsTreeBuilder {
             u32::try_from(self.links.len()).is_ok_and(|index| index < ROOT),
             "a tree has less than 2^32 entries"
         );
+        let is_short = self.is_short
+            || self.links.try_reserve(1).is_err()
+            || self.infos.try_reserve(1).is_err()
+            || self.names.try_reserve(name.len()).is_err();
+        if is_short {
+            self.is_short = true;
+            return;
+        }
         self.links.push(Link { id, parent });
         self.infos.push(Info {
             name_start: self.names.len(),
@@ -88,16 +102,24 @@ impl FsTreeBuilder {
     /// directory is missing, if directories hold each other, or if more than
     /// 4096 directories are above it. The content of a
     /// [system file](FsEntryFlags::SYSTEM_FILE) also gets its flag.
-    #[must_use]
-    pub fn finish(self) -> FsTree {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::OutOfMemory`] if an allocation failed here or in
+    /// [`add`](Self::add).
+    pub fn finish(self) -> FsResult<FsTree> {
         let Self {
             root,
             names,
             mut infos,
             links,
             unreadable,
+            is_short,
         } = self;
-        let mut order = Order::new(root, links, &infos);
+        if is_short {
+            return Err(FsError::OutOfMemory);
+        }
+        let mut order = Order::new(root, links, &infos)?;
         order.place_root();
         let root_count = order.placed.len();
         order.place_content(0);
@@ -125,14 +147,14 @@ impl FsTreeBuilder {
                 infos[to_usize(node.info)].flags |= inherited;
             }
         }
-        FsTree {
+        Ok(FsTree {
             names,
             infos,
             nodes,
             root_count,
             first_orphan,
             unreadable,
-        }
+        })
     }
 }
 
@@ -150,35 +172,35 @@ struct Order {
 }
 
 impl Order {
-    fn new(root: u64, links: Vec<Link>, infos: &[Info]) -> Self {
+    fn new(root: u64, links: Vec<Link>, infos: &[Info]) -> Result<Self, OutOfMemory> {
         let count = links.len();
-        let mut directories: Vec<(u64, u32)> = links
+        let directories = links
             .iter()
             .zip(infos)
             .zip(0_u32..)
             .filter(|((_, info), _)| info.is_dir)
-            .map(|((link, _), index)| (link.id, index))
-            .collect();
+            .map(|((link, _), index)| (link.id, index));
+        let mut directories: Vec<(u64, u32)> = try_collect(directories)?;
         directories.sort_unstable();
 
-        let parents: Vec<u32> = links
-            .iter()
-            .map(|link| {
-                if link.parent == root {
-                    return ROOT;
-                }
-                let first = directories.partition_point(|(id, _)| *id < link.parent);
-                match directories.get(first) {
-                    Some((id, index)) if *id == link.parent => *index,
-                    _ => NO_PARENT,
-                }
-            })
-            .collect();
+        let mut parents = filled(NO_PARENT, count)?;
+        for (place, link) in parents.iter_mut().zip(&links) {
+            if link.parent == root {
+                *place = ROOT;
+                continue;
+            }
+            let first = directories.partition_point(|(id, _)| *id < link.parent);
+            if let Some((id, index)) = directories.get(first)
+                && *id == link.parent
+            {
+                *place = *index;
+            }
+        }
 
         drop((links, directories));
 
-        let mut heads = vec![NO_PARENT; count];
-        let mut next = vec![NO_PARENT; count];
+        let mut heads = filled(NO_PARENT, count)?;
+        let mut next = filled(NO_PARENT, count)?;
         let mut root_head = NO_PARENT;
         // In reverse, so that each list has the order of the links.
         for (index, parent) in parents.iter().enumerate().rev() {
@@ -190,15 +212,18 @@ impl Order {
             next[index] = core::mem::replace(head, to_u32(index));
         }
 
-        Self {
+        let mut placed = Vec::new();
+        placed.try_reserve_exact(count)?;
+        Ok(Self {
             parents,
             heads,
             next,
             root_head,
-            is_placed: vec![false; count],
-            placed: Vec::with_capacity(count),
-        }
+            is_placed: filled(false, count)?,
+            placed,
+        })
     }
+
     /// Places the content of the root.
     fn place_root(&mut self) {
         self.place_list(self.root_head, NO_PARENT);
@@ -257,6 +282,13 @@ impl Order {
             child_count: 0,
         });
     }
+}
+
+fn filled<T: Clone>(value: T, count: usize) -> Result<Vec<T>, OutOfMemory> {
+    let mut values = Vec::new();
+    values.try_reserve_exact(count)?;
+    values.resize(count, value);
+    Ok(values)
 }
 
 fn to_u32(index: usize) -> u32 {

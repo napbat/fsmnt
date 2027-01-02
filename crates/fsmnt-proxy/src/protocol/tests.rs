@@ -3,6 +3,7 @@
 use std::io::{self, Cursor, Read, Write};
 
 use super::{MAX_PATH_LEN, read_request, read_status, write_request};
+use crate::ProxyError;
 
 /// The server side of a connection whose client already sent `input`.
 struct Connection {
@@ -68,7 +69,7 @@ fn both_sides_reject_a_path_that_is_too_long() {
 
     let error = write_request(&mut Vec::new(), &"x".repeat(usize::from(too_long)))
         .expect_err("the client checks the length");
-    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert!(matches!(error, ProxyError::PathTooLong), "{error:?}");
 
     let [low, high] = too_long.to_le_bytes();
     let mut connection = Connection::new(vec![super::OP_OPEN, low, high]);

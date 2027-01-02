@@ -42,13 +42,14 @@ FORMAT_CONSUMERS = frozenset({"fsmnt-drivers", "fsmnt-fuzz"})
 PARSER_CORE = "fsmnt-parser-core"
 TESTKIT = "fsmnt-testkit"
 FOUNDATION_DEPENDENCIES: dict[str, frozenset[str]] = {
-    "fsmnt-vfs": frozenset({PARSER_CORE}),
+    "fsmnt-vfs": frozenset({"fsmnt-hostfile", PARSER_CORE}),
     PARSER_CORE: frozenset(),
     "fsmnt-device": frozenset({PARSER_CORE}),
-    "fsmnt-image": frozenset({"fsmnt-device", PARSER_CORE}),
+    "fsmnt-hostfile": frozenset({PARSER_CORE}),
+    "fsmnt-image": frozenset({"fsmnt-device", "fsmnt-hostfile", PARSER_CORE}),
     "fsmnt-driver-api": frozenset({"fsmnt-device", "fsmnt-vfs", PARSER_CORE}),
     "fsmnt-proxy": frozenset(),
-    "fsmnt-host": frozenset({"fsmnt-device", "fsmnt-proxy"}),
+    "fsmnt-host": frozenset({"fsmnt-device", "fsmnt-hostfile", "fsmnt-proxy"}),
     "fsmnt-mount": frozenset({"fsmnt-vfs"}),
     "fsmnt-cli": frozenset({"fsmnt"}),
 }

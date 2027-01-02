@@ -1,55 +1,72 @@
-//! Shared bounded I/O and path helpers for image readers.
+//! Bounded reads that the formats share.
 
-use std::fs::File;
-use std::io::{self, Read, SeekFrom};
-use std::path::Path;
+use alloc::string::String;
 
-pub(super) const SIGNATURE_LENGTH: usize = 8;
+use fsmnt_parser_core::memory::OutOfMemory;
 
-pub(super) fn seek_position(current: u64, length: u64, position: SeekFrom) -> io::Result<u64> {
-    let target = match position {
-        SeekFrom::Start(offset) => Some(offset),
-        SeekFrom::Current(delta) => current.checked_add_signed(delta),
-        SeekFrom::End(delta) => length.checked_add_signed(delta),
-    };
-    target.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "seek before image start"))
+pub(crate) fn to_u64(length: usize) -> u64 {
+    u64::try_from(length).expect("a buffer length fits u64")
 }
 
-pub(super) fn read_signature(file: &mut File) -> io::Result<Vec<u8>> {
-    let mut signature = vec![0_u8; SIGNATURE_LENGTH];
-    let mut filled = 0;
-    while filled < signature.len() {
-        match file.read(&mut signature[filled..]) {
-            Ok(0) => break,
-            Ok(read) => filled += read,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
-        }
+/// Returns how many of `length` bytes from `offset` are in the same block.
+pub(crate) fn in_block(offset: u64, length: usize, block_size: u64) -> usize {
+    let left = block_size - offset % block_size;
+    usize::try_from(left).map_or(length, |left| left.min(length))
+}
+
+/// Decodes UTF-16 text. Returns `Ok(None)` if it is not valid.
+pub(crate) fn decode_utf16(
+    units: impl Iterator<Item = u16>,
+) -> Result<Option<String>, OutOfMemory> {
+    let mut text = String::new();
+    for character in char::decode_utf16(units) {
+        let Ok(character) = character else {
+            return Ok(None);
+        };
+        text.try_reserve(character.len_utf8())?;
+        text.push(character);
     }
-    signature.truncate(filled);
-    Ok(signature)
+    Ok(Some(text))
 }
 
-pub(super) fn has_extension(path: &Path, extensions: &[&str]) -> bool {
-    path.extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
-            extensions
-                .iter()
-                .any(|candidate| extension.eq_ignore_ascii_case(candidate))
-        })
+/// Returns whether the sector at `offset` is present, and how many of the next
+/// `length` bytes have the same answer. So one read gets many sectors.
+pub(crate) fn sector_run<E>(
+    offset: u64,
+    length: usize,
+    sector_size: u64,
+    mut is_present: impl FnMut(u64) -> Result<bool, E>,
+) -> Result<(bool, usize), E> {
+    let present = is_present(offset)?;
+    let end = offset + to_u64(length);
+    let mut next = offset - offset % sector_size + sector_size;
+    while next < end && is_present(next)? == present {
+        next += sector_size;
+    }
+    let run = usize::try_from(next.min(end) - offset).unwrap_or(length);
+    Ok((present, run))
 }
 
 #[cfg(test)]
 mod tests {
+    use core::convert::Infallible;
+
     use super::*;
 
     #[test]
-    fn seek_rejects_only_positions_before_the_image() {
-        assert_eq!(seek_position(10, 100, SeekFrom::Start(200)).unwrap(), 200);
-        assert_eq!(seek_position(10, 100, SeekFrom::Current(-5)).unwrap(), 5);
-        assert_eq!(seek_position(10, 100, SeekFrom::End(-1)).unwrap(), 99);
-        assert!(seek_position(0, 100, SeekFrom::Current(-1)).is_err());
-        assert!(seek_position(0, 100, SeekFrom::End(-101)).is_err());
+    fn a_read_splits_at_blocks_and_at_changes_of_the_bitmap() {
+        assert_eq!(in_block(1_000, 2_000, 1_024), 24);
+        assert_eq!(in_block(1_024, 2_000, 1_024), 1_024);
+        assert_eq!(in_block(1_024, 952, 1_024), 952);
+
+        // The sectors 0 to 2 are present, and the sector 3 is not.
+        let is_present = |offset| Ok::<_, Infallible>(offset / 512 < 3);
+        for (offset, length, expected) in [
+            (100, 4_000, (true, 1_436)),
+            (100, 50, (true, 50)),
+            (1_536, 4_000, (false, 4_000)),
+        ] {
+            assert_eq!(sector_run(offset, length, 512, is_present), Ok(expected));
+        }
     }
 }

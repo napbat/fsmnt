@@ -10,8 +10,10 @@ use fsmnt_vfs::{FsMetadata, OpenedTarget};
 ///
 /// On a writable volume, all handles of one path share a node. So each program
 /// sees the writes of the others, and a rename reaches each handle. On a
-/// read-only volume, each handle has its own node, so two programs do not
-/// disturb the read position of each other.
+/// read-only volume, each handle has its own node.
+///
+/// A read takes the state only to copy the `target`. It works without the lock, so
+/// two reads of one handle run at the same time.
 pub(super) struct Node {
     state: Mutex<NodeState>,
 }
@@ -22,7 +24,7 @@ pub(super) struct NodeState {
     /// What the object looked like last. This counts after its removal.
     pub(super) metadata: FsMetadata,
     /// The filesystem state. It opens when an operation needs it.
-    pub(super) target: Option<OpenedTarget>,
+    pub(super) target: Option<Arc<OpenedTarget>>,
     /// Whether `target` accepts writes.
     pub(super) writable: bool,
     /// The handles that a program did not close yet.
@@ -35,7 +37,7 @@ impl Node {
     pub(super) fn new(
         path: Box<str>,
         metadata: FsMetadata,
-        target: Option<OpenedTarget>,
+        target: Option<Arc<OpenedTarget>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(NodeState {

@@ -1,11 +1,17 @@
 //! Bounded metadata caching for the read-only Dokan namespace.
 
 use std::collections::{HashMap, VecDeque};
+use std::hash::{BuildHasher as _, RandomState};
+use std::sync::RwLock;
 
 use fsmnt_vfs::FsMetadata;
 
 /// Number of recently observed paths retained across Dokan handles.
 const PATH_CACHE_CAPACITY: usize = 16 * 1024;
+
+/// The number of parts with a lock of their own. Two requests wait for each other
+/// only if one of them adds a path to the part of the other one.
+const PARTS: usize = 16;
 
 /// Result of resolving a path in the immutable mounted namespace.
 #[derive(Clone)]
@@ -16,33 +22,60 @@ pub(super) enum CachedMetadata {
     Missing,
 }
 
-/// FIFO-bounded cache shared by the short-lived handles Windows opens while
-/// browsing a directory.
+/// Bounded cache shared by the short-lived handles Windows opens while browsing a
+/// directory.
 pub(super) struct MetadataCache {
-    entries: HashMap<Box<str>, CachedMetadata>,
-    insertion_order: VecDeque<Box<str>>,
-    capacity: usize,
+    parts: [RwLock<Part>; PARTS],
+    hasher: RandomState,
 }
 
 impl MetadataCache {
     /// Creates a cache with the production capacity.
     pub(super) fn new() -> Self {
-        Self::with_capacity(PATH_CACHE_CAPACITY)
+        Self {
+            parts: std::array::from_fn(|_| {
+                RwLock::new(Part::with_capacity(PATH_CACHE_CAPACITY / PARTS))
+            }),
+            hasher: RandomState::new(),
+        }
     }
 
     /// Returns a detached copy so callers do not retain the cache lock.
     pub(super) fn get(&self, path: &str) -> Option<CachedMetadata> {
-        self.entries.get(path).cloned()
+        self.part(path).read().unwrap().get(path)
     }
 
     /// Remembers metadata obtained from an open or parent-directory listing.
-    pub(super) fn insert_found(&mut self, path: &str, metadata: FsMetadata) {
+    pub(super) fn insert_found(&self, path: &str, metadata: FsMetadata) {
         self.insert(path, CachedMetadata::Found(metadata));
     }
 
     /// Remembers a normal namespace miss, including Windows shell probes.
-    pub(super) fn insert_missing(&mut self, path: &str) {
+    pub(super) fn insert_missing(&self, path: &str) {
         self.insert(path, CachedMetadata::Missing);
+    }
+
+    fn insert(&self, path: &str, value: CachedMetadata) {
+        self.part(path).write().unwrap().insert(path, value);
+    }
+
+    fn part(&self, path: &str) -> &RwLock<Part> {
+        let parts = u64::try_from(PARTS).expect("the number of parts is small");
+        let index = usize::try_from(self.hasher.hash_one(path) % parts);
+        &self.parts[index.expect("the index is less than the number of parts")]
+    }
+}
+
+/// A cache that drops its oldest path first.
+struct Part {
+    entries: HashMap<Box<str>, CachedMetadata>,
+    insertion_order: VecDeque<Box<str>>,
+    capacity: usize,
+}
+
+impl Part {
+    fn get(&self, path: &str) -> Option<CachedMetadata> {
+        self.entries.get(path).cloned()
     }
 
     fn with_capacity(capacity: usize) -> Self {
@@ -74,15 +107,19 @@ impl MetadataCache {
 
 #[cfg(test)]
 mod tests {
-    use super::{CachedMetadata, MetadataCache};
+    use super::{CachedMetadata, Part};
     use fsmnt_vfs::FsMetadata;
+
+    fn found() -> CachedMetadata {
+        CachedMetadata::Found(FsMetadata::default())
+    }
 
     #[test]
     fn evicts_the_oldest_path_at_capacity() {
-        let mut cache = MetadataCache::with_capacity(2);
-        cache.insert_found("one", FsMetadata::default());
-        cache.insert_missing("two");
-        cache.insert_found("three", FsMetadata::default());
+        let mut cache = Part::with_capacity(2);
+        cache.insert("one", found());
+        cache.insert("two", CachedMetadata::Missing);
+        cache.insert("three", found());
 
         assert!(cache.get("one").is_none());
         assert!(matches!(cache.get("two"), Some(CachedMetadata::Missing)));
@@ -91,10 +128,10 @@ mod tests {
 
     #[test]
     fn replaces_an_existing_path_without_evicting_another() {
-        let mut cache = MetadataCache::with_capacity(2);
-        cache.insert_missing("one");
-        cache.insert_missing("two");
-        cache.insert_found("one", FsMetadata::default());
+        let mut cache = Part::with_capacity(2);
+        cache.insert("one", CachedMetadata::Missing);
+        cache.insert("two", CachedMetadata::Missing);
+        cache.insert("one", found());
 
         assert!(matches!(cache.get("one"), Some(CachedMetadata::Found(_))));
         assert!(matches!(cache.get("two"), Some(CachedMetadata::Missing)));

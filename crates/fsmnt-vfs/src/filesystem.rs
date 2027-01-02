@@ -69,9 +69,9 @@ pub trait TargetFilesystem: Send + Sync {
     fn open(&self, path: &str) -> FsResult<OpenedTarget> {
         let metadata = self.metadata(path)?;
         if metadata.is_dir {
-            Ok(OpenedTarget::directory(path, metadata, ()))
+            Ok(OpenedTarget::directory(path, metadata, ())?)
         } else {
-            Ok(OpenedTarget::file(path, metadata, ()))
+            Ok(OpenedTarget::file(path, metadata, ())?)
         }
     }
 

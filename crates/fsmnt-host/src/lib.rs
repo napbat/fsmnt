@@ -12,6 +12,8 @@
 //!
 //! On another system, the crate is empty.
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod common;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -19,9 +21,7 @@ mod macos;
 #[cfg(windows)]
 mod windows;
 
-#[cfg(target_os = "linux")]
-pub use linux::HostDrives;
-#[cfg(target_os = "macos")]
-pub use macos::HostDrives;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub use common::HostDrives;
 #[cfg(windows)]
-pub use windows::{HostDrives, VolumeInfo, enumerate_volumes, find_volumes_for_extent};
+pub use windows::{VolumeInfo, enumerate_volumes, find_volumes_for_extent};

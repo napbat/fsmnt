@@ -8,7 +8,12 @@ mod errno;
 mod handler;
 mod inodes;
 mod volume;
+mod workers;
 
+use std::io;
+use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use fsmnt_vfs::{MountConfig, TargetFilesystem};
@@ -16,8 +21,14 @@ use fuser::MountOption;
 use tracing::debug;
 
 use self::handler::FuseFs;
+use self::workers::Pool;
+use crate::MountError;
 
-/// How often the mount loop re-checks whether the volume is still mounted.
+/// The number of termination signals that the process got. A mount ends when the
+/// number grows, so one signal ends each mount of the process.
+static STOP_REQUESTS: AtomicUsize = AtomicUsize::new(0);
+
+/// How often the mount loop looks for a signal, and for the volume.
 const LIVENESS_POLL: Duration = Duration::from_millis(200);
 
 /// Mounts `fs` as a FUSE volume at `mountpoint`.
@@ -37,69 +48,109 @@ const LIVENESS_POLL: Duration = Duration::from_millis(200);
 ///
 /// # Errors
 ///
-/// Returns an error if `fs` cannot give the access that `config` asks for, the
-/// FUSE session cannot be created (e.g. the
+/// Returns an error if the FUSE session cannot be created (e.g. the
 /// mountpoint does not exist or FUSE is unavailable) or the signal
 /// handler cannot be installed.
-pub fn mount(
-    mut fs: Box<dyn TargetFilesystem>,
+pub(crate) fn mount(
+    fs: Box<dyn TargetFilesystem>,
     mountpoint: &str,
     config: &MountConfig,
     on_mount: impl FnOnce(),
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    config.check_access(&mut *fs)?;
-
+) -> Result<(), MountError> {
     let mut options = fuser::Config::default();
     options.mount_options = mount_options(config);
+    // `fuser` reads requests on several threads only on Linux. Each thread gets its
+    // own queue of the kernel there.
+    let is_threaded = cfg!(target_os = "linux");
+    if is_threaded {
+        options.n_threads = Some(workers::count());
+        options.clone_fd = true;
+    }
+    let pool = (!is_threaded)
+        .then(|| Pool::new(workers::count()))
+        .transpose()
+        .map_err(|error| MountError::Backend(error.into()))?;
 
-    let session = fuser::spawn_mount2(FuseFs::new(fs, config), mountpoint, &options)?;
-    debug!(
-        mountpoint,
-        fsname = config.fsname,
-        volname = config.volname,
-        access = ?config.access,
-        "volume mounted"
-    );
+    let session = fuser::spawn_mount2(FuseFs::new(fs, config, pool), mountpoint, &options)
+        .map_err(|error| mount_error(mountpoint, error))?;
 
     on_mount();
 
-    let (tx, rx) = std::sync::mpsc::channel();
-    ctrlc::set_handler(move || {
-        let _ = tx.send(());
-    })?;
+    let requests = watch_signals().map_err(|error| MountError::Signals(error.into()))?;
 
+    // Looking at the volume too means an unmount from outside this process ends
+    // the mount, instead of leaving it blocked on a signal that never comes.
     loop {
-        match rx.recv_timeout(LIVENESS_POLL) {
-            // A termination signal arrived.
-            Ok(()) => {
-                debug!(mountpoint, "termination signal received, unmounting");
-                break;
-            }
-            // Waking up regularly means an unmount from outside this
-            // process ends the mount too, instead of leaving it blocked
-            // on a signal that will never come.
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if !is_mounted(mountpoint) {
-                    debug!(mountpoint, "volume unmounted from outside this process");
-                    break;
-                }
-            }
-            // No signal can arrive any more; keep watching the volume.
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                if !is_mounted(mountpoint) {
-                    debug!(mountpoint, "volume unmounted from outside this process");
-                    break;
-                }
-                std::thread::sleep(LIVENESS_POLL);
-            }
+        if STOP_REQUESTS.load(Ordering::SeqCst) != requests {
+            debug!(mountpoint, "termination signal received, unmounting");
+            break;
         }
+        if !is_mounted(mountpoint) {
+            debug!(mountpoint, "volume unmounted from outside this process");
+            break;
+        }
+        std::thread::sleep(LIVENESS_POLL);
     }
 
     // Dropping the session unmounts the volume (and is a no-op once it has
     // been unmounted from elsewhere).
     drop(session);
-    debug!(mountpoint, "volume unmounted");
     Ok(())
+}
+
+/// Handles the signals that end a process, and returns the current number of
+/// them. A process has only one handler, so all of its mounts share it.
+fn watch_signals() -> Result<usize, ctrlc::Error> {
+    static IS_WATCHING: Mutex<bool> = Mutex::new(false);
+
+    let mut is_watching = IS_WATCHING.lock().unwrap();
+    if !*is_watching {
+        ctrlc::set_handler(|| {
+            STOP_REQUESTS.fetch_add(1, Ordering::SeqCst);
+        })?;
+        *is_watching = true;
+    }
+    Ok(STOP_REQUESTS.load(Ordering::SeqCst))
+}
+
+/// What the driver needs to be there, if it has a fixed place.
+const DRIVER: Option<&str> = if cfg!(target_os = "linux") {
+    Some("/dev/fuse")
+} else if cfg!(target_os = "macos") {
+    Some("/Library/Filesystems/macfuse.fs")
+} else {
+    None
+};
+
+/// Sorts an error of a mount.
+///
+/// The mount helper tells its reason only as text, so this looks at the mount
+/// point and at the driver first.
+fn mount_error(mountpoint: &str, error: io::Error) -> MountError {
+    let invalid = |source: io::Error| MountError::InvalidMountPoint {
+        mountpoint: mountpoint.to_string(),
+        source: source.into(),
+    };
+    match std::fs::metadata(mountpoint) {
+        Err(source) => return invalid(source),
+        Ok(metadata) if !metadata.is_dir() => {
+            return invalid(io::ErrorKind::NotADirectory.into());
+        }
+        Ok(_) => {}
+    }
+    if DRIVER.is_some_and(|driver| !Path::new(driver).exists()) {
+        return MountError::DriverMissing(error.into());
+    }
+    match error.kind() {
+        // The mount helper is not there.
+        io::ErrorKind::NotFound => MountError::DriverMissing(error.into()),
+        io::ErrorKind::PermissionDenied => MountError::PermissionDenied(error.into()),
+        io::ErrorKind::ResourceBusy => MountError::MountPointInUse {
+            mountpoint: mountpoint.to_string(),
+            source: error.into(),
+        },
+        _ => MountError::Backend(error.into()),
+    }
 }
 
 /// The options that the kernel and the mount helper get.
@@ -146,6 +197,37 @@ const UNMOUNT_HELPERS: &[&[&str]] = &[&["umount"], &["diskutil", "unmount"]];
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 const UNMOUNT_HELPERS: &[&[&str]] = &[&["umount"]];
 
+/// Why no helper unmounted a volume.
+#[derive(Debug, thiserror::Error)]
+struct HelperErrors(Vec<HelperError>);
+
+impl std::fmt::Display for HelperErrors {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (index, error) in self.0.iter().enumerate() {
+            let separator = if index == 0 { "" } else { "; " };
+            write!(f, "{separator}{error}")?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+enum HelperError {
+    #[error("{program}: not installed")]
+    NotInstalled { program: &'static str },
+    #[error("{program}: {source}")]
+    Start {
+        program: &'static str,
+        source: io::Error,
+    },
+    /// The helper tells its reason as text.
+    #[error("{program}: {reason}")]
+    Failed {
+        program: &'static str,
+        reason: String,
+    },
+}
+
 /// Unmounts the FUSE volume at the directory `mountpoint`, from any
 /// process.
 ///
@@ -155,42 +237,49 @@ const UNMOUNT_HELPERS: &[&[&str]] = &[&["umount"]];
 ///
 /// # Errors
 ///
-/// Returns an error if every helper failed, quoting what each of them
-/// reported — typically that nothing is mounted at `mountpoint`, or that
-/// the volume is busy.
-pub fn unmount(mountpoint: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+/// Returns an error if every helper failed. The source quotes what each of them
+/// reported.
+pub(crate) fn unmount(mountpoint: &str) -> Result<(), MountError> {
     let mut failures = Vec::with_capacity(UNMOUNT_HELPERS.len());
 
     for helper in UNMOUNT_HELPERS {
-        let Some((program, args)) = helper.split_first() else {
+        let Some((&program, args)) = helper.split_first() else {
             continue;
         };
-        match std::process::Command::new(program)
+        let result = std::process::Command::new(program)
             .args(args)
             .arg(mountpoint)
-            .output()
-        {
+            .output();
+        let failure = match result {
             Ok(output) if output.status.success() => {
                 debug!(mountpoint, helper = %program, "unmounted");
                 return Ok(());
             }
-            Ok(output) => {
-                let failure = helper_failure(&output);
-                debug!(helper = %program, error = %failure, "unmount helper failed");
-                failures.push(format!("{program}: {failure}"));
+            Ok(output) => HelperError::Failed {
+                program,
+                reason: helper_failure(&output),
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                HelperError::NotInstalled { program }
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                debug!(helper = %program, "unmount helper is not installed");
-                failures.push(format!("{program}: not installed"));
-            }
-            Err(error) => {
-                debug!(helper = %program, error = %error, "unmount helper could not be run");
-                failures.push(format!("{program}: {error}"));
-            }
-        }
+            Err(source) => HelperError::Start { program, source },
+        };
+        debug!(error = %failure, "could not unmount with a helper");
+        failures.push(failure);
     }
 
-    Err(format!("failed to unmount {mountpoint} ({})", failures.join("; ")).into())
+    let source = HelperErrors(failures).into();
+    // The path of a volume whose process is gone gives an error, and something is
+    // still mounted there.
+    let is_mounted = is_mounted(mountpoint)
+        || std::fs::metadata(mountpoint)
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotConnected);
+    let mountpoint = mountpoint.to_string();
+    Err(if is_mounted {
+        MountError::Refused { mountpoint, source }
+    } else {
+        MountError::NotMounted { mountpoint, source }
+    })
 }
 
 /// Describes why an unmount helper failed, preferring its own message.
@@ -211,18 +300,17 @@ fn helper_failure(output: &std::process::Output) -> String {
 /// compares.  When the parent directory cannot be inspected the answer is
 /// `true`, so a caller waiting for an unmount keeps waiting rather than
 /// giving up on an unreadable path.
-#[must_use]
-pub fn is_mounted(mountpoint: &str) -> bool {
+pub(crate) fn is_mounted(mountpoint: &str) -> bool {
     use std::os::unix::fs::MetadataExt;
 
-    let path = std::path::Path::new(mountpoint);
+    let path = Path::new(mountpoint);
     let Ok(mounted) = std::fs::metadata(path) else {
         return false;
     };
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
+        .unwrap_or_else(|| Path::new("."));
     match std::fs::metadata(parent) {
         Ok(parent) => parent.dev() != mounted.dev(),
         Err(_) => true,

@@ -1,6 +1,8 @@
-use std::io::{self, Cursor, Read, Seek, SeekFrom};
+use std::io;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use nostdio::NoProgress;
+use fsmnt_parser_core::io::{NoProgress, ReadAt, WriteAt};
 use sha2::{Digest as _, Sha256};
 
 use super::{BLOCK, CopyError, copy_media, to_u64};
@@ -9,15 +11,14 @@ const SECTOR: usize = 512;
 
 /// Fails each read that touches a bad sector, as a drive does.
 struct Drive {
-    media: Cursor<Vec<u8>>,
+    media: Vec<u8>,
     bad: Vec<u64>,
-    reads: usize,
+    reads: AtomicUsize,
 }
 
-impl Read for Drive {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.reads += 1;
-        let start = self.media.position();
+impl ReadAt for Drive {
+    fn read_at(&self, start: u64, buffer: &mut [u8]) -> io::Result<usize> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
         let end = start + to_u64(buffer.len());
         let sector = to_u64(SECTOR);
         if self
@@ -27,13 +28,49 @@ impl Read for Drive {
         {
             return Err(io::Error::other("bad sector"));
         }
-        self.media.read(buffer)
+        self.media.read_at(start, buffer)
+    }
+
+    fn size(&self) -> io::Result<u64> {
+        self.media.size()
     }
 }
 
-impl Seek for Drive {
-    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
-        self.media.seek(position)
+/// Memory that counts the bytes that it gets.
+struct Target {
+    media: Mutex<Vec<u8>>,
+    written: AtomicUsize,
+}
+
+impl Target {
+    fn new(length: usize) -> Self {
+        Self {
+            media: Mutex::new(vec![0; length]),
+            written: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl ReadAt for Target {
+    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
+        self.media.lock().expect("media").read_at(offset, buffer)
+    }
+
+    fn size(&self) -> io::Result<u64> {
+        self.media.lock().expect("media").size()
+    }
+}
+
+impl WriteAt for Target {
+    fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<usize> {
+        self.written.fetch_add(data.len(), Ordering::Relaxed);
+        let start = usize::try_from(offset).expect("offset");
+        self.media.lock().expect("media")[start..start + data.len()].copy_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -49,9 +86,9 @@ fn media() -> Vec<u8> {
 
 fn drive(bad: &[u64]) -> Drive {
     Drive {
-        media: Cursor::new(media()),
+        media: media(),
         bad: bad.to_vec(),
-        reads: 0,
+        reads: AtomicUsize::new(0),
     }
 }
 
@@ -60,7 +97,7 @@ fn a_bad_sector_costs_only_itself() {
     let sector = to_u64(SECTOR);
     let last = to_u64(2 * BLOCK / SECTOR) + 3;
     let bad = [5, 6, 900, last];
-    let mut source = drive(&bad);
+    let source = drive(&bad);
     let mut expected = media();
     for index in bad {
         let start = usize::try_from(index * sector).expect("offset");
@@ -69,10 +106,10 @@ fn a_bad_sector_costs_only_itself() {
     }
     let length = to_u64(expected.len());
 
-    let mut copy = Cursor::new(Vec::new());
-    let report = copy_media(&mut source, length, 512, &mut copy, false, &mut NoProgress)
+    let copy = Target::new(expected.len());
+    let report = copy_media(&source, length, 512, Some(&copy), false, &mut NoProgress)
         .expect("a bad sector is no error");
-    assert!(copy.into_inner() == expected);
+    assert!(copy.media.into_inner().expect("media") == expected);
     assert_eq!(
         report.unreadable,
         [
@@ -84,45 +121,25 @@ fn a_bad_sector_costs_only_itself() {
     assert_eq!(report.unreadable_bytes(), 3 * sector + 100);
     assert_eq!(report.sha256[..], Sha256::digest(&expected)[..]);
     // Each bad place costs about two reads for each halving of a block.
-    assert!(source.reads < 120, "{} reads", source.reads);
+    let reads = source.reads.into_inner();
+    assert!(reads < 120, "{reads} reads");
 }
 
 #[test]
 fn zeros_are_not_written_if_the_target_has_them() {
-    struct Target {
-        media: Cursor<Vec<u8>>,
-        written: usize,
-    }
-    impl io::Write for Target {
-        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-            self.written += buffer.len();
-            self.media.write(buffer)
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    impl Seek for Target {
-        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
-            self.media.seek(position)
-        }
-    }
     let media = media();
-    let mut target = Target {
-        media: Cursor::new(vec![0; media.len()]),
-        written: 0,
-    };
+    let target = Target::new(media.len());
     copy_media(
-        &mut drive(&[]),
+        &drive(&[]),
         to_u64(media.len()),
         512,
-        &mut target,
+        Some(&target),
         true,
         &mut NoProgress,
     )
     .expect("copy");
-    assert!(target.media.into_inner() == media);
-    assert_eq!(target.written, media.len() - BLOCK);
+    assert!(target.media.into_inner().expect("media") == media);
+    assert_eq!(target.written.into_inner(), media.len() - BLOCK);
 }
 
 #[test]
@@ -134,14 +151,7 @@ fn the_caller_sees_the_progress_and_can_cancel() {
         reports.push(done);
         done == 0
     };
-    let result = copy_media(
-        &mut drive(&[]),
-        length,
-        512,
-        &mut Cursor::new(Vec::new()),
-        false,
-        &mut progress,
-    );
+    let result = copy_media(&drive(&[]), length, 512, None, false, &mut progress);
     assert!(matches!(result, Err(CopyError::Cancelled)), "{result:?}");
     assert_eq!(reports, [0, to_u64(BLOCK)]);
 }

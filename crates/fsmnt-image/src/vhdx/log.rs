@@ -1,15 +1,17 @@
 //! Read-only VHDX transaction-log replay into a bounded in-memory overlay.
 
-use std::cmp::Reverse;
-use std::collections::HashMap;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use alloc::borrow::Cow;
+use alloc::vec::Vec;
+use core::cmp::Reverse;
 
-use fsmnt_parser_core::crc32c;
+use fsmnt_parser_core::bytes::{le_u32, le_u64};
+use fsmnt_parser_core::io::ReadAt;
+use fsmnt_parser_core::memory::{OutOfMemory, try_push, try_zeroed};
 use tracing::debug;
 
 use super::VhdxError;
-use super::format::{Guid, Header, LOG_SECTOR_SIZE, MIB, guid_at, le_u32, le_u64};
+use super::format::{Guid, Header, LOG_SECTOR_SIZE, MIB, checksum, guid_at};
+use crate::ImageError;
 
 const MAX_LOG_LENGTH: usize = 256 * 1024 * 1024;
 const ENTRY_HEADER_SIZE: usize = 64;
@@ -77,51 +79,48 @@ struct EntryInfo {
 }
 
 pub(super) fn build_overlay(
-    file: &mut File,
+    reader: &impl ReadAt,
     header: &Header,
     file_length: u64,
-) -> Result<LogOverlay, VhdxError> {
-    if header.log_guid == [0_u8; 16] {
+) -> Result<LogOverlay, ImageError> {
+    if header.log_guid.is_zero() {
         return Ok(LogOverlay::clean(file_length));
     }
     if header.log_length == 0 {
-        return Err(VhdxError::Invalid(
-            "VHDX header has a log GUID but no log region",
-        ));
+        return Err(VhdxError::Invalid("VHDX header has a log GUID but no log region").into());
     }
     let log_length = usize::try_from(header.log_length).map_err(|_| VhdxError::OutOfBounds)?;
     if log_length > MAX_LOG_LENGTH || !log_length.is_multiple_of(LOG_SECTOR_SIZE) {
-        return Err(VhdxError::Invalid("invalid VHDX log length"));
+        return Err(VhdxError::Invalid("invalid VHDX log length").into());
     }
     let log_end = header
         .log_offset
         .checked_add(u64::from(header.log_length))
         .ok_or(VhdxError::OutOfBounds)?;
     if log_end > file_length {
-        return Err(VhdxError::OutOfBounds);
+        return Err(VhdxError::OutOfBounds.into());
     }
-    let mut log = vec![0_u8; log_length];
-    read_exact_at(file, header.log_offset, &mut log)?;
+    let mut log = try_zeroed(log_length)?;
+    reader.read_exact_at(header.log_offset, &mut log)?;
 
     let entries = scan_valid_entries(&log, header.log_guid)?;
-    let active = find_active_sequence(&entries, log.len())
+    let (tail, count) = find_active_sequence(&entries, log.len())?
         .ok_or(VhdxError::Invalid("no valid active VHDX log sequence"))?;
-    let head = active
-        .last()
-        .ok_or(VhdxError::Invalid("active VHDX log sequence is empty"))?;
+    let mut runs = Vec::new();
+    let mut head = tail;
+    for entry in entry_chain(&entries, tail, log.len()).take(count) {
+        append_entry_runs(&log, entry, &mut runs)?;
+        head = entry;
+    }
     if file_length < head.flushed_file_offset {
         return Err(VhdxError::Invalid(
             "VHDX file is shorter than the active log's flushed length",
-        ));
-    }
-
-    let mut runs = Vec::new();
-    for entry in &active {
-        append_entry_runs(&log, entry, &mut runs)?;
+        )
+        .into());
     }
     let effective_file_length = file_length.max(head.last_file_offset);
     debug!(
-        entries = active.len(),
+        entries = count,
         runs = runs.len(),
         effective_file_length,
         "replayed the VHDX log into an in-memory overlay"
@@ -132,11 +131,9 @@ pub(super) fn build_overlay(
     })
 }
 
-fn scan_valid_entries(
-    log: &[u8],
-    expected_guid: Guid,
-) -> Result<HashMap<usize, EntryInfo>, VhdxError> {
-    let mut entries = HashMap::new();
+/// Returns the valid entries of a log, sorted by their offsets.
+fn scan_valid_entries(log: &[u8], expected_guid: Guid) -> Result<Vec<EntryInfo>, ImageError> {
+    let mut entries = Vec::new();
     let mut unchecked = log.len().saturating_mul(LOG_SEARCH_FACTOR);
     for offset in (0..log.len()).step_by(LOG_SECTOR_SIZE) {
         let Some(entry_length) = stated_entry_length(log, offset) else {
@@ -145,11 +142,20 @@ fn scan_valid_entries(
         unchecked = unchecked
             .checked_sub(entry_length)
             .ok_or(VhdxError::Invalid("too many VHDX log entries overlap"))?;
-        if let Some(entry) = validate_entry(log, offset, entry_length, expected_guid) {
-            entries.insert(offset, entry);
+        let entry = circular_bytes(log, offset, entry_length)?;
+        if let Some(entry) =
+            entry.and_then(|entry| validate_entry(&entry, offset, log.len(), expected_guid))
+        {
+            try_push(&mut entries, entry)?;
         }
     }
     Ok(entries)
+}
+
+/// Finds the entry at `offset`.
+fn entry_at(entries: &[EntryInfo], offset: usize) -> Option<&EntryInfo> {
+    let index = entries.binary_search_by_key(&offset, |entry| entry.offset);
+    entries.get(index.ok()?)
 }
 
 /// The length of the entry at `offset`, when the sector there has an entry
@@ -166,38 +172,36 @@ fn stated_entry_length(log: &[u8], offset: usize) -> Option<usize> {
     .then_some(entry_length)
 }
 
+/// Reads the header of `entry`, which starts at `offset` in the log.
 fn validate_entry(
-    log: &[u8],
+    entry: &[u8],
     offset: usize,
-    entry_length: usize,
+    log_length: usize,
     expected_guid: Guid,
 ) -> Option<EntryInfo> {
-    let mut entry = circular_bytes(log, offset, entry_length)?;
-    let stored_checksum = le_u32(&entry, 4);
-    entry[4..8].fill(0);
-    if crc32c(&entry) != stored_checksum {
+    if checksum(entry, 4) != le_u32(entry, 4) {
         return None;
     }
-    if guid_at(&entry, 32) != expected_guid {
+    if guid_at(entry, 32) != expected_guid {
         return None;
     }
-    let tail = usize::try_from(le_u32(&entry, 12)).ok()?;
-    let sequence = le_u64(&entry, 16);
-    let flushed_file_offset = le_u64(&entry, 48);
-    let last_file_offset = le_u64(&entry, 56);
+    let tail = usize::try_from(le_u32(entry, 12)).ok()?;
+    let sequence = le_u64(entry, 16);
+    let flushed_file_offset = le_u64(entry, 48);
+    let last_file_offset = le_u64(entry, 56);
     if sequence == 0
-        || tail >= log.len()
+        || tail >= log_length
         || !tail.is_multiple_of(LOG_SECTOR_SIZE)
-        || le_u32(&entry, 28) != 0
+        || le_u32(entry, 28) != 0
         || !flushed_file_offset.is_multiple_of(MIB)
         || !last_file_offset.is_multiple_of(MIB)
     {
         return None;
     }
-    validate_descriptors(&entry, sequence)?;
+    validate_descriptors(entry, sequence)?;
     Some(EntryInfo {
         offset,
-        length: entry_length,
+        length: entry.len(),
         tail,
         sequence,
         flushed_file_offset,
@@ -260,19 +264,21 @@ fn validate_descriptors(entry: &[u8], sequence: u64) -> Option<()> {
 }
 
 /// Finds the newest entry that a complete chain of entries connects to its
-/// tail, and returns that chain in replay order.
+/// tail. Returns the tail and the number of entries in the chain.
 fn find_active_sequence(
-    entries: &HashMap<usize, EntryInfo>,
+    entries: &[EntryInfo],
     log_length: usize,
-) -> Option<Vec<EntryInfo>> {
-    let mut heads: Vec<&EntryInfo> = entries.values().collect();
+) -> Result<Option<(&EntryInfo, usize)>, OutOfMemory> {
+    let mut heads: Vec<&EntryInfo> = Vec::new();
+    heads.try_reserve_exact(entries.len())?;
+    heads.extend(entries);
     heads.sort_unstable_by_key(|head| (Reverse(head.sequence), head.offset));
 
     // The newest head of an intact log is complete, so the first walk finds
     // the sequence.
     let mut steps = entries.len().saturating_mul(LOG_SEARCH_FACTOR);
     for head in heads {
-        let Some(tail) = entries.get(&head.tail) else {
+        let Some(tail) = entry_at(entries, head.tail) else {
             continue;
         };
         // Each entry adds one to the sequence number of the one before it.
@@ -285,45 +291,40 @@ fn find_active_sequence(
         else {
             continue;
         };
-        steps = steps.checked_sub(count)?;
-        if let Some(chain) = entry_chain(entries, tail, count, log_length)
-            && chain.last().is_some_and(|last| last.offset == head.offset)
+        let Some(left) = steps.checked_sub(count) else {
+            return Ok(None);
+        };
+        steps = left;
+        let mut chain = entry_chain(entries, tail, log_length);
+        if chain
+            .nth(count - 1)
+            .is_some_and(|last| last.offset == head.offset)
         {
-            return Some(chain);
+            return Ok(Some((tail, count)));
         }
     }
-    None
+    Ok(None)
 }
 
-/// Follows `count` adjacent entries with ascending sequence numbers.
-fn entry_chain(
-    entries: &HashMap<usize, EntryInfo>,
-    tail: &EntryInfo,
-    count: usize,
+/// Follows adjacent entries with ascending sequence numbers.
+fn entry_chain<'a>(
+    entries: &'a [EntryInfo],
+    tail: &'a EntryInfo,
     log_length: usize,
-) -> Option<Vec<EntryInfo>> {
-    let mut chain = Vec::new();
-    let mut entry = tail;
-    loop {
-        chain.push(entry.clone());
-        if chain.len() == count {
-            return Some(chain);
-        }
+) -> impl Iterator<Item = &'a EntryInfo> {
+    core::iter::successors(Some(tail), move |entry| {
         let next = entry.offset.checked_add(entry.length)? % log_length;
-        let following = entries.get(&next)?;
-        if entry.sequence.checked_add(1) != Some(following.sequence) {
-            return None;
-        }
-        entry = following;
-    }
+        let following = entry_at(entries, next)?;
+        (entry.sequence.checked_add(1) == Some(following.sequence)).then_some(following)
+    })
 }
 
 fn append_entry_runs(
     log: &[u8],
     info: &EntryInfo,
     runs: &mut Vec<OverlayRun>,
-) -> Result<(), VhdxError> {
-    let entry = circular_bytes(log, info.offset, info.length).ok_or(VhdxError::OutOfBounds)?;
+) -> Result<(), ImageError> {
+    let entry = circular_bytes(log, info.offset, info.length)?.ok_or(VhdxError::OutOfBounds)?;
     let descriptor_count =
         usize::try_from(le_u32(&entry, 24)).map_err(|_| VhdxError::OutOfBounds)?;
     let data_offset = descriptor_sector_count(descriptor_count)
@@ -343,22 +344,26 @@ fn append_entry_runs(
                     )
                     .ok_or(VhdxError::OutOfBounds)?;
                 let sector = &entry[sector_offset..sector_offset + LOG_SECTOR_SIZE];
-                let mut restored = vec![0_u8; LOG_SECTOR_SIZE];
+                let mut restored = try_zeroed(LOG_SECTOR_SIZE)?;
                 restored[..8].copy_from_slice(&descriptor[8..16]);
                 restored[8..LOG_SECTOR_SIZE - 4].copy_from_slice(&sector[8..LOG_SECTOR_SIZE - 4]);
                 restored[LOG_SECTOR_SIZE - 4..].copy_from_slice(&descriptor[4..8]);
-                runs.push(OverlayRun::Data {
+                let run = OverlayRun::Data {
                     offset: le_u64(descriptor, 16),
                     bytes: restored,
-                });
+                };
+                try_push(runs, run)?;
                 data_index += 1;
             }
-            b"zero" => runs.push(OverlayRun::Zero {
-                offset: le_u64(descriptor, 16),
-                length: le_u64(descriptor, 8),
-            }),
+            b"zero" => {
+                let run = OverlayRun::Zero {
+                    offset: le_u64(descriptor, 16),
+                    length: le_u64(descriptor, 8),
+                };
+                try_push(runs, run)?;
+            }
             _ => {
-                return Err(VhdxError::Invalid("invalid descriptor in active VHDX log"));
+                return Err(VhdxError::Invalid("invalid descriptor in active VHDX log").into());
             }
         }
     }
@@ -395,18 +400,25 @@ fn circular_range(log: &[u8], offset: usize, length: usize) -> Option<&[u8]> {
     }
 }
 
-fn circular_bytes(log: &[u8], offset: usize, length: usize) -> Option<Vec<u8>> {
+/// Returns a range that can go past the end of the log and continue at its start.
+/// Only such a range needs a copy.
+fn circular_bytes(
+    log: &[u8],
+    offset: usize,
+    length: usize,
+) -> Result<Option<Cow<'_, [u8]>>, OutOfMemory> {
     if length > log.len() || offset >= log.len() {
-        return None;
+        return Ok(None);
     }
     if let Some(bytes) = circular_range(log, offset, length) {
-        return Some(bytes.to_vec());
+        return Ok(Some(bytes.into()));
     }
     let first_length = log.len() - offset;
-    let mut bytes = Vec::with_capacity(length);
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(length)?;
     bytes.extend_from_slice(&log[offset..]);
     bytes.extend_from_slice(&log[..length - first_length]);
-    Some(bytes)
+    Ok(Some(bytes.into()))
 }
 
 fn patch_data(buffer: &mut [u8], read_start: u64, read_end: u64, run_start: u64, bytes: &[u8]) {
@@ -438,13 +450,10 @@ fn patch_zero(buffer: &mut [u8], read_start: u64, read_end: u64, run_start: u64,
     }
 }
 
-fn read_exact_at(file: &mut File, offset: u64, buffer: &mut [u8]) -> std::io::Result<()> {
-    file.seek(SeekFrom::Start(offset))?;
-    file.read_exact(buffer)
-}
-
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+
     use super::*;
 
     fn data_log_entry(log_guid: Guid, file_offset: u64) -> Vec<u8> {
@@ -460,7 +469,7 @@ mod tests {
         entry[12..16].copy_from_slice(&0_u32.to_le_bytes());
         entry[16..24].copy_from_slice(&SEQUENCE.to_le_bytes());
         entry[24..28].copy_from_slice(&1_u32.to_le_bytes());
-        entry[32..48].copy_from_slice(&log_guid);
+        entry[32..48].copy_from_slice(&log_guid.0);
         entry[48..56].copy_from_slice(&(8 * MIB).to_le_bytes());
         entry[56..64].copy_from_slice(&(8 * MIB).to_le_bytes());
 
@@ -484,8 +493,8 @@ mod tests {
                 .expect("low sequence bits fit u32")
                 .to_le_bytes(),
         );
-        let checksum = crc32c(&entry);
-        entry[4..8].copy_from_slice(&checksum.to_le_bytes());
+        let sum = checksum(&entry, 4);
+        entry[4..8].copy_from_slice(&sum.to_le_bytes());
         entry
     }
 
@@ -502,31 +511,36 @@ mod tests {
     }
 
     /// An entry of one sector at sector `index` of a log.
-    fn one_sector_entry(index: usize, sequence: u64, tail_index: usize) -> (usize, EntryInfo) {
+    fn one_sector_entry(index: usize, sequence: u64, tail_index: usize) -> EntryInfo {
         let offset = index * LOG_SECTOR_SIZE;
-        let info = EntryInfo {
+        EntryInfo {
             offset,
             length: LOG_SECTOR_SIZE,
             tail: tail_index * LOG_SECTOR_SIZE,
             sequence,
             flushed_file_offset: 0,
             last_file_offset: 0,
-        };
-        (offset, info)
+        }
     }
 
     #[test]
     fn the_active_sequence_is_the_newest_complete_chain() {
         // Sectors 2, 3 and 0 hold entries 5 to 7, and the log wraps. Entry 9
         // is newer, but nothing connects it to its tail.
-        let entries = HashMap::from([
-            one_sector_entry(2, 5, 2),
-            one_sector_entry(3, 6, 2),
+        let entries = [
             one_sector_entry(0, 7, 3),
             one_sector_entry(1, 9, 3),
-        ]);
-        let chain = find_active_sequence(&entries, 4 * LOG_SECTOR_SIZE).expect("active sequence");
-        let sequences: Vec<u64> = chain.iter().map(|entry| entry.sequence).collect();
+            one_sector_entry(2, 5, 2),
+            one_sector_entry(3, 6, 2),
+        ];
+        let length = 4 * LOG_SECTOR_SIZE;
+        let (tail, count) = find_active_sequence(&entries, length)
+            .expect("memory")
+            .expect("active sequence");
+        let sequences: Vec<u64> = entry_chain(&entries, tail, length)
+            .take(count)
+            .map(|entry| entry.sequence)
+            .collect();
         assert_eq!(sequences, [6, 7]);
     }
 
@@ -535,10 +549,11 @@ mod tests {
         // Entry n + 1 follows entry n, and each tail names a newer entry. A
         // search that starts at each entry takes cubic time.
         const COUNT: usize = 60_000;
-        let entries: HashMap<_, _> = (0..COUNT)
+        let entries: Vec<_> = (0..COUNT)
             .map(|index| one_sector_entry(index, index as u64 + 1, index + 1))
             .collect();
-        assert!(find_active_sequence(&entries, 2 * COUNT * LOG_SECTOR_SIZE).is_none());
+        let found = find_active_sequence(&entries, 2 * COUNT * LOG_SECTOR_SIZE);
+        assert!(found.expect("memory").is_none());
     }
 
     #[test]
@@ -551,8 +566,8 @@ mod tests {
             sector[8..12].copy_from_slice(&length.to_le_bytes());
         }
         assert!(matches!(
-            scan_valid_entries(&log, [0x42; 16]),
-            Err(VhdxError::Invalid(_))
+            scan_valid_entries(&log, Guid([0x42; 16])),
+            Err(ImageError::Vhdx(VhdxError::Invalid(_)))
         ));
     }
 
@@ -579,12 +594,12 @@ mod tests {
     #[test]
     fn validates_and_reconstructs_a_data_log_entry() {
         const FILE_OFFSET: u64 = 4 * MIB;
-        let log_guid = [0x42; 16];
+        let log_guid = Guid([0x42; 16]);
         let entry = data_log_entry(log_guid, FILE_OFFSET);
         let info = validate_entry(&entry, 0, entry.len(), log_guid).expect("valid log entry");
         let entries = scan_valid_entries(&entry, log_guid).expect("scan the log");
-        let sequence = find_active_sequence(&entries, entry.len()).expect("active log sequence");
-        assert_eq!(sequence.len(), 1);
+        let active = find_active_sequence(&entries, entry.len()).expect("memory");
+        assert_eq!(active.expect("active log sequence").1, 1);
 
         let mut runs = Vec::new();
         append_entry_runs(&entry, &info, &mut runs).expect("reconstruct log write");

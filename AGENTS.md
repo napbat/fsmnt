@@ -58,6 +58,8 @@ The root `Cargo.toml` is only the workspace. From the lowest layer to the highes
 - `fsmnt-device`: the bytes of a disk. It holds the drive traits, the partition readers, the readers
   for damaged media, and `AssembledVolume` for a volume over several disks. It re-exports the
   device-facing parsing API of `fsmnt-parser-core`.
+- `fsmnt-hostfile`: `HostFile`, a file or a device of the host that many threads read at the same
+  time.
 - `fsmnt-image`: the readers and the writer of disk images.
 - `fsmnt-driver-api`: `FilesystemDriver` and `DriverRegistry`, the plug-in point for drivers.
 - `fsmnt-drivers`: the drivers for the formats of this repository.
@@ -83,8 +85,8 @@ The root `Cargo.toml` is only the workspace. From the lowest layer to the highes
 - `fsmnt-drivers` translates the errors, paths, metadata and readers of a parser. Only this crate and
   `fsmnt-fuzz` depend on a format crate.
 - Each crate up to `fsmnt-drivers` and `fsmnt-image` also serves inside the driver of an operating
-  system, so it is `no_std` (see [Crates without std](#crates-without-std)). `fsmnt-proxy`,
-  `fsmnt-host`, `fsmnt-mount`, `fsmnt` and `fsmnt-cli` need a host.
+  system, so it is `no_std` (see [Crates without std](#crates-without-std)). `fsmnt-hostfile`,
+  `fsmnt-proxy`, `fsmnt-host`, `fsmnt-mount`, `fsmnt` and `fsmnt-cli` need a host.
 - Only `[dev-dependencies]` name `fsmnt-testkit`.
 
 A platform crate compiles to an empty library on the other systems. Put its dependencies in

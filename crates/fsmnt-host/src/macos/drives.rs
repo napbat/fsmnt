@@ -16,18 +16,17 @@
 //! to the default `fsmnt-proxy-server`, which passes back a read-only file
 //! descriptor.
 
-use std::fs::{self, File};
-use std::io::BufReader;
+use std::fs;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use fsmnt_device::{
-    HostDriveBusType, HostDriveEnumerator, HostDriveError, HostDriveId, HostDriveInfo,
-    HostDriveResult,
+    HostDriveEnumerator, HostDriveError, HostDriveId, HostDriveInfo, HostDriveResult,
 };
-use fsmnt_proxy::open_with_proxy_fallback;
-use tracing::debug;
+use fsmnt_hostfile::HostFile;
 
+use crate::HostDrives;
+use crate::common::{log_drives, open_device, set_access_error};
 use crate::macos::iokit;
 
 // ---------------------------------------------------------------------------
@@ -39,34 +38,7 @@ const DKIOCGETBLOCKSIZE: libc::c_ulong = 0x4004_6418;
 // _IOR('d', 25, uint64_t) → direction=IOC_OUT(0x40), size=8, group='d'(0x64), nr=25(0x19)
 const DKIOCGETBLOCKCOUNT: libc::c_ulong = 0x4008_6419;
 
-/// macOS host drive enumerator.
-///
-/// Implements the [`HostDriveEnumerator`] trait for macOS systems.
-/// Drive IDs are BSD device names like `"disk0"`, `"disk1"`, etc.
-///
-/// Drive geometry is obtained via `ioctl` (`DKIOCGETBLOCKSIZE`,
-/// `DKIOCGETBLOCKCOUNT`).  Device properties (model, serial, bus type)
-/// are obtained via the `IOKit` framework.
-#[derive(Debug)]
-pub struct HostDrives;
-
 impl HostDrives {
-    /// Open a physical drive for **read-only** raw access by path
-    /// (e.g., `"/dev/disk0"`).
-    ///
-    /// Uses `O_RDONLY | O_NONBLOCK` to prevent the kernel from triggering
-    /// automount or media checks — forensically safe. If a direct open is
-    /// denied, it tries the default `fsmnt-proxy-server`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`HostDriveError::AccessDenied`] if permission is denied,
-    /// [`HostDriveError::NotFound`] if the device does not exist, or
-    /// [`HostDriveError::Io`] for other I/O failures.
-    pub fn open_drive_path(path: &str) -> HostDriveResult<BufReader<File>> {
-        Ok(BufReader::new(open_device(path)?))
-    }
-
     /// Open a raw volume (partition slice) for **read-only** access.
     ///
     /// Accepts a BSD slice name such as `"disk0s1"` or `"disk0s2"` and opens
@@ -83,7 +55,7 @@ impl HostDrives {
     /// partition slice name or the device does not exist,
     /// [`HostDriveError::AccessDenied`] if permission is denied, or
     /// [`HostDriveError::Io`] for other I/O failures.
-    pub fn open_raw_volume(slice: &str) -> HostDriveResult<BufReader<File>> {
+    pub fn open_raw_volume(slice: &str) -> HostDriveResult<HostFile> {
         let name = slice
             .strip_prefix("/dev/r")
             .or_else(|| slice.strip_prefix("/dev/"))
@@ -98,16 +70,16 @@ impl HostDrives {
         // Prefer the raw character device.
         let raw_path = format!("/dev/r{name}");
         if Path::new(&raw_path).exists() {
-            return Ok(BufReader::new(open_device(&raw_path)?));
+            return open_device(&raw_path);
         }
 
         let block_path = format!("/dev/{name}");
-        Ok(BufReader::new(open_device(&block_path)?))
+        open_device(&block_path)
     }
 }
 
 impl HostDriveEnumerator for HostDrives {
-    type Reader = File;
+    type Reader = HostFile;
 
     fn enumerate_drives() -> HostDriveResult<Vec<HostDriveInfo>> {
         let mut drives = Vec::new();
@@ -134,16 +106,7 @@ impl HostDriveEnumerator for HostDrives {
 
         drives.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
 
-        debug!(count = drives.len(), "enumerated physical drives");
-        for drive in &drives {
-            debug!(
-                drive = %drive.id,
-                size_bytes = ?drive.size_bytes,
-                accessible = drive.accessible,
-                "physical drive"
-            );
-        }
-
+        log_drives(&drives);
         Ok(drives)
     }
 
@@ -162,67 +125,25 @@ impl HostDriveEnumerator for HostDrives {
         // seek(End(0)) returns 0 on macOS block devices — ioctls are the
         // only reliable way.
         match open_device(&info.path.to_string_lossy()) {
-            Ok(file) => {
+            Ok(device) => {
                 info.accessible = true;
-                let fd = file.as_raw_fd();
-                if let Some(block_size) = ioctl_get_block_size(fd) {
-                    info = info.with_sector_size(block_size);
-                    if let Some(block_count) = ioctl_get_block_count(fd) {
-                        info = info.with_size(block_count * u64::from(block_size));
-                    }
-                }
+                info.sector_size = ioctl_get_block_size(device.file().as_raw_fd());
+                info.size_bytes = device_length(&device);
             }
-            Err(HostDriveError::AccessDenied) => {
-                info = info.with_error("Access denied (start fsmnt-proxy-server as root)");
-            }
-            Err(e) => {
-                info = info.with_error(&format!("I/O error: {e}"));
-            }
+            Err(error) => set_access_error(&mut info, &error),
         }
 
         // Query IOKit for hardware metadata (model, serial, bus type).
-        if let Some(props) = iokit::disk_properties(name) {
-            if let Some(model) = props.model {
-                info = info.with_model(model);
-            }
-            if let Some(serial) = props.serial_number {
-                info = info.with_serial(serial);
-            }
-            if let Some(bus) = props.bus_type {
-                info = info.with_bus_type(bus);
-            }
-            // IOKit's "Removable" refers to removable *media* (e.g. CD,
-            // SD card), not removable devices.  USB-attached drives report
-            // Removable=false even though the device itself is removable.
-            // Override: any USB-bus drive is removable.
-            let removable =
-                props.removable.unwrap_or(false) || props.bus_type == Some(HostDriveBusType::Usb);
-            info = info.with_removable(removable);
+        if let Some(disk) = iokit::disk_properties(name) {
+            disk.drive.add_to(&mut info);
         }
 
         Ok(info)
     }
 
-    fn open_drive(id: &HostDriveId) -> HostDriveResult<File> {
+    fn open_drive(id: &HostDriveId) -> HostDriveResult<HostFile> {
         open_device(&format!("/dev/{}", id.as_str()))
     }
-}
-
-// ---------------------------------------------------------------------------
-// Device opening
-// ---------------------------------------------------------------------------
-
-/// Open a device node for **read-only** access with `O_NONBLOCK`.
-///
-/// `O_NONBLOCK` prevents the kernel from blocking on media checks or
-/// triggering automount side-effects. Access denial triggers a fallback to
-/// the default `fsmnt-proxy-server`.
-pub(crate) fn open_device(path: &str) -> HostDriveResult<File> {
-    open_with_proxy_fallback(path).map_err(|error| match error.kind() {
-        std::io::ErrorKind::PermissionDenied => HostDriveError::AccessDenied,
-        std::io::ErrorKind::NotFound => HostDriveError::NotFound(path.to_string()),
-        _ => HostDriveError::Io(error),
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -257,6 +178,12 @@ fn is_partition_slice(name: &str) -> bool {
 // ---------------------------------------------------------------------------
 // ioctl helpers
 // ---------------------------------------------------------------------------
+
+/// Returns the length of a block device in bytes.
+pub(crate) fn device_length(device: &HostFile) -> Option<u64> {
+    let fd = device.file().as_raw_fd();
+    ioctl_get_block_count(fd)?.checked_mul(u64::from(ioctl_get_block_size(fd)?))
+}
 
 /// Query the block (sector) size of a device via `DKIOCGETBLOCKSIZE`.
 #[expect(

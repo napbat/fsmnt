@@ -1,53 +1,88 @@
 //! Fixed VHD files: the bytes of the disk, and then a footer.
 
-use std::fs::File;
-use std::hash::{BuildHasher as _, RandomState};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use fsmnt_parser_core::io::ReadAt;
 
-use super::{DiskType, FOOTER_SIZE, MAX_VIRTUAL_SIZE, SECTOR_SIZE, VhdError, load_footer};
+use super::VhdError;
+use super::format::{
+    DiskType, FOOTER_SIGNATURE, FOOTER_SIZE, Footer, SECTOR_SIZE, VERSION, checksum, is_disk_length,
+};
+use crate::ImageError;
+use crate::util::to_u64;
 
-/// The times of a VHD count from the start of the year 2000.
-const EPOCH: Duration = Duration::from_hours(24 * 10_957);
+/// What tells a new VHD from the others.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct VhdIdentity {
+    /// The time in seconds since the start of the year 2000, in UTC.
+    pub created: u32,
+    /// An identifier that no other VHD has. A program that attaches two files with
+    /// one identifier can take one for the other.
+    pub unique_id: [u8; 16],
+}
+
+#[cfg(feature = "std")]
+impl VhdIdentity {
+    /// Makes an identity from the clock and the random numbers of the host.
+    pub(crate) fn from_host() -> Self {
+        use std::hash::{BuildHasher as _, RandomState};
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        /// The times of a VHD count from the start of the year 2000.
+        const EPOCH: Duration = Duration::from_hours(24 * 10_957);
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH + EPOCH)
+            .unwrap_or_default();
+        let mut unique_id = [0; 16];
+        for (half, number) in unique_id.as_chunks_mut().0.iter_mut().zip(0_u8..) {
+            *half = RandomState::new().hash_one((now, number)).to_be_bytes();
+        }
+        Self {
+            created: u32::try_from(now.as_secs()).unwrap_or(u32::MAX),
+            unique_id,
+        }
+    }
+}
 
 /// Returns the length of the disk in a fixed VHD. Its bytes start at the start
 /// of the file.
-pub(crate) fn disk_length(file: &mut File, file_length: u64) -> Result<u64, VhdError> {
-    let footer = load_footer(file, file_length)?;
+pub(crate) fn disk_length(reader: &impl ReadAt, file_length: u64) -> Result<u64, ImageError> {
+    let footer = Footer::load(reader, file_length)?;
     if footer.disk_type != DiskType::Fixed {
-        return Err(VhdError::NotFixed);
+        return Err(VhdError::NotFixed.into());
     }
     // The writer must not reach the footer.
-    let footer_size = u64::try_from(FOOTER_SIZE).map_err(|_| VhdError::OutOfBounds)?;
-    if footer.current_size > file_length.saturating_sub(footer_size) {
-        return Err(VhdError::OutOfBounds);
+    if footer.current_size > file_length.saturating_sub(to_u64(FOOTER_SIZE)) {
+        return Err(VhdError::OutOfBounds.into());
     }
     Ok(footer.current_size)
 }
 
-/// Makes the footer for a disk of `length` bytes.
-pub(crate) fn new_footer(length: u64) -> Result<[u8; FOOTER_SIZE], VhdError> {
-    if length == 0 || length > MAX_VIRTUAL_SIZE || !length.is_multiple_of(SECTOR_SIZE) {
-        return Err(VhdError::InvalidLength(length));
+/// Checks that a VHD can have a disk of `length` bytes.
+pub(crate) fn check_length(length: u64) -> Result<(), VhdError> {
+    if is_disk_length(length) {
+        Ok(())
+    } else {
+        Err(VhdError::InvalidLength(length))
     }
+}
+
+/// Makes the footer for a disk of `length` bytes.
+pub(crate) fn new_footer(
+    length: u64,
+    identity: VhdIdentity,
+) -> Result<[u8; FOOTER_SIZE], VhdError> {
+    check_length(length)?;
     let mut footer = [0; FOOTER_SIZE];
     let mut put = |offset: usize, bytes: &[u8]| {
         footer[offset..offset + bytes.len()].copy_from_slice(bytes);
     };
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH + EPOCH)
-        .unwrap_or_default();
-    put(0, b"conectix");
+    put(0, FOOTER_SIGNATURE);
     // This bit is always set.
     put(8, &2_u32.to_be_bytes());
-    put(12, &0x0001_0000_u32.to_be_bytes());
+    put(12, &VERSION.to_be_bytes());
     // A fixed disk has no other header.
     put(16, &u64::MAX.to_be_bytes());
-    put(
-        24,
-        &u32::try_from(now.as_secs())
-            .unwrap_or(u32::MAX)
-            .to_be_bytes(),
-    );
+    put(24, &identity.created.to_be_bytes());
     put(28, b"fsmn");
     put(32, &0x0001_0000_u32.to_be_bytes());
     put(36, b"Wi2k");
@@ -56,15 +91,9 @@ pub(crate) fn new_footer(length: u64) -> Result<[u8; FOOTER_SIZE], VhdError> {
     put(48, &length.to_be_bytes());
     put(56, &geometry(length / SECTOR_SIZE));
     put(60, &2_u32.to_be_bytes());
-    // The identifier only has to differ from the ones of other files.
-    for (offset, half) in [(68, 0_u8), (76, 1)] {
-        put(
-            offset,
-            &RandomState::new().hash_one((now, half)).to_be_bytes(),
-        );
-    }
-    let sum: u32 = footer.iter().map(|byte| u32::from(*byte)).sum();
-    footer[64..68].copy_from_slice(&(!sum).to_be_bytes());
+    put(68, &identity.unique_id);
+    let sum = checksum(&footer, 64);
+    footer[64..68].copy_from_slice(&sum.to_be_bytes());
     Ok(footer)
 }
 
@@ -96,6 +125,7 @@ fn geometry(sectors: u64) -> [u8; 4] {
 
 #[cfg(test)]
 mod tests {
+    use super::super::format::MAX_DISK_LENGTH;
     use super::*;
 
     #[test]
@@ -124,8 +154,9 @@ mod tests {
 
     #[test]
     fn only_a_length_in_whole_sectors_is_a_disk() {
-        for length in [0, 511, 513, MAX_VIRTUAL_SIZE + 512] {
-            assert!(new_footer(length).is_err(), "{length}");
+        for length in [0, 511, 513, MAX_DISK_LENGTH + 512] {
+            let error = check_length(length);
+            assert_eq!(error, Err(VhdError::InvalidLength(length)));
         }
     }
 }

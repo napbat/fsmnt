@@ -5,9 +5,8 @@
 
 Cross-platform **read-only** virtual mounting for raw, Expert Witness Format
 (EWF), VHD, and VHDX filesystem images and block devices. `fsmnt` parses
-on-disk filesystems in Rust — the parsers themselves are pure Rust; the one
-native library in the binary is libzstd, for Btrfs zstd-compressed extents —
-and presents them as a browsable volume, so files can be inspected and
+on-disk filesystems in Rust — the parsers and their decompressors are pure
+Rust — and presents them as a browsable volume, so files can be inspected and
 copied with ordinary OS tools — no kernel driver for the guest filesystem
 required, and nothing is ever written back to an image or a device.
 
@@ -1035,8 +1034,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   Windows dynamic disks on any mix of drives and images.
 - `FsTree` holds all files of a volume. `crates/fsmnt/examples/largest-files.rs` is a disk
   usage program in a few lines.
-- `default-features = false` leaves out the command line and the mount backends.
-  The program then needs neither FUSE nor Dokan.
+- `default-features = false` leaves out the mount backends, so that the program
+  needs neither FUSE nor Dokan. It also leaves out the formats. Turn on the ones
+  that the program needs: `ntfs`, `fat`, `exfat`, `ext`, `apfs`, `btrfs`,
+  `qnx6`, `bitlocker`, `lvm`, `md` and `ldm`.
 
 `fsmnt_vfs::TargetFilesystem` is the trait a mountable filesystem implements,
 and `fsmnt_driver_api::DriverRegistry` is the plug-in point — register your own
@@ -1092,6 +1093,7 @@ program can take the library or only the layers that it needs:
 | `fsmnt-cli` | the program `fsmnt` |
 | `fsmnt-vfs` | the filesystem traits, the file tree, the host-directory backend |
 | `fsmnt-device` | the bytes of a disk: partitions, damaged media, volumes over several disks |
+| `fsmnt-hostfile` | files and devices of the host that many threads read at the same time |
 | `fsmnt-image` | raw, EWF, VHD and VHDX readers, and the image writer |
 | `fsmnt-driver-api` | the plug-in point for filesystem drivers |
 | `fsmnt-drivers` | the drivers for the formats below |

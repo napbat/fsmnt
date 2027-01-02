@@ -28,7 +28,7 @@ impl TargetFilesystem for Image {
             return Err(FsError::NotAFile(path.to_owned()));
         }
         let metadata = self.metadata(path)?;
-        Ok(OpenedTarget::file(path, metadata, ()))
+        Ok(OpenedTarget::file(path, metadata, ())?)
     }
 
     fn read_link(&self, _path: &str) -> FsResult<Vec<u8>> {
@@ -41,7 +41,7 @@ impl TargetFilesystem for Image {
 
     fn read_at(&self, path: &str, offset: u64, buffer: &mut [u8]) -> FsResult<usize> {
         if path.ends_with("damaged") && offset > 0 {
-            return Err(FsError::format("bad block"));
+            return Err(FsError::damaged("bad block"));
         }
         let data = self.read(path)?;
         let rest = &data[usize::try_from(offset).expect("offset").min(data.len())..];
@@ -247,7 +247,7 @@ fn deleted_files_get_their_old_place_and_stay_in_the_target() {
             if file.id == 0 {
                 return Err(FsError::NotFound(file.path.clone()));
             }
-            Ok(OpenedFile::new(file.path.as_str(), file.metadata(), ()))
+            Ok(OpenedFile::new(file.path.as_str(), file.metadata(), ())?)
         }
         fn read(&self, path: &str) -> FsResult<Vec<u8>> {
             Ok(path.as_bytes().to_vec())

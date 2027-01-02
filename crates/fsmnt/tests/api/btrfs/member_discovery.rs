@@ -1,13 +1,12 @@
 //! Automatic raw-member discovery against real multi-device Btrfs fixtures.
 
-use std::fs::File;
 use std::path::PathBuf;
 
 use fsmnt::device::{
     HostDriveEnumerator, HostDriveError, HostDriveId, HostDriveInfo, HostDriveResult,
     HostVolumeResolver, LogicalVolume, PhysicalExtent, SourceOrigin, SourceSelection,
 };
-use fsmnt::drivers;
+use fsmnt::{HostFile, drivers};
 use fsmnt_testkit::fixture_path;
 
 const SECTOR_SIZE: u32 = 4096;
@@ -15,7 +14,7 @@ const SECTOR_SIZE: u32 = 4096;
 struct FixtureHost;
 
 impl HostDriveEnumerator for FixtureHost {
-    type Reader = File;
+    type Reader = HostFile;
 
     fn enumerate_drives() -> HostDriveResult<Vec<HostDriveInfo>> {
         [
@@ -40,12 +39,12 @@ impl HostDriveEnumerator for FixtureHost {
     }
 
     fn open_drive(id: &HostDriveId) -> HostDriveResult<Self::Reader> {
-        Ok(File::open(member_path(id)?)?)
+        Ok(HostFile::open(member_path(id)?)?)
     }
 }
 
 impl HostVolumeResolver for FixtureHost {
-    type VolumeReader = File;
+    type VolumeReader = HostFile;
 
     fn logical_volumes(_extent: &PhysicalExtent) -> HostDriveResult<Vec<LogicalVolume>> {
         Ok(Vec::new())

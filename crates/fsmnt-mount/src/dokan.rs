@@ -12,13 +12,14 @@ mod node;
 mod status;
 mod volume;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use fsmnt_vfs::{MountConfig, TargetFilesystem};
 
-use dokan::{MountFlags, MountOptions};
-use tracing::debug;
+use dokan::{MountFlags, MountOptions, RequestError};
+use tracing::{debug, warn};
 use windows_sys::Win32::{
     Storage::FileSystem::{
         FILE_ATTRIBUTE_DIRECTORY as RAW_FILE_ATTRIBUTE_DIRECTORY,
@@ -31,19 +32,26 @@ use windows_sys::Win32::{
 };
 
 use self::volume::DokanFs;
+use crate::MountError;
 
-/// Signal flag set by the console control handler to request unmount.
-static STOP: AtomicBool = AtomicBool::new(false);
+/// The number of requests to stop that the console control handler got. A mount
+/// ends when the number grows, so one request ends each mount of the process.
+static STOP_REQUESTS: AtomicUsize = AtomicUsize::new(0);
 
-/// Set by [`mount`] once the volume has been released, so the console
+/// The number of volumes that [`mount`] did not release yet, so the console
 /// control handler can tell that teardown finished.
-static UNMOUNTED: AtomicBool = AtomicBool::new(false);
+static MOUNTED: AtomicUsize = AtomicUsize::new(0);
 
 /// How long the console control handler waits for [`mount`] to finish
 /// unmounting on a close, logoff, or shutdown event.  Windows terminates
 /// the process as soon as the handler returns for those events, and gives
 /// it only about five seconds in total.
 const TEARDOWN_WAIT: Duration = Duration::from_secs(4);
+
+/// How long [`mount`] waits until programs reach a new volume, and how often it
+/// looks.
+const REACHABLE_TIMEOUT: Duration = Duration::from_secs(5);
+const REACHABLE_POLL: Duration = Duration::from_millis(5);
 
 /// How often [`mount`] looks for a request to stop.
 const STOP_POLL: Duration = Duration::from_millis(100);
@@ -77,7 +85,7 @@ extern "system" fn ctrl_handler(ctrl_type: u32) -> i32 {
             // The process keeps running, so the mount loop gets to unmount
             // and return on its own.
             debug!(ctrl_type, "console interrupt received, requesting unmount");
-            STOP.store(true, Ordering::SeqCst);
+            STOP_REQUESTS.fetch_add(1, Ordering::SeqCst);
             1 // handled
         }
         CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT => {
@@ -87,9 +95,9 @@ extern "system" fn ctrl_handler(ctrl_type: u32) -> i32 {
                 ctrl_type,
                 "console shutdown event received, waiting for teardown"
             );
-            STOP.store(true, Ordering::SeqCst);
+            STOP_REQUESTS.fetch_add(1, Ordering::SeqCst);
             let deadline = Instant::now() + TEARDOWN_WAIT;
-            while !UNMOUNTED.load(Ordering::SeqCst) && Instant::now() < deadline {
+            while MOUNTED.load(Ordering::SeqCst) != 0 && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(20));
             }
             1 // handled
@@ -126,24 +134,14 @@ fn set_ctrl_handler(add: bool) {
 ///
 /// # Errors
 ///
-/// Returns an error if `fs` cannot give the access that `config` asks for, the
-/// mountpoint or volume names contain an embedded null, the Dokan driver is not
-/// installed, or the volume cannot be mounted.
-pub fn mount(
-    mut fs: Box<dyn TargetFilesystem>,
+/// Returns an error if the Dokan driver is not installed, or the volume cannot be
+/// mounted.
+pub(crate) fn mount(
+    fs: Box<dyn TargetFilesystem>,
     mountpoint: &str,
     config: &MountConfig,
     on_mount: impl FnOnce(),
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    config.check_access(&mut *fs)?;
-    if config.fsname.contains('\0') || config.volname.contains('\0') {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "filesystem and volume names cannot contain null characters",
-        )
-        .into());
-    }
-
+) -> Result<(), MountError> {
     let handler = DokanFs::new(fs, config);
     let flags = if config.is_writable() {
         MountFlags::empty()
@@ -152,25 +150,20 @@ pub fn mount(
     };
     let volume = MountOptions::new()
         .flags(flags)
-        .mount(handler, mountpoint)?;
-    debug!(
-        mountpoint,
-        fsname = config.fsname,
-        volname = config.volname,
-        access = ?config.access,
-        "volume mounted"
-    );
+        .mount(handler, mountpoint)
+        .map_err(|error| mount_error(mountpoint, error))?;
+    wait_until_reachable(mountpoint);
 
     on_mount();
 
-    STOP.store(false, Ordering::SeqCst);
-    UNMOUNTED.store(false, Ordering::SeqCst);
+    let requests = STOP_REQUESTS.load(Ordering::SeqCst);
+    MOUNTED.fetch_add(1, Ordering::SeqCst);
     set_ctrl_handler(true);
 
     // Wait on the volume and not on the signal alone, because another process
     // can also remove the mount point (see [`unmount`]).
     while !volume.wait_timeout(STOP_POLL) {
-        if STOP.load(Ordering::SeqCst) {
+        if STOP_REQUESTS.load(Ordering::SeqCst) != requests {
             debug!("stop requested");
             break;
         }
@@ -180,10 +173,50 @@ pub fn mount(
 
     // Leave a directory mountpoint reusable rather than dangling.
     clear_dangling_directory_mountpoint(mountpoint);
-    debug!(mountpoint, "volume unmounted");
-    UNMOUNTED.store(true, Ordering::SeqCst);
+    MOUNTED.fetch_sub(1, Ordering::SeqCst);
     set_ctrl_handler(false);
     Ok(())
+}
+
+/// Waits until programs reach the volume.
+///
+/// Dokany returns from a mount some milliseconds before that. In between, an open
+/// of a file gives a handle to something else, and each read of it fails.
+fn wait_until_reachable(mountpoint: &str) {
+    let deadline = Instant::now() + REACHABLE_TIMEOUT;
+    while !is_mounted(mountpoint) {
+        if Instant::now() >= deadline {
+            warn!(
+                mountpoint,
+                "the volume is mounted, but Windows does not reach it"
+            );
+            return;
+        }
+        std::thread::sleep(REACHABLE_POLL);
+    }
+}
+
+/// Sorts an error of Dokany.
+fn mount_error(mountpoint: &str, error: dokan::MountError) -> MountError {
+    use dokan::MountError as Dokan;
+
+    let source = error.into();
+    let mountpoint = mountpoint.to_string();
+    let is_missing_directory =
+        drive_letter_root(&mountpoint).is_none() && !Path::new(&mountpoint).is_dir();
+    match error {
+        Dokan::DriveLetter | Dokan::MountPoint => {
+            MountError::InvalidMountPoint { mountpoint, source }
+        }
+        // Dokany has one code for both.
+        Dokan::Mount if is_missing_directory => {
+            MountError::InvalidMountPoint { mountpoint, source }
+        }
+        Dokan::Mount => MountError::MountPointInUse { mountpoint, source },
+        Dokan::DriverInstall => MountError::DriverMissing(source),
+        Dokan::Version => MountError::DriverVersion(source),
+        _ => MountError::Backend(source),
+    }
 }
 
 /// Unmounts the Dokan volume at `mountpoint`, from any process.
@@ -197,16 +230,18 @@ pub fn mount(
 ///
 /// # Errors
 ///
-/// Returns an error if there was nothing to do: the driver has no volume mounted there and the path is
-/// not a mountpoint left over from one.
-pub fn unmount(mountpoint: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+/// Returns an error if the driver keeps the volume, or if there was nothing to do:
+/// the driver has no volume mounted there and the path is not a mountpoint left
+/// over from one.
+pub(crate) fn unmount(mountpoint: &str) -> Result<(), MountError> {
     let removed = remove_mount_point(mountpoint);
     debug!(
         mountpoint,
-        removed, "asked the driver to remove the mount point"
+        ?removed,
+        "asked the driver to remove the mount point"
     );
 
-    if removed {
+    if removed.is_ok() {
         // Removal is asynchronous: wait for the volume to actually go, so
         // the mountpoint below is inspected in its final state.
         let deadline = Instant::now() + UNMOUNT_RELEASE_TIMEOUT;
@@ -216,10 +251,19 @@ pub fn unmount(mountpoint: &str) -> Result<(), Box<dyn std::error::Error + Send 
     }
 
     let cleared = clear_dangling_directory_mountpoint(mountpoint);
-    if removed || cleared {
-        return Ok(());
+    match removed {
+        Err(error) if !cleared => {
+            let source = error.into();
+            let is_mounted = is_mounted(mountpoint);
+            let mountpoint = mountpoint.to_string();
+            Err(if is_mounted {
+                MountError::Refused { mountpoint, source }
+            } else {
+                MountError::NotMounted { mountpoint, source }
+            })
+        }
+        _ => Ok(()),
     }
-    Err(format!("no Dokan volume is mounted at {mountpoint}").into())
 }
 
 /// Asks the driver to remove `mountpoint`, retrying briefly while a volume
@@ -229,14 +273,12 @@ pub fn unmount(mountpoint: &str) -> Result<(), Box<dyn std::error::Error + Send 
 /// becomes reachable, so a removal issued immediately after a mount can be
 /// rejected once or twice before it is accepted.  A mountpoint with
 /// nothing mounted on it fails straight away instead of retrying.
-fn remove_mount_point(mountpoint: &str) -> bool {
+fn remove_mount_point(mountpoint: &str) -> Result<(), RequestError> {
     let deadline = Instant::now() + UNMOUNT_RETRY_WINDOW;
     loop {
-        if dokan::unmount(mountpoint).is_ok() {
-            return true;
-        }
-        if !is_mounted(mountpoint) || Instant::now() >= deadline {
-            return false;
+        let result = dokan::unmount(mountpoint);
+        if result.is_ok() || !is_mounted(mountpoint) || Instant::now() >= deadline {
+            return result;
         }
         std::thread::sleep(RETRY_POLL);
     }
@@ -285,8 +327,7 @@ fn clear_dangling_directory_mountpoint(mountpoint: &str) -> bool {
 /// point: a mount process killed with `taskkill /F` leaves the reparse
 /// point in place but nothing behind it, and such a stale mountpoint
 /// answers `false` here until [`unmount`] clears it.
-#[must_use]
-pub fn is_mounted(mountpoint: &str) -> bool {
+pub(crate) fn is_mounted(mountpoint: &str) -> bool {
     use std::os::windows::fs::MetadataExt;
 
     if let Some(root) = drive_letter_root(mountpoint) {

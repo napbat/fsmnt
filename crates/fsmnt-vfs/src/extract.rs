@@ -275,7 +275,7 @@ impl Extraction<'_> {
     ) -> Result<(), ExtractError> {
         // Damaged directories can hold each other.
         if depth > MAX_DEPTH {
-            self.fail(path, FsError::format("too many directories in each other"));
+            self.fail(path, FsError::damaged("too many directories in each other"));
             return Ok(());
         }
         if metadata.is_symlink {

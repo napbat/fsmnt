@@ -50,7 +50,7 @@ pub use handle::{OpenedDirectory, OpenedFile, OpenedTarget};
 pub use mount::{MountAccess, MountConfig};
 pub use namespace::MountNamespace;
 pub use nostdio::{NoProgress, Progress};
-pub use path::normalize_path;
+pub use path::{normalize_path, relative_path};
 #[cfg(feature = "std")]
 pub use time::{from_system_time, to_system_time};
 pub use tree::{FsTree, FsTreeBuilder, TreeEntry, TreeMetadata, read_directories};

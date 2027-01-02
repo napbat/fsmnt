@@ -4,4 +4,4 @@ mod drives;
 mod iokit;
 mod volumes;
 
-pub use drives::HostDrives;
+pub(crate) use drives::device_length;

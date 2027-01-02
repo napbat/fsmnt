@@ -5,7 +5,7 @@
 //! all I/O goes directly through the kernel — the server is not involved.
 
 use std::fs::{self, File, Metadata};
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io::{self, Write};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -16,6 +16,7 @@ use tracing::{info, warn};
 use super::{open_direct, policy, scm};
 use crate::clients::Clients;
 use crate::protocol::{self, STATUS_OK};
+use crate::{ProxyError, measure};
 
 /// Takes no right from a new file. A client needs only the right to write to
 /// the socket, but without the right to search, a directory that another thread
@@ -41,11 +42,11 @@ static UMASK: Mutex<()> = Mutex::new(());
 ///
 /// # Errors
 ///
-/// Returns an I/O error if the old socket cannot be removed or the new one
-/// cannot be bound. The error is [`io::ErrorKind::AddrInUse`] if `endpoint` is
-/// a file that is not a socket.
-pub fn listen(endpoint: &str) -> io::Result<()> {
-    let listener = bind(endpoint)?;
+/// Returns [`ProxyError::System`] if the old socket cannot be removed or the new
+/// one cannot be bound. Its source is [`io::ErrorKind::AddrInUse`] if `endpoint`
+/// is a file that is not a socket.
+pub fn listen(endpoint: &str) -> Result<(), ProxyError> {
+    let listener = bind(endpoint).map_err(ProxyError::system("could not make the socket"))?;
 
     info!(endpoint, "listening for proxy clients");
     info!("waiting for connections (Ctrl+C to stop)");
@@ -104,9 +105,9 @@ fn remove_stale_socket(endpoint: &str) -> io::Result<()> {
 ///
 /// # Errors
 ///
-/// Returns an I/O error if a request or response cannot be transferred or a
+/// Returns an error if a request or response cannot be transferred or a
 /// request is malformed.
-pub fn handle_client(stream: UnixStream) -> io::Result<()> {
+pub fn handle_client(stream: UnixStream) -> Result<(), ProxyError> {
     serve(stream, policy::is_storage_device)
 }
 
@@ -114,14 +115,11 @@ pub fn handle_client(stream: UnixStream) -> io::Result<()> {
 pub(crate) fn serve(
     mut stream: UnixStream,
     is_allowed: impl Fn(&str, &Metadata) -> bool,
-) -> io::Result<()> {
+) -> Result<(), ProxyError> {
     while let Some(path) = protocol::read_request(&mut stream)? {
         match open_allowed(&path, &is_allowed) {
             Ok(mut file) => {
-                let size = file.seek(SeekFrom::End(0)).unwrap_or(0);
-                // Seek back — the fd shares the file description
-                // with the client, so the position carries over.
-                file.seek(SeekFrom::Start(0)).unwrap_or(0);
+                let size = measure(&mut file);
 
                 // Send STATUS_OK as plain data first so the client
                 // can distinguish success from error before calling
@@ -139,17 +137,24 @@ pub(crate) fn serve(
 }
 
 /// Open `path` if `is_allowed` accepts it.
-fn open_allowed(path: &str, is_allowed: impl Fn(&str, &Metadata) -> bool) -> io::Result<File> {
+fn open_allowed(
+    path: &str,
+    is_allowed: impl Fn(&str, &Metadata) -> bool,
+) -> Result<File, ProxyError> {
+    let refused = || ProxyError::NotADevice { path: path.into() };
+    let failed = |source| ProxyError::Open {
+        path: path.into(),
+        source,
+    };
     // An open can have side effects, such as the start of a watchdog, so look
     // at the path first.
     if !fs::metadata(path).is_ok_and(|metadata| is_allowed(path, &metadata)) {
-        return Err(protocol::refused(path));
+        return Err(refused());
     }
-    let file =
-        open_direct(path).map_err(|e| io::Error::new(e.kind(), format!("open \"{path}\": {e}")))?;
+    let file = open_direct(path).map_err(failed)?;
     // The path can lead to another file by now. Only this check decides.
-    if !is_allowed(path, &file.metadata()?) {
-        return Err(protocol::refused(path));
+    if !is_allowed(path, &file.metadata().map_err(failed)?) {
+        return Err(refused());
     }
     Ok(file)
 }

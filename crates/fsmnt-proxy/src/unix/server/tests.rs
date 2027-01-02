@@ -7,6 +7,7 @@ use std::os::unix::fs::{MetadataExt, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
 
 use super::{bind, open_allowed};
+use crate::ProxyError;
 
 /// The path of the endpoint in a new directory.
 fn endpoint() -> (tempfile::TempDir, String) {
@@ -71,5 +72,5 @@ fn the_check_of_the_opened_file_decides() {
     .expect_err("the opened file is not the device");
 
     assert_eq!(checks.get(), 2);
-    assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+    assert!(matches!(error, ProxyError::NotADevice { .. }), "{error:?}");
 }

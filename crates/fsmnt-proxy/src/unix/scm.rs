@@ -4,14 +4,26 @@ use std::io::{self, IoSlice, IoSliceMut};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 
-/// Convert a `usize` into an ABI-specific message-header field.
-fn usize_to_field<T: TryFrom<usize>>(value: usize, field: &'static str) -> io::Result<T> {
-    T::try_from(value).map_err(|_| io::Error::other(format!("{field} does not fit its ABI field")))
+use crate::ProxyError;
+
+/// Converts the size of a small structure into a field of a message header. The
+/// type of each field depends on the platform.
+fn field<T: TryFrom<usize>>(size: usize) -> T {
+    let Ok(size) = T::try_from(size) else {
+        panic!("a size of {size} bytes fits each field of a message header");
+    };
+    size
 }
 
-/// Convert a `u32` into an ABI-specific control-message field.
-fn u32_to_field<T: TryFrom<u32>>(value: u32, field: &'static str) -> io::Result<T> {
-    T::try_from(value).map_err(|_| io::Error::other(format!("{field} does not fit its ABI field")))
+/// Returns the length and the buffer size of a control message with one
+/// descriptor.
+#[expect(unsafe_code, reason = "the size macros of libc are unsafe functions")]
+fn message_sizes() -> (usize, usize) {
+    let descriptor = field(size_of::<RawFd>());
+    // SAFETY: Both functions only calculate a size.
+    let (length, space) = unsafe { (libc::CMSG_LEN(descriptor), libc::CMSG_SPACE(descriptor)) };
+    let to_usize = |size| usize::try_from(size).expect("the size of a small message fits usize");
+    (to_usize(length), to_usize(space))
 }
 
 /// Allocate a zeroed control buffer of at least `size` bytes.
@@ -31,30 +43,23 @@ fn control_buffer(size: usize) -> Vec<u64> {
     unsafe_code,
     reason = "std has no stable API for `SCM_RIGHTS` messages"
 )]
-pub(crate) fn send_fd(stream: &UnixStream, fd: RawFd, payload: &[u8]) -> io::Result<()> {
+pub(crate) fn send_fd(stream: &UnixStream, fd: RawFd, payload: &[u8]) -> Result<(), ProxyError> {
     let iov = [IoSlice::new(payload)];
-    let raw_fd_size = u32::try_from(std::mem::size_of::<RawFd>())
-        .map_err(|_| io::Error::other("file descriptor size does not fit c_uint"))?;
-    // SAFETY: `CMSG_SPACE` is a pure size calculation for the supplied
-    // payload length.
-    let ancillary_buf_size = usize::try_from(unsafe { libc::CMSG_SPACE(raw_fd_size) })
-        .map_err(|_| io::Error::other("ancillary buffer size does not fit usize"))?;
+    let (message_length, ancillary_buf_size) = message_sizes();
     let mut ancillary_buf = control_buffer(ancillary_buf_size);
 
     // SAFETY: `msghdr` holds only integers and raw pointers, so all-zero
     // bytes are a valid value.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = iov.as_ptr().cast_mut().cast::<libc::iovec>();
-    msg.msg_iovlen = usize_to_field(iov.len(), "I/O vector count")?;
+    msg.msg_iovlen = field(iov.len());
     msg.msg_control = ancillary_buf.as_mut_ptr().cast::<libc::c_void>();
-    msg.msg_controllen = usize_to_field(ancillary_buf_size, "ancillary buffer size")?;
+    msg.msg_controllen = field(ancillary_buf_size);
 
     // SAFETY: `msg` names a live control buffer, and `msg_controllen` is its
     // `CMSG_SPACE` size.
     let cmsg = unsafe { libc::CMSG_FIRSTHDR(&raw const msg) };
-    if cmsg.is_null() {
-        return Err(io::Error::other("failed to construct SCM_RIGHTS header"));
-    }
+    assert!(!cmsg.is_null(), "the control buffer has room for a header");
     // SAFETY: `cmsg` is the non-null start of `ancillary_buf`, which is
     // aligned for `cmsghdr`. `CMSG_SPACE` gives room for the header and one
     // `RawFd`, which is all that this block writes. `fd` is a separate local,
@@ -62,7 +67,7 @@ pub(crate) fn send_fd(stream: &UnixStream, fd: RawFd, payload: &[u8]) -> io::Res
     unsafe {
         (*cmsg).cmsg_level = libc::SOL_SOCKET;
         (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-        (*cmsg).cmsg_len = u32_to_field(libc::CMSG_LEN(raw_fd_size), "control message length")?;
+        (*cmsg).cmsg_len = field(message_length);
         std::ptr::copy_nonoverlapping(
             std::ptr::from_ref(&fd).cast::<u8>(),
             libc::CMSG_DATA(cmsg),
@@ -75,7 +80,7 @@ pub(crate) fn send_fd(stream: &UnixStream, fd: RawFd, payload: &[u8]) -> io::Res
     // the socket open.
     let ret = unsafe { libc::sendmsg(stream.as_raw_fd(), &raw const msg, 0) };
     if ret < 0 {
-        Err(io::Error::last_os_error())
+        Err(io::Error::last_os_error().into())
     } else {
         Ok(())
     }
@@ -88,31 +93,26 @@ pub(crate) fn send_fd(stream: &UnixStream, fd: RawFd, payload: &[u8]) -> io::Res
     unsafe_code,
     reason = "std has no stable API for `SCM_RIGHTS` messages"
 )]
-pub(crate) fn recv_fd(stream: &UnixStream, buf: &mut [u8]) -> io::Result<(usize, RawFd)> {
+pub(crate) fn recv_fd(stream: &UnixStream, buf: &mut [u8]) -> Result<(usize, RawFd), ProxyError> {
     let mut iov = [IoSliceMut::new(buf)];
-    let raw_fd_size = u32::try_from(std::mem::size_of::<RawFd>())
-        .map_err(|_| io::Error::other("file descriptor size does not fit c_uint"))?;
-    // SAFETY: `CMSG_SPACE` is a pure size calculation for the supplied
-    // payload length.
-    let ancillary_buf_size = usize::try_from(unsafe { libc::CMSG_SPACE(raw_fd_size) })
-        .map_err(|_| io::Error::other("ancillary buffer size does not fit usize"))?;
+    let (message_length, ancillary_buf_size) = message_sizes();
     let mut ancillary_buf = control_buffer(ancillary_buf_size);
 
     // SAFETY: `msghdr` holds only integers and raw pointers, so all-zero
     // bytes are a valid value.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = iov.as_mut_ptr().cast::<libc::iovec>();
-    msg.msg_iovlen = usize_to_field(iov.len(), "I/O vector count")?;
+    msg.msg_iovlen = field(iov.len());
     msg.msg_control = ancillary_buf.as_mut_ptr().cast::<libc::c_void>();
-    msg.msg_controllen = usize_to_field(ancillary_buf_size, "ancillary buffer size")?;
+    msg.msg_controllen = field(ancillary_buf_size);
 
     // SAFETY: `msg` and all buffers it references remain live and writable
     // for the call, and the length fields match them. `stream` keeps the
     // socket open.
     let ret = unsafe { libc::recvmsg(stream.as_raw_fd(), &raw mut msg, 0) };
-    if ret < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let Ok(bytes_read) = usize::try_from(ret) else {
+        return Err(io::Error::last_os_error().into());
+    };
 
     let mut fd: RawFd = -1;
     // SAFETY: `msg` was initialized by a successful `recvmsg` call and its
@@ -124,10 +124,9 @@ pub(crate) fn recv_fd(stream: &UnixStream, buf: &mut [u8]) -> io::Result<(usize,
         // The length check proves that the kernel wrote a whole descriptor.
         // `fd` is a separate local, so the copy does not overlap.
         unsafe {
-            let one_fd_len = u32_to_field(libc::CMSG_LEN(raw_fd_size), "control message length")?;
             if (*cmsg).cmsg_level == libc::SOL_SOCKET
                 && (*cmsg).cmsg_type == libc::SCM_RIGHTS
-                && (*cmsg).cmsg_len >= one_fd_len
+                && (*cmsg).cmsg_len >= field(message_length)
             {
                 std::ptr::copy_nonoverlapping(
                     libc::CMSG_DATA(cmsg),
@@ -139,10 +138,8 @@ pub(crate) fn recv_fd(stream: &UnixStream, buf: &mut [u8]) -> io::Result<(usize,
     }
 
     if fd < 0 {
-        return Err(io::Error::other("no fd received via SCM_RIGHTS"));
+        return Err(ProxyError::InvalidResponse("it has no file descriptor"));
     }
 
-    let bytes_read =
-        usize::try_from(ret).map_err(|_| io::Error::other("negative receive length"))?;
     Ok((bytes_read, fd))
 }

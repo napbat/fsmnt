@@ -5,11 +5,11 @@
 //! The client receives the handle value over the pipe and wraps it
 //! as a `std::fs::File`.
 
-use std::io;
-
 use windows::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
 use windows::Win32::System::Pipes::GetNamedPipeClientProcessId;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE};
+
+use crate::ProxyError;
 
 /// Duplicate `source_handle` (owned by the current process) into the
 /// process that owns the other end of `pipe_handle`.
@@ -23,7 +23,7 @@ use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, PROCESS_
 pub(crate) fn duplicate_to_pipe_client(
     pipe_handle: HANDLE,
     source_handle: HANDLE,
-) -> io::Result<u64> {
+) -> Result<u64, ProxyError> {
     // SAFETY: The caller keeps `pipe_handle` and `source_handle` open for the
     // whole call. The two out pointers refer to live locals of the correct
     // type. `OpenProcess` succeeded before `client_process` is used, and this
@@ -33,11 +33,11 @@ pub(crate) fn duplicate_to_pipe_client(
         // Get the PID of the process connected to the named pipe.
         let mut client_pid: u32 = 0;
         GetNamedPipeClientProcessId(pipe_handle, &raw mut client_pid)
-            .map_err(|e| io::Error::other(format!("GetNamedPipeClientProcessId: {e}")))?;
+            .map_err(ProxyError::system("GetNamedPipeClientProcessId"))?;
 
         // Open the client process with permission to duplicate handles into it.
         let client_process = OpenProcess(PROCESS_DUP_HANDLE, false, client_pid)
-            .map_err(|e| io::Error::other(format!("OpenProcess({client_pid}): {e}")))?;
+            .map_err(ProxyError::system("OpenProcess"))?;
 
         // Duplicate the handle into the client process.
         let mut target_handle = HANDLE::default();
@@ -55,9 +55,8 @@ pub(crate) fn duplicate_to_pipe_client(
 
         let _ = CloseHandle(client_process);
 
-        result.map_err(|e| io::Error::other(format!("DuplicateHandle: {e}")))?;
+        result.map_err(ProxyError::system("DuplicateHandle"))?;
 
-        u64::try_from(target_handle.0.addr())
-            .map_err(|_| io::Error::other("duplicated handle does not fit the wire format"))
+        Ok(u64::try_from(target_handle.0.addr()).expect("an address fits u64"))
     }
 }

@@ -3,11 +3,11 @@
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::io::FromRawFd;
+use std::os::unix::io::{FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
-use crate::{OpenedFile, protocol};
+use crate::{OpenedFile, ProxyError, protocol};
 
 mod peer;
 mod policy;
@@ -17,7 +17,7 @@ pub mod server;
 /// A client connection to the privileged proxy server.
 ///
 /// Holds an open Unix socket to the server.  Call [`open`](Self::open) to
-/// request file descriptors — each one comes back as a standard [`File`]
+/// request file descriptors — each one comes back as an [`OwnedFd`]
 /// via `SCM_RIGHTS`.
 #[derive(Debug)]
 pub struct ProxyClient {
@@ -33,11 +33,11 @@ impl ProxyClient {
     ///
     /// # Errors
     ///
-    /// Returns an I/O error if the Unix socket does not exist or cannot be
-    /// connected. The error is [`io::ErrorKind::PermissionDenied`] if another
-    /// user runs the server.
-    pub fn connect<P: AsRef<Path>>(path: P) -> io::Result<Self> {
-        let stream = UnixStream::connect(path)?;
+    /// Returns [`ProxyError::Connect`] if the Unix socket does not exist or cannot
+    /// be connected, and [`ProxyError::UntrustedServer`] if another user runs the
+    /// server.
+    pub fn connect<P: AsRef<Path>>(path: P) -> Result<Self, ProxyError> {
+        let stream = UnixStream::connect(path).map_err(ProxyError::Connect)?;
         peer::verify(&stream)?;
         Ok(Self { stream })
     }
@@ -46,15 +46,14 @@ impl ProxyClient {
     ///
     /// # Errors
     ///
-    /// Returns an I/O error if `path` exceeds the protocol limit, the request
-    /// or response cannot be transferred, the response is invalid, or the
-    /// server cannot open the path. The server refuses each path that is not a
-    /// storage device.
+    /// Returns [`ProxyError::Refused`] if the server cannot open the path, or if it
+    /// is not a storage device. Returns another error if `path` is too long, or
+    /// if the request or the response cannot be transferred or is not valid.
     #[expect(
         unsafe_code,
         reason = "`SCM_RIGHTS` delivers the file descriptor as a raw value"
     )]
-    pub fn open(&mut self, path: &str) -> io::Result<OpenedFile> {
+    pub fn open(&mut self, path: &str) -> Result<OpenedFile, ProxyError> {
         protocol::write_request(&mut self.stream, path)?;
         protocol::read_status(&mut self.stream)?;
 
@@ -65,13 +64,13 @@ impl ProxyClient {
         // installed in this process for this message. Nothing else owns it.
         // Construct the owner before validating the payload so an error still
         // closes it.
-        let file = unsafe { File::from_raw_fd(fd) };
+        let handle = unsafe { OwnedFd::from_raw_fd(fd) };
         if bytes_read != size_buf.len() {
-            return Err(io::Error::other("invalid size response"));
+            return Err(ProxyError::InvalidResponse("the size is not complete"));
         }
         let size = u64::from_le_bytes(size_buf);
 
-        Ok(OpenedFile { file, size })
+        Ok(OpenedFile { handle, size })
     }
 }
 

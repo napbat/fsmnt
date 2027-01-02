@@ -238,28 +238,28 @@ impl TargetFilesystem for MountNamespace {
             Ok(opened) => opened,
             Err(FsError::NotFound(_)) if has_synthetic_fallback => {
                 return Ok(OpenedTarget::directory(
-                    path,
+                    &path,
                     directory_metadata(),
                     NamespaceDirectory::Synthetic,
-                ));
+                )?);
             }
             Err(error) => return Err(error),
         };
         let metadata = opened.metadata().clone();
         match opened {
             OpenedTarget::File(file) => Ok(OpenedTarget::file(
-                path,
+                &path,
                 metadata,
                 NamespaceFile { mount_point, file },
-            )),
+            )?),
             OpenedTarget::Directory(directory) => Ok(OpenedTarget::directory(
-                path,
+                &path,
                 metadata,
                 NamespaceDirectory::Backing {
                     mount_point,
                     directory,
                 },
-            )),
+            )?),
         }
     }
 

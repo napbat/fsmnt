@@ -12,6 +12,7 @@ use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
 
+use fsmnt_hostfile::HostFile;
 use fsmnt_parser_core::io::ReadAt as _;
 
 use crate::{
@@ -131,7 +132,7 @@ impl DirFilesystem {
 }
 
 /// The native file of a handle that this filesystem opened.
-fn native_file(file: &OpenedFile) -> FsResult<&std::fs::File> {
+fn native_file(file: &OpenedFile) -> FsResult<&HostFile> {
     file.context()
 }
 
@@ -145,10 +146,10 @@ impl TargetFilesystem for DirFilesystem {
         let metadata = std::fs::metadata(&resolved).map_err(|e| io_error(path, e))?;
         let target_metadata = metadata_from_std(&metadata);
         if metadata.is_dir() {
-            Ok(OpenedTarget::directory(path, target_metadata, resolved))
+            Ok(OpenedTarget::directory(path, target_metadata, resolved)?)
         } else if metadata.is_file() {
-            let file = std::fs::File::open(&resolved).map_err(|e| io_error(path, e))?;
-            Ok(OpenedTarget::file(path, target_metadata, file))
+            let file = HostFile::open(&resolved).map_err(|e| io_error(path, e))?;
+            Ok(OpenedTarget::file(path, target_metadata, file)?)
         } else {
             Err(FsError::NotAFile(path.to_string()))
         }
@@ -171,7 +172,7 @@ impl TargetFilesystem for DirFilesystem {
 
     fn read_at(&self, path: &str, offset: u64, buffer: &mut [u8]) -> FsResult<usize> {
         let resolved = self.resolve(path)?;
-        std::fs::File::open(&resolved)
+        HostFile::open(&resolved)
             .and_then(|file| file.read_at(offset, buffer))
             .map_err(|e| io_error(path, e))
     }

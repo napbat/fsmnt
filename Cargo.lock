@@ -27,6 +27,7 @@ dependencies = [
  "cfg-if",
  "cipher",
  "cpufeatures 0.2.17",
+ "zeroize",
 ]
 
 [[package]]
@@ -785,6 +786,7 @@ dependencies = [
  "linux-md",
  "nt-bitlocker",
  "nt-ldm",
+ "once_cell",
  "thiserror",
  "tracing",
 ]
@@ -896,6 +898,7 @@ dependencies = [
  "bitflags",
  "chrono",
  "fs4",
+ "fsmnt-hostfile",
  "fsmnt-parser-core",
  "nostdio",
  "once_cell",
@@ -1076,6 +1079,8 @@ version = "0.5.0"
 dependencies = [
  "aes",
  "chacha20",
+ "fsmnt-parser-core",
+ "fsmnt-testkit",
  "hkdf",
  "hmac",
  "once_cell",
@@ -1411,6 +1416,7 @@ dependencies = [
  "cpufeatures 0.2.17",
  "opaque-debug",
  "universal-hash",
+ "zeroize",
 ]
 
 [[package]]

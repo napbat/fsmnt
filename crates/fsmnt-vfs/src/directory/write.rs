@@ -4,6 +4,7 @@ use std::fs::{self, File, FileTimes, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use fsmnt_hostfile::HostFile;
 use fsmnt_parser_core::io::WriteAt as _;
 
 use super::{DirFilesystem, io_error, metadata_from_std, native_file};
@@ -19,12 +20,11 @@ impl DirFilesystem {
         Ok(resolved)
     }
 
-    fn open_with(&self, path: &str, options: &OpenOptions) -> FsResult<OpenedFile> {
-        let file = options
-            .open(self.resolve_name(path)?)
+    fn open_with(&self, path: &str, options: &mut OpenOptions) -> FsResult<OpenedFile> {
+        let file = HostFile::open_with(options, self.resolve_name(path)?)
             .map_err(|e| io_error(path, e))?;
-        let metadata = file.metadata().map_err(|e| io_error(path, e))?;
-        Ok(OpenedFile::new(path, metadata_from_std(&metadata), file))
+        let metadata = file.file().metadata().map_err(|e| io_error(path, e))?;
+        Ok(OpenedFile::new(path, metadata_from_std(&metadata), file)?)
     }
 }
 
@@ -48,6 +48,7 @@ impl WritableFilesystem for DirFilesystem {
 
     fn sync_open_file(&mut self, file: &OpenedFile) -> FsResult<()> {
         native_file(file)?
+            .file()
             .sync_all()
             .map_err(|e| io_error(file.path(), e))
     }
@@ -62,6 +63,7 @@ impl WritableFilesystem for DirFilesystem {
 
     fn set_open_file_size(&mut self, file: &OpenedFile, size: u64) -> FsResult<()> {
         native_file(file)?
+            .file()
             .set_len(size)
             .map_err(|e| io_error(file.path(), e))
     }

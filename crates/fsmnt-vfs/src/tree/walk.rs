@@ -97,5 +97,5 @@ where
             waiting.push((last_id, below, depth + 1));
         }
     }
-    Ok(builder.finish())
+    builder.finish()
 }

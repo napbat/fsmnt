@@ -4,6 +4,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::any::Any;
 
+use fsmnt_parser_core::memory::{OutOfMemory, try_box, try_to_string};
 use once_cell::race::OnceBox;
 
 use crate::{FsEntry, FsError, FsMetadata, FsResult};
@@ -31,17 +32,20 @@ impl core::fmt::Debug for OpenedFile {
 
 impl OpenedFile {
     /// Creates an open file with backend-specific `context`.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an allocation fails.
     pub fn new(
-        path: impl Into<Box<str>>,
+        path: &str,
         metadata: FsMetadata,
         context: impl Any + Send + Sync,
-    ) -> Self {
-        Self {
-            path: path.into(),
+    ) -> Result<Self, OutOfMemory> {
+        Ok(Self {
+            path: try_to_string(path)?.into_boxed_str(),
             metadata,
-            context: Box::new(context),
-        }
+            context: try_box(context)?,
+        })
     }
 
     /// Path used to open this file.
@@ -89,18 +93,21 @@ impl core::fmt::Debug for OpenedDirectory {
 
 impl OpenedDirectory {
     /// Creates an open directory with backend-specific `context`.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an allocation fails.
     pub fn new(
-        path: impl Into<Box<str>>,
+        path: &str,
         metadata: FsMetadata,
         context: impl Any + Send + Sync,
-    ) -> Self {
-        Self {
-            path: path.into(),
+    ) -> Result<Self, OutOfMemory> {
+        Ok(Self {
+            path: try_to_string(path)?.into_boxed_str(),
             metadata,
-            context: Box::new(context),
+            context: try_box(context)?,
             entries: OnceBox::new(),
-        }
+        })
     }
 
     /// Path used to open this directory.
@@ -136,23 +143,29 @@ pub enum OpenedTarget {
 
 impl OpenedTarget {
     /// Creates a regular-file target with backend-specific context.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an allocation fails.
     pub fn file(
-        path: impl Into<Box<str>>,
+        path: &str,
         metadata: FsMetadata,
         context: impl Any + Send + Sync,
-    ) -> Self {
-        Self::File(OpenedFile::new(path, metadata, context))
+    ) -> Result<Self, OutOfMemory> {
+        OpenedFile::new(path, metadata, context).map(Self::File)
     }
 
     /// Creates a directory target with backend-specific context.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an allocation fails.
     pub fn directory(
-        path: impl Into<Box<str>>,
+        path: &str,
         metadata: FsMetadata,
         context: impl Any + Send + Sync,
-    ) -> Self {
-        Self::Directory(OpenedDirectory::new(path, metadata, context))
+    ) -> Result<Self, OutOfMemory> {
+        OpenedDirectory::new(path, metadata, context).map(Self::Directory)
     }
 
     /// Path used to open this target.

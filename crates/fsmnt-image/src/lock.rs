@@ -5,43 +5,40 @@ use std::io;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::ImageError;
+
 /// How long to wait for another program. After an unmount, the program that had
 /// the image can still write the last changes.
 const PATIENCE: Duration = Duration::from_secs(5);
 const INTERVAL: Duration = Duration::from_millis(20);
 
 /// Locks the file until it closes, for a program that changes it.
-pub(crate) fn for_changes(file: &File) -> io::Result<()> {
+pub(crate) fn for_changes(file: &File) -> Result<(), ImageError> {
     wait(|| file.try_lock())
 }
 
 /// Waits until no program changes the file. Later changes are not stopped,
 /// because a lock for reads could stop the program that owns the image.
-pub(crate) fn wait_for_writer(file: &File) -> io::Result<()> {
+pub(crate) fn wait_for_writer(file: &File) -> Result<(), ImageError> {
     wait(|| file.try_lock_shared())?;
     match file.unlock() {
-        Err(error) if error.kind() != io::ErrorKind::Unsupported => Err(error),
+        Err(error) if error.kind() != io::ErrorKind::Unsupported => Err(error.into()),
         _ => Ok(()),
     }
 }
 
-fn wait(lock: impl Fn() -> Result<(), TryLockError>) -> io::Result<()> {
+fn wait(lock: impl Fn() -> Result<(), TryLockError>) -> Result<(), ImageError> {
     let start = Instant::now();
     loop {
         match lock() {
             Ok(()) => return Ok(()),
             Err(TryLockError::WouldBlock) if start.elapsed() < PATIENCE => thread::sleep(INTERVAL),
-            Err(TryLockError::WouldBlock) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::ResourceBusy,
-                    "another program changes the image",
-                ));
-            }
+            Err(TryLockError::WouldBlock) => return Err(ImageError::InUse),
             // Some network filesystems have no locks.
             Err(TryLockError::Error(error)) if error.kind() == io::ErrorKind::Unsupported => {
                 return Ok(());
             }
-            Err(TryLockError::Error(error)) => return Err(error),
+            Err(TryLockError::Error(error)) => return Err(error.into()),
         }
     }
 }
