@@ -49,18 +49,6 @@ fn metadata_from_std(meta: &std::fs::Metadata) -> FsMetadata {
     }
 }
 
-/// The inode number, which the hard links of a file share.
-#[cfg(unix)]
-fn file_id(meta: &std::fs::Metadata) -> Option<u64> {
-    Some(std::os::unix::fs::MetadataExt::ino(meta))
-}
-
-/// Other systems need an open file to tell its number.
-#[cfg(not(unix))]
-fn file_id(_: &std::fs::Metadata) -> Option<u64> {
-    None
-}
-
 /// A [`TargetFilesystem`] backed by a directory on the host filesystem.
 ///
 /// All target paths are resolved relative to the root directory.  Path
@@ -238,7 +226,12 @@ fn read_host_directory(resolved: &Path, path: &str) -> FsResult<Vec<FsEntry>> {
             name: entry.file_name().to_string_lossy().into_owned(),
             path: entry.path(),
             flags: FsEntryFlags::empty(),
-            file_id: file_id(&meta),
+            // The hard links of a file share its number. Other systems tell it
+            // only for an open file.
+            #[cfg(unix)]
+            file_id: Some(std::os::unix::fs::MetadataExt::ino(&meta)),
+            #[cfg(not(unix))]
+            file_id: None,
             metadata: metadata_from_std(&meta),
         });
     }

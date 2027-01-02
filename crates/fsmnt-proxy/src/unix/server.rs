@@ -9,6 +9,7 @@ use std::io::{self, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::{Mutex, PoisonError};
 
 use tracing::{info, warn};
 
@@ -16,8 +17,13 @@ use super::{open_direct, policy, scm};
 use crate::clients::Clients;
 use crate::protocol::{self, STATUS_OK};
 
-/// The umask that gives a new socket the mode `0o666`.
-const SOCKET_UMASK: libc::mode_t = 0o111;
+/// Takes no right from a new file. A client needs only the right to write to
+/// the socket, but without the right to search, a directory that another thread
+/// makes at the same time would be of no use.
+const SOCKET_UMASK: libc::mode_t = 0;
+
+/// The umask belongs to the whole process, so only one thread can change it.
+static UMASK: Mutex<()> = Mutex::new(());
 
 /// Listen for connections and handle them in threads.
 ///
@@ -65,6 +71,7 @@ pub fn listen(endpoint: &str) -> io::Result<()> {
 fn bind(endpoint: &str) -> io::Result<UnixListener> {
     remove_stale_socket(endpoint)?;
 
+    let _guard = UMASK.lock().unwrap_or_else(PoisonError::into_inner);
     // SAFETY: `umask` always succeeds and does not touch the memory of the
     // process.
     let previous = unsafe { libc::umask(SOCKET_UMASK) };
