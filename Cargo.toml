@@ -5,7 +5,9 @@ resolver = "3"
 # `exclude = ["crates/formats"]` — cargo's exclude is recursive and would
 # silently drop every crate underneath it — so the first glob is narrowed
 # to the fsmnt-* crates instead of a bare `crates/*`.
-members = ["crates/fsmnt-*", "crates/formats/*"]
+members = ["crates/fsmnt", "crates/fsmnt-*", "crates/formats/*"]
+# The programs, for `cargo build` and `cargo run --bin fsmnt` in the root.
+default-members = ["crates/fsmnt-cli", "crates/fsmnt-proxy"]
 
 [workspace.package]
 version = "0.5.0"
@@ -21,17 +23,17 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 # Internal crates
-fsmnt-core = { path = "crates/fsmnt-core" }
+fsmnt = { path = "crates/fsmnt" }
 fsmnt-device = { path = "crates/fsmnt-device" }
-fsmnt-device-linux = { path = "crates/fsmnt-device-linux" }
-fsmnt-device-macos = { path = "crates/fsmnt-device-macos" }
-fsmnt-device-windows = { path = "crates/fsmnt-device-windows" }
-fsmnt-dokan = { path = "crates/fsmnt-dokan" }
+fsmnt-driver-api = { path = "crates/fsmnt-driver-api" }
 fsmnt-drivers = { path = "crates/fsmnt-drivers" }
-fsmnt-fuse = { path = "crates/fsmnt-fuse" }
+fsmnt-host = { path = "crates/fsmnt-host" }
+fsmnt-image = { path = "crates/fsmnt-image" }
+fsmnt-mount = { path = "crates/fsmnt-mount" }
 fsmnt-parser-core = { path = "crates/fsmnt-parser-core", default-features = false }
 fsmnt-proxy = { path = "crates/fsmnt-proxy" }
 fsmnt-testkit = { path = "crates/fsmnt-testkit" }
+fsmnt-vfs = { path = "crates/fsmnt-vfs" }
 # Version 0.2.1 is not on crates.io until the audit of the crate is complete.
 nostdio = { git = "https://github.com/coconutbird/nostdio", rev = "c847bb91b9910a800f50d3832c1c30f2ca1d787c", default-features = false }
 
@@ -200,72 +202,6 @@ mod_module_files = "deny"
 
 [workspace.lints.rustdoc]
 all = { level = "warn", priority = -1 }
-
-[package]
-name = "fsmnt"
-description = "Library and program to read, list and mount drives, disk images and their filesystems (NTFS, FAT, exFAT, ext, APFS, Btrfs, QNX6, BitLocker)"
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-authors.workspace = true
-license.workspace = true
-repository.workspace = true
-readme = "README.md"
-
-# The library half of this package needs neither an argument parser nor a
-# subscriber; both serve the `fsmnt` binary only. Cargo has no bin-only
-# dependencies, so the binary is gated on a (default-on) feature instead and
-# `--no-default-features` builds the library alone.
-[features]
-default = ["cli"]
-# The mount backends (FUSE and Dokan). A program that only reads drives, images
-# and filesystems does not need them.
-mount = ["dep:fsmnt-dokan", "dep:fsmnt-fuse"]
-cli = ["mount", "dep:clap", "dep:serde", "dep:serde_json", "dep:tracing-subscriber"]
-
-[[bin]]
-name = "fsmnt"
-path = "src/main.rs"
-required-features = ["cli"]
-
-[dependencies]
-clap = { workspace = true, optional = true }
-fsmnt-core = { workspace = true }
-fsmnt-device = { workspace = true }
-fsmnt-drivers = { workspace = true }
-fsmnt-proxy = { workspace = true }
-serde = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
-thiserror = { workspace = true }
-tracing = { workspace = true }
-tracing-subscriber = { workspace = true, optional = true }
-
-[dev-dependencies]
-crc32c = { workspace = true }
-crc32fast = { workspace = true, features = ["std"] }
-flate2 = { workspace = true }
-fsmnt-testkit = { workspace = true, features = ["device"] }
-# The fscrypt fixture's master keys are SHA-512 of fixed labels, so the
-# integration test recomputes them the same way the fixture generator did.
-sha2 = { workspace = true }
-tempfile = { workspace = true }
-
-[target.'cfg(unix)'.dependencies]
-fsmnt-fuse = { workspace = true, optional = true }
-
-[target.'cfg(windows)'.dependencies]
-fsmnt-device-windows = { workspace = true }
-fsmnt-dokan = { workspace = true, optional = true }
-windows-sys = { workspace = true }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-fsmnt-device-linux = { workspace = true }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-fsmnt-device-macos = { workspace = true }
-
-[lints]
-workspace = true
 
 # Optimize crypto-heavy crates in dev/test builds so BitLocker key
 # stretching (1M SHA-256 iterations) and sector decryption (AES-NI)

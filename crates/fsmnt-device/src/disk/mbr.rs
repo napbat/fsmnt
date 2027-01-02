@@ -136,7 +136,7 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
-    use crate::{Disk, DiskLayout};
+    use crate::{DiskLayout, DiskReader};
 
     const SECTOR_SIZE: usize = 512;
 
@@ -197,7 +197,7 @@ mod tests {
 
     #[test]
     fn extended_containers_are_replaced_by_their_logical_partitions() {
-        let mut disk = Disk::new(Cursor::new(extended_mbr_image())).expect("open MBR image");
+        let mut disk = DiskReader::new(Cursor::new(extended_mbr_image())).expect("open MBR image");
         assert!(matches!(disk.layout(), DiskLayout::Mbr { .. }));
         assert_eq!(disk.partition_count(), 4);
 
@@ -248,7 +248,7 @@ mod tests {
             0,
             64,
         );
-        let disk = Disk::new(Cursor::new(image)).expect("open MBR image");
+        let disk = DiskReader::new(Cursor::new(image)).expect("open MBR image");
 
         assert_eq!(disk.partition_count(), 4);
         let partitions = disk.resolved_mbr_partitions().collect::<Vec<_>>();

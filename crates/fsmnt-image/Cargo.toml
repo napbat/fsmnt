@@ -1,0 +1,22 @@
+[package]
+name = "fsmnt-image"
+description = "Readers for raw, EWF, VHD and VHDX disk images, and a writer for raw images and fixed VHD files"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ewf = { workspace = true }
+fsmnt-device = { workspace = true }
+fsmnt-parser-core = { workspace = true, features = ["std"] }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

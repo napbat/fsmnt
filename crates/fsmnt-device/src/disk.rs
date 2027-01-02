@@ -1,6 +1,6 @@
 //! Disk and partition abstraction.
 //!
-//! [`Disk`] is a thin wrapper over any `Read + Seek` source (a raw block
+//! [`DiskReader`] is a thin wrapper over any `Read + Seek` source (a raw block
 //! device opened via a platform crate, or a disk image file) that:
 //!
 //! - Detects the disk layout (bare filesystem vs GPT vs MBR)
@@ -10,7 +10,7 @@
 //!
 //! Partition entries are read on demand using the raw [`GptPartitionEntry`]
 //! / [`MbrPartitionEntry`] types.  Filesystem detection is left to the
-//! caller (see [`Disk::detect_boot_sector_at`]).
+//! caller (see [`DiskReader::detect_boot_sector_at`]).
 
 use std::mem::size_of;
 
@@ -60,7 +60,7 @@ const DEFAULT_SECTOR_SIZE: u32 = 512;
 /// partitions. MBR extended-partition records are resolved while the disk is
 /// opened so logical partitions have stable absolute offsets. GPT entries and
 /// filesystem detection remain on demand.
-pub struct Disk<R> {
+pub struct DiskReader<R> {
     reader: R,
     layout: DiskLayout,
     /// Mountable MBR data extents, with extended containers replaced by
@@ -70,9 +70,9 @@ pub struct Disk<R> {
     sector_size: u32,
 }
 
-impl<R> std::fmt::Debug for Disk<R> {
+impl<R> std::fmt::Debug for DiskReader<R> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Disk")
+        f.debug_struct("DiskReader")
             .field("layout", &self.layout)
             .field("sector_size", &self.sector_size)
             .finish_non_exhaustive()
@@ -123,7 +123,7 @@ impl ResolvedMbrPartition {
     }
 }
 
-impl<R: Read + Seek> Disk<R> {
+impl<R: Read + Seek> DiskReader<R> {
     /// Open a disk and auto-detect its layout.
     ///
     /// Reads the start of the disk to determine whether it contains a
@@ -633,7 +633,7 @@ mod tests {
 
     #[test]
     fn unknown_layout_for_zeroed_image() {
-        let disk = Disk::new(empty_image(4096)).expect("open");
+        let disk = DiskReader::new(empty_image(4096)).expect("open");
         assert!(matches!(disk.layout(), DiskLayout::Unknown));
         assert!(!disk.is_partitioned());
         assert_eq!(disk.partition_count(), 0);
@@ -641,19 +641,19 @@ mod tests {
 
     #[test]
     fn default_sector_size_is_512() {
-        let disk = Disk::new(empty_image(4096)).expect("open");
+        let disk = DiskReader::new(empty_image(4096)).expect("open");
         assert_eq!(disk.sector_size(), 512);
     }
 
     #[test]
     fn custom_sector_size() {
-        let disk = Disk::with_sector_size(empty_image(4096), 4096).expect("open");
+        let disk = DiskReader::with_sector_size(empty_image(4096), 4096).expect("open");
         assert_eq!(disk.sector_size(), 4096);
     }
 
     #[test]
     fn detect_boot_sector_at_reads_from_offset() {
-        let mut disk = Disk::new(empty_image(4096)).expect("open");
+        let mut disk = DiskReader::new(empty_image(4096)).expect("open");
         let bs = disk.detect_boot_sector_at(0).expect("detect");
         assert!(
             matches!(bs, DetectedBootSector::Unknown),
@@ -663,7 +663,7 @@ mod tests {
 
     #[test]
     fn gpt_partition_on_non_gpt_errors() {
-        let mut disk = Disk::new(empty_image(4096)).expect("open");
+        let mut disk = DiskReader::new(empty_image(4096)).expect("open");
         let result = disk.gpt_partition(0);
         let err = result.expect_err("not a GPT disk");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
@@ -671,26 +671,26 @@ mod tests {
 
     #[test]
     fn mbr_partition_on_non_mbr_returns_none() {
-        let disk = Disk::new(empty_image(4096)).expect("open");
+        let disk = DiskReader::new(empty_image(4096)).expect("open");
         assert!(disk.mbr_partition(0).is_none());
     }
 
     #[test]
     fn mbr_partitions_empty_on_non_mbr() {
-        let disk = Disk::new(empty_image(4096)).expect("open");
+        let disk = DiskReader::new(empty_image(4096)).expect("open");
         assert_eq!(disk.mbr_partitions().count(), 0);
     }
 
     #[test]
     fn into_inner_returns_reader() {
-        let disk = Disk::new(empty_image(4096)).expect("open");
+        let disk = DiskReader::new(empty_image(4096)).expect("open");
         let cursor = disk.into_inner();
         assert_eq!(cursor.into_inner().len(), 4096);
     }
 
     #[test]
     fn disk_reader_starts_at_zero() {
-        let mut disk = Disk::new(empty_image(4096)).expect("open");
+        let mut disk = DiskReader::new(empty_image(4096)).expect("open");
         let mut reader = disk.disk_reader();
         let pos = reader.stream_position().expect("pos");
         assert_eq!(pos, 0);
@@ -698,7 +698,7 @@ mod tests {
 
     #[test]
     fn too_small_image_errors() {
-        let result = Disk::new(Cursor::new(vec![0u8; 100]));
+        let result = DiskReader::new(Cursor::new(vec![0u8; 100]));
         assert!(result.is_err());
     }
 }
@@ -773,7 +773,7 @@ mod backup_gpt_tests {
         let mut image = gpt_disk();
         // The last LBA of entry 0 is before its first LBA.
         image[SECTOR * 2 + 40..SECTOR * 2 + 48].copy_from_slice(&1_u64.to_le_bytes());
-        let mut disk = Disk::new(Cursor::new(image)).expect("open");
+        let mut disk = DiskReader::new(Cursor::new(image)).expect("open");
         let error = disk
             .gpt_partition_reader(0)
             .expect_err("an inverted range has no extent");
@@ -784,7 +784,7 @@ mod backup_gpt_tests {
     fn an_absurd_primary_entry_count_falls_back_to_the_backup_header() {
         let mut image = gpt_disk();
         image[SECTOR + 80..SECTOR + 84].copy_from_slice(&u32::MAX.to_le_bytes());
-        let disk = Disk::new(Cursor::new(image)).expect("open");
+        let disk = DiskReader::new(Cursor::new(image)).expect("open");
         assert!(matches!(
             disk.layout(),
             DiskLayout::Gpt {
@@ -795,7 +795,7 @@ mod backup_gpt_tests {
         assert_eq!(disk.partition_count(), 4);
     }
 
-    fn first_partition_extent(disk: &mut Disk<Cursor<Vec<u8>>>) -> (u64, u64) {
+    fn first_partition_extent(disk: &mut DiskReader<Cursor<Vec<u8>>>) -> (u64, u64) {
         let e = disk.gpt_partition(0).expect("entry 0");
         (
             e.start_offset(512).expect("valid start"),
@@ -805,7 +805,7 @@ mod backup_gpt_tests {
 
     #[test]
     fn intact_disk_uses_the_primary_header() {
-        let mut disk = Disk::new(Cursor::new(gpt_disk())).expect("open");
+        let mut disk = DiskReader::new(Cursor::new(gpt_disk())).expect("open");
         assert!(matches!(
             disk.layout(),
             DiskLayout::Gpt {
@@ -821,7 +821,7 @@ mod backup_gpt_tests {
         // Zero the whole first track: MBR, primary header, primary entries.
         let mut image = gpt_disk();
         image[..SECTOR * 34].fill(0);
-        let mut disk = Disk::new(Cursor::new(image)).expect("open");
+        let mut disk = DiskReader::new(Cursor::new(image)).expect("open");
         assert!(
             matches!(
                 disk.layout(),
@@ -843,7 +843,7 @@ mod backup_gpt_tests {
         // classify as an MBR disk with a single 0xEE partition.
         let mut image = gpt_disk();
         image[SECTOR..SECTOR * 34].fill(0);
-        let disk = Disk::new(Cursor::new(image)).expect("open");
+        let disk = DiskReader::new(Cursor::new(image)).expect("open");
         assert!(matches!(
             disk.layout(),
             DiskLayout::Gpt {
@@ -861,7 +861,7 @@ mod backup_gpt_tests {
         // longer matches, so it must be rejected rather than half-trusted.
         let backup_header = SECTOR * (SECTORS - 1);
         image[backup_header + 40] ^= 0x01;
-        let disk = Disk::new(Cursor::new(image)).expect("open");
+        let disk = DiskReader::new(Cursor::new(image)).expect("open");
         assert!(matches!(disk.layout(), DiskLayout::Unknown));
     }
 }

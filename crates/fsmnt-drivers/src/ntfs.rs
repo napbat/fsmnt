@@ -12,12 +12,13 @@ use fs_ntfs::NtfsAttributeValueOwned;
 use fs_ntfs::indexes::NtfsFileNameIndex;
 use fs_ntfs::structured_values::NtfsFileAttributeFlags;
 use fs_ntfs::{KnownNtfsFileRecordNumber, Ntfs, NtfsError, NtfsFileReference, NtfsTime};
-use fsmnt_core::{
+use fsmnt_device::{DetectedBootSector, DeviceReader};
+use fsmnt_driver_api::FilesystemDriver;
+use fsmnt_parser_core::iter::FsTryIterator;
+use fsmnt_vfs::{
     FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, FsTree, FsTreeBuilder, OpenedDirectory,
     OpenedFile, OpenedTarget, Progress, TargetFilesystem, TreeMetadata, normalize_path,
 };
-use fsmnt_device::{DetectedBootSector, DeviceReader, FilesystemDriver};
-use fsmnt_parser_core::iter::FsTryIterator;
 use tracing::debug;
 
 use crate::adapter::{CachedTarget, TargetCache, found, found_and, read_up_to, with_read_ahead};

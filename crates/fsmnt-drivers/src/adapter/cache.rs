@@ -1,6 +1,6 @@
 //! The state that an adapter keeps for its active path and its open handles.
 
-use fsmnt_core::{FsError, FsMetadata, FsResult, OpenedDirectory, OpenedFile, OpenedTarget};
+use fsmnt_vfs::{FsError, FsMetadata, FsResult, OpenedDirectory, OpenedFile, OpenedTarget};
 
 /// Bounded cache for the most recently resolved path.
 ///

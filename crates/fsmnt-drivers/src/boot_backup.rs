@@ -41,7 +41,7 @@ pub(crate) struct BootBackup {
 
 impl BootBackup {
     /// Human-readable explanation of the fallback for
-    /// [`fsmnt_core::TargetFilesystem::notices`].
+    /// [`fsmnt_vfs::TargetFilesystem::notices`].
     pub(crate) fn notice(&self) -> String {
         format!(
             "primary boot sector is not a valid {}; opened through the backup copy at byte {} \

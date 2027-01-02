@@ -8,7 +8,7 @@ pub(crate) use cache::{CachedTarget, PathCache, TargetCache};
 pub(crate) use read::{read_all_through, read_at_through, read_available, read_up_to};
 pub(crate) use read_ahead::with_read_ahead;
 
-use fsmnt_core::{FsError, FsResult};
+use fsmnt_vfs::{FsError, FsResult};
 
 /// Convert a lookup result into the `TargetFilesystem::try_exists` contract.
 pub(crate) fn found<T>(result: FsResult<T>) -> FsResult<bool> {
@@ -30,7 +30,7 @@ pub(crate) fn found_and<T>(
 /// Split a POSIX path into byte-exact components, resolving `.` and `..`
 /// lexically.
 ///
-/// Unlike [`fsmnt_core::normalize_path`], every non-`/` byte is preserved
+/// Unlike [`fsmnt_vfs::normalize_path`], every non-`/` byte is preserved
 /// verbatim: ext and Btrfs permit `\` and `:` in filenames, so rewriting them
 /// would make those entries unopenable.
 pub(crate) fn posix_components(path: &str) -> Vec<&str> {

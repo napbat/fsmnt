@@ -1,0 +1,32 @@
+[package]
+name = "fsmnt-cli"
+description = "Command line to read, list and mount drives, disk images and their filesystems"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "fsmnt"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true }
+fsmnt = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }
+
+[dev-dependencies]
+fsmnt-testkit = { workspace = true, features = ["device"] }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

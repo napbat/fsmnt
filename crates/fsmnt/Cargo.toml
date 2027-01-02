@@ -1,0 +1,41 @@
+[package]
+name = "fsmnt"
+description = "Library to read, list and mount drives, disk images and their filesystems (NTFS, FAT, exFAT, ext, APFS, Btrfs, QNX6, BitLocker)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+
+[features]
+default = ["mount"]
+# A program that only reads drives, images and filesystems does not need FUSE or
+# Dokan.
+mount = ["dep:fsmnt-mount"]
+
+[dependencies]
+fsmnt-device = { workspace = true }
+fsmnt-driver-api = { workspace = true }
+fsmnt-drivers = { workspace = true }
+fsmnt-host = { workspace = true }
+fsmnt-image = { workspace = true }
+fsmnt-mount = { workspace = true, optional = true }
+fsmnt-proxy = { workspace = true }
+fsmnt-vfs = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+crc32c = { workspace = true }
+crc32fast = { workspace = true, features = ["std"] }
+flate2 = { workspace = true }
+fsmnt-testkit = { workspace = true, features = ["device"] }
+# The fscrypt fixture's master keys are SHA-512 of fixed labels, so the
+# integration test recomputes them the same way the fixture generator did.
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

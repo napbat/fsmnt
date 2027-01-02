@@ -9,14 +9,17 @@ use fs_btrfs::{
     BtrfsInode, BtrfsTimestamp, BtrfsZone, BtrfsZoneCondition, BtrfsZoneType, BtrfsZonedDevice,
     ZONED_SUPERBLOCK_LOG_OFFSETS, probe_zoned_superblock,
 };
-use fsmnt_core::{
-    FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, OpenedDirectory, OpenedFile,
-    OpenedTarget, TargetFilesystem,
-};
 use fsmnt_device::{
     BlockZone, BlockZoneCondition, BlockZoneType, DetectedBootSector, DeviceMember, DeviceReader,
-    DeviceSet, FilesystemDriver, FilesystemMemberDiscovery, FilesystemMemberId,
-    FilesystemOpenOptions, FilesystemRoot, reject_unsupported_recovery,
+    DeviceSet,
+};
+use fsmnt_driver_api::{
+    FilesystemDriver, FilesystemMemberDiscovery, FilesystemMemberId, FilesystemOpenOptions,
+    FilesystemRoot, reject_unsupported_recovery,
+};
+use fsmnt_vfs::{
+    FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, OpenedDirectory, OpenedFile,
+    OpenedTarget, TargetFilesystem,
 };
 use tracing::debug;
 

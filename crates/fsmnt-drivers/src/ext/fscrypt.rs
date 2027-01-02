@@ -18,9 +18,9 @@ use std::collections::VecDeque;
 
 use fs_ext::io::{Read, Seek};
 use fs_ext::{Ext, ExtError, FscryptKeyDescriptor, FscryptMasterKey, FscryptPolicy};
-use fsmnt_core::{FsError, FsResult};
-use fsmnt_device::FscryptKeySpec;
+use fsmnt_driver_api::FscryptKeySpec;
 use fsmnt_parser_core::iter::FsTryIterator;
+use fsmnt_vfs::{FsError, FsResult};
 use tracing::debug;
 
 use crate::fscrypt::{

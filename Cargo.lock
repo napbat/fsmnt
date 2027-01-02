@@ -700,23 +700,33 @@ dependencies = [
 name = "fsmnt"
 version = "0.5.0"
 dependencies = [
- "clap",
  "crc32c",
  "crc32fast",
  "flate2",
- "fsmnt-core",
  "fsmnt-device",
- "fsmnt-device-linux",
- "fsmnt-device-macos",
- "fsmnt-device-windows",
- "fsmnt-dokan",
+ "fsmnt-driver-api",
  "fsmnt-drivers",
- "fsmnt-fuse",
+ "fsmnt-host",
+ "fsmnt-image",
+ "fsmnt-mount",
  "fsmnt-proxy",
+ "fsmnt-testkit",
+ "fsmnt-vfs",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "fsmnt-cli"
+version = "0.5.0"
+dependencies = [
+ "clap",
+ "fsmnt",
  "fsmnt-testkit",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
  "thiserror",
  "tracing",
@@ -725,73 +735,27 @@ dependencies = [
 ]
 
 [[package]]
-name = "fsmnt-core"
-version = "0.5.0"
-dependencies = [
- "bitflags",
- "chrono",
- "fs4",
- "nostdio",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
 name = "fsmnt-device"
 version = "0.5.0"
 dependencies = [
  "crc32fast",
- "ewf",
- "fsmnt-core",
  "fsmnt-parser-core",
  "nostdio",
  "tempfile",
  "thiserror",
  "tracing",
- "zeroize",
 ]
 
 [[package]]
-name = "fsmnt-device-linux"
+name = "fsmnt-driver-api"
 version = "0.5.0"
 dependencies = [
  "fsmnt-device",
- "fsmnt-proxy",
- "libc",
- "linux-raw-sys",
- "tracing",
-]
-
-[[package]]
-name = "fsmnt-device-macos"
-version = "0.5.0"
-dependencies = [
- "fsmnt-device",
- "fsmnt-proxy",
- "libc",
- "tracing",
-]
-
-[[package]]
-name = "fsmnt-device-windows"
-version = "0.5.0"
-dependencies = [
- "fsmnt-device",
- "fsmnt-proxy",
- "tracing",
- "windows",
-]
-
-[[package]]
-name = "fsmnt-dokan"
-version = "0.5.0"
-dependencies = [
- "dokan",
- "fsmnt-core",
+ "fsmnt-vfs",
  "tempfile",
+ "thiserror",
  "tracing",
- "widestring",
- "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -806,24 +770,12 @@ dependencies = [
  "fs-fat",
  "fs-ntfs",
  "fs-qnx6",
- "fsmnt-core",
  "fsmnt-device",
+ "fsmnt-driver-api",
  "fsmnt-parser-core",
  "fsmnt-testkit",
+ "fsmnt-vfs",
  "nt-bitlocker",
- "tracing",
-]
-
-[[package]]
-name = "fsmnt-fuse"
-version = "0.5.0"
-dependencies = [
- "chrono",
- "ctrlc",
- "fsmnt-core",
- "fuser",
- "libc",
- "tempfile",
  "tracing",
 ]
 
@@ -834,6 +786,47 @@ dependencies = [
  "fs-btrfs",
  "libfuzzer-sys",
  "zerocopy",
+]
+
+[[package]]
+name = "fsmnt-host"
+version = "0.5.0"
+dependencies = [
+ "fsmnt-device",
+ "fsmnt-proxy",
+ "libc",
+ "linux-raw-sys",
+ "tracing",
+ "windows",
+]
+
+[[package]]
+name = "fsmnt-image"
+version = "0.5.0"
+dependencies = [
+ "ewf",
+ "fsmnt-device",
+ "fsmnt-parser-core",
+ "tempfile",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "fsmnt-mount"
+version = "0.5.0"
+dependencies = [
+ "chrono",
+ "ctrlc",
+ "dokan",
+ "fsmnt-vfs",
+ "fuser",
+ "libc",
+ "tempfile",
+ "thiserror",
+ "tracing",
+ "widestring",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -865,6 +858,18 @@ dependencies = [
  "fsmnt-device",
  "fsmnt-parser-core",
  "libloading",
+]
+
+[[package]]
+name = "fsmnt-vfs"
+version = "0.5.0"
+dependencies = [
+ "bitflags",
+ "chrono",
+ "fs4",
+ "nostdio",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]

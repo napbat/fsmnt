@@ -29,15 +29,13 @@ use fs_ext::{
     Ext, ExtError, ExtFileKind, ExtInode, ExtPositionedFile, ExtTimestamp, JournalReplay,
     OrphanReplay, OverlayReader,
 };
-use fsmnt_core::{
+use fsmnt_device::{DetectedBootSector, DeviceReader};
+use fsmnt_driver_api::{FilesystemDriver, FilesystemOpenOptions, FilesystemRoot, FscryptKeySpec};
+use fsmnt_parser_core::traverse::EntryKind;
+use fsmnt_vfs::{
     FsEntry, FsError, FsMetadata, FsResult, OpenedDirectory, OpenedFile, OpenedTarget,
     TargetFilesystem,
 };
-use fsmnt_device::{
-    DetectedBootSector, DeviceReader, FilesystemDriver, FilesystemOpenOptions, FilesystemRoot,
-    FscryptKeySpec,
-};
-use fsmnt_parser_core::traverse::EntryKind;
 use tracing::debug;
 
 use crate::adapter::{CachedTarget, TargetCache, found, found_and, posix_components, read_up_to};

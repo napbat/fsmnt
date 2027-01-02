@@ -17,13 +17,13 @@ use fs_apfs::{
     Apfs, ApfsError, ApfsSuperblock, ApfsTimestamp, DataStream, DirEntry, DirEntryType,
     ExtendedFields, File, FileType, Inode, Volume, VolumeRole, Xattr,
 };
-use fsmnt_core::{
+use fsmnt_device::{DetectedBootSector, DeviceReader};
+use fsmnt_driver_api::{
+    FilesystemDriver, FilesystemOpenOptions, FilesystemRoot, reject_unsupported_recovery,
+};
+use fsmnt_vfs::{
     FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, OpenedDirectory, OpenedFile,
     OpenedTarget, TargetFilesystem,
-};
-use fsmnt_device::{
-    DetectedBootSector, DeviceReader, FilesystemDriver, FilesystemOpenOptions, FilesystemRoot,
-    reject_unsupported_recovery,
 };
 use tracing::debug;
 

@@ -4,12 +4,13 @@ use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use fs_qnx6::{Qnx6, Qnx6Error, Qnx6Inode};
-use fsmnt_core::{
+use fsmnt_device::{DetectedBootSector, DeviceReader};
+use fsmnt_driver_api::FilesystemDriver;
+use fsmnt_parser_core::io::{Read, Seek};
+use fsmnt_vfs::{
     FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, OpenedDirectory, OpenedFile,
     OpenedTarget, TargetFilesystem, normalize_path,
 };
-use fsmnt_device::{DetectedBootSector, DeviceReader, FilesystemDriver};
-use fsmnt_parser_core::io::{Read, Seek};
 use tracing::debug;
 
 use crate::adapter::{PathCache, found, found_and, string_from_bytes};

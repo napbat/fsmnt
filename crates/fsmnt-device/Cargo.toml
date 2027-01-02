@@ -8,14 +8,10 @@ rust-version.workspace = true
 # GPT header checksums (CRC-32/IEEE), used to validate a backup header
 # before trusting it over a damaged primary.
 crc32fast = { workspace = true, features = ["std"] }
-ewf = { workspace = true }
-fsmnt-core = { workspace = true }
 fsmnt-parser-core = { workspace = true, features = ["std"] }
 nostdio = { workspace = true, features = ["std"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-# `Zeroizing` for the fscrypt master keys `FilesystemOpenOptions` carries.
-zeroize = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
