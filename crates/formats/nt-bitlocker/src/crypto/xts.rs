@@ -2,9 +2,9 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt;
 
-use aes::cipher::consts::U16;
-use aes::cipher::{BlockCipher, BlockDecrypt, BlockEncrypt, BlockSizeUser, KeyInit};
+use aes::cipher::KeyInit;
 use fsmnt_parser_core::memory::try_box_with;
+use xts_mode::Xts128;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use super::SectorDecryptor;
@@ -21,9 +21,10 @@ pub struct AesXtsDecryptor {
     raw_key: Redacted<Vec<u8>>,
 }
 
+/// The ciphers for the data and for the tweak.
 enum XtsInner {
-    Aes128(Box<xts_mode::Xts128<aes::Aes128>>),
-    Aes256(Box<xts_mode::Xts128<aes::Aes256>>),
+    Aes128([Box<aes::Aes128>; 2]),
+    Aes256([Box<aes::Aes256>; 2]),
 }
 
 impl fmt::Debug for XtsInner {
@@ -49,17 +50,11 @@ impl Drop for AesXtsDecryptor {
 
 impl ZeroizeOnDrop for AesXtsDecryptor {}
 
-/// Expands the two keys of XTS. One half of `key` is for the data, the other one for
-/// the tweak.
-// Each cipher has its own function, because the schedules take much of the stack.
+/// Expands one of the two keys of XTS.
+// Not inline, because each schedule takes much of the stack.
 #[inline(never)]
-fn expand<C>(key: &[u8]) -> crate::Result<Box<xts_mode::Xts128<C>>>
-where
-    C: BlockCipher + BlockEncrypt + BlockDecrypt + BlockSizeUser<BlockSize = U16> + KeyInit,
-{
-    let (data, tweak) = key.split_at(key.len() / 2);
-    let cipher = try_box_with(|| xts_mode::Xts128::new(C::new(data.into()), C::new(tweak.into())))?;
-    Ok(cipher)
+fn expand<C: KeyInit>(key: &[u8]) -> crate::Result<Box<C>> {
+    Ok(try_box_with(|| C::new(key.into()))?)
 }
 
 impl AesXtsDecryptor {
@@ -72,8 +67,8 @@ impl AesXtsDecryptor {
     /// Returns `SectorLayoutError` if key is not 32 or 64 bytes.
     pub fn new(key: Vec<u8>) -> crate::Result<Self> {
         let inner = match key.len() {
-            32 => XtsInner::Aes128(expand(&key)?),
-            64 => XtsInner::Aes256(expand(&key)?),
+            32 => XtsInner::Aes128([expand(&key[..16])?, expand(&key[16..])?]),
+            64 => XtsInner::Aes256([expand(&key[..32])?, expand(&key[32..])?]),
             _ => {
                 return Err(crate::BitLockerError::SectorLayoutError {
                     detail: "AES-XTS key must be 32 or 64 bytes",
@@ -98,8 +93,12 @@ impl SectorDecryptor for AesXtsDecryptor {
     fn decrypt_sector_in_place(&self, sector_num: u64, data: &mut [u8]) {
         let tweak = Self::sector_tweak(sector_num);
         match &self.inner {
-            XtsInner::Aes128(xts) => xts.decrypt_sector(data, tweak),
-            XtsInner::Aes256(xts) => xts.decrypt_sector(data, tweak),
+            XtsInner::Aes128([first, second]) => {
+                Xts128::new(&**first, &**second).decrypt_sector(data, tweak);
+            }
+            XtsInner::Aes256([first, second]) => {
+                Xts128::new(&**first, &**second).decrypt_sector(data, tweak);
+            }
         }
     }
 }

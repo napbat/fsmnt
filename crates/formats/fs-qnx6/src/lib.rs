@@ -1,4 +1,4 @@
-//! Read-only parser for QNX6 Power-Safe filesystems.
+//! Reader and writer for QNX6 Power-Safe filesystems.
 //!
 //! QNX6 stores two copy-on-write filesystem snapshots. Each snapshot has a
 //! checksummed superblock and a serial number; the valid copy with the newer
@@ -9,6 +9,10 @@
 //! When both snapshots validate, an exact directory tombstone in the newest
 //! copy is paired with its live record in the preceding copy. The recovered
 //! name remains readable and is explicitly marked deleted.
+//!
+//! [`Qnx6`] reads a volume. [`Qnx6Writer`] changes one, and makes a new snapshot each
+//! time. The Linux driver and the tests of this crate checked its volumes, but no QNX
+//! system did.
 //!
 //! The crate is `no_std` by default. Enable `std` to open a `std::fs::File`.
 

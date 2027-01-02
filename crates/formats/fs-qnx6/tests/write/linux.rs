@@ -3,11 +3,11 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use fs_qnx6::Qnx6Writer;
+use fs_qnx6::{Qnx6AttributeChange, Qnx6Writer};
 use fsmnt_testkit::{Random, SharedImage, checked_locks};
 use sha2::{Digest, Sha256};
 
-use crate::support::{LAYOUTS, NEW, TIME, check, pattern};
+use crate::support::{LAYOUTS, NEW, TIME, check, newest, pattern};
 use crate::volume::bytes;
 
 #[test]
@@ -59,6 +59,15 @@ fn makes_volumes_for_linux() {
             .create_symbolic_link(b"link", b"directory/big", &NEW)
             .expect("link");
         volume.flush().expect("flush");
+        // Linux 6.12 finds the newest superblock, but takes the trees from the first one.
+        // So the first one must be the newest here.
+        while newest(&bytes(&image)).0 != 0x2000 {
+            let change = Qnx6AttributeChange::default();
+            volume
+                .set_attributes(b"big", &change, TIME + 8)
+                .expect("change");
+            volume.flush().expect("flush");
+        }
 
         let image = bytes(&image);
         let mut list = String::new();

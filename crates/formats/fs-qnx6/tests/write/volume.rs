@@ -263,7 +263,7 @@ fn many_changes_make_a_snapshot() {
     }
     assert_eq!(newest(&bytes(&image)).1, 2);
     let found = check(&bytes(&image)).len();
-    assert!((900..1100).contains(&found), "{found}");
+    assert!((700..1100).contains(&found), "{found}");
 }
 
 #[test]

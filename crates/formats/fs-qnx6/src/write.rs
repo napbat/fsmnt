@@ -280,7 +280,11 @@ impl<S: WriteAt> Qnx6Writer<S> {
         time: u32,
         mut change: impl FnMut(&mut Change<'_, S>) -> Result<R>,
     ) -> Result<R> {
-        if self.metadata.share().blocks.len() >= MAX_BLOCKS {
+        let is_full = {
+            let metadata = self.metadata.share();
+            metadata.blocks.len() + metadata.inodes.len() >= MAX_BLOCKS
+        };
+        if is_full {
             self.flush()?;
         }
         match self.metadata.lock().change(&self.source, time, &mut change) {

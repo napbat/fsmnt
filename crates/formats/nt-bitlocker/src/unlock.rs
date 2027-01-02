@@ -266,6 +266,9 @@ impl<R: ReadAt> BitLockerVolume<R> {
 }
 
 /// Finds the key of the volume, and expands it.
+// Not inline, like the functions for the passwords: their hash states must not be on the
+// stack while a cipher expands its key.
+#[inline(never)]
 fn make_decryptor(metadata: &BitLockerMetadata, method: &UnlockMethod) -> Result<Decryptor> {
     let fvek = derive_fvek(metadata, method)?;
     build_decryptor(metadata.encryption_method(), &fvek)
@@ -333,6 +336,7 @@ fn extract_clear_key_vmk(metadata: &BitLockerMetadata) -> Result<Zeroizing<Vec<u
 }
 
 /// Recover VMK from a recovery password (protector type 0x0800).
+#[inline(never)]
 fn recover_vmk_from_password(
     metadata: &BitLockerMetadata,
     password: &str,
@@ -359,6 +363,7 @@ fn recover_vmk_from_user_password(
 }
 
 /// Recover VMK from a BEK startup key file (protector type 0x0200).
+#[inline(never)]
 fn recover_vmk_from_bek(
     metadata: &BitLockerMetadata,
     bek_bytes: &[u8],
@@ -401,6 +406,7 @@ fn recover_vmk_from_bek(
 }
 
 /// Common flow: find VMK with matching protector type, stretch key, unwrap.
+#[inline(never)]
 fn unwrap_vmk_with_hash(
     metadata: &BitLockerMetadata,
     password_hash: &[u8; 32],
