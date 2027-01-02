@@ -64,7 +64,7 @@ pub(super) fn open_logical_partition<E: HostVolumeResolver>(
     drivers: &DriverRegistry,
     filesystem: &FilesystemOpenOptions,
     policy: &ReadPolicy,
-) -> Result<OpenedPartition, Box<dyn std::error::Error>> {
+) -> Result<OpenedPartition, Box<dyn std::error::Error + Send + Sync>> {
     let candidates = E::logical_volumes(&located.extent)?;
     debug!(
         drive = %located.extent.drive(),
@@ -115,7 +115,7 @@ pub(super) fn open_raw_partitions<E: HostVolumeResolver>(
     drivers: &DriverRegistry,
     filesystem: &FilesystemOpenOptions,
     policy: &ReadPolicy,
-) -> Result<OpenedPartition, Box<dyn std::error::Error>> {
+) -> Result<OpenedPartition, Box<dyn std::error::Error + Send + Sync>> {
     let mut extents = Vec::with_capacity(additional.len().saturating_add(1));
     extents.push(primary.extent.clone());
     let mut primary_member = open_raw_member::<E>(primary, policy)?;
@@ -178,7 +178,7 @@ pub(super) fn open_raw_partitions<E: HostVolumeResolver>(
 fn discover_member(
     drivers: &DriverRegistry,
     member: &mut DeviceMember,
-) -> Result<Option<ResolvedMemberDiscovery>, Box<dyn std::error::Error>> {
+) -> Result<Option<ResolvedMemberDiscovery>, Box<dyn std::error::Error + Send + Sync>> {
     let detected = fsmnt_device::detect_boot_sector_at(member.reader_mut(), 0);
     let restored = std::io::Seek::seek(member.reader_mut(), std::io::SeekFrom::Start(0));
     let detected = match (detected, restored) {
@@ -274,7 +274,7 @@ fn discover_raw_partitions<E: HostVolumeResolver>(
 fn open_raw_member<E: HostVolumeResolver>(
     located: &LocatedPartition,
     policy: &ReadPolicy,
-) -> Result<DeviceMember, Box<dyn std::error::Error>> {
+) -> Result<DeviceMember, Box<dyn std::error::Error + Send + Sync>> {
     let reader = E::open_drive(located.extent.drive())?;
     let zone_reporter = E::physical_zone_reporter(&located.extent)?;
     let length = whole_sectors(located.extent.length(), located.sector_size);
@@ -304,7 +304,7 @@ fn open_devices(
     drivers: &DriverRegistry,
     filesystem: &FilesystemOpenOptions,
     policy: &ReadPolicy,
-) -> Result<OpenedPartition, Box<dyn std::error::Error>> {
+) -> Result<OpenedPartition, Box<dyn std::error::Error + Send + Sync>> {
     // Bounded to the member so a dead sector 0 can still be classified from
     // the format's backup copies (see `detect_boot_sector_within`).
     let length = devices.primary_mut().length();

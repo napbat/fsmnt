@@ -1,8 +1,8 @@
 //! Subcommand handlers and the helpers they share.
 //!
 //! `main.rs` owns the clap definitions and dispatches into this module:
-//! [`source`] decides what the single `SOURCE` positional names, [`mount`]
-//! mounts it, [`partitions`] and [`scan`] inspect it, [`size`] reads the
+//! [`source`] decides what the single `SOURCE` positional names, [`media`]
+//! opens the filesystem in it, [`mount`] mounts it, [`list`] lists it, [`partitions`] and [`scan`] inspect it, [`size`] reads the
 //! size expressions their offsets are written in, [`detach`] hands a mount
 //! to a background process, [`logging`] installs the subscriber every
 //! message goes through, and the helpers below are used by all of them.
@@ -21,7 +21,9 @@
 
 pub(crate) mod args;
 pub(crate) mod detach;
+pub(crate) mod list;
 pub(crate) mod logging;
+pub(crate) mod media;
 pub(crate) mod mount;
 pub(crate) mod output;
 pub(crate) mod partitions;
@@ -32,6 +34,7 @@ pub(crate) mod source;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use list::handle_list;
 pub(crate) use mount::handle_mount;
 pub(crate) use partitions::{handle_drives, handle_partitions};
 pub(crate) use scan::handle_scan;
@@ -58,7 +61,9 @@ pub(crate) const NO_DRIVE_SUPPORT: &str = "physical drives are not supported on 
         reason = "only Unix can fail here, and one signature keeps the callers the same"
     )
 )]
-pub(crate) fn ensure_unix_mountpoint(mountpoint: &str) -> Result<(), Box<dyn std::error::Error>> {
+pub(crate) fn ensure_unix_mountpoint(
+    mountpoint: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     #[cfg(unix)]
     if !std::path::Path::new(mountpoint).exists() {
         std::fs::create_dir_all(mountpoint)?;
@@ -83,16 +88,14 @@ pub(crate) fn block_on_mount(
     report: &MountReport,
     substitutions: Option<std::sync::Arc<fsmnt::device::ReadSubstitutions>>,
     output: Output,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mp_display = mountpoint.to_string();
     // Anything the driver did that departs from a plain open — a backup
     // boot sector or superblock standing in for the primary, a degraded
     // mode — is said out loud before the volume appears, so a scripted
     // mount leaves that fact in its log even at `-q`.
     let notices = fs.notices();
-    for notice in &notices {
-        warn!("{notice}");
-    }
+    warn_notices(&notices);
     output.emit(&OpenedEvent::new(report, notices));
     if substitutions.is_some() {
         warn!(
@@ -115,6 +118,13 @@ pub(crate) fn block_on_mount(
         report_substitutions(&stats);
     }
     Ok(())
+}
+
+/// Say what the driver did that departs from a plain open.
+fn warn_notices(notices: &[String]) {
+    for notice in notices {
+        warn!("{notice}");
+    }
 }
 
 /// Say how much of the media that was read turned out not to be there
@@ -155,7 +165,7 @@ fn report_substitutions(stats: &fsmnt::device::ReadSubstitutions) {
 pub(crate) fn handle_unmount(
     mountpoint: &str,
     output: Output,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     fsmnt::unmount(mountpoint)?;
     output.emit(&UnmountDocument::new(mountpoint));
     Ok(())
@@ -263,7 +273,7 @@ pub(crate) fn fs_label(detected: fsmnt::device::DetectedBootSector) -> &'static 
 pub(crate) fn build_registry(
     recovery_password: Option<String>,
     bek_file: Option<&std::path::Path>,
-) -> Result<fsmnt::device::DriverRegistry, Box<dyn std::error::Error>> {
+) -> Result<fsmnt::device::DriverRegistry, Box<dyn std::error::Error + Send + Sync>> {
     use fsmnt_drivers::{BitLockerDriver, registry_with_bitlocker};
 
     let mut bitlocker = BitLockerDriver::new();

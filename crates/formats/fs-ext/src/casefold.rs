@@ -22,8 +22,6 @@ use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
 #[cfg(feature = "unicode-casefold")]
-use unicode_casefold::UnicodeCaseFold;
-#[cfg(feature = "unicode-casefold")]
 use unicode_normalization::UnicodeNormalization;
 
 /// Casefold a directory entry name for htree hashing.
@@ -140,7 +138,29 @@ pub(crate) fn casefold_eq(a: &[u8], b: &[u8]) -> bool {
 /// sequences will never falsely match).
 #[cfg(feature = "unicode-casefold")]
 fn unicode_casefold_string(name: &str) -> String {
-    name.nfd().case_fold().collect()
+    name.nfd().flat_map(case_fold).collect()
+}
+
+/// Returns the full, non-Turkic `CaseFold` of `character`.
+///
+/// For almost each character, this is the lowercase form of its uppercase
+/// form. The exceptions are the dotless `ı`, which stays, the capital `ẞ`,
+/// whose uppercase form is not `SS`, and the Cherokee letters, which fold to
+/// uppercase.
+#[cfg(feature = "unicode-casefold")]
+fn case_fold(character: char) -> impl Iterator<Item = char> {
+    let stays = character == 'ı';
+    let to_uppercase = matches!(character, '\u{13A0}'..='\u{13FD}' | '\u{AB70}'..='\u{ABBF}');
+    let source = if character == 'ẞ' { 'ß' } else { character };
+    source.to_uppercase().flat_map(move |upper| {
+        let single = if stays {
+            Some(character)
+        } else {
+            to_uppercase.then_some(upper)
+        };
+        let lower = single.is_none().then(|| upper.to_lowercase());
+        single.into_iter().chain(lower.into_iter().flatten())
+    })
 }
 
 /// Compare a candidate entry against a pre-folded Unicode query.
@@ -150,7 +170,7 @@ fn unicode_casefold_matches(candidate: &[u8], query: &str) -> bool {
         return false;
     };
 
-    candidate_str.nfd().case_fold().eq(query.chars())
+    candidate_str.nfd().flat_map(case_fold).eq(query.chars())
 }
 
 #[cfg(test)]
@@ -402,5 +422,20 @@ mod tests {
         // We use non-Turkic locale (standard Unicode casefold).
         // I (U+0049) folds to i (U+0069), not ı (U+0131).
         assert!(casefold_eq(b"I", b"i"));
+    }
+
+    #[cfg(feature = "unicode-casefold")]
+    #[test]
+    fn case_fold_matches_the_reference_crate() {
+        use unicode_casefold::UnicodeCaseFold;
+
+        for character in '\0'..=char::MAX {
+            let reference: Vec<char> = character.case_fold().collect();
+            // The reference has the tables of Unicode 9. A later version adds
+            // folds, but does not change a fold.
+            if reference != [character] || matches!(character, 'ı' | '\u{13A0}'..='\u{13F5}') {
+                assert!(case_fold(character).eq(reference), "{character:?}");
+            }
+        }
     }
 }

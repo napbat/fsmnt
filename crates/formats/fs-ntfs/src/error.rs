@@ -766,12 +766,9 @@ impl From<io::Error> for NtfsError {
     }
 }
 
-// In no_std mode, io::Error = IoError, so From<io::Error> already covers this.
-// In std mode, we need an explicit conversion via From<IoError> for std::io::Error.
-#[cfg(feature = "std")]
-impl From<fse::IoError> for NtfsError {
-    fn from(e: fse::IoError) -> Self {
-        Self::Io(e.into())
+impl From<fse::ErrorKind> for NtfsError {
+    fn from(kind: fse::ErrorKind) -> Self {
+        Self::Io(kind.into())
     }
 }
 

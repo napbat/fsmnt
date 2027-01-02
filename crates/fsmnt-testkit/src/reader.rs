@@ -1,4 +1,4 @@
-//! In-memory, counting and corrupting readers.
+//! Counting and corrupting readers.
 
 /// Cumulative operations performed through a [`CountingReader`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -190,95 +190,5 @@ where
         let position = self.inner.seek(position)?;
         self.position = position;
         Ok(position)
-    }
-}
-
-/// In-memory cursor compatible with both `std::io` and the parsers'
-/// no-std I/O traits.
-#[derive(Clone, Debug, Default)]
-pub struct Cursor<T> {
-    inner: std::io::Cursor<T>,
-}
-
-impl<T> Cursor<T> {
-    /// Creates a cursor over `inner`.
-    pub fn new(inner: T) -> Self {
-        Self {
-            inner: std::io::Cursor::new(inner),
-        }
-    }
-
-    /// Returns a shared reference to the underlying value.
-    pub const fn get_ref(&self) -> &T {
-        self.inner.get_ref()
-    }
-
-    /// Returns a mutable reference to the underlying value.
-    pub const fn get_mut(&mut self) -> &mut T {
-        self.inner.get_mut()
-    }
-
-    /// Consumes the cursor and returns the underlying value.
-    pub fn into_inner(self) -> T {
-        self.inner.into_inner()
-    }
-
-    /// Returns the current byte position.
-    pub const fn position(&self) -> u64 {
-        self.inner.position()
-    }
-
-    /// Sets the current byte position.
-    pub const fn set_position(&mut self, position: u64) {
-        self.inner.set_position(position);
-    }
-}
-
-impl<T> std::io::Write for Cursor<T>
-where
-    std::io::Cursor<T>: std::io::Write,
-{
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        std::io::Write::write(&mut self.inner, buf)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        std::io::Write::flush(&mut self.inner)
-    }
-}
-
-impl<T> fsmnt_parser_core::io::Read for Cursor<T>
-where
-    T: AsRef<[u8]>,
-{
-    fn read(&mut self, buf: &mut [u8]) -> fsmnt_parser_core::io::Result<usize> {
-        let data = self.inner.get_ref().as_ref();
-        let position = usize::try_from(self.inner.position()).unwrap_or(usize::MAX);
-        if position >= data.len() {
-            return Ok(0);
-        }
-        let amount = buf.len().min(data.len() - position);
-        buf[..amount].copy_from_slice(&data[position..position + amount]);
-        let amount_u64 = u64::try_from(amount).expect("read length fits in u64");
-        self.inner
-            .set_position(self.inner.position().saturating_add(amount_u64));
-        Ok(amount)
-    }
-}
-
-impl<T> fsmnt_parser_core::io::Seek for Cursor<T>
-where
-    T: AsRef<[u8]>,
-{
-    fn seek(
-        &mut self,
-        position: fsmnt_parser_core::io::SeekFrom,
-    ) -> fsmnt_parser_core::io::Result<u64> {
-        let len =
-            u64::try_from(self.inner.get_ref().as_ref().len()).expect("buffer length fits in u64");
-        let new_position = fsmnt_parser_core::io::seek_target(position, self.inner.position(), len)
-            .ok_or(fsmnt_parser_core::io::ErrorKind::InvalidInput)?;
-        self.inner.set_position(new_position);
-        Ok(new_position)
     }
 }

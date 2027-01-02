@@ -2,7 +2,7 @@ use core::mem;
 
 use alloc::vec::Vec;
 use core::mem::offset_of;
-use fsmnt_parser_core::error::IoError;
+use fsmnt_parser_core::error::ErrorKind;
 
 use crate::error::{NtfsError, Result};
 use crate::types::NtfsPosition;
@@ -41,7 +41,7 @@ impl Record {
 
         let mut array_position = usize::from(self.update_sequence_array_start()?);
         let update_sequence_size =
-            usize::try_from(self.update_sequence_size()?).map_err(|_| IoError::invalid_input())?;
+            usize::try_from(self.update_sequence_size()?).map_err(|_| ErrorKind::InvalidInput)?;
         let array_end = usize::from(self.update_sequence_offset()?) + update_sequence_size;
         let sectors_end = usize::from(array_count) * NTFS_BLOCK_SIZE;
 

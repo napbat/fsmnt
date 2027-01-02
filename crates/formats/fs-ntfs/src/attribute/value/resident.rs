@@ -5,7 +5,7 @@
 //! Further accesses to the record data can then happen via slices.
 
 use super::seek_contiguous;
-use fsmnt_parser_core::error::IoError;
+use fsmnt_parser_core::error::ErrorKind;
 use fsmnt_parser_core::io::FsReadSeek;
 
 use crate::error::{NtfsError, Result};
@@ -87,16 +87,16 @@ impl<R: Read + Seek> FsReadSeek<R> for NtfsResidentAttributeValue<'_> {
         }
 
         let remaining_len =
-            usize::try_from(self.remaining_len()).map_err(|_| IoError::invalid_input())?;
+            usize::try_from(self.remaining_len()).map_err(|_| ErrorKind::InvalidInput)?;
         let bytes_to_read = usize::min(buf.len(), remaining_len);
         let work_slice = &mut buf[..bytes_to_read];
 
-        let start = usize::try_from(self.stream_position).map_err(|_| IoError::invalid_input())?;
+        let start = usize::try_from(self.stream_position).map_err(|_| ErrorKind::InvalidInput)?;
         let end = start + bytes_to_read;
         work_slice.copy_from_slice(&self.data[start..end]);
 
         self.stream_position +=
-            u64::try_from(bytes_to_read).map_err(|_| IoError::invalid_input())?;
+            u64::try_from(bytes_to_read).map_err(|_| ErrorKind::InvalidInput)?;
         Ok(bytes_to_read)
     }
 

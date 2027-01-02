@@ -67,13 +67,13 @@ pub(crate) unsafe fn copy_match_fast(
 // CPUID detection via cpufeatures (x86_64 only)
 // ---------------------------------------------------------------------------
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 cpufeatures::new!(avx512f_detect, "avx512f");
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 cpufeatures::new!(avx2_detect, "avx2");
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 fn detect_simd_level() -> SimdLevel {
     // Check widest first — each tier implies all narrower tiers.
     if avx512f_detect::get() {
@@ -86,7 +86,7 @@ fn detect_simd_level() -> SimdLevel {
     }
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
 fn detect_simd_level() -> SimdLevel {
     SimdLevel::Scalar
 }
@@ -116,7 +116,7 @@ unsafe fn resolver(output: &mut [u8], out_pos: usize, distance: usize, length: u
 
 /// Select the best copy-match implementation for the given SIMD level.
 fn pick_copy_match(level: SimdLevel) -> CopyMatchFn {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     {
         match level {
             SimdLevel::Avx512 => return copy_match_avx512,
@@ -153,7 +153,7 @@ unsafe fn copy_match_scalar(output: &mut [u8], out_pos: usize, distance: usize, 
 ///
 /// # Safety
 /// Same preconditions as `copy_match_fast`.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[inline]
 #[expect(
     unsafe_code,
@@ -231,7 +231,7 @@ unsafe fn copy_match_sse2(output: &mut [u8], out_pos: usize, distance: usize, le
 /// Same preconditions as `copy_match_fast`.
 /// Caller must ensure AVX2 is available (guaranteed by CPUID check
 /// in the resolver).
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[target_feature(enable = "avx2")]
 #[expect(
     unsafe_code,
@@ -326,7 +326,7 @@ unsafe fn copy_match_avx2(output: &mut [u8], out_pos: usize, distance: usize, le
 /// Same preconditions as `copy_match_fast`.
 /// Caller must ensure AVX-512F is available (guaranteed by CPUID
 /// check in the resolver).
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[target_feature(enable = "avx512f")]
 #[expect(
     unsafe_code,
@@ -581,7 +581,7 @@ mod tests {
     #[test]
     fn dispatch_resolves_correct_level() {
         let level = detect_simd_level();
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         assert!(level >= SimdLevel::Sse2);
         let f = pick_copy_match(level);
         // Verify the chosen function works correctly.
@@ -592,7 +592,7 @@ mod tests {
     }
 
     /// Directly test the AVX2 implementation if available.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     #[test]
     fn avx2_matches_reference() {
         if detect_simd_level() < SimdLevel::Avx2 {
@@ -608,7 +608,7 @@ mod tests {
     }
 
     /// Directly test the AVX-512 implementation if available.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     #[test]
     fn avx512_matches_reference() {
         if detect_simd_level() < SimdLevel::Avx512 {

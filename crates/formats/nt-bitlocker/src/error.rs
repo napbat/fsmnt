@@ -1,5 +1,7 @@
+use crate::io;
+
 /// Result type returned by `BitLocker` parsing and unlock operations.
-pub type Result<T, E = BitLockerError> = std::result::Result<T, E>;
+pub type Result<T, E = BitLockerError> = core::result::Result<T, E>;
 
 /// Errors raised while parsing, unlocking, or reading a `BitLocker` volume.
 #[derive(Debug, thiserror::Error)]
@@ -73,7 +75,7 @@ pub enum BitLockerError {
 
     /// An error from the underlying volume reader.
     #[error(transparent)]
-    Io(#[from] std::io::Error),
+    Io(#[from] io::Error),
 }
 
 /// Reason an individual redundant FVE metadata block was rejected.
@@ -109,6 +111,8 @@ pub enum MetadataFailure {
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::ToString;
+
     use super::*;
 
     #[test]
@@ -132,6 +136,7 @@ mod tests {
         assert!(msg.contains("99"), "{msg}");
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn bitlocker_error_io() {
         let io_err = std::io::Error::new(std::io::ErrorKind::NotFound, "gone");

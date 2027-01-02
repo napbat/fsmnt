@@ -46,7 +46,7 @@ pub fn mount(
     mountpoint: &str,
     config: &MountConfig,
     on_mount: impl FnOnce(),
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     config.check_access(&mut *fs)?;
 
     let mut options = fuser::Config::default();
@@ -158,7 +158,7 @@ const UNMOUNT_HELPERS: &[&[&str]] = &[&["umount"]];
 /// Returns an error if every helper failed, quoting what each of them
 /// reported — typically that nothing is mounted at `mountpoint`, or that
 /// the volume is busy.
-pub fn unmount(mountpoint: &str) -> Result<(), Box<dyn std::error::Error>> {
+pub fn unmount(mountpoint: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut failures = Vec::with_capacity(UNMOUNT_HELPERS.len());
 
     for helper in UNMOUNT_HELPERS {

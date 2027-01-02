@@ -9,7 +9,7 @@ use super::tlv::{
     FC_TAG_INODE, FC_TAG_LINK, FC_TAG_PAD, FC_TAG_TAIL, FC_TAG_UNLINK, FC_TL_SIZE, decode_head,
     decode_tail, fc_value_len_isvalid,
 };
-use crate::checksum::ext4_crc32c;
+use crate::checksum::crc32c_update;
 
 /// Result of the FC scan pass.
 #[derive(Debug, Default)]
@@ -285,11 +285,11 @@ fn is_supported_record_tag(tag: u16) -> bool {
 }
 
 fn crc_tlv(seed: u32, header: [u8; FC_TL_SIZE], payload: &[u8]) -> u32 {
-    ext4_crc32c(ext4_crc32c(seed, &header), payload)
+    crc32c_update(crc32c_update(seed, &header), payload)
 }
 
 fn crc_tail(seed: u32, header: [u8; FC_TL_SIZE], tid: u32) -> u32 {
-    ext4_crc32c(ext4_crc32c(seed, &header), &tid.to_le_bytes())
+    crc32c_update(crc32c_update(seed, &header), &tid.to_le_bytes())
 }
 
 #[derive(Clone)]

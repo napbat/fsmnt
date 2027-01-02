@@ -32,7 +32,7 @@ pub fn mount(
     mountpoint: &str,
     config: &MountConfig,
     on_mount: impl FnOnce(),
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     #[cfg(unix)]
     {
         fsmnt_fuse::mount(fs, mountpoint, config, on_mount)
@@ -64,7 +64,7 @@ pub fn mount(
 /// Returns an error if nothing is mounted at `mountpoint`, the unmount is
 /// refused (for example a busy volume on Unix), or the platform has no
 /// mount backend.
-pub fn unmount(mountpoint: &str) -> Result<(), Box<dyn std::error::Error>> {
+pub fn unmount(mountpoint: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     #[cfg(unix)]
     {
         fsmnt_fuse::unmount(mountpoint)

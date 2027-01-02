@@ -194,7 +194,7 @@ fn test_file_name_validate_length_rejects_when_total_exceeds_declared() {
     );
     assert_eq!(buf.len(), FILE_NAME_HEADER_SIZE + 8);
     let position = NtfsPosition::none();
-    let mut cursor = ReadOnlyCursor::new(&buf);
+    let mut cursor: &[u8] = &buf;
     // Declare a value_length smaller than the real total size.
     let result = NtfsFileName::new(&mut cursor, position, 70);
     assert!(matches!(
@@ -211,7 +211,7 @@ fn test_file_name_validate_length_accepts_when_total_below_declared() {
     // here kills `> -> <`. The buffer holds the 1-code-unit name.
     let buf = build_file_name(5, 0, 0, 0, 0, NtfsFileNamespace::Win32.on_disk_value(), "Z");
     let position = NtfsPosition::none();
-    let mut cursor = ReadOnlyCursor::new(&buf);
+    let mut cursor: &[u8] = &buf;
     let fname = NtfsFileName::new(&mut cursor, position, 100).unwrap();
     assert_eq!(fname.name(), "Z");
     assert_eq!(fname.name_length(), 2);
@@ -235,7 +235,7 @@ fn test_file_name_rejects_bad_namespace() {
     let mut buf = build_file_name(5, 0, 0, 0, 0, 1, "q");
     buf[65] = 5;
     let position = NtfsPosition::none();
-    let mut cursor = ReadOnlyCursor::new(&buf);
+    let mut cursor: &[u8] = &buf;
     let result = NtfsFileName::new(
         &mut cursor,
         position,

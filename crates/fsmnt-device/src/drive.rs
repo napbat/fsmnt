@@ -58,6 +58,12 @@ impl HostDriveId {
     }
 }
 
+impl<T: Into<String>> From<T> for HostDriveId {
+    fn from(id: T) -> Self {
+        Self::new(id)
+    }
+}
+
 impl std::fmt::Display for HostDriveId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.0)

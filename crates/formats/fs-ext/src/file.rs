@@ -1,6 +1,6 @@
 use alloc::boxed::Box;
 
-use fsmnt_parser_core::error::IoError;
+use fsmnt_parser_core::error::ErrorKind;
 
 use crate::block_map::{collect_block_map_blocks_into, resolve_block_map};
 use crate::error::{ExtError, Result};
@@ -13,11 +13,11 @@ pub(crate) mod positioned;
 use positioned::ExtPositionedFile;
 
 fn usize_from_u64(value: u64) -> Result<usize> {
-    usize::try_from(value).map_err(|_| ExtError::from(IoError::invalid_input()))
+    usize::try_from(value).map_err(|_| ExtError::from(ErrorKind::InvalidInput))
 }
 
 fn u64_from_usize(value: usize) -> Result<u64> {
-    u64::try_from(value).map_err(|_| ExtError::from(IoError::invalid_input()))
+    u64::try_from(value).map_err(|_| ExtError::from(ErrorKind::InvalidInput))
 }
 
 /// Stable stand-in for the nightly-only `OnceCell::get_or_try_init`.
@@ -412,7 +412,7 @@ impl<R: Read + Seek> crate::verity::TreeBlockReader for VerityTreeReader<'_, R> 
         while done < out.len() {
             let cur = offset
                 .checked_add(u64_from_usize(done)?)
-                .ok_or_else(|| ExtError::from(IoError::invalid_input()))?;
+                .ok_or(ErrorKind::InvalidInput)?;
             let lb = u32::try_from(cur / block_size).map_err(|_| ExtError::BlockOutOfRange {
                 block: cur / block_size,
             })?;
@@ -903,7 +903,7 @@ impl<R: Read + Seek> FsReadSeek<R> for ExtFile<'_> {
 
     fn seek(&mut self, _fs: &mut R, pos: SeekFrom) -> Result<u64> {
         self.stream_pos =
-            seek_target(pos, self.stream_pos, self.size).ok_or_else(IoError::invalid_input)?;
+            seek_target(pos, self.stream_pos, self.size).ok_or(ErrorKind::InvalidInput)?;
         Ok(self.stream_pos)
     }
 

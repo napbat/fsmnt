@@ -3,7 +3,7 @@ use core::ops::Range;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::mem::offset_of;
-use fsmnt_parser_core::error::IoError;
+use fsmnt_parser_core::error::ErrorKind;
 use fsmnt_parser_core::io::FsReadSeek;
 
 use crate::attribute::value::NtfsAttributeValue;
@@ -100,7 +100,7 @@ impl NtfsIndexRecord {
         validate_index_record_size(index_record_size, data_position)?;
 
         let buffer_size =
-            usize::try_from(index_record_size).map_err(|_| IoError::invalid_input())?;
+            usize::try_from(index_record_size).map_err(|_| ErrorKind::InvalidInput)?;
         let mut data = vec![0; buffer_size];
         value.read_exact(fs, &mut data)?;
 
@@ -200,7 +200,7 @@ impl NtfsIndexRecord {
 
     fn validate_sizes(&self) -> Result<()> {
         let index_record_size =
-            u64::try_from(self.record.len()).map_err(|_| IoError::invalid_input())?;
+            u64::try_from(self.record.len()).map_err(|_| ErrorKind::InvalidInput)?;
 
         // The total size allocated for this Index Record must not be larger than
         // the size defined for all index records of this index. Perform the

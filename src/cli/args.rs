@@ -22,7 +22,7 @@ pub(crate) struct Cli {
     pub(crate) command: Commands,
 }
 
-/// Filesystem-level choices shared by the mounting subcommands.
+/// Filesystem-level choices shared by the subcommands that open one.
 #[derive(Args, Clone, Debug, Default)]
 pub(crate) struct FilesystemMountOptions {
     /// Filesystem-owned root to mount (Btrfs and APFS only — the
@@ -145,6 +145,15 @@ pub(crate) enum Commands {
     /// when the primary is gone.
     Scan(ScanArgs),
 
+    /// List the path of each file and directory in a drive or a disk image.
+    ///
+    /// One path for each line, and a directory ends with `/`. Nothing is
+    /// mounted. On NTFS this reads the table of all files in one pass, which
+    /// takes seconds also for millions of files. With `--json`, each line also
+    /// has the size, the disk usage, the time and the file number.
+    #[command(visible_alias = "ls")]
+    List(Box<ListArgs>),
+
     /// Mount a directory, a disk image, or a drive as a volume.
     ///
     /// Images are raw, EWF (`.E01`/`.Ex01`), VHD or VHDX; drives are read
@@ -171,47 +180,10 @@ pub(crate) enum Commands {
     },
 }
 
-/// Everything `fsmnt mount` accepts.
-///
-/// One option set for all three source kinds; which of them a given source
-/// can use is checked once the source is resolved (see
-/// [`crate::cli::mount::handle_mount`]), so the error names the option and what the
-/// source turned out to be instead of hiding the option in another command.
+/// Where the filesystem is in an image or a drive, and how to open it.
 #[derive(Args, Clone, Debug)]
-#[command(group = ArgGroup::new("source_kind").multiple(false))]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each bool is one command-line flag, which clap represents as a bool; \
-              the alternative the lint suggests cannot be expressed in an Args derive"
-)]
-pub(crate) struct MountArgs {
-    /// What to mount: a directory, the path to a raw/EWF/VHD/VHDX image, or
-    /// a drive — the ID `fsmnt drives` prints (`0`, `sda`, `disk2`) or its
-    /// device path (`\\.\PhysicalDrive0`, `/dev/sda`, `/dev/disk2`). Taken
-    /// in that order: an existing directory, an existing file, a device
-    /// path, then anything with a path separator or a file extension is an
-    /// image and a bare token is a drive ID.
-    pub(crate) source: String,
-
-    /// Mountpoint: a directory on Unix; a drive letter (e.g. `Z:`) or
-    /// empty NTFS directory on Windows.
-    pub(crate) mountpoint: String,
-
-    /// Read SOURCE as a host directory whatever it looks like.
-    #[arg(long, group = "source_kind")]
-    pub(crate) dir: bool,
-
-    /// Read SOURCE as a disk image path without consulting the filesystem,
-    /// so a path that is wrong fails as an image and names the file.
-    #[arg(long, group = "source_kind")]
-    pub(crate) image: bool,
-
-    /// Read SOURCE as a physical drive; a device path is normalised to the
-    /// ID `fsmnt drives` prints.
-    #[arg(long, group = "source_kind")]
-    pub(crate) drive: bool,
-
-    /// Partition to mount, as numbered by `fsmnt partitions SOURCE`
+pub(crate) struct MediaOptions {
+    /// Partition to open, as numbered by `fsmnt partitions SOURCE`
     /// (0-based index over non-empty entries). Images and drives.
     #[arg(long, conflicts_with = "offset")]
     pub(crate) partition: Option<usize>,
@@ -272,6 +244,90 @@ pub(crate) struct MountArgs {
     #[arg(long, value_name = "DRIVE:PARTITION", requires = "raw")]
     pub(crate) member: Vec<String>,
 
+    /// `BitLocker` recovery password (48 digits, hyphen-separated groups of
+    /// six). Images and drives.
+    #[arg(long)]
+    pub(crate) recovery_password: Option<String>,
+
+    /// Path to a `BitLocker` .BEK startup key file. Images and drives.
+    #[arg(long)]
+    pub(crate) bek_file: Option<PathBuf>,
+
+    #[command(flatten)]
+    pub(crate) filesystem: FilesystemMountOptions,
+}
+
+/// Everything `fsmnt list` accepts.
+#[derive(Args, Clone, Debug)]
+#[command(group = ArgGroup::new("source_kind").multiple(false))]
+pub(crate) struct ListArgs {
+    /// Drive ID as shown by `fsmnt drives` or its device path, or the path
+    /// to a raw, EWF, VHD, or VHDX image.
+    pub(crate) source: String,
+
+    /// Read SOURCE as a disk image path without consulting the filesystem.
+    #[arg(long, group = "source_kind")]
+    pub(crate) image: bool,
+
+    /// Read SOURCE as a physical drive; a device path is normalised to the
+    /// ID `fsmnt drives` prints.
+    #[arg(long, group = "source_kind")]
+    pub(crate) drive: bool,
+
+    /// Write the list to this file, in UTF-8, instead of the terminal.
+    #[arg(long, short, value_name = "PATH")]
+    pub(crate) output: Option<PathBuf>,
+
+    /// Include the system files of the filesystem (such as `$MFT`), and the
+    /// files whose directory is gone. The path of such a file starts with
+    /// `<orphan>/`.
+    #[arg(long)]
+    pub(crate) all: bool,
+
+    #[command(flatten)]
+    pub(crate) media: MediaOptions,
+}
+
+/// Everything `fsmnt mount` accepts.
+///
+/// One option set for all three source kinds; which of them a given source
+/// can use is checked once the source is resolved (see
+/// [`crate::cli::mount::handle_mount`]), so the error names the option and what the
+/// source turned out to be instead of hiding the option in another command.
+#[derive(Args, Clone, Debug)]
+#[command(group = ArgGroup::new("source_kind").multiple(false))]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is one command-line flag, which clap represents as a bool; \
+              the alternative the lint suggests cannot be expressed in an Args derive"
+)]
+pub(crate) struct MountArgs {
+    /// What to mount: a directory, the path to a raw/EWF/VHD/VHDX image, or
+    /// a drive — the ID `fsmnt drives` prints (`0`, `sda`, `disk2`) or its
+    /// device path (`\\.\PhysicalDrive0`, `/dev/sda`, `/dev/disk2`). Taken
+    /// in that order: an existing directory, an existing file, a device
+    /// path, then anything with a path separator or a file extension is an
+    /// image and a bare token is a drive ID.
+    pub(crate) source: String,
+
+    /// Mountpoint: a directory on Unix; a drive letter (e.g. `Z:`) or
+    /// empty NTFS directory on Windows.
+    pub(crate) mountpoint: String,
+
+    /// Read SOURCE as a host directory whatever it looks like.
+    #[arg(long, group = "source_kind")]
+    pub(crate) dir: bool,
+
+    /// Read SOURCE as a disk image path without consulting the filesystem,
+    /// so a path that is wrong fails as an image and names the file.
+    #[arg(long, group = "source_kind")]
+    pub(crate) image: bool,
+
+    /// Read SOURCE as a physical drive; a device path is normalised to the
+    /// ID `fsmnt drives` prints.
+    #[arg(long, group = "source_kind")]
+    pub(crate) drive: bool,
+
     /// Compose child mounts from the selected root's fstab. With no path,
     /// reads /etc/fstab. Children come from the other partitions of the
     /// same image, or from the partitions of every host drive. Images and
@@ -300,17 +356,8 @@ pub(crate) struct MountArgs {
     #[arg(long)]
     pub(crate) fsname: Option<String>,
 
-    /// `BitLocker` recovery password (48 digits, hyphen-separated groups of
-    /// six). Images and drives.
-    #[arg(long)]
-    pub(crate) recovery_password: Option<String>,
-
-    /// Path to a `BitLocker` .BEK startup key file. Images and drives.
-    #[arg(long)]
-    pub(crate) bek_file: Option<PathBuf>,
-
     #[command(flatten)]
-    pub(crate) filesystem: FilesystemMountOptions,
+    pub(crate) media: MediaOptions,
 
     #[command(flatten)]
     pub(crate) detach: DetachOption,
@@ -389,6 +436,13 @@ impl MountArgs {
     }
 }
 
+impl ListArgs {
+    /// Which kind of source the command line stated, if it stated one.
+    pub(crate) fn source_kind(&self) -> crate::cli::source::SourceKind {
+        crate::cli::source::SourceKind::from_flags(false, self.image, self.drive)
+    }
+}
+
 impl PartitionsArgs {
     /// Which kind of source the command line stated, if it stated one.
     pub(crate) fn source_kind(&self) -> crate::cli::source::SourceKind {
@@ -409,7 +463,11 @@ impl Commands {
     pub(crate) fn detached_mountpoint(&self) -> Option<&str> {
         match self {
             Self::Mount(args) => args.detach.requested().then_some(args.mountpoint.as_str()),
-            Self::Drives | Self::Partitions(_) | Self::Scan(_) | Self::Unmount { .. } => None,
+            Self::Drives
+            | Self::Partitions(_)
+            | Self::Scan(_)
+            | Self::List(_)
+            | Self::Unmount { .. } => None,
         }
     }
 }

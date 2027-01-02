@@ -22,13 +22,15 @@ use super::output::{
     DriveEntry, DrivesDocument, Output, PartitionEntry, PartitionsDocument, Report, Shape,
     VolumeEntry,
 };
-use super::source::{Source, resolve};
+use super::source::{Source, refuse_directory, resolve};
 use super::{format_media_size, format_size};
 use crate::cli::args::PartitionsArgs;
 
 /// List physical drives.
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-pub(crate) fn handle_drives(output: Output) -> Result<(), Box<dyn std::error::Error>> {
+pub(crate) fn handle_drives(
+    output: Output,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use fsmnt::HostDrives;
     use fsmnt::device::HostDriveEnumerator;
 
@@ -38,7 +40,9 @@ pub(crate) fn handle_drives(output: Output) -> Result<(), Box<dyn std::error::Er
 
 /// Physical drives cannot be enumerated on this platform.
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-pub(crate) fn handle_drives(_output: Output) -> Result<(), Box<dyn std::error::Error>> {
+pub(crate) fn handle_drives(
+    _output: Output,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     Err(super::NO_DRIVE_SUPPORT.into())
 }
 
@@ -96,16 +100,10 @@ fn drive_row(drive: &DriveEntry) -> String {
 pub(crate) fn handle_partitions(
     args: &PartitionsArgs,
     output: Output,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let source = resolve(&args.source, args.source_kind())?;
     let document = match &source {
-        Source::Directory(path) => {
-            return Err(format!(
-                "{} is a directory; this command takes a disk image or a drive",
-                path.display()
-            )
-            .into());
-        }
+        Source::Directory(path) => return Err(refuse_directory(path)),
         Source::Image(path) => image_partitions(args, &source, path)?,
         Source::Drive(drive) => drive_partitions(args, &source, drive)?,
     };
@@ -149,7 +147,7 @@ fn image_partitions(
     args: &PartitionsArgs,
     source: &Source,
     image: &Path,
-) -> Result<PartitionsDocument, Box<dyn std::error::Error>> {
+) -> Result<PartitionsDocument, Box<dyn std::error::Error + Send + Sync>> {
     use fsmnt::ImageLayoutOptions;
 
     let mut options = ImageLayoutOptions::new();
@@ -169,7 +167,7 @@ fn drive_partitions(
     args: &PartitionsArgs,
     source: &Source,
     drive: &fsmnt::device::HostDriveId,
-) -> Result<PartitionsDocument, Box<dyn std::error::Error>> {
+) -> Result<PartitionsDocument, Box<dyn std::error::Error + Send + Sync>> {
     use fsmnt::device::HostDriveEnumerator;
     use fsmnt::{DriveLayoutOptions, HostDrives};
 
@@ -198,7 +196,7 @@ fn drive_partitions(
     _args: &PartitionsArgs,
     _source: &Source,
     _drive: &fsmnt::device::HostDriveId,
-) -> Result<PartitionsDocument, Box<dyn std::error::Error>> {
+) -> Result<PartitionsDocument, Box<dyn std::error::Error + Send + Sync>> {
     Err(super::NO_DRIVE_SUPPORT.into())
 }
 

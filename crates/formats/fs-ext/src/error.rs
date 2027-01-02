@@ -453,12 +453,9 @@ impl From<linux_fscrypt::FscryptError> for ExtError {
     }
 }
 
-// In no_std mode, io::Error = IoError, so From<io::Error> already covers this.
-// In std mode, we need an explicit conversion via From<IoError> for std::io::Error.
-#[cfg(feature = "std")]
-impl From<fse::IoError> for ExtError {
-    fn from(e: fse::IoError) -> Self {
-        Self::Io(e.into())
+impl From<fse::ErrorKind> for ExtError {
+    fn from(kind: fse::ErrorKind) -> Self {
+        Self::Io(kind.into())
     }
 }
 
@@ -516,7 +513,7 @@ mod tests {
         let io_err: io::Error = io::ErrorKind::InvalidInput.into();
         let ext_err: ExtError = io_err.into();
         match ext_err {
-            ExtError::Io(e) => assert_eq!(e.kind(), io::ErrorKind::InvalidInput),
+            ExtError::Io(e) => assert_eq!(fse::io_error_kind(&e), io::ErrorKind::InvalidInput),
             _ => panic!("Expected ExtError::Io variant"),
         }
     }
@@ -526,14 +523,20 @@ mod tests {
         let original: io::Error = io::ErrorKind::InvalidData.into();
         let ext_err = ExtError::Io(original);
         let converted: io::Error = ext_err.into();
-        assert_eq!(converted.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fse::io_error_kind(&converted), io::ErrorKind::InvalidData);
     }
 
     #[test]
     fn into_io_error_wraps_non_io_variant() {
         let ext_err = ExtError::NotFound;
         let converted: io::Error = ext_err.into();
-        assert_eq!(converted.kind(), io::ErrorKind::Other);
+        // The `no_std` I/O error has no variant for other errors.
+        let expected = if cfg!(feature = "std") {
+            io::ErrorKind::Other
+        } else {
+            io::ErrorKind::InvalidData
+        };
+        assert_eq!(fse::io_error_kind(&converted), expected);
     }
 
     #[test]
@@ -626,12 +629,11 @@ mod tests {
     }
 
     #[test]
-    fn from_fsmnt_parser_core_io_error() {
-        let io_err = fse::IoError::new(fse::ErrorKind::UnexpectedEof);
-        let ext_err: ExtError = io_err.into();
+    fn from_error_kind() {
+        let ext_err: ExtError = fse::ErrorKind::UnexpectedEof.into();
         match ext_err {
             ExtError::Io(e) => {
-                assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof);
+                assert_eq!(fse::io_error_kind(&e), io::ErrorKind::UnexpectedEof);
             }
             _ => panic!("Expected ExtError::Io"),
         }

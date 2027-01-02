@@ -20,7 +20,7 @@
 use alloc::vec::Vec;
 use core::char::ToLowercase;
 
-use fsmnt_parser_core::ext4_crc32c;
+use fsmnt_parser_core::crc32c_update;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::directory::{J_DREC_HASH_SHIFT, J_DREC_LEN_MASK};
@@ -94,7 +94,7 @@ pub fn name_hash(name: &str, case_fold: bool) -> u32 {
     // APFS uses the raw register value (apfs-fuse `Crc32::GetCRC`), as ext4 does.
     let mut crc = 0xFFFF_FFFF;
     for ch in normalized_chars(name, case_fold) {
-        crc = ext4_crc32c(crc, &u32::from(ch).to_le_bytes());
+        crc = crc32c_update(crc, &u32::from(ch).to_le_bytes());
     }
     let hash = crc & 0x003F_FFFF;
     // The stored name length includes the trailing NUL.
@@ -122,9 +122,9 @@ mod tests {
     #[test]
     fn crc32c_matches_the_standard_check_vector() {
         // The CRC-32C check value of "123456789" is 0xE3069283 once the
-        // final XOR is applied; ext4_crc32c() omits that XOR, as APFS does.
+        // final XOR is applied; crc32c_update() omits that XOR, as APFS does.
         assert_eq!(
-            ext4_crc32c(0xFFFF_FFFF, b"123456789") ^ 0xFFFF_FFFF,
+            crc32c_update(0xFFFF_FFFF, b"123456789") ^ 0xFFFF_FFFF,
             0xE306_9283
         );
     }

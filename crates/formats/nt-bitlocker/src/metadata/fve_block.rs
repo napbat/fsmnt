@@ -1,6 +1,9 @@
+use alloc::vec::Vec;
+
 use zerocopy::FromBytes;
 
 use super::layout::{FveBlockHeader, FveDatasetHeader, FveValidation};
+use crate::redacted::Redacted;
 use crate::{BitLockerError, MetadataFailure, Result};
 
 const FVE_SIGNATURE: &[u8; 8] = b"-FVE-FS-";
@@ -25,7 +28,7 @@ pub struct FveBlock {
     encryption_method_raw: u32,
     volume_guid: [u8; 16],
     creation_time: u64,
-    datum_data: Vec<u8>,
+    datum_data: Redacted<Vec<u8>>,
 }
 
 impl FveBlock {
@@ -153,7 +156,7 @@ impl FveBlock {
             encryption_method_raw: u32::from(dataset_hdr.algorithm.get()),
             volume_guid: dataset_hdr.volume_guid,
             creation_time: dataset_hdr.timestamp.get(),
-            datum_data,
+            datum_data: Redacted(datum_data),
         })
     }
 
@@ -215,12 +218,14 @@ impl FveBlock {
     #[must_use]
     /// Returns the encoded datum sequence following the dataset header.
     pub fn datum_data(&self) -> &[u8] {
-        &self.datum_data
+        &self.datum_data.0
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+
     use super::*;
 
     const VALIDATION_SIZE: usize = size_of::<FveValidation>();

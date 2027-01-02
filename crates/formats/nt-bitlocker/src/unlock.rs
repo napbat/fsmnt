@@ -1,4 +1,5 @@
-use std::io::{Read, Seek, SeekFrom};
+use alloc::vec::Vec;
+use core::fmt;
 
 use secrecy::ExposeSecret;
 use sha2::{Digest, Sha256};
@@ -9,6 +10,7 @@ use crate::crypto::cbc::{AesCbcDecryptor, AesCbcDiffuserDecryptor};
 use crate::crypto::xts::AesXtsDecryptor;
 use zerocopy::FromBytes;
 
+use crate::io::{self, ErrorKind, Read, Seek, SeekFrom, seek_target};
 use crate::keys::bek::BekFile;
 use crate::keys::protector::unwrap_aes_ccm;
 use crate::keys::recovery::parse_recovery_password;
@@ -30,14 +32,14 @@ pub struct UnlockError<R> {
     pub source: BitLockerError,
 }
 
-impl<R> std::fmt::Display for UnlockError<R> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<R> fmt::Display for UnlockError<R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "unlock failed: {}", self.source)
     }
 }
 
-impl<R: std::fmt::Debug> std::error::Error for UnlockError<R> {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl<R: fmt::Debug> core::error::Error for UnlockError<R> {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         Some(&self.source)
     }
 }
@@ -67,8 +69,8 @@ pub struct UnlockedVolume<R> {
     chunk_sectors: usize,
 }
 
-impl<R> std::fmt::Debug for UnlockedVolume<R> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<R> fmt::Debug for UnlockedVolume<R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("UnlockedVolume")
             .field("sector_size", &self.sector_size)
             .field("position", &self.position)
@@ -123,7 +125,7 @@ impl<R: Read + Seek> UnlockedVolume<R> {
     /// Reads up to `self.chunk_sectors` sectors from disk in one call, then
     /// decrypts each sector in-place.  Handles boot-sector relocation and
     /// the encrypted/plaintext boundary.
-    fn fill_buf(&mut self, start_sector: u64) -> std::io::Result<()> {
+    fn fill_buf(&mut self, start_sector: u64) -> io::Result<()> {
         let ss = u64::from(self.sector_size);
         let ss_usize = usize::from(self.sector_size);
         let volume_size = self.volume_size();
@@ -140,12 +142,7 @@ impl<R: Read + Seek> UnlockedVolume<R> {
             self.buf_valid_sectors = 0;
             return Ok(());
         }
-        let required_bytes = count.checked_mul(ss_usize).ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "decryption buffer size overflow",
-            )
-        })?;
+        let required_bytes = count.checked_mul(ss_usize).ok_or(ErrorKind::InvalidData)?;
         if self.buf.len() < required_bytes {
             self.buf.resize(required_bytes, 0);
         }
@@ -213,7 +210,7 @@ impl<R: Read + Seek> UnlockedVolume<R> {
     /// (the requested sector is exactly at the end of the current buffer),
     /// the chunk size doubles (up to [`MAX_CHUNK_SECTORS`]).  On random
     /// seeks the chunk size resets to [`MIN_CHUNK_SECTORS`].
-    fn ensure_buffered(&mut self) -> std::io::Result<()> {
+    fn ensure_buffered(&mut self) -> io::Result<()> {
         let ss = u64::from(self.sector_size);
         let sector = self.position / ss;
 
@@ -238,7 +235,7 @@ impl<R: Read + Seek> UnlockedVolume<R> {
 }
 
 impl<R: Read + Seek> Read for UnlockedVolume<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
@@ -256,28 +253,16 @@ impl<R: Read + Seek> Read for UnlockedVolume<R> {
 
             let start = self.buf_start_sector.unwrap_or(0);
             let buf_byte_start = start * ss;
-            let valid_sectors = u64::try_from(self.buf_valid_sectors).map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "decryption buffer sector count exceeds u64",
-                )
-            })?;
+            let valid_sectors =
+                u64::try_from(self.buf_valid_sectors).map_err(|_| ErrorKind::InvalidData)?;
             let buf_byte_end = buf_byte_start + (valid_sectors * ss);
 
             // These differences are bounded by the buffer size (MAX_CHUNK_SECTORS
             // × sector_size), which fits in usize on any supported platform.
-            let pos_in_buf = usize::try_from(self.position - buf_byte_start).map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "decryption-buffer offset exceeds usize",
-                )
-            })?;
-            let remaining_in_buf = usize::try_from(buf_byte_end - self.position).map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "decryption-buffer length exceeds usize",
-                )
-            })?;
+            let pos_in_buf = usize::try_from(self.position - buf_byte_start)
+                .map_err(|_| ErrorKind::InvalidData)?;
+            let remaining_in_buf = usize::try_from(buf_byte_end - self.position)
+                .map_err(|_| ErrorKind::InvalidData)?;
             let remaining_in_output = buf.len() - filled;
             let volume_remaining = volume_size - self.position;
             let volume_cap = usize::try_from(volume_remaining).unwrap_or(usize::MAX);
@@ -287,12 +272,7 @@ impl<R: Read + Seek> Read for UnlockedVolume<R> {
             buf[filled..filled + to_copy]
                 .copy_from_slice(&self.buf[pos_in_buf..pos_in_buf + to_copy]);
             filled += to_copy;
-            self.position += u64::try_from(to_copy).map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "read length exceeds the volume position range",
-                )
-            })?;
+            self.position += u64::try_from(to_copy).map_err(|_| ErrorKind::InvalidData)?;
         }
 
         Ok(filled)
@@ -300,27 +280,15 @@ impl<R: Read + Seek> Read for UnlockedVolume<R> {
 }
 
 impl<R: Read + Seek> Seek for UnlockedVolume<R> {
-    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
-        let volume_size = self.volume_size();
-
-        let new_pos: i128 = match pos {
-            SeekFrom::Start(offset) => i128::from(offset),
-            SeekFrom::End(offset) => i128::from(volume_size) + i128::from(offset),
-            SeekFrom::Current(offset) => i128::from(self.position) + i128::from(offset),
-        };
-
-        let Ok(pos) = u64::try_from(new_pos) else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "seek to invalid position",
-            ));
-        };
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let target =
+            seek_target(pos, self.position, self.volume_size()).ok_or(ErrorKind::InvalidInput)?;
 
         // Don't invalidate the buffer here — `ensure_buffered` handles
         // cache misses and uses the old buffer position to detect whether
         // the access is sequential (for adaptive chunk sizing).
-        self.position = pos;
-        Ok(self.position)
+        self.position = target;
+        Ok(target)
     }
 }
 
@@ -341,7 +309,7 @@ impl<R: Read + Seek> BitLockerVolume<R> {
     pub fn unlock(
         self,
         method: &UnlockMethod,
-    ) -> std::result::Result<UnlockedVolume<R>, UnlockError<R>> {
+    ) -> core::result::Result<UnlockedVolume<R>, UnlockError<R>> {
         let fvek_result = derive_fvek(self.metadata(), method);
         match fvek_result {
             Ok(fvek) => {

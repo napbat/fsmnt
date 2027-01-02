@@ -9,7 +9,7 @@ use zerocopy::{BigEndian as BE, FromBytes, Immutable, KnownLayout, Unaligned};
 use super::features::{
     JournalChecksumMode, JournalIncompatFeatures, JournalInvariantKind, JournalSuperblockVersion,
 };
-use crate::checksum::ext4_crc32c;
+use crate::checksum::crc32c_update;
 use crate::error::{ExtError, Result};
 
 /// Journal magic number (`0xC03B3998`).
@@ -103,7 +103,7 @@ pub(crate) fn verify_jbd_superblock_checksum(buf: &[u8; 1024]) -> Result<()> {
     );
     let mut scratch = *buf;
     scratch[JBD_SB_CHECKSUM_OFFSET..JBD_SB_CHECKSUM_OFFSET + 4].fill(0);
-    let computed = ext4_crc32c(!0, &scratch);
+    let computed = crc32c_update(!0, &scratch);
     if computed == stored {
         Ok(())
     } else {
@@ -413,7 +413,7 @@ mod tests {
         buf[0x50] = 4;
         let mut scratch = buf;
         scratch[JBD_SB_CHECKSUM_OFFSET..JBD_SB_CHECKSUM_OFFSET + 4].fill(0);
-        let expected = crate::checksum::ext4_crc32c(!0, &scratch);
+        let expected = crate::checksum::crc32c_update(!0, &scratch);
         buf[JBD_SB_CHECKSUM_OFFSET..JBD_SB_CHECKSUM_OFFSET + 4]
             .copy_from_slice(&expected.to_be_bytes());
         verify_jbd_superblock_checksum(&buf).expect("valid csum");
@@ -450,7 +450,7 @@ mod tests {
         buf[0x50] = 4;
         let mut scratch = buf;
         scratch[JBD_SB_CHECKSUM_OFFSET..JBD_SB_CHECKSUM_OFFSET + 4].fill(0);
-        let csum = crate::checksum::ext4_crc32c(!0, &scratch);
+        let csum = crate::checksum::crc32c_update(!0, &scratch);
         buf[JBD_SB_CHECKSUM_OFFSET..JBD_SB_CHECKSUM_OFFSET + 4]
             .copy_from_slice(&csum.to_be_bytes());
 
@@ -474,7 +474,7 @@ mod tests {
         buf[0x58..0x5C].copy_from_slice(&7u32.to_be_bytes());
         let mut scratch = buf;
         scratch[JBD_SB_CHECKSUM_OFFSET..JBD_SB_CHECKSUM_OFFSET + 4].fill(0);
-        let csum = crate::checksum::ext4_crc32c(!0, &scratch);
+        let csum = crate::checksum::crc32c_update(!0, &scratch);
         buf[JBD_SB_CHECKSUM_OFFSET..JBD_SB_CHECKSUM_OFFSET + 4]
             .copy_from_slice(&csum.to_be_bytes());
 

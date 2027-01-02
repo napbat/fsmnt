@@ -114,7 +114,7 @@ pub struct ExtMmpBlock {
 /// `offsetof(struct mmp_struct, mmp_checksum)` which is `0x3FC`).
 fn compute_mmp_checksum(block_bytes: &[u8; 1024], csum_seed: u32) -> u32 {
     let offset_to_checksum = 0x3FC;
-    checksum::ext4_crc32c(csum_seed, &block_bytes[..offset_to_checksum])
+    checksum::crc32c_update(csum_seed, &block_bytes[..offset_to_checksum])
 }
 
 /// Parse and verify an MMP block from raw bytes.

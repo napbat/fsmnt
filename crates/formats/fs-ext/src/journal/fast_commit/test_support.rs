@@ -10,11 +10,11 @@ use super::tlv::{
     EXT4_NAME_LEN, FC_TAG_ADD_RANGE, FC_TAG_CREAT, FC_TAG_DEL_RANGE, FC_TAG_HEAD, FC_TAG_INODE,
     FC_TAG_LINK, FC_TAG_PAD, FC_TAG_TAIL, FC_TAG_UNLINK, FC_TL_SIZE,
 };
-use crate::checksum::ext4_crc32c;
+use crate::checksum::crc32c_update;
 
 /// Compute a per-transaction raw CRC32C with caller-provided chaining seed.
 fn fc_crc(seed: u32, data: &[u8]) -> u32 {
-    ext4_crc32c(seed, data)
+    crc32c_update(seed, data)
 }
 
 /// Construct one TLV with little-endian tag/len header plus payload.

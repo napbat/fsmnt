@@ -27,7 +27,6 @@ chrono = { workspace = true, default-features = false, optional = true }
 time = { workspace = true, default-features = false, features = [
     "large-dates",
 ], optional = true }
-unicode-casefold = { workspace = true, optional = true }
 unicode-normalization = { workspace = true, optional = true }
 
 [dev-dependencies]
@@ -42,6 +41,8 @@ mutants = { workspace = true }
 # integration suite hashes for itself. Listed here rather than relying
 # on the `verity` feature to have switched the optional dep on.
 sha2 = { workspace = true }
+# The reference for the case folding. It links `std`.
+unicode-casefold = { workspace = true }
 
 [features]
 default = ["fscrypt", "verity"]
@@ -58,7 +59,7 @@ fscrypt = ["dep:linux-fscrypt", "dep:zeroize"]
 verity = ["dep:sha2"]
 chrono = ["dep:chrono"]
 time = ["dep:time"]
-unicode-casefold = ["dep:unicode-casefold", "dep:unicode-normalization"]
+unicode-casefold = ["dep:unicode-normalization"]
 
 [lints]
 workspace = true

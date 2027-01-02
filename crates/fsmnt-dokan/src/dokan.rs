@@ -133,7 +133,7 @@ pub fn mount(
     mountpoint: &str,
     config: &MountConfig,
     on_mount: impl FnOnce(),
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     config.check_access(&mut *fs)?;
     if config.fsname.contains('\0') || config.volname.contains('\0') {
         return Err(std::io::Error::new(
@@ -198,7 +198,7 @@ pub fn mount(
 ///
 /// Returns an error if there was nothing to do: the driver has no volume mounted there and the path is
 /// not a mountpoint left over from one.
-pub fn unmount(mountpoint: &str) -> Result<(), Box<dyn std::error::Error>> {
+pub fn unmount(mountpoint: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let removed = remove_mount_point(mountpoint);
     debug!(
         mountpoint,

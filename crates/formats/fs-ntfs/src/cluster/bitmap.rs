@@ -1,6 +1,6 @@
 use alloc::vec;
 use alloc::vec::Vec;
-use fsmnt_parser_core::error::IoError;
+use fsmnt_parser_core::error::ErrorKind;
 
 use crate::attribute::NtfsAttributeType;
 use crate::data_run_map::DataRunMap;
@@ -59,7 +59,7 @@ impl NtfsClusterBitmap {
 
         let total_clusters = ntfs.size() / u64::from(ntfs.cluster_size());
         let cluster_size = ntfs.cluster_size();
-        let cache_size = usize::try_from(cluster_size).map_err(|_| IoError::invalid_input())?;
+        let cache_size = usize::try_from(cluster_size).map_err(|_| ErrorKind::InvalidInput)?;
 
         Ok(Self {
             map,
@@ -117,13 +117,13 @@ impl NtfsClusterBitmap {
 
         self.ensure_cached(fs, bitmap_cluster)?;
 
-        let byte_index = usize::try_from(bit_offset / 8).map_err(|_| IoError::invalid_input())?;
-        let bit_index = u32::try_from(bit_offset % 8).map_err(|_| IoError::invalid_input())?;
+        let byte_index = usize::try_from(bit_offset / 8).map_err(|_| ErrorKind::InvalidInput)?;
+        let bit_index = u32::try_from(bit_offset % 8).map_err(|_| ErrorKind::InvalidInput)?;
         let bitmap_byte = self
             .cache
             .get(byte_index)
             .copied()
-            .ok_or(IoError::invalid_data())?;
+            .ok_or(ErrorKind::InvalidData)?;
         Ok((bitmap_byte & (1 << bit_index)) != 0)
     }
 
@@ -232,7 +232,7 @@ impl NtfsClusterBitmap {
 /// the first byte.
 fn count_set_bits(bytes: &[u8], start: u64, end: u64) -> Result<u64> {
     let below = |bit: u64| -> Result<u64> {
-        let full_bytes = usize::try_from(bit / 8).map_err(|_| IoError::invalid_input())?;
+        let full_bytes = usize::try_from(bit / 8).map_err(|_| ErrorKind::InvalidInput)?;
         let full: u64 = bytes
             .iter()
             .take(full_bytes)

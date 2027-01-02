@@ -18,6 +18,6 @@ use super::{
 };
 use crate::error::ExtError;
 use crate::ext::Ext;
-use crate::io::{Seek as _, SeekFrom};
+use crate::io::SeekFrom;
 use crate::orphan::Mutator;
 use support::*;

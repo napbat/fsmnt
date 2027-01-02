@@ -1,5 +1,7 @@
 //! Structural parsing for VHDX headers, regions, metadata, and parent locators.
 
+use fsmnt_parser_core::crc32c;
+
 use super::VhdxError;
 
 pub(super) const MIB: u64 = 1024 * 1024;
@@ -638,7 +640,7 @@ fn validate_crc32c(
     let stored = le_u32(bytes, checksum_offset);
     let mut protected = bytes.to_vec();
     protected[checksum_offset..checksum_offset + 4].fill(0);
-    if crc32c::crc32c(&protected) != stored {
+    if crc32c(&protected) != stored {
         return Err(VhdxError::InvalidChecksum { structure });
     }
     Ok(())
@@ -721,7 +723,7 @@ mod tests {
             table[entry + 24..entry + 28].copy_from_slice(&length.to_le_bytes());
             table[entry + 28..entry + 32].copy_from_slice(&1_u32.to_le_bytes());
         }
-        let checksum = crc32c::crc32c(&table);
+        let checksum = crc32c(&table);
         table[4..8].copy_from_slice(&checksum.to_le_bytes());
         // The log can state a file length far beyond the container.
         assert!(matches!(

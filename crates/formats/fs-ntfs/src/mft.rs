@@ -1,11 +1,13 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
+use fsmnt_parser_core::{ErrorKind, io_error_kind};
+
 use crate::attribute::NtfsAttributeType;
 use crate::data_run_map::DataRunMap;
 use crate::error::{NtfsError, Result};
 use crate::file::{NtfsFile, NtfsFileFlags};
-use crate::io::{self, Read, Seek};
+use crate::io::{Read, Seek};
 use crate::ntfs::Ntfs;
 
 /// Sequential iterator over all MFT file records.
@@ -155,7 +157,7 @@ impl NtfsMftEntries {
 
         let file = NtfsFile::with_buffer(ntfs, fs, disk_position, record_number, buffer);
         if let Err(NtfsError::Io(e)) = &file
-            && e.kind() == io::ErrorKind::UnexpectedEof
+            && io_error_kind(e) == ErrorKind::UnexpectedEof
         {
             self.skip_rest_of_segment(seg_size);
         }

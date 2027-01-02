@@ -149,28 +149,28 @@ mod tests {
     #[test]
     fn count_ext() {
         let mut iter = CountIter { current: 0, max: 5 };
-        let mut dummy = std::io::Cursor::new(vec![]);
+        let mut dummy = crate::io::Cursor::new(vec![]);
         assert_eq!(iter.count(&mut dummy).unwrap(), 5);
     }
 
     #[test]
     fn any_ext_found() {
         let mut iter = CountIter { current: 0, max: 5 };
-        let mut dummy = std::io::Cursor::new(vec![]);
+        let mut dummy = crate::io::Cursor::new(vec![]);
         assert!(iter.any(&mut dummy, |x| x == 3).unwrap());
     }
 
     #[test]
     fn any_ext_not_found() {
         let mut iter = CountIter { current: 0, max: 5 };
-        let mut dummy = std::io::Cursor::new(vec![]);
+        let mut dummy = crate::io::Cursor::new(vec![]);
         assert!(!iter.any(&mut dummy, |x| x == 10).unwrap());
     }
 
     #[test]
     fn find_map_ext() {
         let mut iter = CountIter { current: 0, max: 5 };
-        let mut dummy = std::io::Cursor::new(vec![]);
+        let mut dummy = crate::io::Cursor::new(vec![]);
         let result = iter
             .find_map(&mut dummy, |x| if x == 3 { Some("found") } else { None })
             .unwrap();
@@ -180,7 +180,7 @@ mod tests {
     #[test]
     fn for_each_ext() {
         let mut iter = CountIter { current: 0, max: 3 };
-        let mut dummy = std::io::Cursor::new(vec![]);
+        let mut dummy = crate::io::Cursor::new(vec![]);
         let mut items = std::vec::Vec::new();
         iter.for_each(&mut dummy, |x| items.push(x)).unwrap();
         assert_eq!(items, vec![0, 1, 2]);
@@ -215,7 +215,7 @@ mod tests {
             data: [1, 2, 3, 4],
             pos: 0,
         };
-        let mut dummy = std::io::Cursor::new(vec![]);
+        let mut dummy = crate::io::Cursor::new(vec![]);
         let count = iter.count(&mut dummy).unwrap();
         assert_eq!(count, 4);
     }

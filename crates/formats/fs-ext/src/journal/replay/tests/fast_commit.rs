@@ -87,7 +87,7 @@ fn patch_journal_sb_for_fast_commit(bytes: &mut Vec<u8>, num_fc_blocks: u32) -> 
     if checksum_mode_uses_sb_checksum {
         let checksum_off = crate::journal::superblock::JBD_SB_CHECKSUM_OFFSET;
         sb[checksum_off..checksum_off + 4].fill(0);
-        let checksum = crate::checksum::ext4_crc32c(!0, sb);
+        let checksum = crate::checksum::crc32c_update(!0, sb);
         sb[checksum_off..checksum_off + 4].copy_from_slice(&checksum.to_be_bytes());
     }
 

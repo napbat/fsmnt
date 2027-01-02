@@ -923,7 +923,7 @@ The background process has no console to report to, so give it a
 use fsmnt::device::HostDriveId;
 use fsmnt::{HostDrives, MountConfig, drivers, mount, open_device_partition};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let drive = HostDriveId::new("0");
     let registry = drivers::default_registry();
     let opened = open_device_partition::<HostDrives>(&drive, 0, &registry)?;

@@ -7,16 +7,21 @@ authors.workspace = true
 license.workspace = true
 
 [dependencies]
-crc32c = { workspace = true }
+nostdio = { workspace = true }
 zerocopy = { workspace = true, features = ["derive"] }
 
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+cpufeatures = { workspace = true }
+
 [dev-dependencies]
+# The reference for the CRC-32C tests. It links `std`.
+crc32c = { workspace = true }
 # Placeholder so `#[mutants::skip]` annotations compile under cargo-mutants.
 mutants = { workspace = true }
 
 [features]
 default = []
-std = ["zerocopy/std"]
+std = ["nostdio/std", "zerocopy/std"]
 
 [lints]
 workspace = true

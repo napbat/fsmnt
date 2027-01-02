@@ -57,7 +57,7 @@ use ext::probe_ext;
 pub use ext::{
     ExtBackupSuperblock, ExtRootInodeLocation, ExtStartCheck, ExtSuperblockInfo,
     ext_backup_superblock_group, ext_backup_superblock_info, ext_root_inode_location,
-    ext_root_inode_plausible, ext_start_check, ext_superblock_info, ext4_crc16, ext4_crc32c,
+    ext_root_inode_plausible, ext_start_check, ext_superblock_info, ext4_crc16,
 };
 
 fn read_u16_le(buf: &[u8], off: usize) -> u16 {

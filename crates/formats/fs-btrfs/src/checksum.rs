@@ -1,6 +1,7 @@
 //! Btrfs checksum algorithms shared by superblocks, tree blocks, and data.
 
 use blake2::{Blake2b, Digest as _, digest::consts::U32};
+use fsmnt_parser_core::crc32c;
 use sha2::Sha256;
 
 use crate::{BtrfsError, Result};
@@ -60,7 +61,7 @@ impl ChecksumType {
         let mut output = [0_u8; 32];
         match self {
             Self::Crc32c => {
-                output[..4].copy_from_slice(&crc32c::crc32c(data).to_le_bytes());
+                output[..4].copy_from_slice(&crc32c(data).to_le_bytes());
             }
             Self::XxHash64 => {
                 output[..8].copy_from_slice(&xxhash_rust::xxh64::xxh64(data, 0).to_le_bytes());

@@ -8,7 +8,6 @@ license.workspace = true
 
 [dependencies]
 blake2 = { workspace = true }
-crc32c = { workspace = true }
 flate2 = { workspace = true, optional = true }
 fsmnt-parser-core = { workspace = true, default-features = false }
 lzokay = { workspace = true, optional = true }

@@ -6,7 +6,6 @@ use nt_string::u16strle::U16StrLe;
 use crate::attribute::NtfsAttributeType;
 use crate::attribute::value::{NtfsAttributeValue, NtfsResidentAttributeValue};
 use crate::error::{NtfsError, Result};
-use crate::helpers::ReadOnlyCursor;
 use crate::io::{Read, Seek};
 use crate::structured_values::{
     NtfsStructuredValue, NtfsStructuredValueFromResidentAttributeValue,
@@ -80,7 +79,7 @@ impl<'f> NtfsStructuredValueFromResidentAttributeValue<'_, 'f> for NtfsVolumeNam
         let position = value.data_position();
         let value_length = value.len();
 
-        let mut cursor = ReadOnlyCursor::new(value.data());
+        let mut cursor: &[u8] = value.data();
         Self::new(&mut cursor, position, value_length)
     }
 }
@@ -114,7 +113,7 @@ mod tests {
     fn test_volume_name_parses_and_reports_length() {
         // "AB" in UTF-16LE = 4 bytes.
         let data = [b'A', 0, b'B', 0];
-        let mut cursor = ReadOnlyCursor::new(&data);
+        let mut cursor: &[u8] = &data;
         let vn = NtfsVolumeName::new(
             &mut cursor,
             NtfsPosition::new(0x100),
@@ -129,7 +128,7 @@ mod tests {
     #[test]
     fn test_volume_name_empty_has_zero_length() {
         let data: [u8; 0] = [];
-        let mut cursor = ReadOnlyCursor::new(&data);
+        let mut cursor: &[u8] = &data;
         let vn = NtfsVolumeName::new(&mut cursor, NtfsPosition::none(), 0)
             .expect("valid empty volume name");
         assert_eq!(vn.name_length(), 0);
@@ -139,7 +138,7 @@ mod tests {
     fn test_volume_name_accepts_max_size() {
         // Exactly VOLUME_NAME_MAX_SIZE (256) bytes is accepted.
         let data = alloc::vec![0u8; VOLUME_NAME_MAX_SIZE];
-        let mut cursor = ReadOnlyCursor::new(&data);
+        let mut cursor: &[u8] = &data;
         let vn = NtfsVolumeName::new(
             &mut cursor,
             NtfsPosition::none(),
@@ -153,7 +152,7 @@ mod tests {
     fn test_volume_name_rejects_oversized() {
         // One byte over the 256-byte limit is rejected.
         let data = alloc::vec![0u8; VOLUME_NAME_MAX_SIZE + 1];
-        let mut cursor = ReadOnlyCursor::new(&data);
+        let mut cursor: &[u8] = &data;
         let result = NtfsVolumeName::new(
             &mut cursor,
             NtfsPosition::new(0x200),

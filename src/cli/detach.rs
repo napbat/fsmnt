@@ -98,7 +98,7 @@ pub fn is_background_mount() -> bool {
 /// ready (its console output is gone with its console, so the message
 /// suggests re-running in the foreground — or `--log-file`, which it keeps),
 /// or the volume does not appear within [`READY_TIMEOUT`].
-pub fn spawn(mountpoint: &str) -> Result<u32, Box<dyn std::error::Error>> {
+pub fn spawn(mountpoint: &str) -> Result<u32, Box<dyn std::error::Error + Send + Sync>> {
     let program = std::env::current_exe()?;
     let flag = std::ffi::OsStr::new(DETACH_FLAG);
     let args = std::env::args_os().skip(1).filter(|arg| arg != flag);

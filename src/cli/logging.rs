@@ -114,7 +114,7 @@ pub(crate) fn report_startup_error(json: bool, error: &dyn fmt::Display) {
 /// Returns an error if `FSMNT_LOG` holds directives that do not parse, the
 /// log file cannot be opened for appending, or a subscriber is already
 /// installed in this process.
-pub(crate) fn init(options: &LogOptions) -> Result<(), Box<dyn Error>> {
+pub(crate) fn init(options: &LogOptions) -> Result<(), Box<dyn Error + Send + Sync>> {
     let show_target = options.verbose > 0;
     let console = console_layer(options)?;
 
@@ -148,7 +148,9 @@ pub(crate) fn init(options: &LogOptions) -> Result<(), Box<dyn Error>> {
 /// # Errors
 ///
 /// Returns an error if `FSMNT_LOG` holds directives that do not parse.
-fn console_layer<S>(options: &LogOptions) -> Result<Box<dyn Layer<S> + Send + Sync>, Box<dyn Error>>
+fn console_layer<S>(
+    options: &LogOptions,
+) -> Result<Box<dyn Layer<S> + Send + Sync>, Box<dyn Error + Send + Sync>>
 where
     S: Subscriber + for<'lookup> LookupSpan<'lookup>,
 {
@@ -178,7 +180,7 @@ where
 /// Appending, never truncating: several mounts run against one log file is
 /// the normal case, and a `--detach`ed mount is a second process writing to
 /// the file the foreground one named.
-fn open_log_file(path: &Path) -> Result<std::fs::File, Box<dyn Error>> {
+fn open_log_file(path: &Path) -> Result<std::fs::File, Box<dyn Error + Send + Sync>> {
     std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -197,7 +199,7 @@ fn open_log_file(path: &Path) -> Result<std::fs::File, Box<dyn Error>> {
 ///
 /// Built twice rather than cloned because [`EnvFilter`] keeps per-callsite
 /// state and is not `Clone`.
-fn filter(options: &LogOptions) -> Result<EnvFilter, Box<dyn Error>> {
+fn filter(options: &LogOptions) -> Result<EnvFilter, Box<dyn Error + Send + Sync>> {
     if std::env::var_os(FILTER_ENV).is_some() {
         return EnvFilter::try_from_env(FILTER_ENV).map_err(|error| {
             format!("{FILTER_ENV} is not a valid set of tracing directives: {error}").into()

@@ -4,8 +4,14 @@ pub mod header;
 pub mod layout;
 pub mod vmk;
 
-use std::io::{Read, Seek, SeekFrom};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt;
 
+use fsmnt_parser_core::io_error_kind;
+
+use crate::io::{self, ErrorKind, Read, Seek, SeekFrom};
+use crate::redacted::Redacted;
 use crate::{BitLockerError, MetadataFailure, Result};
 use entry::{DatumIter, ENTRY_TYPE_VMK, VALUE_TYPE_VMK};
 use fve_block::FveBlock;
@@ -66,7 +72,7 @@ fn read_fve_block<R: Read + Seek>(
     reader: &mut R,
     offset: u64,
     block_index: u8,
-) -> std::result::Result<FveBlock, MetadataFailure> {
+) -> core::result::Result<FveBlock, MetadataFailure> {
     reader
         .seek(SeekFrom::Start(offset))
         .map_err(|_| MetadataFailure::ParseFailed {
@@ -90,13 +96,13 @@ fn read_fve_block<R: Read + Seek>(
 }
 
 /// Read as many bytes as possible into the buffer, returning the count.
-fn read_fill<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
+fn read_fill<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
     let mut total = 0;
     while total < buf.len() {
         match reader.read(&mut buf[total..]) {
             Ok(0) => break,
             Ok(n) => total += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) if io_error_kind(&e) == ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
         }
     }
@@ -363,7 +369,7 @@ pub struct BitLockerMetadata {
     fve_version: u16,
     key_protectors: Vec<KeyProtectorInfo>,
     diagnostics: MetadataDiagnostics,
-    datum_data: Vec<u8>,
+    datum_data: Redacted<Vec<u8>>,
 }
 
 impl BitLockerMetadata {
@@ -443,7 +449,7 @@ impl BitLockerMetadata {
     /// Raw datum bytes for use during unlock-time parsing.
     #[must_use]
     pub fn datum_data(&self) -> &[u8] {
-        &self.datum_data
+        &self.datum_data.0
     }
 
     #[cfg(test)]
@@ -466,7 +472,7 @@ impl BitLockerMetadata {
             fve_version: 2,
             key_protectors: Vec::new(),
             diagnostics: MetadataDiagnostics::new_for_test(),
-            datum_data: Vec::new(),
+            datum_data: Redacted(Vec::new()),
         }
     }
 }
@@ -537,15 +543,22 @@ pub fn build_metadata(
         fve_version: block.block_version(),
         key_protectors,
         diagnostics,
-        datum_data: block.datum_data().to_vec(),
+        datum_data: Redacted(block.datum_data().to_vec()),
     })
 }
 
 /// Parsed `BitLocker` volume — metadata parsed, not yet unlocked.
-#[derive(Debug)]
 pub struct BitLockerVolume<R> {
     reader: R,
     metadata: BitLockerMetadata,
+}
+
+impl<R> fmt::Debug for BitLockerVolume<R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BitLockerVolume")
+            .field("metadata", &self.metadata)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<R: Read + Seek> BitLockerVolume<R> {
@@ -593,8 +606,10 @@ impl<R: Read + Seek> BitLockerVolume<R> {
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+
     use super::*;
-    use std::io::Cursor;
+    use crate::io::Cursor;
 
     fn make_volume_header_bytes(offsets: [u64; 3]) -> [u8; 512] {
         let mut buf = [0u8; 512];
@@ -663,6 +678,24 @@ mod tests {
             vol[start..start + block.len()].copy_from_slice(block);
         }
         vol
+    }
+
+    #[test]
+    fn debug_output_holds_no_datum_bytes() {
+        // A clear-key protector stores a key in the datums.
+        let mut block = make_fve_block_bytes(1, 0x8004);
+        block[112..192].fill(0xA5);
+        let crc = crc32fast::hash(&block[..192]);
+        block[196..200].copy_from_slice(&crc.to_le_bytes());
+        let image = build_volume([0x1000, 0x2000, 0x3000], &block, &block, &block);
+
+        let header = VolumeHeader::from_bytes(&image[..512]).unwrap();
+        let (block, _) = validate_all_blocks(&mut Cursor::new(&image), &header).unwrap();
+        assert_eq!(block.datum_data(), [0xA5; 80]);
+        let volume = BitLockerVolume::open(Cursor::new(image)).unwrap();
+        for output in [format!("{block:?}"), format!("{volume:?}")] {
+            assert!(!output.contains("165"), "{output}");
+        }
     }
 
     #[test]

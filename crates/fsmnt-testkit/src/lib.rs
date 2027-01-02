@@ -17,4 +17,5 @@ mod reader;
 pub use disk::memory_device_member;
 pub use disk::{single_partition_mbr, write_mbr_partition_entry, write_ntfs_boot_sector};
 pub use fixture::{fixture_path, live_device_id, read_optional_fixture, read_required_fixture};
-pub use reader::{CountingReader, Cursor, IoStats, MutatingReader};
+pub use fsmnt_parser_core::io::Cursor;
+pub use reader::{CountingReader, IoStats, MutatingReader};

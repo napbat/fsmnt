@@ -19,7 +19,7 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
-use fsmnt_parser_core::error::IoError;
+use fsmnt_parser_core::error::ErrorKind;
 
 use crate::cluster::bitmap::NtfsClusterBitmap;
 use crate::error::Result;
@@ -265,8 +265,7 @@ impl NtfsClusterCarver {
         let bitmap = ntfs.cluster_bitmap(fs)?;
         let cluster_size_u32 = ntfs.cluster_size();
         let cluster_size = u64::from(cluster_size_u32);
-        let buffer_size =
-            usize::try_from(cluster_size_u32).map_err(|_| IoError::invalid_input())?;
+        let buffer_size = usize::try_from(cluster_size_u32).map_err(|_| ErrorKind::InvalidInput)?;
         let total_clusters = bitmap.total_clusters();
         Ok(Self {
             bitmap,

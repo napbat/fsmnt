@@ -4,9 +4,9 @@ use alloc::boxed::Box;
 #[cfg(any(feature = "fscrypt", feature = "verity", test))]
 use alloc::vec::Vec;
 
-use fsmnt_parser_core::error::IoError;
+use fsmnt_parser_core::error::ErrorKind;
 
-use crate::error::{ExtError, Result};
+use crate::error::Result;
 use crate::ext::Ext;
 #[cfg(feature = "fscrypt")]
 use crate::file::{EncryptedReadContext, encrypted_mapped_read};
@@ -189,8 +189,8 @@ impl ExtPositionedFile {
         let mut total = 0_usize;
         while total < limit {
             let position = offset
-                .checked_add(u64::try_from(total).map_err(|_| IoError::invalid_input())?)
-                .ok_or_else(|| ExtError::from(IoError::invalid_input()))?;
+                .checked_add(u64::try_from(total).map_err(|_| ErrorKind::InvalidInput)?)
+                .ok_or(ErrorKind::InvalidInput)?;
             let read = match &mut self.backing {
                 PositionedBacking::Mapped {
                     inode_number,
@@ -274,9 +274,7 @@ impl ExtPositionedFile {
             if read == 0 {
                 break;
             }
-            total = total
-                .checked_add(read)
-                .ok_or_else(|| ExtError::from(IoError::invalid_input()))?;
+            total = total.checked_add(read).ok_or(ErrorKind::InvalidInput)?;
         }
         Ok(total)
     }

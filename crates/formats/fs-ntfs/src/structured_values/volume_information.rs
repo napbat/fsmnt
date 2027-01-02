@@ -6,7 +6,7 @@ use zerocopy::{FromBytes, Immutable, KnownLayout, LittleEndian, U16, U64, Unalig
 use crate::attribute::NtfsAttributeType;
 use crate::attribute::value::{NtfsAttributeValue, NtfsResidentAttributeValue};
 use crate::error::{NtfsError, Result};
-use crate::helpers::{ReadOnlyCursor, read_pod};
+use crate::helpers::read_pod;
 use crate::io::{Read, Seek};
 use crate::structured_values::{
     NtfsStructuredValue, NtfsStructuredValueFromResidentAttributeValue,
@@ -128,7 +128,7 @@ impl<'f> NtfsStructuredValueFromResidentAttributeValue<'_, 'f> for NtfsVolumeInf
         let position = value.data_position();
         let value_length = value.len();
 
-        let mut cursor = ReadOnlyCursor::new(value.data());
+        let mut cursor: &[u8] = value.data();
         Self::new(&mut cursor, position, value_length)
     }
 }
@@ -208,7 +208,7 @@ mod tests {
     fn test_volume_information_size_validation() {
         // A buffer shorter than VOLUME_INFORMATION_SIZE should fail.
         let short_data = [0u8; 4];
-        let mut cursor = crate::helpers::ReadOnlyCursor::new(&short_data);
+        let mut cursor: &[u8] = &short_data;
         let result = NtfsVolumeInformation::new(
             &mut cursor,
             NtfsPosition::new(100),
@@ -241,7 +241,7 @@ mod tests {
         // major 3 distinguishes the accessor from the 0/1 replacements,
         // minor 1 differs from major and from 0.
         let buf = build_volume_information(3, 1, 0x0001);
-        let mut cursor = crate::helpers::ReadOnlyCursor::new(&buf);
+        let mut cursor: &[u8] = &buf;
         let vol_info = NtfsVolumeInformation::new(
             &mut cursor,
             NtfsPosition::new(0x200),
@@ -260,7 +260,7 @@ mod tests {
         // each other and from 0/1, killing the "return 0" / "return 1" mutants
         // for both fields independently.
         let buf = build_volume_information(7, 2, 0);
-        let mut cursor = crate::helpers::ReadOnlyCursor::new(&buf);
+        let mut cursor: &[u8] = &buf;
         let vol_info = NtfsVolumeInformation::new(
             &mut cursor,
             NtfsPosition::none(),

@@ -1,5 +1,6 @@
 use zerocopy::FromBytes;
 
+use crate::redacted::Redacted;
 use crate::{BitLockerError, MetadataFailure, Result};
 
 use super::entry::{
@@ -15,7 +16,7 @@ const VMK_FIXED_SIZE: usize = size_of::<VmkBody>();
 #[derive(Debug)]
 pub struct VmkDatum<'a> {
     body: VmkBody,
-    nested_data: &'a [u8],
+    nested_data: Redacted<&'a [u8]>,
 }
 
 impl<'a> VmkDatum<'a> {
@@ -39,7 +40,7 @@ impl<'a> VmkDatum<'a> {
 
         Ok(Self {
             body,
-            nested_data: rest,
+            nested_data: Redacted(rest),
         })
     }
 
@@ -58,7 +59,7 @@ impl<'a> VmkDatum<'a> {
     /// Find the stretch key datum (`value_type` 3) in nested entries.
     #[must_use]
     pub fn find_stretch_key(&self) -> Option<StretchKeyDatum> {
-        DatumIter::new(self.nested_data)
+        DatumIter::new(self.nested_data.0)
             .find(|d| d.value_type() == VALUE_TYPE_STRETCH_KEY)
             .and_then(|d| StretchKeyDatum::from_datum(&d))
     }
@@ -66,7 +67,7 @@ impl<'a> VmkDatum<'a> {
     /// Find the AES-CCM datum (`value_type` 5) in nested entries.
     #[must_use]
     pub fn find_aes_ccm(&self) -> Option<AesCcmDatum<'a>> {
-        DatumIter::new(self.nested_data)
+        DatumIter::new(self.nested_data.0)
             .find(|d| d.value_type() == VALUE_TYPE_AES_CCM)
             .and_then(|d| AesCcmDatum::from_datum(&d))
     }
@@ -74,7 +75,7 @@ impl<'a> VmkDatum<'a> {
     /// Find the external key datum (`value_type` 9) in nested entries.
     #[must_use]
     pub fn find_external_key(&self) -> Option<ExternalKeyDatum<'a>> {
-        DatumIter::new(self.nested_data)
+        DatumIter::new(self.nested_data.0)
             .find(|d| d.value_type() == VALUE_TYPE_EXTERNAL_KEY)
             .and_then(|d| ExternalKeyDatum::from_datum(&d))
     }
@@ -82,7 +83,7 @@ impl<'a> VmkDatum<'a> {
     /// Iterate over all nested datum entries.
     #[must_use]
     pub fn nested_entries(&self) -> DatumIter<'a> {
-        DatumIter::new(self.nested_data)
+        DatumIter::new(self.nested_data.0)
     }
 }
 
@@ -120,7 +121,7 @@ impl StretchKeyDatum {
 #[derive(Debug)]
 pub struct AesCcmDatum<'a> {
     body: AesCcmBody,
-    encrypted_data: &'a [u8],
+    encrypted_data: Redacted<&'a [u8]>,
 }
 
 impl<'a> AesCcmDatum<'a> {
@@ -135,7 +136,7 @@ impl<'a> AesCcmDatum<'a> {
         let (body, rest) = AesCcmBody::read_from_prefix(payload).ok()?;
         Some(Self {
             body,
-            encrypted_data: rest,
+            encrypted_data: Redacted(rest),
         })
     }
 
@@ -154,7 +155,7 @@ impl<'a> AesCcmDatum<'a> {
     #[must_use]
     /// Returns the AES-CCM ciphertext following the fixed datum fields.
     pub fn encrypted_data(&self) -> &[u8] {
-        self.encrypted_data
+        self.encrypted_data.0
     }
 }
 
@@ -164,7 +165,7 @@ impl<'a> AesCcmDatum<'a> {
 #[derive(Debug)]
 pub struct ExternalKeyDatum<'a> {
     body: super::layout::ExternalKeyBody,
-    nested_data: &'a [u8],
+    nested_data: Redacted<&'a [u8]>,
 }
 
 impl<'a> ExternalKeyDatum<'a> {
@@ -173,7 +174,7 @@ impl<'a> ExternalKeyDatum<'a> {
         let (body, rest) = super::layout::ExternalKeyBody::read_from_prefix(payload).ok()?;
         Some(Self {
             body,
-            nested_data: rest,
+            nested_data: Redacted(rest),
         })
     }
 
@@ -186,12 +187,16 @@ impl<'a> ExternalKeyDatum<'a> {
     #[must_use]
     /// Returns the encoded datum sequence carried by the external key.
     pub fn nested_data(&self) -> &[u8] {
-        self.nested_data
+        self.nested_data.0
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
     use super::*;
 
     fn make_vmk_datum(protection_type: u16) -> Vec<u8> {
@@ -244,5 +249,30 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn debug_output_holds_no_datum_bytes() {
+        // VMK datum: header(8) + body(28), then an external-key datum:
+        // header(8) + GUID(16) + timestamp(8) + key(16).
+        let mut buf = vec![0xA5_u8; 84];
+        buf[..36].fill(0);
+        buf[0..2].copy_from_slice(&84u16.to_le_bytes());
+        buf[4..6].copy_from_slice(&8u16.to_le_bytes());
+        buf[36..68].fill(0);
+        buf[36..38].copy_from_slice(&48u16.to_le_bytes());
+        buf[40..42].copy_from_slice(&VALUE_TYPE_EXTERNAL_KEY.to_le_bytes());
+
+        let vmk = VmkDatum::from_bytes(&buf).unwrap();
+        let external = vmk.find_external_key().unwrap();
+        assert_eq!(external.nested_data(), [0xA5; 16]);
+        let datum = DatumHeader::from_bytes(&buf).unwrap();
+        for output in [
+            format!("{vmk:?}"),
+            format!("{external:?}"),
+            format!("{datum:?}"),
+        ] {
+            assert!(!output.contains("165"), "{output}");
+        }
     }
 }

@@ -21,13 +21,13 @@ pub enum ChecksumState {
 /// same arithmetic to tell a filesystem start from a superblock copy, and
 /// that crate is the one both layers can share — a second implementation
 /// here would be a second thing to get wrong.
-pub(crate) use fsmnt_parser_core::{ext4_crc16, ext4_crc32c};
+pub(crate) use fsmnt_parser_core::{crc32c_update, ext4_crc16};
 
 /// Compute the CRC32C checksum seed from the filesystem UUID.
 ///
 /// Standard mode: `seed = crc32c(~0, uuid)`.
 pub(crate) fn seed_from_uuid(uuid: &[u8; 16]) -> u32 {
-    ext4_crc32c(!0, uuid)
+    crc32c_update(!0, uuid)
 }
 
 /// Validate the superblock CRC32C checksum.
@@ -37,7 +37,7 @@ pub(crate) fn seed_from_uuid(uuid: &[u8; 16]) -> u32 {
 /// is excluded, not zeroed.
 pub(crate) fn verify_superblock(sb_buf: &[u8; 1024]) -> ChecksumState {
     let stored = u32::from_le_bytes(sb_buf[0x3FC..0x400].try_into().unwrap_or([0; 4]));
-    let computed = ext4_crc32c(!0, &sb_buf[..0x3FC]);
+    let computed = crc32c_update(!0, &sb_buf[..0x3FC]);
 
     if computed == stored {
         ChecksumState::Valid
@@ -51,10 +51,10 @@ pub(crate) fn verify_superblock(sb_buf: &[u8; 1024]) -> ChecksumState {
 /// Inverse of [`verify_superblock`]: returns the value to store at
 /// `sb_buf[0x3FC..0x400]`. Callers recomputing the superblock after an
 /// in-place patch must zero the on-disk field before (or skip it, since
-/// `ext4_crc32c(!0, &sb_buf[..0x3FC])` excludes the checksum field by
+/// `crc32c_update(!0, &sb_buf[..0x3FC])` excludes the checksum field by
 /// slicing).
 pub(crate) fn compute_superblock_csum(sb_buf: &[u8; 1024]) -> u32 {
-    ext4_crc32c(!0, &sb_buf[..0x3FC])
+    crc32c_update(!0, &sb_buf[..0x3FC])
 }
 
 /// Validate a group descriptor CRC32C checksum (`METADATA_CSUM` mode).
@@ -69,11 +69,11 @@ pub(crate) fn verify_group_descriptor(seed: u32, group: u32, desc_buf: &[u8]) ->
 
     let stored = u16::from_le_bytes([desc_buf[csum_offset], desc_buf[csum_offset + 1]]);
 
-    let mut crc = ext4_crc32c(seed, &group.to_le_bytes());
-    crc = ext4_crc32c(crc, &desc_buf[..csum_offset]);
-    crc = ext4_crc32c(crc, &[0u8; 2]);
+    let mut crc = crc32c_update(seed, &group.to_le_bytes());
+    crc = crc32c_update(crc, &desc_buf[..csum_offset]);
+    crc = crc32c_update(crc, &[0u8; 2]);
     if desc_buf.len() > csum_offset + 2 {
-        crc = ext4_crc32c(crc, &desc_buf[csum_offset + 2..]);
+        crc = crc32c_update(crc, &desc_buf[csum_offset + 2..]);
     }
     let computed = (crc & 0xFFFF) as u16;
 
@@ -94,11 +94,11 @@ pub(crate) fn verify_group_descriptor(seed: u32, group: u32, desc_buf: &[u8]) ->
 pub(crate) fn compute_group_descriptor_csum_crc32c(seed: u32, group: u32, desc_buf: &[u8]) -> u16 {
     assert!(desc_buf.len() >= 0x20, "group descriptor buffer too short");
     let csum_offset = 0x1E;
-    let mut crc = ext4_crc32c(seed, &group.to_le_bytes());
-    crc = ext4_crc32c(crc, &desc_buf[..csum_offset]);
-    crc = ext4_crc32c(crc, &[0u8; 2]);
+    let mut crc = crc32c_update(seed, &group.to_le_bytes());
+    crc = crc32c_update(crc, &desc_buf[..csum_offset]);
+    crc = crc32c_update(crc, &[0u8; 2]);
     if desc_buf.len() > csum_offset + 2 {
-        crc = ext4_crc32c(crc, &desc_buf[csum_offset + 2..]);
+        crc = crc32c_update(crc, &desc_buf[csum_offset + 2..]);
     }
     (crc & 0xFFFF) as u16
 }
@@ -176,23 +176,23 @@ pub(crate) fn verify_inode(
     };
     let stored = u32::from(lo) | (u32::from(hi) << 16);
 
-    let mut crc = ext4_crc32c(seed, &ino.to_le_bytes());
-    crc = ext4_crc32c(crc, &generation.to_le_bytes());
+    let mut crc = crc32c_update(seed, &ino.to_le_bytes());
+    crc = crc32c_update(crc, &generation.to_le_bytes());
 
     // Feed inode bytes with checksum fields zeroed:
-    crc = ext4_crc32c(crc, &inode_buf[..0x7C]);
-    crc = ext4_crc32c(crc, &[0u8; 2]); // zero l_i_checksum_lo
-    crc = ext4_crc32c(crc, &inode_buf[0x7E..0x80.min(inode_buf.len())]);
+    crc = crc32c_update(crc, &inode_buf[..0x7C]);
+    crc = crc32c_update(crc, &[0u8; 2]); // zero l_i_checksum_lo
+    crc = crc32c_update(crc, &inode_buf[0x7E..0x80.min(inode_buf.len())]);
 
     if inode_buf.len() > 128 {
-        crc = ext4_crc32c(crc, &inode_buf[0x80..0x82]);
+        crc = crc32c_update(crc, &inode_buf[0x80..0x82]);
         if has_hi {
-            crc = ext4_crc32c(crc, &[0u8; 2]); // zero i_checksum_hi
+            crc = crc32c_update(crc, &[0u8; 2]); // zero i_checksum_hi
         } else {
-            crc = ext4_crc32c(crc, &inode_buf[0x82..0x84.min(inode_buf.len())]);
+            crc = crc32c_update(crc, &inode_buf[0x82..0x84.min(inode_buf.len())]);
         }
         if inode_buf.len() > 0x84 {
-            crc = ext4_crc32c(crc, &inode_buf[0x84..]);
+            crc = crc32c_update(crc, &inode_buf[0x84..]);
         }
     }
 
@@ -224,23 +224,23 @@ pub(crate) fn compute_inode_csum(
         "inode buffer must be at least 128 bytes"
     );
 
-    let mut crc = ext4_crc32c(seed, &ino.to_le_bytes());
-    crc = ext4_crc32c(crc, &generation.to_le_bytes());
+    let mut crc = crc32c_update(seed, &ino.to_le_bytes());
+    crc = crc32c_update(crc, &generation.to_le_bytes());
 
     // Mirror verify_inode's feeding order, with both checksum slots zeroed.
-    crc = ext4_crc32c(crc, &inode_buf[..0x7C]);
-    crc = ext4_crc32c(crc, &[0u8; 2]); // l_i_checksum_lo
-    crc = ext4_crc32c(crc, &inode_buf[0x7E..0x80.min(inode_buf.len())]);
+    crc = crc32c_update(crc, &inode_buf[..0x7C]);
+    crc = crc32c_update(crc, &[0u8; 2]); // l_i_checksum_lo
+    crc = crc32c_update(crc, &inode_buf[0x7E..0x80.min(inode_buf.len())]);
 
     if inode_buf.len() > 128 {
-        crc = ext4_crc32c(crc, &inode_buf[0x80..0x82]);
+        crc = crc32c_update(crc, &inode_buf[0x80..0x82]);
         if has_hi {
-            crc = ext4_crc32c(crc, &[0u8; 2]); // i_checksum_hi
+            crc = crc32c_update(crc, &[0u8; 2]); // i_checksum_hi
         } else {
-            crc = ext4_crc32c(crc, &inode_buf[0x82..0x84.min(inode_buf.len())]);
+            crc = crc32c_update(crc, &inode_buf[0x82..0x84.min(inode_buf.len())]);
         }
         if inode_buf.len() > 0x84 {
-            crc = ext4_crc32c(crc, &inode_buf[0x84..]);
+            crc = crc32c_update(crc, &inode_buf[0x84..]);
         }
     }
 
@@ -264,11 +264,11 @@ pub(crate) fn verify_xattr_block(seed: u32, block_num: u64, block: &[u8]) -> Che
 
     let stored = u32::from_le_bytes([block[0x10], block[0x11], block[0x12], block[0x13]]);
 
-    let mut crc = ext4_crc32c(seed, &block_num.to_le_bytes());
-    crc = ext4_crc32c(crc, &block[..0x10]);
-    crc = ext4_crc32c(crc, &[0u8; 4]); // zeroed h_checksum
+    let mut crc = crc32c_update(seed, &block_num.to_le_bytes());
+    crc = crc32c_update(crc, &block[..0x10]);
+    crc = crc32c_update(crc, &[0u8; 4]); // zeroed h_checksum
     if block.len() > 0x14 {
-        crc = ext4_crc32c(crc, &block[0x14..]);
+        crc = crc32c_update(crc, &block[0x14..]);
     }
 
     if crc == stored {
@@ -286,10 +286,10 @@ pub(crate) fn verify_xattr_block(seed: u32, block_num: u64, block: &[u8]) -> Che
 /// Panics if `block.len() < 32`.
 pub(crate) fn compute_xattr_block_csum(seed: u32, block_num: u64, block: &[u8]) -> u32 {
     assert!(block.len() >= 32, "xattr block must be at least 32 bytes");
-    let mut crc = ext4_crc32c(seed, &block_num.to_le_bytes());
-    crc = ext4_crc32c(crc, &block[..0x10]);
-    crc = ext4_crc32c(crc, &[0u8; 4]);
-    crc = ext4_crc32c(crc, &block[0x14..]);
+    let mut crc = crc32c_update(seed, &block_num.to_le_bytes());
+    crc = crc32c_update(crc, &block[..0x10]);
+    crc = crc32c_update(crc, &[0u8; 4]);
+    crc = crc32c_update(crc, &block[0x14..]);
     crc
 }
 
@@ -299,7 +299,7 @@ pub(crate) fn compute_xattr_block_csum(seed: u32, block_num: u64, block: &[u8]) 
 /// matches `bg_*_bitmap_csum_hi` (populated only when the 64-bit group
 /// descriptor layout carries the `_hi` field).
 pub(crate) fn compute_bitmap_csum(seed: u32, block: &[u8]) -> (u16, u16) {
-    let crc = ext4_crc32c(seed, block);
+    let crc = crc32c_update(seed, block);
     let lo = (crc & 0xFFFF) as u16;
     let hi = ((crc >> 16) & 0xFFFF) as u16;
     (lo, hi)
@@ -339,7 +339,7 @@ pub(crate) fn verify_bitmap_csum(
 /// the EA inode. Used for integrity verification of externally-stored
 /// xattr values.
 pub(crate) fn ea_inode_hash(seed: u32, data: &[u8]) -> u32 {
-    ext4_crc32c(seed, data)
+    crc32c_update(seed, data)
 }
 
 /// Tail magic value in an orphan-file block (`EXT4_ORPHAN_BLOCK_MAGIC`).
@@ -371,10 +371,10 @@ pub(crate) fn compute_orphan_file_block_csum(
         "orphan-file block must be at least 8 bytes"
     );
     let body = block.len() - 8;
-    let mut crc = ext4_crc32c(seed, &inum.to_le_bytes());
-    crc = ext4_crc32c(crc, &generation.to_le_bytes());
-    crc = ext4_crc32c(crc, &phys_block_num.to_le_bytes());
-    crc = ext4_crc32c(crc, &block[..body]);
+    let mut crc = crc32c_update(seed, &inum.to_le_bytes());
+    crc = crc32c_update(crc, &generation.to_le_bytes());
+    crc = crc32c_update(crc, &phys_block_num.to_le_bytes());
+    crc = crc32c_update(crc, &block[..body]);
     crc
 }
 
@@ -409,8 +409,8 @@ pub(crate) fn verify_orphan_file_block(
 ///
 /// Many block checksums share the prefix `crc32c(seed, le32(ino) || le32(generation))`.
 fn inode_crc_prefix(seed: u32, ino: u32, generation: u32) -> u32 {
-    let crc = ext4_crc32c(seed, &ino.to_le_bytes());
-    ext4_crc32c(crc, &generation.to_le_bytes())
+    let crc = crc32c_update(seed, &ino.to_le_bytes());
+    crc32c_update(crc, &generation.to_le_bytes())
 }
 
 /// Validate a CRC32C checksum on an extent tree block.
@@ -442,10 +442,10 @@ pub(crate) fn verify_extent_block(
     ]);
 
     let mut crc = inode_crc_prefix(seed, ino, generation);
-    crc = ext4_crc32c(crc, &block[..tail_off]);
-    crc = ext4_crc32c(crc, &[0u8; 4]); // zeroed tail checksum
+    crc = crc32c_update(crc, &block[..tail_off]);
+    crc = crc32c_update(crc, &[0u8; 4]); // zeroed tail checksum
     if tail_off + 4 < block.len() {
-        crc = ext4_crc32c(crc, &block[tail_off + 4..]);
+        crc = crc32c_update(crc, &block[tail_off + 4..]);
     }
 
     if crc == stored {
@@ -481,10 +481,10 @@ pub(crate) fn compute_extent_block_csum(
     }
 
     let mut crc = inode_crc_prefix(seed, inum, generation);
-    crc = ext4_crc32c(crc, &block[..tail_off]);
-    crc = ext4_crc32c(crc, &[0u8; 4]);
+    crc = crc32c_update(crc, &block[..tail_off]);
+    crc = crc32c_update(crc, &[0u8; 4]);
     if tail_off + 4 < block.len() {
-        crc = ext4_crc32c(crc, &block[tail_off + 4..]);
+        crc = crc32c_update(crc, &block[tail_off + 4..]);
     }
     crc
 }
@@ -522,7 +522,7 @@ pub(crate) fn verify_dir_block(
     ]);
 
     let crc = inode_crc_prefix(seed, ino, generation);
-    let crc = ext4_crc32c(crc, &block[..tail_off]);
+    let crc = crc32c_update(crc, &block[..tail_off]);
 
     if crc == stored {
         ChecksumState::Valid
@@ -575,9 +575,9 @@ fn verify_dx_tail(
     }
 
     let mut crc = inode_crc_prefix(seed, ino, generation);
-    crc = ext4_crc32c(crc, &block[..data_end]);
-    crc = ext4_crc32c(crc, &block[tail_off..tail_off + 4]); // dt_reserved
-    crc = ext4_crc32c(crc, &[0u8; 4]); // zeroed dt_checksum
+    crc = crc32c_update(crc, &block[..data_end]);
+    crc = crc32c_update(crc, &block[tail_off..tail_off + 4]); // dt_reserved
+    crc = crc32c_update(crc, &[0u8; 4]); // zeroed dt_checksum
 
     if crc == stored {
         ChecksumState::Valid
@@ -604,9 +604,9 @@ fn compute_dx_tail(
     }
     block[csum_off..csum_off + 4].copy_from_slice(&[0u8; 4]);
     let mut crc = inode_crc_prefix(seed, ino, generation);
-    crc = ext4_crc32c(crc, &block[..data_end]);
-    crc = ext4_crc32c(crc, &block[tail_off..tail_off + 4]); // dt_reserved
-    crc = ext4_crc32c(crc, &[0u8; 4]);
+    crc = crc32c_update(crc, &block[..data_end]);
+    crc = crc32c_update(crc, &block[tail_off..tail_off + 4]); // dt_reserved
+    crc = crc32c_update(crc, &[0u8; 4]);
     block[csum_off..csum_off + 4].copy_from_slice(&crc.to_le_bytes());
 }
 

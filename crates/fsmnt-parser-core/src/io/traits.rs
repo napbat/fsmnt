@@ -1,5 +1,5 @@
-use crate::error::{ErrorKind, IoError, ParserError};
-use crate::io::{Read, Seek, SeekFrom};
+use crate::error::{ErrorKind, ParserError};
+use crate::io::{self, Read, Seek, SeekFrom};
 
 /// Unified reader trait for filesystem value readers.
 ///
@@ -47,7 +47,7 @@ pub trait FsReadSeek<R: Read + Seek> {
         while !buf.is_empty() {
             match self.read(r, buf) {
                 Ok(0) => {
-                    return Err(IoError::new(ErrorKind::UnexpectedEof).into());
+                    return Err(io::Error::from(ErrorKind::UnexpectedEof).into());
                 }
                 Ok(n) => buf = &mut buf[n..],
                 Err(e) => {
@@ -88,7 +88,7 @@ mod tests {
             data: b"hello",
             pos: 0,
         };
-        let mut dummy = std::io::Cursor::new(vec![]);
+        let mut dummy = crate::io::Cursor::new(vec![]);
         let mut buf = [0u8; 5];
         reader.read_exact(&mut dummy, &mut buf).unwrap();
         assert_eq!(&buf, b"hello");
@@ -100,7 +100,7 @@ mod tests {
             data: b"hi",
             pos: 0,
         };
-        let mut dummy = std::io::Cursor::new(vec![]);
+        let mut dummy = crate::io::Cursor::new(vec![]);
         let mut buf = [0u8; 10];
         let err = reader.read_exact(&mut dummy, &mut buf).unwrap_err();
         assert_eq!(err.io_kind(), Some(ErrorKind::UnexpectedEof));
@@ -119,7 +119,7 @@ mod tests {
         fn read(&mut self, r: &mut R, buf: &mut [u8]) -> Result<usize, TestError> {
             if !self.interrupted {
                 self.interrupted = true;
-                return Err(IoError::new(ErrorKind::Interrupted).into());
+                return Err(io::Error::from(ErrorKind::Interrupted).into());
             }
             self.inner.read(r, buf)
         }
@@ -146,7 +146,7 @@ mod tests {
             },
             interrupted: false,
         };
-        let mut dummy = std::io::Cursor::new(vec![]);
+        let mut dummy = crate::io::Cursor::new(vec![]);
         let mut buf = [0u8; 5];
         reader.read_exact(&mut dummy, &mut buf).unwrap();
         assert_eq!(&buf, b"hello");
@@ -155,9 +155,11 @@ mod tests {
     #[test]
     fn is_empty() {
         let reader = SliceReader { data: b"", pos: 0 };
-        assert!(FsReadSeek::<std::io::Cursor<Vec<u8>>>::is_empty(&reader));
+        assert!(FsReadSeek::<crate::io::Cursor<Vec<u8>>>::is_empty(&reader));
 
         let reader2 = SliceReader { data: b"x", pos: 0 };
-        assert!(!FsReadSeek::<std::io::Cursor<Vec<u8>>>::is_empty(&reader2));
+        assert!(!FsReadSeek::<crate::io::Cursor<Vec<u8>>>::is_empty(
+            &reader2
+        ));
     }
 }

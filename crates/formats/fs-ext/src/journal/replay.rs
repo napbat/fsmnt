@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 
 use super::features::{JournalChecksumMode, JournalIncompatFeatures};
 use super::superblock::{JBD_MAGIC, JbdHeader, JournalSource};
-use crate::checksum::ext4_crc32c;
+use crate::checksum::crc32c_update;
 use crate::error::{ExtError, Result};
 use crate::ext::Ext;
 use crate::io::{Read, Seek, SeekFrom};
@@ -611,7 +611,7 @@ fn apply_pass<T: Read + Seek>(
             .copy_from_slice(&patched.to_le_bytes());
 
         if ext.has_metadata_csum() {
-            let computed = ext4_crc32c(!0, &sb_region[..S_CHECKSUM_OFFSET]);
+            let computed = crc32c_update(!0, &sb_region[..S_CHECKSUM_OFFSET]);
             sb_region[S_CHECKSUM_OFFSET..S_CHECKSUM_OFFSET + 4]
                 .copy_from_slice(&computed.to_le_bytes());
         }

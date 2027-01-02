@@ -394,42 +394,58 @@ impl<T: Read + Seek + Send> TargetFilesystem for NtfsFilesystem<T> {
             }
         };
         let mut builder = FsTreeBuilder::new(root);
+        let table_length = self
+            .ntfs
+            .mft_entries(&mut self.reader)
+            .map_err(failed_to("find the Master File Table"))?
+            .total_records()
+            * u64::from(self.ntfs.file_record_size());
         let unreadable = self
             .ntfs
-            .for_each_link(&mut ReadAhead::new(&mut self.reader), |link| {
-                let record = link.reference().file_record_number();
-                let name = link.name().name().to_string_lossy();
-                // The root is not an entry. The other names can only come from
-                // a damaged record.
-                if record == root || name == "." || name == ".." {
-                    return;
-                }
-                let mut flags = FsEntryFlags::empty();
-                flags.set(FsEntryFlags::HARD_LINK, !link.is_first());
-                flags.set(
-                    FsEntryFlags::SYSTEM_FILE,
-                    link.reference().is_system_metafile(),
-                );
-                flags.set(
-                    FsEntryFlags::SHORT_NAME,
-                    link.name().namespace() == fs_ntfs::NtfsFileNamespace::Dos,
-                );
-                builder.add(
-                    id(link.reference()),
-                    id(link.name().parent_directory_reference()),
-                    &name,
-                    TreeMetadata {
-                        file_id: Some(record),
-                        is_dir: link.is_directory(),
-                        size: link.size(),
-                        allocated: Some(link.allocated_size()),
-                        modified: link
-                            .info()
-                            .and_then(|info| ntfs_time_to_datetime(info.modification_time())),
-                        flags,
-                    },
-                );
-            })
+            .for_each_link(
+                &mut ReadAhead::new(&mut self.reader, table_length),
+                |link| {
+                    let record = link.reference().file_record_number();
+                    let name = link.name().name().to_string_lossy();
+                    // The root is not an entry. The other names can only come from
+                    // a damaged record.
+                    if record == root || name == "." || name == ".." {
+                        return;
+                    }
+                    let mut flags = FsEntryFlags::empty();
+                    flags.set(FsEntryFlags::HARD_LINK, !link.is_first());
+                    flags.set(
+                        FsEntryFlags::SYSTEM_FILE,
+                        link.reference().is_system_metafile(),
+                    );
+                    flags.set(
+                        FsEntryFlags::SHORT_NAME,
+                        link.name().namespace() == fs_ntfs::NtfsFileNamespace::Dos,
+                    );
+                    flags.set(
+                        FsEntryFlags::REPARSE_POINT,
+                        link.info().is_some_and(|info| {
+                            info.file_attributes()
+                                .contains(NtfsFileAttributeFlags::REPARSE_POINT)
+                        }),
+                    );
+                    builder.add(
+                        id(link.reference()),
+                        id(link.name().parent_directory_reference()),
+                        &name,
+                        TreeMetadata {
+                            file_id: Some(record),
+                            is_dir: link.is_directory(),
+                            size: link.size(),
+                            allocated: Some(link.allocated_size()),
+                            modified: link
+                                .info()
+                                .and_then(|info| ntfs_time_to_datetime(info.modification_time())),
+                            flags,
+                        },
+                    );
+                },
+            )
             .map_err(failed_to("read the Master File Table"))?;
         builder.add_unreadable(unreadable);
         Ok(builder.finish())

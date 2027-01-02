@@ -2,6 +2,7 @@ use zerocopy::FromBytes;
 
 use crate::metadata::entry::{DatumIter, VALUE_TYPE_EXTERNAL_KEY};
 use crate::metadata::layout::FveDatasetHeader;
+use crate::redacted::Redacted;
 use crate::{BitLockerError, Result};
 
 /// BEK dataset header size (48 bytes) — same as `FveDatasetHeader`.
@@ -14,7 +15,7 @@ const BEK_HEADER_SIZE: usize = size_of::<FveDatasetHeader>();
 #[derive(Debug)]
 pub struct BekFile<'a> {
     guid: [u8; 16],
-    key_data: &'a [u8],
+    key_data: Redacted<&'a [u8]>,
 }
 
 impl<'a> BekFile<'a> {
@@ -93,7 +94,10 @@ impl<'a> BekFile<'a> {
         let nested = &payload[24..];
         let key_data = extract_key_bytes(nested)?;
 
-        Ok(Self { guid, key_data })
+        Ok(Self {
+            guid,
+            key_data: Redacted(key_data),
+        })
     }
 
     /// Volume identifier GUID from the BEK header.
@@ -105,7 +109,7 @@ impl<'a> BekFile<'a> {
     /// Raw key bytes extracted from the external key datum.
     #[must_use]
     pub fn key_data(&self) -> &[u8] {
-        self.key_data
+        self.key_data.0
     }
 }
 
@@ -138,6 +142,10 @@ fn extract_key_bytes(nested: &[u8]) -> Result<&[u8]> {
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
     use super::*;
 
     /// Build a minimal BEK file with a known key.
@@ -200,6 +208,13 @@ mod tests {
         let bek = make_bek_file(&guid, &key);
         let parsed = BekFile::from_bytes(&bek).unwrap();
         assert_eq!(parsed.key_data(), &key);
+    }
+
+    #[test]
+    fn debug_output_holds_no_key() {
+        let bek = make_bek_file(&[0xBB; 16], &[0xA5; 32]);
+        let output = format!("{:?}", BekFile::from_bytes(&bek).unwrap());
+        assert!(!output.contains("165"), "{output}");
     }
 
     #[test]

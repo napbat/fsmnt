@@ -7,11 +7,11 @@
 //!   over the block bytes with the checksum field zeroed.
 
 use super::features::JournalChecksumMode;
-use crate::checksum::ext4_crc32c;
+use crate::checksum::crc32c_update;
 
 /// CRC32C seed from the journal UUID.
 pub(crate) fn journal_csum_seed(journal_uuid: &[u8; 16]) -> u32 {
-    ext4_crc32c(!0, journal_uuid)
+    crc32c_update(!0, journal_uuid)
 }
 
 /// Per-block tag checksum under `CSUM_V2/V3`.
@@ -24,8 +24,8 @@ pub(crate) fn tag_block_checksum(
     sequence: u32,
     data_block: &[u8],
 ) -> u32 {
-    let mut crc = ext4_crc32c(seed, &sequence.to_be_bytes());
-    crc = ext4_crc32c(crc, data_block);
+    let mut crc = crc32c_update(seed, &sequence.to_be_bytes());
+    crc = crc32c_update(crc, data_block);
     match mode {
         JournalChecksumMode::V2Crc32c => crc & u32::from(u16::MAX),
         JournalChecksumMode::V3Crc32c => crc,
@@ -39,9 +39,9 @@ pub(crate) fn tag_block_checksum(
 /// in place of the stored checksum field, then `after` bytes. Avoids
 /// allocating a mutated copy of the block.
 pub(crate) fn block_tail_checksum_split(seed: u32, before_csum: &[u8], after_csum: &[u8]) -> u32 {
-    let mut crc = ext4_crc32c(seed, before_csum);
-    crc = ext4_crc32c(crc, &[0u8; 4]);
-    ext4_crc32c(crc, after_csum)
+    let mut crc = crc32c_update(seed, before_csum);
+    crc = crc32c_update(crc, &[0u8; 4]);
+    crc32c_update(crc, after_csum)
 }
 
 /// Incremental CRC32 helper for `COMPAT_CHECKSUM` commit-block validation.
@@ -106,7 +106,7 @@ mod tests {
         full[40..44].copy_from_slice(&0x1234_5678u32.to_be_bytes());
         let mut zeroed = full.clone();
         zeroed[40..44].fill(0);
-        let direct = ext4_crc32c(seed, &zeroed);
+        let direct = crc32c_update(seed, &zeroed);
         let split = block_tail_checksum_split(seed, &full[..40], &full[44..]);
         assert_eq!(direct, split);
     }

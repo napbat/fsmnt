@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 
+use fsmnt_parser_core::crc32c;
 use tracing::debug;
 
 use super::VhdxError;
@@ -174,7 +175,7 @@ fn validate_entry(
     let mut entry = circular_bytes(log, offset, entry_length)?;
     let stored_checksum = le_u32(&entry, 4);
     entry[4..8].fill(0);
-    if crc32c::crc32c(&entry) != stored_checksum {
+    if crc32c(&entry) != stored_checksum {
         return None;
     }
     if guid_at(&entry, 32) != expected_guid {
@@ -483,7 +484,7 @@ mod tests {
                 .expect("low sequence bits fit u32")
                 .to_le_bytes(),
         );
-        let checksum = crc32c::crc32c(&entry);
+        let checksum = crc32c(&entry);
         entry[4..8].copy_from_slice(&checksum.to_le_bytes());
         entry
     }

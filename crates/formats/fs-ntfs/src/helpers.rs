@@ -1,9 +1,6 @@
-use core::cmp;
-
 use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
 
 use crate::error::Result;
-use crate::io;
 use crate::io::Read;
 
 macro_rules! iter_try {
@@ -13,27 +10,6 @@ macro_rules! iter_try {
             Err(e) => return Some(Err(e.into())),
         }
     };
-}
-
-/// A simplified `fsmnt_testkit::Cursor`-like type that implements only `Read` but not `Seek`.
-///
-/// This is all we need inside this crate.
-pub(crate) struct ReadOnlyCursor<'a>(&'a [u8]);
-
-impl<'a> ReadOnlyCursor<'a> {
-    pub(crate) fn new(data: &'a [u8]) -> Self {
-        Self(data)
-    }
-}
-
-impl Read for ReadOnlyCursor<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let bytes_to_read = cmp::min(self.0.len(), buf.len());
-        buf[..bytes_to_read].copy_from_slice(&self.0[..bytes_to_read]);
-        self.0 = &self.0[bytes_to_read..];
-
-        Ok(bytes_to_read)
-    }
 }
 
 /// Reads a plain old data structure that implements `zerocopy` traits via `crate::io::Read`.

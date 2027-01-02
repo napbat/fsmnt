@@ -7,7 +7,7 @@ use core::num::NonZeroU64;
 use alloc::vec::Vec;
 use bitflags::bitflags;
 use core::mem::offset_of;
-use fsmnt_parser_core::error::IoError;
+use fsmnt_parser_core::error::ErrorKind;
 use nt_string::u16strle::U16StrLe;
 
 use crate::attribute::{
@@ -210,7 +210,7 @@ impl<'n> NtfsFile<'n> {
         T: Read + Seek,
     {
         let record_size =
-            usize::try_from(ntfs.file_record_size()).map_err(|_| IoError::invalid_input())?;
+            usize::try_from(ntfs.file_record_size()).map_err(|_| ErrorKind::InvalidInput)?;
         data.resize(record_size, 0);
         fs.seek(SeekFrom::Start(position.get()))?;
         fs.read_exact(&mut data)?;
@@ -933,7 +933,7 @@ impl<'n> NtfsFile<'n> {
 
     fn validate_sizes(&self) -> Result<()> {
         let allocated_size =
-            usize::try_from(self.allocated_size()).map_err(|_| IoError::invalid_input())?;
+            usize::try_from(self.allocated_size()).map_err(|_| ErrorKind::InvalidInput)?;
         if allocated_size > self.record.len() {
             return Err(NtfsError::InvalidFileAllocatedSize {
                 position: self.record.position(),

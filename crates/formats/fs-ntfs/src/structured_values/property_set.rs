@@ -3,7 +3,6 @@ use arrayvec::ArrayVec;
 use crate::attribute::NtfsAttributeType;
 use crate::attribute::value::{NtfsAttributeValue, NtfsResidentAttributeValue};
 use crate::error::{NtfsError, Result};
-use crate::helpers::ReadOnlyCursor;
 use crate::io::{Read, Seek};
 use crate::structured_values::{
     NtfsStructuredValue, NtfsStructuredValueFromResidentAttributeValue,
@@ -81,7 +80,7 @@ impl<'f> NtfsStructuredValueFromResidentAttributeValue<'_, 'f> for NtfsPropertyS
         let position = value.data_position();
         let value_length = value.len();
 
-        let mut cursor = ReadOnlyCursor::new(value.data());
+        let mut cursor: &[u8] = value.data();
         Self::new(&mut cursor, position, value_length)
     }
 }
@@ -106,7 +105,7 @@ mod tests {
     fn test_property_set_parse_valid() {
         // Minimal data — just some raw bytes
         let data = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
-        let mut cursor = ReadOnlyCursor::new(&data);
+        let mut cursor: &[u8] = &data;
         let ps = NtfsPropertySet::new(
             &mut cursor,
             NtfsPosition::none(),
@@ -121,7 +120,7 @@ mod tests {
     #[test]
     fn test_property_set_empty() {
         let data: [u8; 0] = [];
-        let mut cursor = ReadOnlyCursor::new(&data);
+        let mut cursor: &[u8] = &data;
         let ps = NtfsPropertySet::new(&mut cursor, NtfsPosition::none(), 0)
             .expect("should parse empty property set");
 
@@ -132,7 +131,7 @@ mod tests {
     #[test]
     fn test_property_set_too_large() {
         let data = [0u8; 8];
-        let mut cursor = ReadOnlyCursor::new(&data);
+        let mut cursor: &[u8] = &data;
         let result = NtfsPropertySet::new(
             &mut cursor,
             NtfsPosition::new(0x200),
@@ -144,7 +143,7 @@ mod tests {
     #[test]
     fn test_property_set_max_size() {
         let data = [0xABu8; MAX_PROPERTY_SET_SIZE];
-        let mut cursor = ReadOnlyCursor::new(&data);
+        let mut cursor: &[u8] = &data;
         let ps = NtfsPropertySet::new(
             &mut cursor,
             NtfsPosition::none(),
@@ -197,7 +196,7 @@ mod tests {
         data[26] = 0x00;
         data[27] = 0x00;
 
-        let mut cursor = ReadOnlyCursor::new(&data);
+        let mut cursor: &[u8] = &data;
         let ps = NtfsPropertySet::new(
             &mut cursor,
             NtfsPosition::none(),

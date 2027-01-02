@@ -288,7 +288,7 @@ pub fn open_device_partition<E: HostVolumeResolver>(
     drive: &HostDriveId,
     partition: usize,
     drivers: &DriverRegistry,
-) -> Result<OpenedPartition, Box<dyn std::error::Error>> {
+) -> Result<OpenedPartition, Box<dyn std::error::Error + Send + Sync>> {
     open_device_partition_with_options::<E>(drive, partition, drivers, PartitionOpenOptions::new())
 }
 
@@ -312,7 +312,7 @@ pub fn open_device_partition_with_selection<E: HostVolumeResolver>(
     partition: usize,
     drivers: &DriverRegistry,
     selection: SourceSelection,
-) -> Result<OpenedPartition, Box<dyn std::error::Error>> {
+) -> Result<OpenedPartition, Box<dyn std::error::Error + Send + Sync>> {
     open_device_partition_with_options::<E>(
         drive,
         partition,
@@ -339,7 +339,7 @@ pub fn open_device_partition_with_options<E: HostVolumeResolver>(
     partition: usize,
     drivers: &DriverRegistry,
     options: PartitionOpenOptions,
-) -> Result<OpenedPartition, Box<dyn std::error::Error>> {
+) -> Result<OpenedPartition, Box<dyn std::error::Error + Send + Sync>> {
     if options.head_absent > 0 {
         return Err(head_absent_conflict(
             options.head_absent,
@@ -376,7 +376,7 @@ pub fn open_device_at_offset<E: HostVolumeResolver>(
     offset: u64,
     drivers: &DriverRegistry,
     options: PartitionOpenOptions,
-) -> Result<OpenedPartition, Box<dyn std::error::Error>> {
+) -> Result<OpenedPartition, Box<dyn std::error::Error + Send + Sync>> {
     let policy = options.read_policy();
     let PartitionOpenOptions {
         source,
@@ -456,7 +456,7 @@ fn open_located<E: HostVolumeResolver>(
     located: &LocatedPartition,
     drivers: &DriverRegistry,
     options: PartitionOpenOptions,
-) -> Result<OpenedPartition, Box<dyn std::error::Error>> {
+) -> Result<OpenedPartition, Box<dyn std::error::Error + Send + Sync>> {
     let policy = options.read_policy();
     let PartitionOpenOptions {
         source,
@@ -501,7 +501,7 @@ fn open_scanned_partition<E: HostVolumeResolver>(
     stride: u64,
     drivers: &DriverRegistry,
     options: PartitionOpenOptions,
-) -> Result<OpenedPartition, Box<dyn std::error::Error>> {
+) -> Result<OpenedPartition, Box<dyn std::error::Error + Send + Sync>> {
     let policy = options.read_policy();
     let PartitionOpenOptions {
         source,
@@ -565,7 +565,10 @@ fn open_scanned_partition<E: HostVolumeResolver>(
 /// A filesystem that begins before the device cannot also begin at one of
 /// its extents, and picking one of the two claims for the caller would put
 /// every structure at the wrong offset.
-fn head_absent_conflict(head_absent: u64, location: &str) -> Box<dyn std::error::Error> {
+fn head_absent_conflict(
+    head_absent: u64,
+    location: &str,
+) -> Box<dyn std::error::Error + Send + Sync> {
     format!(
         "the drive was declared to begin {head_absent} bytes into its filesystem, which puts the \
          filesystem's start before the device; {location} names a location on the drive instead, \
@@ -668,7 +671,7 @@ pub(crate) fn locate_partition<E: HostDriveEnumerator>(
     drive: &HostDriveId,
     partition: usize,
     sector_size: Option<u32>,
-) -> Result<LocatedPartition, Box<dyn std::error::Error>> {
+) -> Result<LocatedPartition, Box<dyn std::error::Error + Send + Sync>> {
     locate_partitions::<E>(drive, sector_size)?
         .get(partition)
         .cloned()
@@ -682,7 +685,7 @@ pub(crate) fn locate_partition<E: HostDriveEnumerator>(
 pub(crate) fn locate_partitions<E: HostDriveEnumerator>(
     drive: &HostDriveId,
     sector_size: Option<u32>,
-) -> Result<Vec<LocatedPartition>, Box<dyn std::error::Error>> {
+) -> Result<Vec<LocatedPartition>, Box<dyn std::error::Error + Send + Sync>> {
     let mut options = DriveLayoutOptions::new();
     if let Some(sector_size) = sector_size {
         options = options.with_sector_size(sector_size);

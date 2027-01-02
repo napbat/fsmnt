@@ -110,7 +110,7 @@ mod tests {
     use super::*;
 
     struct CountingCursor {
-        inner: std::io::Cursor<Vec<u8>>,
+        inner: crate::io::Cursor<Vec<u8>>,
         reads: usize,
         seeks: usize,
     }
@@ -132,7 +132,7 @@ mod tests {
     #[test]
     fn repeated_and_adjacent_reads_share_a_block_load() {
         let mut reader = CountingCursor {
-            inner: std::io::Cursor::new((0_u8..32).collect()),
+            inner: crate::io::Cursor::new((0_u8..32).collect()),
             reads: 0,
             seeks: 0,
         };

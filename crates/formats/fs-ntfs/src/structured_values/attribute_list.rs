@@ -9,7 +9,7 @@ use crate::attribute::{NtfsAttribute, NtfsAttributeType};
 use crate::error::{NtfsError, Result};
 use crate::file::NtfsFile;
 use crate::file::reference::NtfsFileReference;
-use crate::helpers::{ReadOnlyCursor, read_pod};
+use crate::helpers::read_pod;
 use crate::io::{Read, Seek, SeekFrom};
 use crate::ntfs::Ntfs;
 use crate::structured_values::NtfsStructuredValue;
@@ -179,7 +179,7 @@ impl<'n, 'f> NtfsAttributeListEntries<'n, 'f> {
         }
 
         // Get the current entry.
-        let mut cursor = ReadOnlyCursor::new(slice);
+        let mut cursor: &[u8] = slice;
         let entry = iter_try!(NtfsAttributeListEntry::new(&mut cursor, *position));
 
         // Advance our iterator to the next entry.

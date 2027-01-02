@@ -7,7 +7,7 @@ use core::marker::PhantomData;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use fsmnt_parser_core::error::IoError;
+use fsmnt_parser_core::error::ErrorKind;
 use fsmnt_parser_core::iter::{FsTryIterator, FsTryIteratorType};
 
 use crate::attribute::{NtfsAttributeItem, NtfsAttributeType};
@@ -206,7 +206,7 @@ where
         }
 
         let index_record_size =
-            usize::try_from(self.index_record_size).map_err(|_| IoError::invalid_input())?;
+            usize::try_from(self.index_record_size).map_err(|_| ErrorKind::InvalidInput)?;
         let mut buf = vec![0u8; index_record_size];
         let position = alloc.data_run_map.read_at(fs, vcn_byte_offset, &mut buf)?;
 

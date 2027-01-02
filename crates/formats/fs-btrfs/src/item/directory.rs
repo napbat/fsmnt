@@ -2,6 +2,7 @@
 
 use alloc::vec::Vec;
 
+use fsmnt_parser_core::crc32c_update;
 use zerocopy::FromBytes;
 
 use super::raw::{DIR_ITEM_HEADER_SIZE, RawDirectoryItemHeader};
@@ -82,7 +83,7 @@ pub(crate) fn find_directory_entry(
 
 /// Btrfs's CRC32C filename hash used as the `DIR_ITEM` key offset.
 pub(crate) fn name_hash(name: &[u8]) -> u64 {
-    u64::from(!crc32c::crc32c_append(1, name))
+    u64::from(crc32c_update(!1, name))
 }
 
 fn validate_key(key: DiskKey) -> Result<()> {

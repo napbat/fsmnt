@@ -3,7 +3,7 @@ use zerocopy::{FromBytes, Immutable, KnownLayout, LittleEndian, U16, U32, Unalig
 use crate::attribute::NtfsAttributeType;
 use crate::attribute::value::{NtfsAttributeValue, NtfsResidentAttributeValue};
 use crate::error::{NtfsError, Result};
-use crate::helpers::{ReadOnlyCursor, read_pod};
+use crate::helpers::read_pod;
 use crate::io::{Read, Seek};
 use crate::structured_values::{
     NtfsStructuredValue, NtfsStructuredValueFromResidentAttributeValue,
@@ -86,7 +86,7 @@ impl<'f> NtfsStructuredValueFromResidentAttributeValue<'_, 'f> for NtfsEaInforma
         let position = value.data_position();
         let value_length = value.len();
 
-        let mut cursor = ReadOnlyCursor::new(value.data());
+        let mut cursor: &[u8] = value.data();
         Self::new(&mut cursor, position, value_length)
     }
 }
@@ -115,7 +115,7 @@ mod tests {
             0x01, 0x00, // need_ea_count
             0x40, 0x00, 0x00, 0x00, // unpacked_ea_size
         ];
-        let mut cursor = ReadOnlyCursor::new(&data);
+        let mut cursor: &[u8] = &data;
         let ea_info = NtfsEaInformation::new(
             &mut cursor,
             NtfsPosition::none(),
@@ -131,7 +131,7 @@ mod tests {
     #[test]
     fn test_ea_information_size_validation() {
         let short_data = [0u8; 4];
-        let mut cursor = ReadOnlyCursor::new(&short_data);
+        let mut cursor: &[u8] = &short_data;
         let result = NtfsEaInformation::new(
             &mut cursor,
             NtfsPosition::new(0x100),
@@ -150,7 +150,7 @@ mod tests {
             0x03, 0x00, // need_ea_count
             0x00, 0x00, 0x01, 0x00, // unpacked_ea_size
         ];
-        let mut cursor = ReadOnlyCursor::new(&data);
+        let mut cursor: &[u8] = &data;
         let ea_info = NtfsEaInformation::new(
             &mut cursor,
             NtfsPosition::none(),
@@ -166,7 +166,7 @@ mod tests {
     #[test]
     fn test_ea_information_zero_values() {
         let data = [0u8; 8];
-        let mut cursor = ReadOnlyCursor::new(&data);
+        let mut cursor: &[u8] = &data;
         let ea_info = NtfsEaInformation::new(
             &mut cursor,
             NtfsPosition::none(),

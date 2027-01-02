@@ -129,14 +129,20 @@ pub use fsmnt_device::{ImageContainer, ImageFormat, ImageOpenError, ImageReader}
 pub use fsmnt_drivers as drivers;
 pub use fsmnt_proxy as proxy;
 
+#[cfg(feature = "mount")]
 mod backend;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod disk;
 mod ext_backup;
 mod fstab_mount;
 mod layout;
 mod open;
 mod scan;
 
+#[cfg(feature = "mount")]
 pub use backend::{is_mounted, mount, unmount};
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub use disk::{Disk, DiskError, Partition, SystemVolume, Volume};
 pub use fstab_mount::{open_device_partition_with_fstab, open_image_with_fstab};
 pub use layout::{
     DriveLayout, DriveLayoutError, DriveLayoutOptions, ImageLayout, ImageLayoutOptions, LayoutKind,

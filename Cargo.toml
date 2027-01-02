@@ -52,8 +52,7 @@ fs-qnx6 = { path = "crates/formats/fs-qnx6", default-features = false }
 # so it lives beside the parsers rather than inside one of them.
 linux-fscrypt = { path = "crates/formats/linux-fscrypt", default-features = false }
 nt-compression = { path = "crates/formats/nt-compression", default-features = false }
-# nt-bitlocker is std-only (crypto stack + secrecy); no no_std variant.
-nt-bitlocker = { path = "crates/formats/nt-bitlocker" }
+nt-bitlocker = { path = "crates/formats/nt-bitlocker", default-features = false }
 
 # All external dependencies are declared here. Member crates import them
 # with `<name> = { workspace = true }` — never with a version of their own.
@@ -98,6 +97,8 @@ anyhow = "1.0"
 arbitrary = { version = "1", default-features = false }
 arrayvec = { version = "0.7", default-features = false }
 cpufeatures = "0.3"
+# Only the reference in tests: it links `std`. The library has its own CRC-32C
+# in `fsmnt-parser-core`.
 crc32c = { version = "0.6", default-features = false }
 crc32fast = { version = "1.4", default-features = false }
 derive_more = { version = "2.1", default-features = false }
@@ -213,7 +214,10 @@ readme = "README.md"
 # `--no-default-features` builds the library alone.
 [features]
 default = ["cli"]
-cli = ["dep:clap", "dep:serde", "dep:serde_json", "dep:tracing-subscriber"]
+# The mount backends (FUSE and Dokan). A program that only reads drives, images
+# and filesystems does not need them.
+mount = ["dep:fsmnt-dokan", "dep:fsmnt-fuse"]
+cli = ["mount", "dep:clap", "dep:serde", "dep:serde_json", "dep:tracing-subscriber"]
 
 [[bin]]
 name = "fsmnt"
@@ -243,11 +247,11 @@ sha2 = { workspace = true }
 tempfile = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-fsmnt-fuse = { workspace = true }
+fsmnt-fuse = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 fsmnt-device-windows = { workspace = true }
-fsmnt-dokan = { workspace = true }
+fsmnt-dokan = { workspace = true, optional = true }
 windows-sys = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]

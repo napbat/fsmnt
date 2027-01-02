@@ -1,6 +1,7 @@
 //! The check that an ext superblock starts a filesystem.
 
 use super::*;
+use crate::crc32c_update;
 
 /// Geometry of the hand-built filesystem the start-check tests use: 4 KiB
 /// blocks, so the group descriptor table begins one block in, at 4096.
@@ -86,9 +87,9 @@ fn the_crc16_path_checksums_a_real_gdt_csum_descriptor() {
 fn checksum_helpers_match_the_published_vectors() {
     // The same vector fs-ext's checksum tests pin: the kernel's raw
     // accumulation of "123456789" is the standard CRC-32C inverted.
-    assert_eq!(ext4_crc32c(!0, b"123456789"), 0x1CF9_6D7C);
+    assert_eq!(crc32c_update(!0, b"123456789"), 0x1CF9_6D7C);
     // ext4.img's stored s_checksum_seed for a UUID of all 0x33 bytes.
-    assert_eq!(ext4_crc32c(!0, &[0x33; 16]), 0x36F1_3DED);
+    assert_eq!(crc32c_update(!0, &[0x33; 16]), 0x36F1_3DED);
     // CRC-16/ARC and CRC-16/MODBUS differ only in their initial value, and
     // both are published check values for this polynomial.
     assert_eq!(ext4_crc16(0x0000, b"123456789"), 0xBB3D);

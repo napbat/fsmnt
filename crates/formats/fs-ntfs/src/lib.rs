@@ -148,11 +148,11 @@ pub use crate::deleted_files::{
 };
 pub use crate::links::NtfsLink;
 #[cfg(feature = "std")]
-#[cfg(feature = "std")]
 pub use crate::logfile::{
     AttributeNameEntry, LfsRestartInfo, LogFileNameFields, LogFileRecordView, LogIndexEntryView,
     LogRecordType, NtfsClientRestartArea, NtfsLogFile, NtfsLogOperation, NtfsLogOperationData,
     NtfsLogRecord, OpenAttributeEntry, ResidentDataPatch, ResidentDataValue, TransactionEntry,
     TransactionState, TransactionTableDumpEntry, operation_is_unit,
 };
+#[cfg(feature = "std")]
 pub use crate::parent_map::{NtfsChildEntry, NtfsParentMap};

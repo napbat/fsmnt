@@ -1,4 +1,5 @@
 use alloc::vec::Vec;
+use fsmnt_parser_core::io_error_kind;
 use zerocopy::byteorder::{U16, U32};
 use zerocopy::{FromBytes, Immutable, KnownLayout, LittleEndian as LE, Unaligned};
 
@@ -478,7 +479,7 @@ pub(crate) fn reserve_gdt_blocks_resident_in_group(
 /// useful diagnostics instead of a bare `io::Error`.
 pub(crate) fn read_descriptor_block<T: Read + Seek>(fs: &mut T, buf: &mut [u8]) -> Result<()> {
     let offset = fs.stream_position().map_err(ExtError::Io)?;
-    fs.read_exact(buf).map_err(|e| match e.kind() {
+    fs.read_exact(buf).map_err(|e| match io_error_kind(&e) {
         crate::io::ErrorKind::UnexpectedEof => ExtError::UnexpectedEof {
             context: "group descriptor block",
             offset,

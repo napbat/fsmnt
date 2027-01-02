@@ -1,8 +1,8 @@
 use alloc::vec::Vec;
-use fsmnt_parser_core::error::IoError;
+use fsmnt_parser_core::error::ErrorKind;
 
 use crate::attribute::value::NtfsDataRuns;
-use crate::error::{NtfsError, Result};
+use crate::error::Result;
 use crate::io::{Read, Seek, SeekFrom};
 use crate::types::NtfsPosition;
 
@@ -31,7 +31,7 @@ pub(crate) struct DataRunMap {
 fn end_offset(offset: u64, size: u64) -> Result<u64> {
     offset
         .checked_add(size)
-        .ok_or_else(|| IoError::invalid_data().into())
+        .ok_or_else(|| ErrorKind::InvalidData.into())
 }
 
 impl DataRunMap {
@@ -166,16 +166,14 @@ impl DataRunMap {
             return Ok(NtfsPosition::none());
         }
 
-        let end = offset
-            .checked_add(total)
-            .ok_or(NtfsError::from(IoError::invalid_input()))?;
+        let end = offset.checked_add(total).ok_or(ErrorKind::InvalidInput)?;
         if end > self.total_size() {
-            return Err(IoError::unexpected_eof().into());
+            return Err(ErrorKind::UnexpectedEof.into());
         }
 
         let mut segment_index = self
             .segment_index_containing(offset)
-            .ok_or(NtfsError::from(IoError::unexpected_eof()))?;
+            .ok_or(ErrorKind::UnexpectedEof)?;
         let first_segment = &self.segments[segment_index];
         let first_position = first_segment.position + (offset - first_segment.virtual_offset);
 
@@ -185,7 +183,7 @@ impl DataRunMap {
             let segment = self
                 .segments
                 .get(segment_index)
-                .ok_or(NtfsError::from(IoError::unexpected_eof()))?;
+                .ok_or(ErrorKind::UnexpectedEof)?;
             let offset_in_segment = current_offset - segment.virtual_offset;
             let pos = segment.position + offset_in_segment;
             let remaining = segment.size - offset_in_segment;
@@ -230,22 +228,22 @@ impl DataRunMap {
 
         let mut segment_index = self
             .segment_index_containing(offset)
-            .ok_or(NtfsError::from(IoError::unexpected_eof()))?;
+            .ok_or(ErrorKind::UnexpectedEof)?;
         let mut bytes_read = 0usize;
 
         while bytes_read < buf.len() {
             let current_offset = offset
                 .checked_add(u64::try_from(bytes_read).expect("a slice length fits u64"))
-                .ok_or(NtfsError::from(IoError::invalid_input()))?;
+                .ok_or(ErrorKind::InvalidInput)?;
             let Some(segment) = self.segments.get(segment_index) else {
                 if bytes_read == 0 {
-                    return Err(IoError::unexpected_eof().into());
+                    return Err(ErrorKind::UnexpectedEof.into());
                 }
                 break;
             };
             let offset_in_segment = current_offset
                 .checked_sub(segment.virtual_offset)
-                .ok_or(NtfsError::from(IoError::unexpected_eof()))?;
+                .ok_or(ErrorKind::UnexpectedEof)?;
             let Some(position) = (segment.position + offset_in_segment).value() else {
                 break;
             };
@@ -255,7 +253,7 @@ impl DataRunMap {
             let to_read = remaining_destination
                 .min(usize::try_from(remaining_in_segment).unwrap_or(usize::MAX));
             if to_read == 0 {
-                return Err(IoError::unexpected_eof().into());
+                return Err(ErrorKind::UnexpectedEof.into());
             }
 
             fs.seek(SeekFrom::Start(position.get()))?;
