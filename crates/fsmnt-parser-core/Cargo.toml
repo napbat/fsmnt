@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 nostdio = { workspace = true }
+parking_lot = { workspace = true, optional = true }
 spin = { workspace = true }
 unicode-normalization = { workspace = true, optional = true }
 zerocopy = { workspace = true, features = ["derive"] }
@@ -26,7 +27,7 @@ unicode-casefold = { workspace = true }
 
 [features]
 default = []
-std = ["nostdio/std", "zerocopy/std"]
+std = ["dep:parking_lot", "nostdio/std", "zerocopy/std"]
 # The case folding of Linux for names, which needs the tables of Unicode.
 unicode-casefold = ["dep:unicode-normalization"]
 

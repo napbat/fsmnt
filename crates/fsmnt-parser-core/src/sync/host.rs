@@ -1,69 +1,41 @@
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use parking_lot::RawRwLock;
+use parking_lot::lock_api::RawRwLock as Raw;
 
 use super::RawLock;
 
-/// Who has the lock, and who wants it alone.
-#[derive(Default)]
-struct State {
-    sharing: usize,
-    is_exclusive: bool,
-    /// The threads that wait to have the lock alone. New threads that share wait
-    /// behind them.
-    waiting: usize,
-}
+/// The marks of a lock. A feature of `parking_lot` selects their types.
+type SharedMark = <RawRwLock as Raw>::SharedGuard;
+type ExclusiveMark = <RawRwLock as Raw>::ExclusiveGuard;
 
-/// A lock with the functions of the standard library. The guards of its `RwLock`
+/// A lock of `parking_lot`. The guards of the `RwLock` in the standard library
 /// borrow the lock, so they cannot serve a [`RawLock`].
-#[derive(Default)]
-pub(super) struct HostLock {
-    state: Mutex<State>,
-    changed: Condvar,
-}
+pub(super) struct HostLock(RawRwLock);
 
-impl HostLock {
-    fn state(&self) -> MutexGuard<'_, State> {
-        // No code that can panic runs while the state is inconsistent.
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn wait<'a>(
-        &self,
-        state: MutexGuard<'a, State>,
-        is_busy: impl Fn(&State) -> bool,
-    ) -> MutexGuard<'a, State> {
-        self.changed
-            .wait_while(state, |state| is_busy(state))
-            .unwrap_or_else(PoisonError::into_inner)
+impl Default for HostLock {
+    fn default() -> Self {
+        Self(RawRwLock::INIT)
     }
 }
 
-// SAFETY: `lock_exclusive` returns only if nobody has the lock, and both lock
-// functions wait while one thread has it alone. The mutex orders the memory.
+// SAFETY: The raw lock has the same contract.
 #[expect(unsafe_code, reason = "the trait has a contract")]
 unsafe impl RawLock for HostLock {
     fn lock_shared(&self) {
-        let busy = |state: &State| state.is_exclusive || state.waiting > 0;
-        self.wait(self.state(), busy).sharing += 1;
+        // The mark has no state. Each unlock makes its own.
+        let _mark = self.0.lock_shared();
     }
 
     unsafe fn unlock_shared(&self) {
-        let mut state = self.state();
-        state.sharing -= 1;
-        if state.sharing == 0 {
-            self.changed.notify_all();
-        }
+        // SAFETY: The caller shares the lock.
+        unsafe { self.0.unlock_shared(SharedMark::default()) };
     }
 
     fn lock_exclusive(&self) {
-        let mut state = self.state();
-        state.waiting += 1;
-        let mut state = self.wait(state, |state| state.is_exclusive || state.sharing > 0);
-        state.waiting -= 1;
-        state.is_exclusive = true;
+        let _mark = self.0.lock_exclusive();
     }
 
     unsafe fn unlock_exclusive(&self) {
-        self.state().is_exclusive = false;
-        self.changed.notify_all();
+        // SAFETY: The caller has the lock alone.
+        unsafe { self.0.unlock_exclusive(ExclusiveMark::default()) };
     }
 }

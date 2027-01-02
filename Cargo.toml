@@ -156,6 +156,8 @@ sm4 = { version = "0.5", default-features = false, features = ["zeroize"] }
 # Without `std` there is no lock in the standard library.
 # `race::OnceBox`, a cell that never makes a thread wait.
 once_cell = { version = "1.21", default-features = false, features = ["alloc", "race"] }
+# The locks of a program for `fsmnt_parser_core::sync`.
+parking_lot = "0.13"
 spin = { version = "0.12", default-features = false, features = ["rwlock", "spin_mutex"] }
 subtle = { version = "2.5", default-features = false }
 xts-mode = { version = "0.5", default-features = false }
