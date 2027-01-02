@@ -119,17 +119,17 @@ impl Volume {
         Self::from_devices(DeviceSet::new(member), drivers, options)
     }
 
-    fn from_devices(mut devices: DeviceSet, drivers: &DriverRegistry) -> Result<Self, DiskError> {
+    fn from_devices(
+        mut devices: DeviceSet,
+        drivers: &DriverRegistry,
+        options: &FilesystemOpenOptions,
+    ) -> Result<Self, DiskError> {
         let is_single = devices.len() == 1;
         let primary = devices.primary_mut();
         let length = primary.length();
         let detected = detect_boot_sector_within(primary.reader_mut(), 0, length)?;
         primary.reader_mut().seek(SeekFrom::Start(0))?;
-        let opened = drivers.open_devices_with_options_resolved(
-            devices,
-            detected,
-            &FilesystemOpenOptions::new(),
-        )?;
+        let opened = drivers.open_devices_with_options_resolved(devices, detected, options)?;
         Ok(Self {
             size_bytes: if is_single {
                 Some(length)
