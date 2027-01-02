@@ -4,7 +4,6 @@ use core::cmp::Ordering;
 use core::fmt;
 use core::num::NonZeroU64;
 
-use alloc::vec;
 use alloc::vec::Vec;
 use bitflags::bitflags;
 use core::mem::offset_of;
@@ -196,9 +195,23 @@ impl<'n> NtfsFile<'n> {
     where
         T: Read + Seek,
     {
+        Self::with_buffer(ntfs, fs, position, file_record_number, Vec::new())
+    }
+
+    /// Reads the record into `data`, whose allocation it uses again.
+    pub(crate) fn with_buffer<T>(
+        ntfs: &'n Ntfs,
+        fs: &mut T,
+        position: NonZeroU64,
+        file_record_number: u64,
+        mut data: Vec<u8>,
+    ) -> Result<Self>
+    where
+        T: Read + Seek,
+    {
         let record_size =
             usize::try_from(ntfs.file_record_size()).map_err(|_| IoError::invalid_input())?;
-        let mut data = vec![0; record_size];
+        data.resize(record_size, 0);
         fs.seek(SeekFrom::Start(position.get()))?;
         fs.read_exact(&mut data)?;
 
@@ -651,6 +664,18 @@ impl<'n> NtfsFile<'n> {
         self.find_resident_attribute_structured_value::<NtfsStandardInformation>(None)
     }
 
+    /// Returns the record of the file that this record belongs to.
+    ///
+    /// A file whose attributes do not fit into one record gets more records.
+    /// Those records are not files of their own. The result is `None` for the
+    /// first record of a file.
+    #[must_use]
+    pub fn base_record_reference(&self) -> Option<NtfsFileReference> {
+        let start = offset_of!(FileRecordHeader, base_file_record);
+        let bytes = validated_record_bytes::<8>(self.record.data(), start);
+        (bytes != [0; 8]).then(|| NtfsFileReference::new(bytes))
+    }
+
     /// Returns whether this NTFS File Record represents a directory.
     #[must_use]
     pub fn is_directory(&self) -> bool {
@@ -869,6 +894,11 @@ impl<'n> NtfsFile<'n> {
     #[must_use]
     pub fn position(&self) -> NtfsPosition {
         self.record.position()
+    }
+
+    /// Returns the buffer of the record.
+    pub(crate) fn into_buffer(self) -> Vec<u8> {
+        self.record.into_data()
     }
 
     pub(crate) fn record_data(&self) -> &[u8] {

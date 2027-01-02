@@ -66,6 +66,7 @@ mod file;
 mod guid;
 mod index;
 pub mod indexes;
+mod links;
 #[cfg(feature = "std")]
 mod logfile;
 pub mod metafiles;
@@ -145,6 +146,8 @@ pub use crate::deleted_files::{
     ClusterStatus, DeletedDataRun, DeletedFileScanConfig, NtfsDeletedFile, NtfsDeletedFileScanner,
     RecoveryAssessment,
 };
+pub use crate::links::NtfsLink;
+#[cfg(feature = "std")]
 #[cfg(feature = "std")]
 pub use crate::logfile::{
     AttributeNameEntry, LfsRestartInfo, LogFileNameFields, LogFileRecordView, LogIndexEntryView,
@@ -152,5 +155,4 @@ pub use crate::logfile::{
     NtfsLogRecord, OpenAttributeEntry, ResidentDataPatch, ResidentDataValue, TransactionEntry,
     TransactionState, TransactionTableDumpEntry, operation_is_unit,
 };
-#[cfg(feature = "std")]
 pub use crate::parent_map::{NtfsChildEntry, NtfsParentMap};

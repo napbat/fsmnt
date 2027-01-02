@@ -11,16 +11,16 @@ use chrono::{DateTime, Utc};
 use fs_ntfs::NtfsAttributeValueOwned;
 use fs_ntfs::indexes::NtfsFileNameIndex;
 use fs_ntfs::structured_values::NtfsFileAttributeFlags;
-use fs_ntfs::{Ntfs, NtfsError, NtfsTime};
+use fs_ntfs::{KnownNtfsFileRecordNumber, Ntfs, NtfsError, NtfsFileReference, NtfsTime};
 use fsmnt_core::{
-    FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, OpenedDirectory, OpenedFile,
-    OpenedTarget, TargetFilesystem, normalize_path,
+    FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, FsTree, FsTreeBuilder, OpenedDirectory,
+    OpenedFile, OpenedTarget, TargetFilesystem, TreeMetadata, normalize_path,
 };
 use fsmnt_device::{DetectedBootSector, DeviceReader, FilesystemDriver};
 use fsmnt_parser_core::iter::FsTryIterator;
 use tracing::debug;
 
-use crate::adapter::{CachedTarget, TargetCache, found, found_and, read_up_to};
+use crate::adapter::{CachedTarget, ReadAhead, TargetCache, found, found_and, read_up_to};
 use crate::boot_backup;
 use crate::identity;
 
@@ -378,6 +378,61 @@ impl<T: Read + Seek + Send> TargetFilesystem for NtfsFilesystem<T> {
     fn read_dir(&mut self, path: &str) -> FsResult<Vec<FsEntry>> {
         let record = self.navigate_to_record(path)?;
         self.read_record_directory(path, record)
+    }
+
+    /// Reads the Master File Table in one pass instead of each directory.
+    fn tree(&mut self) -> FsResult<FsTree> {
+        let root = KnownNtfsFileRecordNumber::RootDirectory.as_u64();
+        // The sequence number of a reference tells whether NTFS used the record
+        // again for another file. The one of the root never changes.
+        let id = |reference: NtfsFileReference| {
+            let record = reference.file_record_number();
+            if record == root {
+                root
+            } else {
+                u64::from(reference.sequence_number()) << 48 | record
+            }
+        };
+        let mut builder = FsTreeBuilder::new(root);
+        let unreadable = self
+            .ntfs
+            .for_each_link(&mut ReadAhead::new(&mut self.reader), |link| {
+                let record = link.reference().file_record_number();
+                let name = link.name().name().to_string_lossy();
+                // The root is not an entry. The other names can only come from
+                // a damaged record.
+                if record == root || name == "." || name == ".." {
+                    return;
+                }
+                let mut flags = FsEntryFlags::empty();
+                flags.set(FsEntryFlags::HARD_LINK, !link.is_first());
+                flags.set(
+                    FsEntryFlags::SYSTEM_FILE,
+                    link.reference().is_system_metafile(),
+                );
+                flags.set(
+                    FsEntryFlags::SHORT_NAME,
+                    link.name().namespace() == fs_ntfs::NtfsFileNamespace::Dos,
+                );
+                builder.add(
+                    id(link.reference()),
+                    id(link.name().parent_directory_reference()),
+                    &name,
+                    TreeMetadata {
+                        file_id: Some(record),
+                        is_dir: link.is_directory(),
+                        size: link.size(),
+                        allocated: Some(link.allocated_size()),
+                        modified: link
+                            .info()
+                            .and_then(|info| ntfs_time_to_datetime(info.modification_time())),
+                        flags,
+                    },
+                );
+            })
+            .map_err(failed_to("read the Master File Table"))?;
+        builder.add_unreadable(unreadable);
+        Ok(builder.finish())
     }
 
     fn total_size(&self) -> Option<u64> {

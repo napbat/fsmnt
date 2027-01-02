@@ -17,6 +17,8 @@ use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
 
+use crate::tree::{FsTree, read_directories};
+
 /// Errors returned by [`TargetFilesystem`] operations.
 #[derive(Debug, thiserror::Error)]
 pub enum FsError {
@@ -106,7 +108,7 @@ bitflags::bitflags! {
     /// These are filesystem-agnostic — different backends set whichever
     /// flags apply.  Consumers can filter on them: e.g. a mount hides
     /// `SHORT_NAME` entries, while a forensic export keeps everything.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
     pub struct FsEntryFlags: u16 {
         /// DOS 8.3 short name (NTFS `Dos` namespace, FAT SFN).
         const SHORT_NAME       = 0x0001;
@@ -522,6 +524,23 @@ pub trait TargetFilesystem: Send {
     /// Returns an error if the path does not exist, is not a directory,
     /// or cannot be listed.
     fn read_dir(&mut self, path: &str) -> FsResult<Vec<FsEntry>>;
+
+    /// Read all files and directories of the volume.
+    ///
+    /// The default lists each directory. It leaves out the names that
+    /// [`filter_entries`](crate::filter_entries) hides, and it does not know
+    /// the [allocated size](crate::TreeMetadata::allocated). A backend whose
+    /// format has a table of all files should override this, because one scan
+    /// of the table is much faster. NTFS does, and its tree also has the
+    /// system files and the orphans.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the root cannot be read. Damage in another place
+    /// counts in [`FsTree::unreadable`].
+    fn tree(&mut self) -> FsResult<FsTree> {
+        read_directories(self)
+    }
 
     /// Read a file as a UTF-8 string.
     ///

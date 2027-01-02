@@ -118,9 +118,10 @@
 //! ([`ImageLayout::sector_size_auto_detected`]).
 
 pub use fsmnt_core::{
-    DirFilesystem, FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, Fstab, FstabEntry,
-    FstabParseError, FstabSource, MetadataChange, MountAccess, MountConfig, MountNamespace,
-    TargetFilesystem, WritableFilesystem, filter_entries, normalize_path,
+    DirFilesystem, FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, FsTree, FsTreeBuilder,
+    Fstab, FstabEntry, FstabParseError, FstabSource, MetadataChange, MountAccess, MountConfig,
+    MountNamespace, TargetFilesystem, TreeEntry, TreeMetadata, WritableFilesystem, filter_entries,
+    normalize_path,
 };
 
 pub use fsmnt_device as device;

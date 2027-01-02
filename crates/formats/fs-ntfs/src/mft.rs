@@ -1,9 +1,10 @@
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 
 use crate::attribute::NtfsAttributeType;
 use crate::data_run_map::DataRunMap;
 use crate::error::{NtfsError, Result};
-use crate::file::NtfsFile;
+use crate::file::{NtfsFile, NtfsFileFlags};
 use crate::io::{self, Read, Seek};
 use crate::ntfs::Ntfs;
 
@@ -110,6 +111,16 @@ impl NtfsMftEntries {
         ntfs: &'n Ntfs,
         fs: &mut T,
     ) -> Option<Result<NtfsFile<'n>>> {
+        self.next_with_buffer(ntfs, fs, Vec::new())
+    }
+
+    /// See [`Self::next`]. The record gets the allocation of `buffer`.
+    fn next_with_buffer<'n, T: Read + Seek>(
+        &mut self,
+        ntfs: &'n Ntfs,
+        fs: &mut T,
+        buffer: Vec<u8>,
+    ) -> Option<Result<NtfsFile<'n>>> {
         if self.current_record >= self.total_records {
             return None;
         }
@@ -142,7 +153,7 @@ impl NtfsMftEntries {
             }));
         };
 
-        let file = NtfsFile::new(ntfs, fs, disk_position, record_number);
+        let file = NtfsFile::with_buffer(ntfs, fs, disk_position, record_number, buffer);
         if let Err(NtfsError::Io(e)) = &file
             && e.kind() == io::ErrorKind::UnexpectedEof
         {
@@ -153,6 +164,41 @@ impl NtfsMftEntries {
             record_number,
             source: Box::new(e),
         }))
+    }
+
+    /// Calls `visit` with each record in use, from the current one to the last
+    /// one. This includes the records that hold more attributes of a file.
+    ///
+    /// Returns the number of records that could not be read. A record without
+    /// any signature was never used, so it does not count.
+    pub(crate) fn for_each_in_use<T: Read + Seek>(
+        mut self,
+        ntfs: &Ntfs,
+        fs: &mut T,
+        mut visit: impl FnMut(&NtfsFile<'_>),
+    ) -> u64 {
+        let mut unreadable = 0;
+        let mut buffer = Vec::new();
+        while let Some(result) = self.next_with_buffer(ntfs, fs, core::mem::take(&mut buffer)) {
+            match result {
+                Ok(file) => {
+                    if file.flags().contains(NtfsFileFlags::IN_USE) {
+                        visit(&file);
+                    }
+                    buffer = file.into_buffer();
+                }
+                Err(NtfsError::MftRecordParseFailed { source, .. })
+                    if matches!(
+                        *source,
+                        NtfsError::InvalidFileSignature {
+                            actual: [0, 0, 0, 0],
+                            ..
+                        }
+                    ) => {}
+                Err(_) => unreadable += 1,
+            }
+        }
+        unreadable
     }
 
     /// Moves past the records that remain in the current segment.

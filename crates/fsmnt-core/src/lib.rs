@@ -12,6 +12,7 @@ mod fstab;
 mod mount;
 mod namespace;
 mod time;
+mod tree;
 
 pub use dir_fs::DirFilesystem;
 pub use filesystem::{
@@ -23,3 +24,4 @@ pub use fstab::{Fstab, FstabEntry, FstabParseError, FstabSource};
 pub use mount::{MountAccess, MountConfig};
 pub use namespace::MountNamespace;
 pub use time::{from_system_time, to_system_time};
+pub use tree::{FsTree, FsTreeBuilder, TreeEntry, TreeMetadata};
