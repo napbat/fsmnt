@@ -2,8 +2,8 @@
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Barrier, Mutex};
 
 use fs_apfs::io::{self, ReadAt, WriteAt};
 use fs_apfs::{ApfsError, ApfsWriter};
@@ -239,13 +239,16 @@ fn several_syncs_share_a_checkpoint() {
         flushes: AtomicU64::new(0),
     };
     let volume = ApfsWriter::new(source, 0, true, checked_locks()).expect("open");
+    // The first flush has the files of all threads, so the others have nothing to write.
+    let all_created = Barrier::new(16);
     stress(16, 1, |thread, _| {
         let path = format!("{thread}");
         volume.create_file(&path, &NEW).expect("create");
+        all_created.wait();
         volume.flush().expect("flush");
         assert!(check(&bytes(&image)).contains_key(&format!("/{path}")));
     });
     let flushes = volume.source().flushes.load(Ordering::Relaxed);
-    // Each checkpoint needs one before its superblock, and one after it.
-    assert!(flushes < 16, "{flushes} flushes for 16 calls");
+    // One before the superblock, and one after it.
+    assert_eq!(flushes, 2);
 }

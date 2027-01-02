@@ -13,6 +13,7 @@ use chrono::{DateTime, Utc};
 use crate::FsEntryFlags;
 
 pub use build::FsTreeBuilder;
+#[cfg(feature = "std")]
 pub(crate) use walk::DirectoryPlaces;
 pub use walk::read_directories;
 

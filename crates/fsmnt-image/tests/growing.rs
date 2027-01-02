@@ -712,3 +712,44 @@ fn an_unknown_required_structure_is_refused() {
         "{error:?}"
     );
 }
+
+/// Gives the second block of a file the place of the first one.
+fn with_one_place<L: Format>(table: impl Fn(&[u8]) -> usize, entry: usize) {
+    let file = empty();
+    let disk = L::create(file.clone(), 4 * MIB, 1);
+    let mut disk = VirtualDisk::new(disk).expect("disk");
+    disk.write_all_at(0, &[1]).expect("write");
+    disk.write_all_at(to_u64(MIB), &[2]).expect("write");
+    disk.close().expect("close");
+    L::open_for_changes(file.clone(), 2).expect("no overlap");
+
+    let mut bytes = file.bytes();
+    let table = table(&bytes);
+    bytes.copy_within(table..table + 4, table + entry);
+    L::open(File::from_bytes(bytes.clone())).expect("it can be read");
+    let Err(error) = L::open_for_changes(File::from_bytes(bytes), 2) else {
+        panic!("a write to one block would change the other one");
+    };
+    assert!(error.to_string().contains("overlap"), "{error}");
+}
+
+#[test]
+fn blocks_with_one_place_do_not_change() {
+    let vhd = |bytes: &[u8]| {
+        let header = bytes[512 + 16..][..8].try_into().expect("eight bytes");
+        usize::try_from(u64::from_be_bytes(header)).expect("a small file")
+    };
+    // The blocks have 512 KiB, so the one at 1 MiB has the third entry of four bytes.
+    with_one_place::<VhdLayer<File>>(vhd, 8);
+
+    let vhdx = |bytes: &[u8]| {
+        // The GUID of the table of the blocks, in the table of the regions.
+        let guid = [0x66, 0x77, 0xC2, 0x2D, 0x23, 0xF6, 0x00, 0x42];
+        let entries = &bytes[192 * 1024..][..4096];
+        let entry = entries.windows(8).position(|window| window == guid);
+        let place = &entries[entry.expect("the region") + 16..][..8];
+        let place = u64::from_le_bytes(place.try_into().expect("eight bytes"));
+        usize::try_from(place).expect("a small file")
+    };
+    with_one_place::<VhdxLayer<File>>(vhdx, 8);
+}

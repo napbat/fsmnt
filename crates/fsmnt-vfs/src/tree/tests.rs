@@ -197,7 +197,7 @@ fn a_path_finds_its_entry() {
     }
     let names = |path| {
         let entries = tree.list(path)?;
-        Some(entries.map(|entry| entry.name()).collect::<Vec<_>>())
+        Some(entries.map(super::TreeEntry::name).collect::<Vec<_>>())
     };
     assert_eq!(names(""), names("/"));
     assert_eq!(names("").map(|names| names.len()), Some(2));

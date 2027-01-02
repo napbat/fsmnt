@@ -150,7 +150,10 @@ impl FsError {
     pub fn kind(&self) -> FsErrorKind {
         match self {
             Self::Cancelled => FsErrorKind::Cancelled,
+            #[cfg(feature = "std")]
             Self::Io(error) => io_kind(error),
+            #[cfg(not(feature = "std"))]
+            Self::Io(error) => io_kind(io_error_kind(error)),
             Self::NotFound(_) => FsErrorKind::NotFound,
             Self::NotADirectory(_) => FsErrorKind::NotADirectory,
             Self::NotAFile(_) => FsErrorKind::NotAFile,
@@ -247,8 +250,8 @@ fn io_kind(error: &IoError) -> FsErrorKind {
 // Another crate of the build can turn on `std` for `IoError` only, so this does not
 // name the variants of the error.
 #[cfg(not(feature = "std"))]
-fn io_kind(error: &IoError) -> FsErrorKind {
-    match io_error_kind(error) {
+const fn io_kind(kind: ErrorKind) -> FsErrorKind {
+    match kind {
         ErrorKind::InvalidInput => FsErrorKind::InvalidArgument,
         ErrorKind::OutOfMemory => FsErrorKind::OutOfMemory,
         _ => FsErrorKind::Device,

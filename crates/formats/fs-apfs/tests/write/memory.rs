@@ -8,7 +8,7 @@ use fsmnt_testkit::{SharedImage, checked_locks, fail_each_allocation, stack_dept
 use crate::check::check;
 use crate::support::{FILLED, NEW, TIME, bytes, empty, open};
 
-const LONG: &str = "a name that is not short";
+const LONG: &str = "Gr\u{f6}\u{df}e: a name whose case folding needs the stack";
 
 static DATA: [u8; 20_000] = [7; 20_000];
 

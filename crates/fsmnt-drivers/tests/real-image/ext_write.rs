@@ -203,12 +203,8 @@ fn a_volume_that_nobody_closed_needs_the_option_for_a_repair() {
     assert!(notice.contains("freed 1 removed"), "{notice}");
     assert!(fs.try_is_file("kept").expect("look"));
     drop(fs);
-    assert!(
-        open(&image, false)
-            .expect("open again")
-            .notices()
-            .is_empty()
-    );
+    let again = open(&image, false).expect("open again");
+    assert_eq!(again.notices(), [] as [String; 0]);
 
     let options = FilesystemOpenOptions::default().with_salvage(true);
     let error = default_registry().open_writable(Box::new(image), KIND, &options);

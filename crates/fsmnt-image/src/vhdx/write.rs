@@ -20,8 +20,10 @@ use super::{
 use crate::ImageError;
 use crate::layer::{LayerWrite, ReadDisk, WritableLayer, complete_sector, with_lock};
 use crate::pages::LIMIT;
-use crate::util::{BitOrder, in_block, is_zero, sectors, to_u64, writable_bytes};
+use crate::util::{BitOrder, Places, in_block, is_zero, sectors, to_u64, writable_bytes};
 
+/// A write to one of these blocks would change the other one.
+const OVERLAP: VhdxError = VhdxError::Invalid("allocated VHDX blocks overlap");
 /// The part of the table that the check at the open reads at once.
 const TABLE_PART: usize = 64 * 1024;
 /// The changes of the table that must wait for a flush. An entry for a block and the
@@ -80,8 +82,8 @@ impl<W: WriteAt> VhdxLayer<W> {
         Ok(layer)
     }
 
-    /// Checks that each block is in the file now. A later check could take a wrong entry
-    /// for one of the new blocks.
+    /// Checks that each block is in the file now, and that no two have the same place. A
+    /// later check could take a wrong entry for one of the new blocks.
     fn check_table(&self) -> Result<(), ImageError> {
         let count = format::bat_entry_count(
             self.length,
@@ -91,6 +93,7 @@ impl<W: WriteAt> VhdxLayer<W> {
         );
         let length = count * BAT_ENTRY_SIZE;
         let mut part = try_zeroed(TABLE_PART)?;
+        let mut places = Places::new(self.container.end());
         let mut index = 0;
         while index < count {
             let done = index * BAT_ENTRY_SIZE;
@@ -99,17 +102,31 @@ impl<W: WriteAt> VhdxLayer<W> {
             for raw in part.as_chunks().0 {
                 let entry = BatEntry::parse(u64::from_le_bytes(*raw))?;
                 let is_bitmap = index % (self.chunk_ratio + 1) == self.chunk_ratio;
-                let size = if is_bitmap {
-                    entry.sector_bitmap_state()?;
-                    SECTOR_BITMAP_BLOCK_SIZE
+                let (size, is_present) = if is_bitmap {
+                    let state = entry.sector_bitmap_state()?;
+                    (
+                        SECTOR_BITMAP_BLOCK_SIZE,
+                        state == SectorBitmapState::Present,
+                    )
                 } else {
-                    self.block_size
+                    let is_present = matches!(
+                        entry.state,
+                        PayloadState::FullyPresent | PayloadState::PartiallyPresent
+                    );
+                    (self.block_size, is_present)
                 };
                 if entry.file_offset != 0 {
                     self.validate_allocated_block(entry.file_offset, size)?;
                 }
+                // A block that is not there can still have its old place.
+                if is_present && !places.add(entry.file_offset, size)? {
+                    return Err(OVERLAP.into());
+                }
                 index += 1;
             }
+        }
+        if places.overlap() {
+            return Err(OVERLAP.into());
         }
         Ok(())
     }

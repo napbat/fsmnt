@@ -1,9 +1,10 @@
 //! Bounded reads that the formats share.
 
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use fsmnt_parser_core::io::{self, ReadAt};
-use fsmnt_parser_core::memory::OutOfMemory;
+use fsmnt_parser_core::memory::{OutOfMemory, sort_by_key, try_push};
 use fsmnt_parser_core::{ErrorKind, io_error_kind};
 
 pub(crate) fn to_u64(length: usize) -> u64 {
@@ -159,6 +160,43 @@ pub(crate) fn random_bytes() -> [u8; 16] {
 /// Writes `value` to a field of a structure.
 pub(crate) fn put(bytes: &mut [u8], offset: usize, value: &[u8]) {
     bytes[offset..offset + value.len()].copy_from_slice(value);
+}
+
+/// The places of the parts of a file, to find out whether two parts have a byte in common.
+///
+/// The parts of a valid file are together not longer than the file. So the memory has a limit
+/// that does not depend on a number in the file.
+pub(crate) struct Places {
+    parts: Vec<(u64, u64)>,
+    left: u64,
+}
+
+impl Places {
+    pub(crate) const fn new(file_length: u64) -> Self {
+        Self {
+            parts: Vec::new(),
+            left: file_length,
+        }
+    }
+
+    /// Adds a part. Returns `false` if the parts are now longer than the file, so that two
+    /// of them overlap.
+    pub(crate) fn add(&mut self, start: u64, length: u64) -> Result<bool, OutOfMemory> {
+        let Some(left) = self.left.checked_sub(length) else {
+            return Ok(false);
+        };
+        self.left = left;
+        try_push(&mut self.parts, (start, length))?;
+        Ok(true)
+    }
+
+    /// Returns whether two parts overlap.
+    pub(crate) fn overlap(mut self) -> bool {
+        sort_by_key(&mut self.parts, |part| part.0);
+        self.parts
+            .windows(2)
+            .any(|pair| pair[0].0 + pair[0].1 > pair[1].0)
+    }
 }
 
 #[cfg(test)]

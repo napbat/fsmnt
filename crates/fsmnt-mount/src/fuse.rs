@@ -105,14 +105,21 @@ pub(crate) fn mount(
         std::thread::sleep(LIVENESS_POLL);
     }
 
-    let requests = unmount_session(session);
-    let deadline = Instant::now() + END_TIMEOUT;
-    while !requests.is_finished() {
-        if Instant::now() >= deadline {
-            warn!(mountpoint, "a program still uses the volume");
-            break;
+    if session.guard.is_finished() {
+        // The volume is gone. `fuser` 0.17 takes that for a volume that is still there, and its
+        // drop would unmount what was at this place before. So one open file of the dead
+        // session stays until the process ends.
+        std::mem::forget(session);
+    } else {
+        let requests = unmount_session(session);
+        let deadline = Instant::now() + END_TIMEOUT;
+        while !requests.is_finished() {
+            if Instant::now() >= deadline {
+                warn!(mountpoint, "a program still uses the volume");
+                break;
+            }
+            std::thread::sleep(END_POLL);
         }
-        std::thread::sleep(END_POLL);
     }
     flusher
         .map_or(Ok(()), Flusher::finish)
@@ -128,7 +135,7 @@ fn is_over(session: &BackgroundSession, mountpoint: &str) -> bool {
     session.guard.is_finished() || cfg!(not(target_os = "linux")) && !is_mounted(mountpoint)
 }
 
-/// Unmounts the volume of this process, unless something else did that before.
+/// Unmounts the volume of this process.
 ///
 /// Returns the thread that ends after the last request.
 fn unmount_session(session: BackgroundSession) -> JoinHandle<io::Result<()>> {
