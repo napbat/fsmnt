@@ -50,10 +50,19 @@ fn main() {
     };
     let ntfs = unpack("fsmnt/testdata/ntfs/deleted.img.gz");
     save("apfs", &apfs::image(numbers.as_bytes()));
+    let path = "../formats/fs-apfs/testdata/empty-small.img.zst";
+    println!("cargo::rerun-if-changed={path}");
+    let empty = read_zstd_fixture(env!("CARGO_MANIFEST_DIR"), path);
+    save("apfs-empty", &empty.expect("Git tracks this fixture"));
     save("bitlocker", &bitlocker::encrypt(&ntfs));
     save("btrfs", &unpack("fsmnt/testdata/btrfs/zstd.img.gz"));
     save("exfat", &read("formats/fs-exfat/testdata/testfs1"));
+    save("bitlocker-empty", &bitlocker::encrypt(&exfat.build()));
     save("exfat-empty", &exfat.build());
+    for name in ["ext2", "ext4"] {
+        let image = unpack(&format!("fsmnt/testdata/ext/{name}.img.gz"));
+        save(&format!("{name}-empty"), &image);
+    }
     save("ext", &read("formats/fs-ext/testdata/ext4-fscrypt.img"));
     for (name, file) in [
         ("f2fs-hctr2", "hctr2"),
@@ -67,6 +76,8 @@ fn main() {
     }
     save("fat-empty", &fat.build());
     save("ntfs", &ntfs);
+    let empty = unpack("formats/fs-ntfs/testdata/empty-512.gz");
+    save("ntfs-empty", &empty);
     save("qnx6", &qnx6::image(FixtureByteOrder::Little, 1, 2));
     save("qnx6-empty", &qnx6.build());
     for number in 1..=3 {

@@ -17,6 +17,7 @@ pub mod bytes;
 #[cfg(feature = "unicode-casefold")]
 pub mod casefold;
 mod checksum;
+pub mod deleted;
 /// Error types shared by filesystem parsers.
 pub mod error;
 pub mod io;
@@ -27,6 +28,7 @@ pub mod boot_sector;
 pub mod memory;
 pub mod open_files;
 pub mod partition;
+pub mod reserved;
 pub mod simd;
 pub mod sync;
 pub mod traverse;
@@ -39,7 +41,7 @@ pub use boot_sector::{
     ext_backup_superblock_info, ext_root_inode_location, ext_root_inode_plausible, ext_start_check,
     ext_superblock_info, ext4_crc16, is_btrfs_primary_superblock,
 };
-pub use checksum::{crc32c, crc32c_update};
+pub use checksum::{crc32c, crc32c_update, is_checksum};
 pub use error::{ErrorKind, ParserError, io_error_kind};
 pub use io::{Attached, FsReadSeek};
 pub use iter::{FsTryIterator, FsTryIteratorExt, FsTryIteratorType};

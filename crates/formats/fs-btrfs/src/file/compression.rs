@@ -17,7 +17,7 @@ mod zstd;
 
 /// Memory of the decoders that one extent after the other can use.
 #[derive(Default)]
-pub(super) struct DecodeScratch {
+pub(crate) struct DecodeScratch {
     /// The state has about 10 KiB, which is too much for the stack of a driver.
     zlib: Option<Box<DecompressorOxide>>,
     lzo: Vec<u8>,
@@ -77,7 +77,7 @@ pub(crate) fn decompress(
 }
 
 /// Decompress the extent at `logical` while retaining `output`'s allocation.
-pub(super) fn decompress_into(
+pub(crate) fn decompress_into(
     logical: u64,
     data: &[u8],
     compression: Compression,
@@ -87,19 +87,22 @@ pub(super) fn decompress_into(
     output: &mut Vec<u8>,
 ) -> Result<()> {
     let output_length = usize::try_from(output_length).map_err(|_| BtrfsError::IntegerOverflow)?;
+    let sector_size = usize::try_from(sector_size).map_err(|_| BtrfsError::IntegerOverflow)?;
     let decoded = match compression {
-        Compression::None => replace_from_slice(output, data),
+        Compression::None => {
+            replace_from_slice(output, data).map(|()| data.len().min(output_length))
+        }
         Compression::Zlib => decompress_zlib(data, output_length, &mut scratch.zlib, output),
         #[cfg(feature = "zstd")]
         Compression::Zstd => zstd::decompress(data, output_length, &mut scratch.zstd, output),
         #[cfg(not(feature = "zstd"))]
         Compression::Zstd => return Err(BtrfsError::ZstdDisabled),
         Compression::Lzo => {
-            let sector_size =
-                usize::try_from(sector_size).map_err(|_| BtrfsError::IntegerOverflow)?;
             decompress_lzo(data, output_length, sector_size, &mut scratch.lzo, output)
         }
     };
+    let decoded =
+        decoded.and_then(|length| fill_last_sector(length, output_length, sector_size, output));
     decoded.map_err(|failure| match failure {
         Failure::Memory => BtrfsError::OutOfMemory,
         Failure::Encoded(fault) => BtrfsError::DecompressionFailed {
@@ -116,7 +119,7 @@ fn decompress_zlib(
     output_length: usize,
     state: &mut Option<Box<DecompressorOxide>>,
     output: &mut Vec<u8>,
-) -> Result<(), Failure> {
+) -> Result<usize, Failure> {
     resize_output(output, output_length)?;
     let decoder = match state {
         Some(decoder) => decoder,
@@ -133,9 +136,7 @@ fn decompress_zlib(
     );
     match status {
         // The stream of an inline extent can hold more than `ram_bytes`.
-        TINFLStatus::Done | TINFLStatus::HasMoreOutput => {
-            check_decoded_length(decoded_length, output_length)
-        }
+        TINFLStatus::Done | TINFLStatus::HasMoreOutput => Ok(decoded_length),
         TINFLStatus::NeedsMoreInput | TINFLStatus::FailedCannotMakeProgress => {
             Err(DecompressionFault::Truncated.into())
         }
@@ -153,7 +154,7 @@ fn decompress_lzo(
     sector_size: usize,
     decoded: &mut Vec<u8>,
     output: &mut Vec<u8>,
-) -> Result<(), Failure> {
+) -> Result<usize, Failure> {
     const LENGTH_SIZE: usize = 4;
     if sector_size < LENGTH_SIZE {
         return Err(DecompressionFault::Malformed.into());
@@ -186,7 +187,7 @@ fn decompress_lzo(
         output.extend_from_slice(&decoded[..decoded_length.min(required)]);
         position += segment_length;
     }
-    check_decoded_length(output.len(), output_length)
+    Ok(output.len())
 }
 
 fn lzo_length(data: &[u8], position: usize) -> Result<usize, DecompressionFault> {
@@ -197,8 +198,18 @@ fn lzo_length(data: &[u8], position: usize) -> Result<usize, DecompressionFault>
     usize::try_from(u32::from_le_bytes(*bytes)).map_err(|_| DecompressionFault::Malformed)
 }
 
-fn check_decoded_length(actual: usize, expected: usize) -> Result<(), Failure> {
-    if actual == expected {
+/// Fills the output with zeros after the content of a stream. Linux compresses a file up
+/// to its end, which can be in the last sector of the extent.
+fn fill_last_sector(
+    actual: usize,
+    expected: usize,
+    sector_size: usize,
+    output: &mut Vec<u8>,
+) -> Result<(), Failure> {
+    if actual == expected || actual < expected && expected - actual < sector_size {
+        output.truncate(actual);
+        output.try_reserve_exact(expected - output.len())?;
+        output.resize(expected, 0);
         return Ok(());
     }
     Err(DecompressionFault::Length { expected, actual }.into())

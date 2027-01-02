@@ -135,7 +135,13 @@ pub use crate::usn_journal::{
     NtfsUsnJournal, NtfsUsnRecords, UsnJournalMetadata, UsnReason, UsnRecord, UsnRecordV3,
     UsnRecordVersion, UsnSourceInfo,
 };
-pub use crate::write::{NtfsAttributeChange, NtfsHandle, NtfsStream, NtfsWriter};
+/// A text in UTF-16LE, such as a name.
+pub use nt_string::u16strle::U16StrLe;
+
+pub use crate::write::{
+    NtfsAttributeChange, NtfsCreate, NtfsEaChange, NtfsEaCondition, NtfsHandle, NtfsNewKind,
+    NtfsStream, NtfsTarget, NtfsWriter,
+};
 
 pub use crate::analysis::{
     NtfsMftMirrRecordStatus, NtfsMftMirrValidation, NtfsTimestampAnomaly,

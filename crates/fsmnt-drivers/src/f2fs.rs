@@ -5,6 +5,7 @@
 //! replay of the open options, the volume shows the checkpoint itself.
 
 mod census;
+mod details;
 mod error;
 mod members;
 mod tree;
@@ -13,6 +14,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
+use core::ops::ControlFlow;
 
 use chrono::{DateTime, Utc};
 use fs_f2fs::{
@@ -27,14 +29,15 @@ use fsmnt_driver_api::{
 use fsmnt_parser_core::io::ReadAt;
 use fsmnt_parser_core::memory::{OutOfMemory, try_format, try_push};
 use fsmnt_vfs::{
-    FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, FsTree, Progress, TargetFilesystem,
+    AttributeEntry, DetailMask, FsDetails, FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult,
+    FsTree, ListDetail, ListOutcome, ListPosition, Progress, TargetFilesystem, VolumeInfo,
 };
 use linux_fscrypt::{FscryptKeyDescriptor, FscryptMasterKey};
 use tracing::debug;
 
 use crate::adapter::{
-    AtPath, Format, FormatError, FormatFilesystem, NodeKind, link_flags, posix_components,
-    string_from_bytes,
+    AtPath, Format, FormatError, FormatFilesystem, ListVisitor, NodeKind, link_flags,
+    posix_components, string_from_bytes,
 };
 use crate::fscrypt::key_reference;
 use crate::identity;
@@ -236,6 +239,23 @@ impl<R: ReadAt> F2fsFormat<R> {
         }
     }
 
+    /// Reads the metadata of an entry. If its inode is damaged, only the type of the
+    /// directory entry is known.
+    fn describe(
+        &self,
+        number: u32,
+        file_type: F2fsFileType,
+    ) -> FsResult<(FsMetadata, FsEntryFlags)> {
+        let (metadata, is_linked) = match self.volume.inode(number) {
+            Ok(inode) => (metadata_of(&inode), inode.links() > 1),
+            Err(F2fsError::OutOfMemory) => return Err(FsError::OutOfMemory),
+            Err(_) => (metadata_of_type(file_type), false),
+        };
+        let mut flags = link_flags(metadata.is_symlink);
+        flags.set(FsEntryFlags::HARD_LINK, is_linked && !metadata.is_dir);
+        Ok((metadata, flags))
+    }
+
     #[inline(never)]
     fn reason_for_absence(&self, directory: u32) -> Result<F2fsError, F2fsError> {
         let policy = self.volume.fscrypt_policy(directory)?;
@@ -288,13 +308,7 @@ impl<R: ReadAt> Format for F2fsFormat<R> {
             .map_err(OutOfMemory::from)?;
         for name in names {
             let number = name.inode();
-            let (metadata, is_linked) = match self.volume.inode(number) {
-                Ok(inode) => (metadata_of(&inode), inode.links() > 1),
-                Err(F2fsError::OutOfMemory) => return Err(FsError::OutOfMemory),
-                Err(_) => (metadata_of_type(name.file_type()), false),
-            };
-            let mut flags = link_flags(metadata.is_symlink);
-            flags.set(FsEntryFlags::HARD_LINK, is_linked && !metadata.is_dir);
+            let (metadata, flags) = self.describe(number, name.file_type())?;
             entries.push(FsEntry {
                 name: string_from_bytes(name.into_name())?,
                 flags,
@@ -303,6 +317,45 @@ impl<R: ReadAt> Format for F2fsFormat<R> {
             });
         }
         Ok(entries)
+    }
+
+    fn list_from(
+        &self,
+        node: &u32,
+        path: &str,
+        from: ListPosition,
+        detail: ListDetail,
+        visit: &mut ListVisitor<'_>,
+    ) -> Option<FsResult<ListOutcome>> {
+        Some(self.list_names(*node, path, from, detail, visit))
+    }
+
+    fn details(&self, node: &u32, path: &str, _want: DetailMask) -> FsResult<FsDetails> {
+        Ok(details::of(&self.volume.inode(*node).at(path)?))
+    }
+
+    fn list_attributes(
+        &self,
+        node: &u32,
+        path: &str,
+        visit: &mut dyn FnMut(&AttributeEntry<'_>) -> ControlFlow<()>,
+    ) -> FsResult<()> {
+        self.list_xattrs(*node, path, visit)
+    }
+
+    fn read_attribute(
+        &self,
+        node: &u32,
+        path: &str,
+        name: &[u8],
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> FsResult<Option<usize>> {
+        self.read_xattr(*node, path, name, offset, buffer)
+    }
+
+    fn volume_info(&self) -> FsResult<VolumeInfo> {
+        Ok(details::volume(self.volume.superblock())?)
     }
 
     fn open_stream(&self, node: &u32, path: &str) -> FsResult<F2fsFile> {

@@ -161,12 +161,15 @@
 //! ([`ImageLayout::sector_size_auto_detected`]).
 
 pub use fsmnt_vfs::{
-    DeletedContent, DeletedFile, DirFilesystem, ExtractError, ExtractFailure, ExtractReport,
-    FsEntry, FsEntryFlags, FsError, FsErrorKind, FsMetadata, FsResult, FsTree, FsTreeBuilder,
-    Fstab, FstabEntry, FstabParseError, FstabSource, MetadataChange, MountAccess, MountConfig,
-    MountNamespace, NoProgress, OpenedDirectory, OpenedFile, OpenedTarget, Progress, RenamedEntry,
-    SkippedLink, TargetFilesystem, TreeEntry, TreeMetadata, WritableFilesystem, extract,
-    filter_entries, normalize_path, recover,
+    AttributeEntry, AttributeNames, AttributeWrite, CaseRule, DeletedContent, DeletedEvidence,
+    DeletedFile, Detail, DetailChange, DetailMask, DeviceNumber, DirFilesystem, ExtractError,
+    ExtractFailure, ExtractReport, ExtractedEntry, FileKind, FileRef, FsDetails, FsEntry,
+    FsEntryFlags, FsError, FsErrorKind, FsMetadata, FsResult, FsTree, FsTreeBuilder, Fstab,
+    FstabEntry, FstabParseError, FstabSource, ListDetail, ListEntry, ListOutcome, ListPosition,
+    MetadataChange, MountAccess, MountConfig, MountNamespace, NameLimit, NameUnit, NewEntry,
+    NewKind, NoProgress, OpenedDirectory, OpenedFile, OpenedTarget, Progress, RenamedEntry,
+    SkippedLink, StreamEntry, TargetFilesystem, TimeRule, TreeEntry, TreeMetadata, VolumeFeatures,
+    VolumeInfo, WritableFilesystem, extract, extract_with, filter_entries, normalize_path, recover,
 };
 
 pub use fsmnt_device as device;
@@ -186,7 +189,10 @@ mod open;
 mod scan;
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-pub use disk::{Disk, DiskError, ManagedVolume, ManagedVolumes, Partition, SystemVolume, Volume};
+pub use disk::{
+    Disk, DiskError, ManagedVolume, ManagedVolumes, Partition, SelectVolumeError, SystemVolume,
+    Volume,
+};
 #[cfg(feature = "mount")]
 pub use fsmnt_mount::{MountError, is_mounted, mount, unmount};
 pub use layout::{

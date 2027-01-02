@@ -11,6 +11,7 @@ use fsmnt_parser_core::memory::{Spare, try_zeroed};
 #[cfg(any(feature = "fscrypt", feature = "verity"))]
 use once_cell::race::OnceBox;
 
+use crate::deleted::{Run, read_runs};
 #[cfg(any(feature = "fscrypt", feature = "verity"))]
 use crate::error::ExtError;
 use crate::error::Result;
@@ -38,6 +39,8 @@ impl core::fmt::Debug for ExtPositionedFile {
 }
 
 enum PositionedBacking {
+    /// The places of a deleted file, whose inode does not lead to them any more.
+    Runs(Box<[Run]>),
     /// Standard block-backed file (extent tree or indirect map).
     Mapped(Mapping),
     /// fscrypt-encrypted block-backed file. The first read makes the cipher.
@@ -130,6 +133,11 @@ impl ExtPositionedFile {
         )
     }
 
+    /// A file with known places. The bytes between the runs are zeros.
+    pub(crate) const fn runs(runs: Box<[Run]>, size: u64) -> Self {
+        Self::new(PositionedBacking::Runs(runs), size)
+    }
+
     /// The parts that lead to the blocks, or `None` for an inline file.
     pub(super) const fn mapping(&self) -> Option<&Mapping> {
         match &self.backing {
@@ -138,9 +146,9 @@ impl ExtPositionedFile {
             PositionedBacking::Encrypted { mapping, .. } => Some(mapping),
             #[cfg(feature = "verity")]
             PositionedBacking::Verity { mapping, .. } => Some(mapping),
-            PositionedBacking::InlineShort { .. } | PositionedBacking::InlineOverflow { .. } => {
-                None
-            }
+            PositionedBacking::InlineShort { .. }
+            | PositionedBacking::InlineOverflow { .. }
+            | PositionedBacking::Runs(_) => None,
         }
     }
 
@@ -194,6 +202,10 @@ impl ExtPositionedFile {
         match &self.backing {
             PositionedBacking::Mapped(mapping) => {
                 mapping.read_exact_at(ext, fs, offset, buffer)?;
+                Ok(count)
+            }
+            PositionedBacking::Runs(runs) => {
+                read_runs(runs, ext.block_size, fs, offset, buffer)?;
                 Ok(count)
             }
             #[cfg(feature = "fscrypt")]

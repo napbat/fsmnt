@@ -25,6 +25,7 @@ extern crate alloc;
 
 mod bitmap;
 mod boot_sector;
+mod deleted;
 mod dir_entry;
 mod dir_iter;
 mod entry_set;
@@ -41,6 +42,7 @@ mod write;
 
 pub use bitmap::ExFatBitmap;
 pub use boot_sector::VolumeFlags;
+pub use deleted::{ExFatDeletedDetails, ExFatDeletedFile};
 pub use dir_entry::{
     BitmapDirectoryEntry, DIR_ENTRY_SIZE, ENTRY_TYPE_BITMAP, ENTRY_TYPE_END, ENTRY_TYPE_FILE,
     ENTRY_TYPE_NAME, ENTRY_TYPE_STREAM, ENTRY_TYPE_TEXFAT_PADDING, ENTRY_TYPE_UPCASE,
@@ -55,6 +57,7 @@ pub use exfat::ExFat;
 pub use fat::ExFatClusterIterator;
 pub use file::ExFatFile;
 pub use fsmnt_parser_core::FsReadSeek;
+pub use fsmnt_parser_core::deleted::ClusterState;
 pub use time::ExFatTimestamp;
 pub use traverse::{ExFatDirectory, ExFatDirectoryIter, ExFatTraversalEntry};
 pub use upcase::{ExFatUpcaseTable, compute_name_hash, compute_upcase_checksum};

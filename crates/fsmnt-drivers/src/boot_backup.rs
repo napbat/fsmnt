@@ -71,7 +71,6 @@ impl BootBackup {
     }
 
     /// The error for a caller that wants to write.
-    #[cfg(any(feature = "exfat", feature = "fat"))]
     pub(crate) const fn as_error(&self) -> DamagedBootSector {
         DamagedBootSector {
             structure: self.what,

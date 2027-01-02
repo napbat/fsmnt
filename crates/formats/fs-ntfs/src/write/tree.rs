@@ -1,25 +1,26 @@
 //! Creates, removes and moves files and directories.
 
-use alloc::string::String;
 use alloc::vec::Vec;
 
 use fsmnt_parser_core::memory::{Shared, try_path_names, try_push, try_to_vec};
 
 use super::attribute::{Attribute, kind};
-use super::bytes::{put, u32_at};
+use super::attributes::{CHANGEABLE, put_times};
+use super::bytes::u32_at;
 use super::content::Content;
+use super::create::{NtfsCreate, NtfsNewKind};
 use super::directory::{
     Found, encode_name, encode_stream_name, file_attributes, searched_name, touch,
 };
+use super::extended::new_changes;
 use super::index::FILE_NAMES;
 use super::inode::{Inode, record_number};
-use super::open::{Node, NtfsHandle, Place};
-use super::reparse::{junction, symbolic_link};
+use super::open::{Node, NtfsHandle, NtfsTarget, Place};
+use super::reparse::is_link;
 use super::security::standard_information;
 use super::volume::{Disk, FIRST_USER_RECORD, ROOT_RECORD, Volume};
 use super::{Detached, Metadata, NtfsWriter};
 use crate::error::{NtfsError, Result};
-use crate::helpers::{utf16_to_string, utf16le_units};
 use crate::io::{Read, Seek, Write};
 use crate::structured_values::NtfsFileAttributeFlags as Flags;
 use crate::time::NtfsTime;
@@ -29,55 +30,6 @@ use crate::usn_journal::UsnReason;
 const EXTEND_RECORD: u64 = 11;
 /// The largest number of names that Windows gives one file.
 const MAX_LINKS: usize = 1024;
-
-/// The attributes that [`NtfsWriter::set_attributes`] changes. `None` and an
-/// empty set keep the values.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct NtfsAttributeChange {
-    /// New creation time.
-    pub created: Option<NtfsTime>,
-    /// New time of the last content change.
-    pub modified: Option<NtfsTime>,
-    /// New time of the last access.
-    pub accessed: Option<NtfsTime>,
-    /// Attributes to set. Only read-only, hidden, system, archive, temporary,
-    /// offline and not-content-indexed can change.
-    pub set: Flags,
-    /// Attributes to clear, with the same limit.
-    pub clear: Flags,
-}
-
-impl Default for NtfsAttributeChange {
-    fn default() -> Self {
-        Self {
-            created: None,
-            modified: None,
-            accessed: None,
-            set: Flags::empty(),
-            clear: Flags::empty(),
-        }
-    }
-}
-
-/// An alternate data stream of a file.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct NtfsStream {
-    /// The name, without the name of the file.
-    pub name: String,
-    /// The size in bytes.
-    pub size: u64,
-}
-
-/// What a new file is.
-enum New {
-    File,
-    Directory,
-    /// A link with the value of its reparse point.
-    Link {
-        value: Vec<u8>,
-        is_directory: bool,
-    },
-}
 
 /// A directory on the volume, and the records on the way to it.
 struct Location {
@@ -154,17 +106,10 @@ impl Volume {
         Ok((location, Some(found.ok_or(NtfsError::NotFound)?)))
     }
 
-    /// Finds a file that the writer can change.
-    fn find_file<T: Read + Seek>(&self, fs: &mut T, path: &str) -> Result<(Location, Inode)> {
-        let (location, found) = self.find_path(fs, path)?;
-        let inode = match found {
-            Some(found) => self.load_reference(fs, found.reference)?,
-            None => self.load_inode(fs, ROOT_RECORD)?,
-        };
-        if is_system(&location, inode.number) {
-            return Err(NtfsError::SystemFile);
-        }
-        Ok((location, inode))
+    /// Returns the number of the record of a path.
+    pub(super) fn find_number<T: Read + Seek>(&self, fs: &mut T, path: &str) -> Result<u64> {
+        let (_, found) = self.find_path(fs, path)?;
+        Ok(found.map_or(ROOT_RECORD, |found| record_number(found.reference)))
     }
 
     /// Finds the place for a new name, which must not exist.
@@ -179,31 +124,47 @@ impl Volume {
     }
 
     /// Makes a file in `location`, and returns it stored.
-    fn create<T: Disk>(&mut self, fs: &mut T, path: &str, new: &New, time: u64) -> Result<Inode> {
+    fn create<T: Disk>(
+        &mut self,
+        fs: &mut T,
+        path: &str,
+        new: &NtfsCreate<'_>,
+        time: u64,
+    ) -> Result<Inode> {
         let (location, name) = self.find_place(fs, path)?;
         if self.find_in(fs, location.number(), &name)?.is_some() {
             return Err(NtfsError::AlreadyExists);
         }
-        let is_directory = match new {
-            New::File => false,
-            New::Directory => true,
-            New::Link { is_directory, .. } => *is_directory,
-        };
-        let security = self.inherited_security(fs, &location.directory, is_directory)?;
+        let is_directory = new.is_directory();
+        let point = new.reparse_point()?;
+        let mut security = self.inherited_security(fs, &location.directory, is_directory)?;
+        if let Some(descriptor) = new.security {
+            security = self.explicit_security(fs, security, descriptor)?;
+        }
         let (number, header) = self.allocate_record(fs)?;
         let mut inode = Inode::new(number, header);
 
         let mut flags = file_attributes(&location.directory) & Flags::NOT_CONTENT_INDEXED;
+        flags |= new.attributes & CHANGEABLE;
         if !is_directory {
             flags |= Flags::ARCHIVE;
         }
-        if let New::Link { value, .. } = new {
+        let mut reason = UsnReason::FILE_CREATE;
+        if let Some(value) = point {
             flags |= Flags::REPARSE_POINT;
-            let point = Attribute::resident(kind::REPARSE_POINT, Vec::new(), try_to_vec(value)?);
+            reason |= UsnReason::REPARSE_POINT_CHANGE;
+            self.add_reparse_point(fs, &value, inode.reference())?;
+            let point = Attribute::resident(kind::REPARSE_POINT, Vec::new(), value);
             self.add_attribute(&mut inode, point)?;
-            self.add_reparse_point(fs, value, inode.reference())?;
         }
-        let information = standard_information(time, flags.bits(), security)?;
+        let device = new.device();
+        let extended = new_changes(new.extended, device.as_ref().map(<[u8; 8]>::as_slice))?;
+        if !extended.is_empty() {
+            self.change_extended(fs, &mut inode, &extended)?;
+            reason |= UsnReason::EA_CHANGE;
+        }
+        let mut information = standard_information(time, flags.bits(), security)?;
+        put_times(&mut information, new.created, new.modified, new.accessed);
         let information = Attribute::resident(kind::STANDARD_INFORMATION, Vec::new(), information);
         self.add_attribute(&mut inode, information)?;
         if is_directory {
@@ -219,8 +180,7 @@ impl Volume {
             self.add_attribute(&mut inode, data)?;
         }
         self.add_name(fs, location.number(), &mut inode, &name, time)?;
-        let mut reason = UsnReason::FILE_CREATE;
-        if !matches!(new, New::File) {
+        if new.kind != NtfsNewKind::File {
             reason |= UsnReason::CLOSE;
         }
         self.log(fs, &mut inode, reason, time)?;
@@ -282,7 +242,7 @@ impl Metadata {
     }
 
     /// Keeps a removed file in memory, and returns its new place.
-    fn detach(&mut self, inode: Inode) -> Place {
+    pub(super) fn detach(&mut self, inode: Inode) -> Place {
         let number = self.next_detached;
         self.next_detached += 1;
         // `remove` made the space.
@@ -308,19 +268,15 @@ impl NtfsWriter {
     ///
     /// Returns an error if the path or the stream does not exist or cannot be
     /// read.
-    pub fn open_stream<T: Read + Seek>(
+    pub fn open_stream<'t, T: Read + Seek>(
         &self,
         fs: &mut T,
-        path: &str,
+        file: impl Into<NtfsTarget<'t>>,
         stream: &str,
     ) -> Result<NtfsHandle> {
         let metadata = self.metadata.share();
         let volume = &metadata.volume;
-        let (location, found) = volume.find_path(fs, path)?;
-        let inode = match found {
-            Some(found) => volume.load_reference(fs, found.reference)?,
-            None => volume.load_inode(fs, ROOT_RECORD)?,
-        };
+        let (inode, is_system) = self.find_target(volume, fs, file.into())?;
         let name = encode_stream_name(stream)?;
         let data = inode
             .attributes
@@ -333,17 +289,68 @@ impl NtfsWriter {
         });
         let name = same.next().map_or(&name, |attribute| &attribute.name);
         let content = Content::of(volume, fs, &inode, name)?;
-        let is_system = is_system(&location, inode.number);
         let node = Node::new(self.locks, inode.reference(), (name, is_system), content)?;
         // The guard is still there, so nobody removes the file meanwhile.
         self.files.open(Shared::try_new(node)?)
     }
 
-    fn create_new<T: Disk>(
+    /// Finds a file, and tells whether it belongs to the filesystem itself.
+    pub(super) fn find_target<T: Read + Seek>(
+        &self,
+        volume: &Volume,
+        fs: &mut T,
+        file: NtfsTarget<'_>,
+    ) -> Result<(Inode, bool)> {
+        match file {
+            NtfsTarget::Path(path) => {
+                let (location, found) = volume.find_path(fs, path)?;
+                let inode = match found {
+                    Some(found) => volume.load_reference(fs, found.reference)?,
+                    None => volume.load_inode(fs, ROOT_RECORD)?,
+                };
+                let is_system = is_system(&location, inode.number);
+                Ok((inode, is_system))
+            }
+            NtfsTarget::Handle(handle) => {
+                let node = self.files.get(handle)?;
+                match node.place() {
+                    Place::Linked(reference) => {
+                        Ok((volume.load_reference(fs, reference)?, node.is_system))
+                    }
+                    Place::Detached(_) => Err(NtfsError::NotFound),
+                    Place::Closed => Err(NtfsError::UnknownHandle),
+                }
+            }
+        }
+    }
+
+    /// Finds a file that the writer can change.
+    pub(super) fn find_file<T: Read + Seek>(
+        &self,
+        volume: &Volume,
+        fs: &mut T,
+        file: NtfsTarget<'_>,
+    ) -> Result<Inode> {
+        match self.find_target(volume, fs, file)? {
+            (_, true) => Err(NtfsError::SystemFile),
+            (inode, false) => Ok(inode),
+        }
+    }
+
+    /// Creates a file, a directory or a link with its attributes, and opens it. The file gets
+    /// the security descriptor that Windows makes from the one of the directory, with the
+    /// parts of [`NtfsCreate::security`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NtfsError::AlreadyExists`] if the path exists, [`NtfsError::InvalidName`] if
+    /// the name, a target or the name of an extended attribute is invalid,
+    /// [`NtfsError::InvalidSecurityDescriptor`], and another error if the volume has no space.
+    pub fn create<T: Read + Write + Seek>(
         &self,
         fs: &mut T,
         path: &str,
-        new: &New,
+        new: &NtfsCreate<'_>,
         time: NtfsTime,
     ) -> Result<NtfsHandle> {
         let time = time.nt_timestamp();
@@ -359,7 +366,7 @@ impl NtfsWriter {
                 Ok(Shared::try_new(node)?)
             },
             |metadata, node| {
-                if matches!(new, New::File) && metadata.volume.services.journal.is_some() {
+                if new.kind == NtfsNewKind::File && metadata.volume.services.journal.is_some() {
                     let done = node.unfinished();
                     node.finish(&done, UsnReason::FILE_CREATE);
                 }
@@ -383,7 +390,7 @@ impl NtfsWriter {
         path: &str,
         time: NtfsTime,
     ) -> Result<NtfsHandle> {
-        self.create_new(fs, path, &New::File, time)
+        self.create(fs, path, &NtfsCreate::new(NtfsNewKind::File), time)
     }
 
     /// Creates an empty directory. `time` becomes all its times.
@@ -397,7 +404,8 @@ impl NtfsWriter {
         path: &str,
         time: NtfsTime,
     ) -> Result<()> {
-        self.create_new(fs, path, &New::Directory, time).map(drop)
+        self.create(fs, path, &NtfsCreate::new(NtfsNewKind::Directory), time)
+            .map(drop)
     }
 
     /// Creates a symbolic link. `target` is a path from the directory of the link,
@@ -417,11 +425,12 @@ impl NtfsWriter {
         is_directory: bool,
         time: NtfsTime,
     ) -> Result<()> {
-        let new = New::Link {
-            value: symbolic_link(target)?,
+        let kind = NtfsNewKind::SymbolicLink {
+            target,
             is_directory,
         };
-        self.create_new(fs, path, &new, time).map(drop)
+        self.create(fs, path, &NtfsCreate::new(kind), time)
+            .map(drop)
     }
 
     /// Creates a junction, a directory that leads to another one. `target` is an
@@ -437,11 +446,9 @@ impl NtfsWriter {
         target: &str,
         time: NtfsTime,
     ) -> Result<()> {
-        let new = New::Link {
-            value: junction(target)?,
-            is_directory: true,
-        };
-        self.create_new(fs, path, &new, time).map(drop)
+        let kind = NtfsNewKind::Junction { target };
+        self.create(fs, path, &NtfsCreate::new(kind), time)
+            .map(drop)
     }
 
     /// Gives the file `existing` a second name.
@@ -451,20 +458,21 @@ impl NtfsWriter {
     /// Returns [`NtfsError::IsADirectory`] for a directory,
     /// [`NtfsError::TooManyLinks`] if the file has 1024 names, and the errors of
     /// [`create_file`](Self::create_file).
-    pub fn create_hard_link<T: Read + Write + Seek>(
+    pub fn create_hard_link<'t, T: Read + Write + Seek>(
         &self,
         fs: &mut T,
-        existing: &str,
+        existing: impl Into<NtfsTarget<'t>>,
         path: &str,
         time: NtfsTime,
     ) -> Result<()> {
+        let existing = existing.into();
         let time = time.nt_timestamp();
         self.change(
             fs,
             |metadata, fs| {
                 let volume = &mut metadata.volume;
                 volume.time = time;
-                let (_, mut inode) = volume.find_file(fs, existing)?;
+                let mut inode = self.find_file(volume, fs, existing)?;
                 if inode.is_directory() {
                     return Err(NtfsError::IsADirectory);
                 }
@@ -488,7 +496,7 @@ impl NtfsWriter {
         )
     }
 
-    /// Removes a name of a file. The file goes with its last name, and its open
+    /// Removes a name of a file or of a link, also of a link to a directory. The file goes with its last name, and its open
     /// handles can still use the data.
     ///
     /// # Errors
@@ -541,7 +549,7 @@ impl NtfsWriter {
                 let inode = volume.load_reference(fs, found.reference)?;
                 match (is_directory, inode.is_directory()) {
                     (true, false) => return Err(not_a_directory()),
-                    (false, true) => return Err(NtfsError::IsADirectory),
+                    (false, true) if !is_link(&inode) => return Err(NtfsError::IsADirectory),
                     _ => volume.check_removable(fs, &inode)?,
                 }
                 let is_open = |reference| self.is_open(reference);
@@ -569,63 +577,6 @@ impl NtfsWriter {
                 node.set_place(place);
             }
         });
-    }
-
-    /// Changes the times and the attributes of a file or directory.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the path does not exist or a write fails.
-    pub fn set_attributes<T: Read + Write + Seek>(
-        &self,
-        fs: &mut T,
-        path: &str,
-        change: &NtfsAttributeChange,
-        time: NtfsTime,
-    ) -> Result<()> {
-        const CHANGEABLE: Flags = Flags::READ_ONLY
-            .union(Flags::HIDDEN)
-            .union(Flags::SYSTEM)
-            .union(Flags::ARCHIVE)
-            .union(Flags::TEMPORARY)
-            .union(Flags::OFFLINE)
-            .union(Flags::NOT_CONTENT_INDEXED);
-
-        let time = time.nt_timestamp();
-        self.change(
-            fs,
-            |metadata, fs| {
-                let volume = &mut metadata.volume;
-                volume.time = time;
-                let (_, mut inode) = volume.find_file(fs, path)?;
-                let old = file_attributes(&inode);
-                touch(&mut inode, time, false);
-                let damaged = inode.damaged("it has no standard information");
-                let information = inode.value_mut(kind::STANDARD_INFORMATION, &[]);
-                let information = information
-                    .filter(|value| value.len() >= 48)
-                    .ok_or(damaged)?;
-                let times = [
-                    (0, change.created),
-                    (8, change.modified),
-                    (24, change.accessed),
-                ];
-                for (at, time) in times {
-                    if let Some(time) = time {
-                        put(information, at, &time.nt_timestamp().to_le_bytes());
-                    }
-                }
-                let flags = old.difference(change.clear & CHANGEABLE) | (change.set & CHANGEABLE);
-                // This flag is only for a file without another one.
-                let flags = flags.difference(Flags::NORMAL);
-                put(information, 32, &flags.bits().to_le_bytes());
-                let reason = UsnReason::BASIC_INFO_CHANGE | UsnReason::CLOSE;
-                volume.log(fs, &mut inode, reason, time)?;
-                volume.store_inode(fs, &mut inode)?;
-                volume.update_entries(fs, &inode)
-            },
-            |_, ()| (),
-        )
     }
 
     /// Moves a file or directory to a new path. The handles stay valid.
@@ -704,128 +655,6 @@ impl NtfsWriter {
             },
         )
     }
-
-    /// Creates an empty alternate data stream of a file or directory, and opens
-    /// it.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`NtfsError::AlreadyExists`] if the file has the stream, and
-    /// another error if the name is invalid or the volume has no space.
-    pub fn create_stream<T: Read + Write + Seek>(
-        &self,
-        fs: &mut T,
-        path: &str,
-        stream: &str,
-        time: NtfsTime,
-    ) -> Result<NtfsHandle> {
-        let name = encode_stream_name(stream)?;
-        if name.is_empty() {
-            return Err(NtfsError::InvalidName);
-        }
-        let time = time.nt_timestamp();
-        self.change(
-            fs,
-            |metadata, fs| {
-                let volume = &mut metadata.volume;
-                volume.time = time;
-                let (_, mut inode) = volume.find_file(fs, path)?;
-                if volume.find_stream(&inode, &name).is_some() {
-                    return Err(NtfsError::AlreadyExists);
-                }
-                let data = Attribute::resident(kind::DATA, try_to_vec(&name)?, Vec::new());
-                volume.add_attribute(&mut inode, data)?;
-                volume.store_streams(fs, &mut inode, time)?;
-                let content = Content::of(volume, fs, &inode, &name)?;
-                let node = Node::new(self.locks, inode.reference(), (&name, false), content)?;
-                self.files.reserve()?;
-                Ok(Shared::try_new(node)?)
-            },
-            |_, node| self.files.open(node),
-        )?
-    }
-
-    /// Removes an alternate data stream. Its open handles can still use the data.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`NtfsError::NotFound`] if the file does not have the stream.
-    pub fn remove_stream<T: Read + Write + Seek>(
-        &self,
-        fs: &mut T,
-        path: &str,
-        stream: &str,
-        time: NtfsTime,
-    ) -> Result<()> {
-        let name = encode_stream_name(stream)?;
-        if name.is_empty() {
-            return Err(NtfsError::InvalidName);
-        }
-        let time = time.nt_timestamp();
-        self.change(
-            fs,
-            |metadata, fs| {
-                let volume = &mut metadata.volume;
-                volume.time = time;
-                let (_, mut inode) = volume.find_file(fs, path)?;
-                let index = volume
-                    .find_stream(&inode, &name)
-                    .ok_or(NtfsError::NotFound)?;
-                let removed = inode.attributes.remove(index);
-                volume.store_streams(fs, &mut inode, time)?;
-                let reference = inode.reference();
-                let is_open = self.files.is_open(|node| {
-                    node.place() == Place::Linked(reference) && node.name == removed.name
-                });
-                let name = try_to_vec(&removed.name)?;
-                let mut detached = Inode::new(inode.number, Vec::new());
-                try_push(&mut detached.attributes, removed)?;
-                if is_open {
-                    metadata.detached.try_reserve(1)?;
-                } else {
-                    volume.free_attributes(&detached)?;
-                }
-                Ok((reference, name, is_open.then_some(detached)))
-            },
-            |metadata, (reference, name, detached)| {
-                let place = match detached {
-                    Some(inode) => metadata.detach(inode),
-                    None => Place::Closed,
-                };
-                self.files.for_each(|node| {
-                    if node.place() == Place::Linked(reference) && node.name == name {
-                        node.set_place(place);
-                    }
-                });
-            },
-        )
-    }
-
-    /// Returns the alternate data streams of a file or directory.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the path does not exist or cannot be read.
-    pub fn streams<T: Read + Seek>(&self, fs: &mut T, path: &str) -> Result<Vec<NtfsStream>> {
-        let metadata = self.metadata.share();
-        let volume = &metadata.volume;
-        let inode = match volume.find_path(fs, path)? {
-            (_, Some(found)) => volume.load_reference(fs, found.reference)?,
-            (_, None) => volume.load_inode(fs, ROOT_RECORD)?,
-        };
-        let mut streams = Vec::new();
-        for data in inode
-            .of_kind(kind::DATA)
-            .filter(|data| !data.name.is_empty())
-        {
-            let stream = NtfsStream {
-                name: utf16_to_string(utf16le_units(&data.name))?,
-                size: data.size(),
-            };
-            try_push(&mut streams, stream)?;
-        }
-        Ok(streams)
-    }
 }
 
 impl Metadata {
@@ -882,25 +711,4 @@ fn is_same_link(left: &[u8], right: &[u8]) -> bool {
     super::index::key_name(left) == super::index::key_name(right)
         || spaces == [Some(&LONG), Some(&SHORT)]
         || spaces == [Some(&SHORT), Some(&LONG)]
-}
-
-impl Volume {
-    /// The index of a stream in the attributes of a file.
-    fn find_stream(&self, inode: &Inode, name: &[u8]) -> Option<usize> {
-        inode.attributes.iter().position(|attribute| {
-            attribute.kind == kind::DATA
-                && self
-                    .compare_names_without_case(&attribute.name, name)
-                    .is_eq()
-        })
-    }
-
-    /// Stores a file that got or lost a stream.
-    fn store_streams<T: Disk>(&mut self, fs: &mut T, inode: &mut Inode, time: u64) -> Result<()> {
-        touch(inode, time, false);
-        let reason = UsnReason::STREAM_CHANGE | UsnReason::CLOSE;
-        self.log(fs, inode, reason, time)?;
-        self.store_inode(fs, inode)?;
-        self.update_entries(fs, inode)
-    }
 }

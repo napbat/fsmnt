@@ -51,6 +51,17 @@ impl ExFat {
     where
         T: Read + Seek,
     {
+        let value = self.table_value(fs, cluster, cache)?;
+        self.classify_next_cluster(cluster, value)
+    }
+
+    /// Reads the entry of a cluster from the table.
+    pub(crate) fn table_value<T: Read + Seek>(
+        &self,
+        fs: &mut T,
+        cluster: u32,
+        cache: &mut BlockCache,
+    ) -> Result<u32> {
         if cluster < 2 || cluster > self.cluster_count().saturating_add(1) {
             return Err(ExFatError::InvalidCluster { cluster });
         }
@@ -59,7 +70,7 @@ impl ExFat {
         let mut bytes = [0_u8; 4];
         cache.reserve()?;
         cache.read_exact_at(fs, entry_offset, &mut bytes)?;
-        self.classify_next_cluster(cluster, u32::from_le_bytes(bytes))
+        Ok(u32::from_le_bytes(bytes))
     }
 
     fn classify_next_cluster(&self, cluster: u32, value: u32) -> Result<Option<u32>> {

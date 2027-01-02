@@ -548,7 +548,7 @@ impl Mutator<'_> {
         overlay: &mut T,
     ) -> MutatorResult<crate::orphan::plan::OrphanOverlayDelta> {
         self.settle(overlay)?;
-        let sb_host_override = self.sb_dirty.then_some(self.sb_host_scratch);
+        let sb_host_override = self.sb_host_scratch.filter(|_| self.sb_dirty);
         let blocks = self.blocks.into_iter().map(|(k, v)| (k, v.content));
         let blocks = SortedMap::from_sorted(try_collect(blocks)?);
 
@@ -602,7 +602,7 @@ impl Mutator<'_> {
         let clusters = (self.total_clusters_freed, self.total_clusters_allocated);
         let inodes = (self.total_inodes_freed, self.total_inodes_allocated);
         if clusters != (0, 0) || inodes != (0, 0) {
-            apply_sb_tallies(self.ext, &mut self.sb_host_scratch, clusters, inodes);
+            apply_sb_tallies(self.ext, self.superblock_scratch()?, clusters, inodes);
             self.sb_dirty = true;
         }
 
@@ -619,7 +619,7 @@ impl Mutator<'_> {
             // filesystems. compute_superblock_csum takes exactly 1024 bytes.
             let sb_offset: usize = if self.ext.block_size > 1024 { 1024 } else { 0 };
             let new_sum = {
-                let sb_region: &[u8] = &self.sb_host_scratch[sb_offset..sb_offset + 1024];
+                let sb_region: &[u8] = &self.superblock_bytes()[sb_offset..sb_offset + 1024];
                 let sb_array: &[u8; 1024] = sb_region
                     .try_into()
                     .expect("sb region is exactly 1024 bytes");
@@ -627,7 +627,7 @@ impl Mutator<'_> {
             };
             // s_checksum at offset 0x3FC within the 1024-byte superblock.
             let abs = sb_offset + 0x3FC;
-            self.sb_host_scratch[abs..abs + 4].copy_from_slice(&new_sum.to_le_bytes());
+            self.superblock_scratch()?[abs..abs + 4].copy_from_slice(&new_sum.to_le_bytes());
         }
 
         Ok(dirty_groups)

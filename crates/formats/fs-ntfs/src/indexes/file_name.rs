@@ -1,8 +1,10 @@
 use core::cmp::Ordering;
 
+use nt_string::u16strle::U16StrLe;
+
 use crate::error::Result;
-use crate::index::NtfsIndexFinder;
 use crate::index::entry::NtfsIndexEntry;
+use crate::index::{NtfsIndex, NtfsIndexEntries, NtfsIndexFinder};
 use crate::indexes::{NtfsIndexEntryHasFileReference, NtfsIndexEntryType};
 use crate::io::{Read, Seek};
 use crate::ntfs::Ntfs;
@@ -92,6 +94,38 @@ impl NtfsFileNameIndex {
         index_finder.find(fs, |file_name: &NtfsFileNameRef<'_>| {
             name.upcase_cmp(ntfs, &file_name.name())
         })
+    }
+
+    /// Returns the entries of a directory that come after `name`. The directory does not have
+    /// to have this name any more, so a program can continue a listing with the last name that
+    /// it got, also if the directory changes in between.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the index is malformed or cannot be read.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`read_upcase_table`][Ntfs::read_upcase_table] had not been called.
+    pub fn entries_after<'n, 'i, T: Read + Seek>(
+        index: &'i NtfsIndex<'n, Self>,
+        fs: &mut T,
+        name: &U16StrLe<'_>,
+    ) -> Result<NtfsIndexEntries<'n, 'i, Self>> {
+        index.entries_from(fs, |key| {
+            Self::compare_names(index.ntfs(), &key.name(), name).is_gt()
+        })
+    }
+
+    /// Returns the order of two names in a directory.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`read_upcase_table`][Ntfs::read_upcase_table] had not been called on the passed [`Ntfs`] object.
+    #[must_use]
+    pub fn compare_names(ntfs: &Ntfs, left: &U16StrLe<'_>, right: &U16StrLe<'_>) -> Ordering {
+        left.upcase_cmp(ntfs, right)
+            .then_with(|| left.case_sensitive_cmp(right))
     }
 }
 

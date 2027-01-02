@@ -324,6 +324,7 @@ impl Names {
                 file_type: info.file_type,
                 encrypted: crypto.is_encrypted,
                 dirhash,
+                offset: info.name_start as u64,
             }
             .name_nokey_encoded()?;
         }

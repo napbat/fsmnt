@@ -1,14 +1,18 @@
 //! Unit tests for a volume over a host directory, without a mount.
 
 use std::fs;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
-use fsmnt_vfs::{DirFilesystem, FsError, MountAccess, MountConfig};
+use fsmnt_vfs::{
+    AttributeWrite, DeviceNumber, DirFilesystem, FsError, MountAccess, MountConfig, NewKind,
+};
 use fuser::FileType;
 use tempfile::TempDir;
 
-use super::{AttributeChange, ROOT_INO, Volume};
+use super::{AttributeChange, New, Value, Volume};
+use crate::fuse::inodes::ROOT_INO;
 use crate::paused::{Paused, Point};
 
 /// A writable volume over a new directory.
@@ -20,10 +24,21 @@ fn writable() -> (TempDir, Volume) {
     (directory, volume)
 }
 
+/// Describes a new entry of the user that runs the test.
+fn new(mode: u32) -> New {
+    let directory = tempfile::tempdir().expect("create temporary directory");
+    let owner = fs::metadata(directory.path()).expect("stat");
+    New {
+        mode,
+        uid: owner.uid(),
+        gid: owner.gid(),
+    }
+}
+
 /// Create a file with `content`, close it, and return its number.
 fn create(volume: &Volume, parent: u64, name: &str, content: &[u8]) -> u64 {
     let (attr, _) = volume
-        .create(parent, name, 0o644, true, false)
+        .create(parent, name, new(0o644), true, false)
         .expect("create a file");
     let ino = attr.ino.0;
     assert_eq!(
@@ -52,7 +67,7 @@ fn host(directory: &TempDir, path: impl AsRef<Path>) -> Vec<u8> {
 fn a_file_is_created_written_and_truncated() {
     let (directory, volume) = writable();
     let (created, _) = volume
-        .create(ROOT_INO, "file", 0o644, true, false)
+        .create(ROOT_INO, "file", new(0o644), true, false)
         .expect("create a file");
     let ino = created.ino.0;
     assert_eq!((created.size, created.perm, created.nlink), (0, 0o644, 1));
@@ -74,7 +89,7 @@ fn a_file_is_created_written_and_truncated() {
     assert_eq!(read(&volume, ino), b"he\0\0");
     volume.release(ino);
 
-    let error = volume.create(ROOT_INO, "file", 0o644, true, false);
+    let error = volume.create(ROOT_INO, "file", new(0o644), true, false);
     assert!(matches!(error, Err(FsError::AlreadyExists(_))), "{error:?}");
 }
 
@@ -200,7 +215,7 @@ fn a_write_during_a_removal_counts() {
 fn a_renamed_directory_moves_the_open_files_in_it() {
     let (directory, volume) = writable();
     let folder = volume
-        .create_directory(ROOT_INO, "folder")
+        .create_node(ROOT_INO, "folder", NewKind::Directory, new(0o755))
         .expect("create a directory");
     assert_eq!((folder.kind, folder.perm), (FileType::Directory, 0o755));
     let file = create(&volume, folder.ino.0, "file", b"one");
@@ -249,7 +264,7 @@ fn a_removed_file_works_until_it_is_closed() {
 fn only_an_empty_directory_is_removed() {
     let (_directory, volume) = writable();
     let folder = volume
-        .create_directory(ROOT_INO, "folder")
+        .create_node(ROOT_INO, "folder", NewKind::Directory, new(0o755))
         .expect("create a directory")
         .ino
         .0;
@@ -267,62 +282,282 @@ fn only_an_empty_directory_is_removed() {
     assert!(volume.lookup(ROOT_INO, "folder").is_err());
 }
 
+/// Read a directory from `offset` on, in answers with room for two entries. Return the
+/// names and the offsets after them.
+fn names(volume: &Volume, handle: u64, mut offset: u64, described: bool) -> Vec<(String, u64)> {
+    let mut found = Vec::new();
+    loop {
+        let mut answer = Vec::new();
+        let mut add = |name: &str, next: u64| {
+            let has_room = answer.len() < 2;
+            if has_room {
+                answer.push((name.to_string(), next));
+            }
+            has_room
+        };
+        if described {
+            volume.list_described(ROOT_INO, handle, offset, |entry| {
+                add(entry.name, entry.next)
+            })
+        } else {
+            volume.list(ROOT_INO, handle, offset, |entry| {
+                add(entry.name, entry.next)
+            })
+        }
+        .expect("list the directory");
+        let Some((_, next)) = answer.last() else {
+            return found;
+        };
+        offset = *next;
+        found.append(&mut answer);
+    }
+}
+
 /// `rm -r` removes the entries of a directory while it reads them.
 #[test]
-fn a_listing_stays_the_same_until_it_is_rewound() {
-    let (_directory, volume) = writable();
-    for name in ["a", "b", "c"] {
-        create(&volume, ROOT_INO, name, b"");
-    }
-    let handle = volume.open_directory();
-    let names = |volume: &Volume, offset: usize| -> Vec<String> {
-        volume
-            .list(ROOT_INO, handle, offset)
-            .expect("list the directory")
-            .iter()
-            .skip(offset)
-            .map(|entry| entry.name.clone())
-            .collect()
-    };
-    let all = names(&volume, 0);
-    assert_eq!(all.len(), 5);
-    volume.remove_file(ROOT_INO, "a").expect("remove");
-    volume.remove_file(ROOT_INO, "b").expect("remove");
+fn a_listing_goes_on_during_changes_until_it_is_rewound() {
+    for described in [false, true] {
+        let (_directory, volume) = writable();
+        for name in ["a", "b", "c", "d", "e"] {
+            create(&volume, ROOT_INO, name, b"");
+        }
+        let handle = volume.open_directory(ROOT_INO).expect("open");
+        let all = names(&volume, handle, 0, described);
+        assert_eq!(all.len(), 7);
+        assert_eq!((&*all[0].0, &*all[1].0), (".", ".."));
+        let removed = [&*all[2].0, &*all[3].0];
+        for name in removed {
+            volume.remove_file(ROOT_INO, name).expect("remove");
+        }
+        assert_eq!(names(&volume, handle, all[3].1, described), all[4..]);
+        assert_eq!(names(&volume, handle, all[6].1, described), []);
 
-    assert_eq!(names(&volume, 3), all[3..]);
-    assert_eq!(names(&volume, 9), Vec::<String>::new());
-    assert_eq!(names(&volume, 0), [".", "..", "c"]);
-    volume.release_directory(handle);
-    assert!(volume.state().listings.is_empty());
+        create(&volume, ROOT_INO, "new", b"");
+        let again = names(&volume, handle, 0, described);
+        assert_eq!(again.len(), 6);
+        assert!(again.iter().any(|(name, _)| name == "new"));
+        assert!(!again.iter().any(|(name, _)| removed.contains(&&**name)));
+        volume.release_directory(handle);
+        assert!(volume.state().listings.is_empty());
+    }
+}
+
+/// The kernel forgets an entry one time for each answer that had it.
+#[test]
+fn a_listing_with_attributes_counts_only_the_entries_that_the_kernel_gets() {
+    let (_directory, volume) = writable();
+    create(&volume, ROOT_INO, "first", b"data");
+    create(&volume, ROOT_INO, "second", b"data");
+    let handle = volume.open_directory(ROOT_INO).expect("open");
+    let mut taken = Vec::new();
+    volume
+        .list_described(ROOT_INO, handle, 2, |entry| {
+            let has_room = taken.is_empty();
+            if has_room {
+                assert_eq!((entry.attr.size, entry.is_valid), (4, true));
+                taken.push(entry.attr.ino.0);
+            }
+            has_room
+        })
+        .expect("list the directory");
+    for name in ["first", "second"] {
+        let ino = volume.lookup(ROOT_INO, name).expect("find").ino.0;
+        // One of `create`, one of this lookup, and one of the listing.
+        let references = if taken == [ino] { 3 } else { 2 };
+        volume.forget(ino, references - 1);
+        assert!(volume.state().inodes.is_known(ino), "{name}");
+        volume.forget(ino, 1);
+        assert!(!volume.state().inodes.is_known(ino), "{name}");
+    }
 }
 
 #[test]
 fn attributes_change() {
-    let (_directory, volume) = writable();
+    let (directory, volume) = writable();
     let ino = create(&volume, ROOT_INO, "file", b"");
     let modified = UNIX_EPOCH + Duration::from_secs(1_000_000);
     let change = AttributeChange {
-        mode: Some(0o555),
+        mode: Some(0o4555),
         modified: Some(modified),
         ..AttributeChange::default()
     };
     let attr = volume.set_attributes(ino, &change).expect("change");
-    assert_eq!((attr.perm, attr.mtime), (0o444, modified));
+    assert_eq!((attr.perm, attr.mtime), (0o4555, modified));
+    let host = fs::metadata(directory.path().join("file")).expect("stat");
+    assert_eq!(
+        (host.ino(), host.mode() & 0o7777),
+        (attr.ino.0, u32::from(attr.perm))
+    );
 
+    assert!(volume.check_write(ino, 0).is_ok());
+    let refused = volume.check_write(ino, 1);
+    assert!(matches!(refused, Err(FsError::PermissionDenied(_))));
+    assert!(volume.check_run(ino).is_ok());
     let change = AttributeChange {
         mode: Some(0o600),
         ..AttributeChange::default()
     };
-    let attr = volume.set_attributes(ino, &change).expect("change");
-    assert_eq!(attr.perm, 0o644);
+    volume.set_attributes(ino, &change).expect("change");
+    assert!(volume.check_write(ino, 1).is_ok());
+    assert!(volume.check_run(ino).is_err());
 
     let (readonly, _) = volume
-        .create(ROOT_INO, "readonly", 0o444, true, false)
+        .create(ROOT_INO, "readonly", new(0o444), true, false)
         .expect("create a read-only file");
     assert_eq!(readonly.perm, 0o444);
     volume
         .write(readonly.ino.0, 0, b"x")
         .expect("the creator can write");
+}
+
+/// A user must not put a program into a file that runs with the rights of another user.
+#[test]
+fn a_change_takes_the_set_id_bits_away() {
+    let (directory, volume) = writable();
+    let ino = create(&volume, ROOT_INO, "file", b"");
+    volume.open(ino, true, false).expect("open");
+    let mode = || {
+        let host = fs::metadata(directory.path().join("file")).expect("stat");
+        host.mode() & 0o7777
+    };
+    let owner = fs::metadata(directory.path()).expect("stat").uid();
+    // The second time, the volume must look again.
+    for (before, after) in [(0o6755, 0o755), (0o6745, 0o2745), (0o4711, 0o711)] {
+        for by_owner in [false, true] {
+            let change = AttributeChange {
+                mode: Some(before),
+                ..AttributeChange::default()
+            };
+            volume.set_attributes(ino, &change).expect("chmod");
+            assert_eq!(mode(), before);
+            if by_owner {
+                let change = AttributeChange {
+                    uid: Some(owner),
+                    ..AttributeChange::default()
+                };
+                volume.set_attributes(ino, &change).expect("chown");
+            } else {
+                volume.clear_ids(ino).expect("before a write");
+            }
+            assert_eq!(mode(), after);
+        }
+    }
+    volume.release(ino);
+}
+
+#[test]
+fn a_hard_link_is_the_same_file() {
+    let (directory, volume) = writable();
+    let ino = create(&volume, ROOT_INO, "first", b"data");
+    let linked = volume.link(ino, ROOT_INO, "second").expect("link");
+    assert_eq!((linked.ino.0, linked.nlink), (ino, 2));
+    fs::hard_link(
+        directory.path().join("first"),
+        directory.path().join("third"),
+    )
+    .expect("link in the source");
+    let third = volume.lookup(ROOT_INO, "third").expect("find");
+    assert_eq!((third.ino.0, third.nlink), (ino, 3));
+
+    // Each name leads to the one open file.
+    volume.open(ino, true, false).expect("open");
+    volume.remove_file(ROOT_INO, "first").expect("remove");
+    volume.write(ino, 4, b" more").expect("write");
+    assert_eq!(volume.attributes(ino).expect("attributes").nlink, 2);
+    for name in ["second", "third"] {
+        assert_eq!(host(&directory, name), b"data more");
+        volume.remove_file(ROOT_INO, name).expect("remove");
+    }
+    assert_eq!(volume.attributes(ino).expect("attributes").nlink, 0);
+    assert_eq!(read(&volume, ino), b"data more");
+    volume.release(ino);
+}
+
+#[test]
+fn a_symbolic_link_is_not_its_target() {
+    let (directory, volume) = writable();
+    create(&volume, ROOT_INO, "file", b"data");
+    for (name, target) in [("link", "file"), ("broken", "not there")] {
+        let kind = NewKind::Symlink {
+            target: target.as_bytes(),
+            is_dir: false,
+        };
+        let attr = volume
+            .create_node(ROOT_INO, name, kind, new(0o777))
+            .expect("create a link");
+        assert_eq!(attr.kind, FileType::Symlink);
+        assert_eq!(attr.size, target.len() as u64);
+        let ino = attr.ino.0;
+        assert_eq!(volume.read_link(ino).expect("target"), target.as_bytes());
+
+        let time = UNIX_EPOCH + Duration::from_secs(1_000);
+        let change = AttributeChange {
+            modified: Some(time),
+            ..AttributeChange::default()
+        };
+        volume.set_attributes(ino, &change).expect("set the time");
+        let host = fs::symlink_metadata(directory.path().join(name)).expect("stat");
+        assert_eq!(host.mtime(), 1_000);
+        volume.remove_file(ROOT_INO, name).expect("remove");
+    }
+    let file = fs::metadata(directory.path().join("file")).expect("stat");
+    assert_ne!(file.mtime(), 1_000, "the target keeps its time");
+}
+
+#[test]
+fn a_directory_gives_its_group_bit_to_a_new_directory() {
+    let (_directory, volume) = writable();
+    let parent = volume
+        .create_node(ROOT_INO, "shared", NewKind::Directory, new(0o2775))
+        .expect("create");
+    assert_eq!(parent.perm, 0o2775);
+    let child = volume
+        .create_node(parent.ino.0, "child", NewKind::Directory, new(0o700))
+        .expect("create");
+    assert_eq!((child.perm, child.gid), (0o2700, parent.gid));
+    let pipe = volume.create_node(parent.ino.0, "pipe", NewKind::Pipe, new(0o640));
+    if cfg!(target_os = "linux") {
+        let pipe = pipe.expect("create a pipe");
+        assert_eq!((pipe.kind, pipe.perm), (FileType::NamedPipe, 0o640));
+    }
+    let device = NewKind::CharDevice(DeviceNumber { major: 1, minor: 3 });
+    // Only an administrator can do this on the host.
+    if let Ok(device) = volume.create_node(parent.ino.0, "device", device, new(0o600)) {
+        assert_eq!((device.kind, device.rdev), (FileType::CharDevice, 0x103));
+    }
+}
+
+#[test]
+fn extended_attributes_reach_the_source() {
+    let (_directory, volume) = writable();
+    let ino = create(&volume, ROOT_INO, "file", b"");
+    volume.open(ino, true, false).expect("open");
+    let name = b"user.comment";
+    // The second time, the file has no name any more.
+    for has_name in [true, false] {
+        if !has_name {
+            volume.remove_file(ROOT_INO, "file").expect("remove");
+        }
+        let set = |value: &[u8], write| volume.set_attribute(ino, name, value, write);
+        assert!(!set(b"x", AttributeWrite::Replace).expect("set"));
+        assert!(set(b"value", AttributeWrite::Create).expect("set"));
+        assert!(!set(b"x", AttributeWrite::Create).expect("set"));
+        let list = volume.attribute_list(ino).expect("list");
+        assert!(list.split(|byte| *byte == 0).any(|found| found == name));
+        for (limit, value) in [
+            (0, Value::Size(5)),
+            (4, Value::TooLong),
+            (5, Value::Data(b"value".to_vec())),
+            (100, Value::Data(b"value".to_vec())),
+        ] {
+            let read = volume.attribute(ino, name, limit).expect("read");
+            assert_eq!(read, Some(value));
+        }
+        assert!(volume.remove_attribute(ino, name).expect("remove"));
+        assert!(!volume.remove_attribute(ino, name).expect("remove"));
+        assert_eq!(volume.attribute(ino, name, 9).expect("read"), None);
+    }
+    volume.release(ino);
 }
 
 #[test]
@@ -335,7 +570,6 @@ fn a_read_only_volume_refuses_each_change() {
     let volume = Volume::new(Box::new(fs), &MountConfig::new("dir", "test"));
 
     let file = volume.lookup(ROOT_INO, "file").expect("find the file");
-    assert_eq!(file.perm, 0o444);
     let ino = file.ino.0;
     volume.open(ino, false, false).expect("open for reads");
     assert_eq!(read(&volume, ino), b"data");
@@ -351,9 +585,16 @@ fn a_read_only_volume_refuses_each_change() {
         ("truncate", volume.set_attributes(ino, &change).map(drop)),
         (
             "create",
-            volume.create(root, "new", 0o644, true, false).map(drop),
+            volume
+                .create(root, "new", new(0o644), true, false)
+                .map(drop),
         ),
-        ("mkdir", volume.create_directory(root, "new").map(drop)),
+        (
+            "mkdir",
+            volume
+                .create_node(root, "new", NewKind::Directory, new(0o755))
+                .map(drop),
+        ),
         ("unlink", volume.remove_file(root, "file")),
         ("rmdir", volume.remove_directory(root, "folder")),
         ("rename", volume.rename((root, "file"), (root, "new"), true)),

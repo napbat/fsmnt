@@ -3,6 +3,7 @@
 use core::ops::Range;
 
 use fsmnt_parser_core::bytes::{le_u16, le_u32, le_u64};
+use fsmnt_parser_core::is_checksum;
 
 use crate::checksum::update;
 use crate::superblock::feature;
@@ -518,7 +519,7 @@ fn check_checksum(number: u32, block: &[u8], superblock: &F2fsSuperblock) -> Res
     actual = update(actual, &block[..CHECKSUM]);
     actual = update(actual, &[0; 4]);
     actual = update(actual, &block[CHECKSUM + 4..]);
-    if stored != actual {
+    if !is_checksum(actual, stored) {
         return Err(F2fsError::InodeChecksum {
             inode: number,
             stored,

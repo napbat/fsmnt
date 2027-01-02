@@ -584,6 +584,7 @@ dependencies = [
  "fsmnt-testkit",
  "mutants",
  "sha2",
+ "spin",
  "thiserror",
  "time",
  "unicode-normalization",
@@ -601,6 +602,7 @@ dependencies = [
  "lzokay",
  "miniz_oxide",
  "sha2",
+ "spin",
  "structured-zstd",
  "thiserror",
  "xxhash-rust",
@@ -617,6 +619,7 @@ dependencies = [
  "fsmnt-parser-core",
  "fsmnt-testkit",
  "mutants",
+ "sha2",
  "spin",
  "thiserror",
  "time",
@@ -669,6 +672,7 @@ dependencies = [
  "fsmnt-parser-core",
  "fsmnt-testkit",
  "mutants",
+ "sha2",
  "spin",
  "thiserror",
  "time",
@@ -768,6 +772,7 @@ dependencies = [
  "spin",
  "thiserror",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -812,6 +817,7 @@ dependencies = [
  "nt-storage-spaces",
  "once_cell",
  "sha2",
+ "spin",
  "thiserror",
  "tracing",
 ]
@@ -820,7 +826,15 @@ dependencies = [
 name = "fsmnt-fuzz"
 version = "0.5.0"
 dependencies = [
+ "flate2",
  "fs-btrfs",
+ "fsmnt-device",
+ "fsmnt-driver-api",
+ "fsmnt-drivers",
+ "fsmnt-image",
+ "fsmnt-parser-core",
+ "fsmnt-testkit",
+ "fsmnt-vfs",
  "libfuzzer-sys",
  "zerocopy",
 ]
@@ -893,6 +907,7 @@ dependencies = [
  "fsmnt-vfs",
  "fuser",
  "libc",
+ "rustix",
  "tempfile",
  "thiserror",
  "tracing",

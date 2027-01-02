@@ -7,6 +7,7 @@ use fsmnt_parser_core::bytes::{le_u16, le_u32};
 use fsmnt_parser_core::memory::{Shared, try_push, try_to_vec};
 use spin::Once;
 
+use super::data::Segment;
 use super::journal::Shape;
 use super::superblock;
 use crate::block_group::{GroupDescriptor, SystemBlocks};
@@ -203,6 +204,15 @@ impl Metadata {
         }
     }
 
+    /// Gives reserved blocks back.
+    pub(super) fn unreserve(&mut self, segments: &[Segment]) {
+        for blocks in segments.iter().filter_map(Segment::new_blocks) {
+            if let Some(index) = self.reserved.iter().position(|&other| other == blocks) {
+                self.reserved.swap_remove(index);
+            }
+        }
+    }
+
     /// Whether the running transaction has an operation.
     pub(super) fn has_changes(&self) -> bool {
         !self.running.blocks.is_empty() || self.running.has_superblock
@@ -251,9 +261,12 @@ impl Metadata {
 
     /// Adds an operation to the running transaction. Returns `false` if the
     /// transaction must end before that.
+    ///
+    /// `sealed` gets the old content of the blocks, so that the caller can free it after
+    /// its lock.
     pub(super) fn merge(
         &mut self,
-        sealed: Sealed,
+        sealed: &mut Sealed,
         orphans: Vec<u32>,
         time: ExtTimestamp,
     ) -> Result<bool> {
@@ -277,31 +290,32 @@ impl Metadata {
         // All memory comes before the first change.
         self.running.blocks.try_reserve(blocks)?;
         self.running.freed.try_reserve(sealed.freed.len())?;
-        for (block, content) in sealed.stages.into_iter().flatten() {
-            self.running.blocks.insert(block, content)?;
+        for (block, content) in sealed.stages.iter_mut().flatten() {
+            if let Some(old) = self.running.blocks.get_mut(block) {
+                core::mem::swap(old, content);
+            } else {
+                self.running
+                    .blocks
+                    .insert(*block, core::mem::take(content))?;
+            }
         }
-        for (start, count) in sealed.freed {
+        for &(start, count) in &sealed.freed {
             // Nothing reads a free block again.
             self.running.blocks.remove_range(start..start + count);
             self.running.freed.push((start, count));
         }
         self.running.time = time;
         self.running.has_superblock |= sealed.superblock.is_some();
-        self.apply(sealed.superblock, sealed.groups, orphans);
+        self.apply(sealed, orphans);
         Ok(true)
     }
 
     /// Takes over the state after an operation.
-    pub(super) fn apply(
-        &mut self,
-        superblock: Option<Box<[u8]>>,
-        groups: Vec<(u32, GroupDescriptor)>,
-        orphans: Vec<u32>,
-    ) {
-        if let Some(superblock) = superblock {
-            self.superblock = superblock;
+    pub(super) fn apply(&mut self, sealed: &mut Sealed, orphans: Vec<u32>) {
+        if let Some(superblock) = &mut sealed.superblock {
+            core::mem::swap(&mut self.superblock, superblock);
         }
-        for (group, descriptor) in groups {
+        for (group, descriptor) in sealed.groups.drain(..) {
             self.groups[group as usize] = descriptor;
         }
         self.orphans = orphans;

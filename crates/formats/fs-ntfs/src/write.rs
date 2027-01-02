@@ -12,11 +12,14 @@
 //! - `volume` has the tables of the volume, and makes `$MFT` longer.
 //! - `marks` owns the dirty flag and empties `$LogFile`.
 //! - `journal` adds the records of the change journal.
-//! - `security` finds the security descriptor of a new file.
+//! - `security` finds the security descriptor of a new file, and changes the one of a file.
+//! - `extended` changes the extended attributes.
 //! - `directory` adds and removes the names of a file.
 //! - `reparse` makes links and keeps the indexes of `$Extend`.
 //! - `open` and `content` are the open files, and `file` reads and writes them.
-//! - `tree` creates, removes and moves files and directories.
+//! - `create` describes a new file, and `tree` creates, removes and moves files and
+//!   directories.
+//! - `attributes` changes the attributes and the streams of a file.
 //!
 //! # Order of the writes
 //!
@@ -35,6 +38,7 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use fsmnt_parser_core::memory::{Shared, try_push};
 use fsmnt_parser_core::sync::{Lock, LockRank, Locks};
@@ -43,14 +47,18 @@ use crate::error::{NtfsError, Result};
 use crate::file::NtfsFile;
 use crate::io::{Read, Seek, SeekFrom, Write};
 use crate::ntfs::Ntfs;
+use crate::time::NtfsTime;
 use crate::usn_journal::UsnReason;
 
 mod attribute;
+mod attributes;
 mod bitmap;
 mod bytes;
 mod cache;
 mod content;
+mod create;
 mod directory;
+mod extended;
 mod file;
 mod index;
 mod inode;
@@ -64,8 +72,10 @@ mod stage;
 mod tree;
 mod volume;
 
-pub use open::NtfsHandle;
-pub use tree::{NtfsAttributeChange, NtfsStream};
+pub use attributes::{NtfsAttributeChange, NtfsStream};
+pub use create::{NtfsCreate, NtfsNewKind};
+pub use extended::{NtfsEaChange, NtfsEaCondition};
+pub use open::{NtfsHandle, NtfsTarget};
 
 use bytes::wide;
 use directory::{encode_name, touch};
@@ -105,6 +115,8 @@ pub struct NtfsWriter {
     /// The open files and directories.
     files: Registry,
     locks: Locks,
+    /// See [`changes`](Self::changes).
+    changes: AtomicUsize,
 }
 
 impl NtfsWriter {
@@ -152,6 +164,7 @@ impl NtfsWriter {
             metadata: Lock::new(locks, LockRank::Metadata, metadata)?,
             files: Registry::new()?,
             locks,
+            changes: AtomicUsize::new(0),
         })
     }
 
@@ -181,32 +194,60 @@ impl NtfsWriter {
         free
     }
 
-    /// Runs `read` with the file record of an open file, and with the source. No
-    /// metadata changes meanwhile, so `read` can list a directory or read the
-    /// attributes with the methods of the reader.
+    /// Runs `read` with the file record of a file, and with the source. No metadata changes
+    /// meanwhile, so `read` can list a directory or read the attributes with the methods of
+    /// the reader.
     ///
-    /// `read` must not call this writer.
+    /// `read` must not call this writer, except for [`unwritten_times`](Self::unwritten_times)
+    /// and [`changes`](Self::changes).
     ///
     /// # Errors
     ///
-    /// Returns [`NtfsError::NotFound`] if the file is removed, and the errors of
-    /// `read`.
-    pub fn inspect<T: Read + Seek, R>(
+    /// Returns [`NtfsError::NotFound`] if the file does not exist or is removed, and the
+    /// errors of `read`.
+    pub fn inspect<'t, T: Read + Seek, R>(
         &self,
         fs: &mut T,
-        handle: &NtfsHandle,
+        file: impl Into<NtfsTarget<'t>>,
         read: impl FnOnce(&NtfsFile<'_>, &mut T) -> Result<R>,
     ) -> Result<R> {
-        let node = self.files.get(handle)?;
-        let _metadata = self.metadata.share();
-        match node.place() {
-            Place::Linked(reference) => {
-                let file = self.ntfs.file(fs, record_number(reference))?;
-                read(&file, fs)
+        let file = file.into();
+        let metadata = self.metadata.share();
+        let number = match file {
+            NtfsTarget::Path(path) => metadata.volume.find_number(fs, path)?,
+            NtfsTarget::Handle(handle) => match self.files.get(handle)?.place() {
+                Place::Linked(reference) => record_number(reference),
+                Place::Detached(_) => return Err(NtfsError::NotFound),
+                Place::Closed => return Err(NtfsError::UnknownHandle),
+            },
+        };
+        read(&self.ntfs.file(fs, number)?, fs)
+    }
+
+    /// Returns the files whose record does not have the time of their last write yet: the
+    /// number of each record, and the time. The record gets it with the next
+    /// [`flush`](Self::flush).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an allocation fails.
+    pub fn unwritten_times(&self) -> Result<Vec<(u64, NtfsTime)>> {
+        let mut times = Vec::new();
+        let mut result = Ok(());
+        self.files.for_each(|node| {
+            if let (Place::Linked(reference), Some(time)) = (node.place(), node.written()) {
+                let time = (record_number(reference), NtfsTime::from(time));
+                result = result.and(try_push(&mut times, time));
             }
-            Place::Detached(_) => Err(NtfsError::NotFound),
-            Place::Closed => Err(NtfsError::UnknownHandle),
-        }
+        });
+        result?;
+        Ok(times)
+    }
+
+    /// Returns a number that is different after each change of the metadata.
+    #[must_use]
+    pub fn changes(&self) -> usize {
+        self.changes.load(Ordering::Acquire)
     }
 
     /// Writes the times of all writes, and flushes the source.
@@ -277,7 +318,10 @@ impl NtfsWriter {
         let mut metadata = self.metadata.lock();
         metadata.marks_set(fs)?;
         self.sweep(&mut metadata, fs);
-        let result = metadata.transact(fs, operation)?;
+        let result = metadata.transact(fs, operation);
+        // The guard is still there, so the next reader sees the new number.
+        self.changes.fetch_add(1, Ordering::AcqRel);
+        let result = result?;
         Ok(publish(&mut metadata, result))
     }
 

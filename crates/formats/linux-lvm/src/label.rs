@@ -3,6 +3,7 @@
 use alloc::vec::Vec;
 
 use fsmnt_parser_core::bytes;
+use fsmnt_parser_core::is_checksum;
 use fsmnt_parser_core::memory::{try_collect, try_push};
 
 use crate::checksum::checksum;
@@ -57,7 +58,7 @@ pub(crate) fn find(start: &[u8]) -> Result<Option<Header>> {
 const LAYOUT: LvmError = LvmError::Label(LabelFault::Layout);
 
 fn parse(number: u64, sector: &[u8]) -> Result<Header> {
-    if checksum(&[&sector[20..]]) != bytes::le_u32(sector, 16) {
+    if !is_checksum(checksum(&[&sector[20..]]), bytes::le_u32(sector, 16)) {
         return Err(LvmError::Label(LabelFault::Checksum));
     }
     if bytes::le_u64(sector, 8) != number {

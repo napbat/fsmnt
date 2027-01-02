@@ -1,6 +1,7 @@
 //! Runs operations, and brings them to the disk.
 
 use alloc::vec::Vec;
+use core::sync::atomic::Ordering;
 
 use fsmnt_parser_core::sync::Guard;
 
@@ -38,15 +39,17 @@ impl ExtWriter {
         fs: &mut T,
         time: ExtTimestamp,
         operation: impl Fn(&mut Change<'_>, &mut View<'_, '_, T>) -> Result<R>,
-        done: impl Fn(&R),
+        done: impl Fn(&R, &mut Metadata),
     ) -> Result<R> {
         loop {
             let mut metadata = self.lock_active(fs)?;
             match self.attempt(&mut metadata, fs, time, &operation) {
-                Ok(result) => {
-                    done(&result);
+                Ok((result, old)) => {
+                    done(&result, &mut metadata);
                     let is_large = metadata.is_large();
                     drop(metadata);
+                    // Other threads do not wait for the allocator.
+                    drop(old);
                     if is_large {
                         match self.commit(fs) {
                             // The operation is done. The next one tries again.
@@ -77,7 +80,7 @@ impl ExtWriter {
         fs: &mut T,
         time: ExtTimestamp,
         operation: impl Fn(&mut Change<'_>, &mut View<'_, '_, T>) -> Result<R>,
-        done: impl Fn(&R),
+        done: impl Fn(&R, &mut Metadata),
     ) -> Result<R> {
         loop {
             match self.run_then(fs, time, &operation, &done) {
@@ -95,7 +98,7 @@ impl ExtWriter {
         fs: &mut T,
         time: ExtTimestamp,
         operation: impl Fn(&mut Change<'_>, &mut View<'_, '_, T>, u32) -> Result<R>,
-        done: impl Fn(&R),
+        done: impl Fn(&R, &mut Metadata),
     ) -> Result<R> {
         loop {
             let limit = self.metadata.share().cut_blocks;
@@ -111,31 +114,30 @@ impl ExtWriter {
         }
     }
 
+    /// Runs `operation`, and keeps its changes. Returns its result, and the memory that the
+    /// metadata does not need any more. It is not part of its caller, so that the
+    /// blocks of an operation with several changes do not add up on the stack.
+    #[inline(never)]
     fn attempt<T: Read + Write + Seek, R>(
         &self,
         metadata: &mut Metadata,
         fs: &mut T,
         time: ExtTimestamp,
         operation: &impl Fn(&mut Change<'_>, &mut View<'_, '_, T>) -> Result<R>,
-    ) -> core::result::Result<R, Failure> {
+    ) -> core::result::Result<(R, Sealed), Failure> {
         let mut change = self.new_change(metadata, time)?;
         let mut view = View::new(fs, metadata);
         let result = operation(&mut change, &mut view)?;
-        let (sealed, orphans) = change.seal(&mut view)?;
-        let mut inodes = Vec::new();
-        inodes
-            .try_reserve(sealed.inodes.len())
-            .map_err(ExtError::from)?;
-        inodes.extend_from_slice(&sealed.inodes);
+        let (mut sealed, orphans) = change.seal(&mut view)?;
         if self.log.is_some() {
-            if !metadata.merge(sealed, orphans, time)? {
+            if !metadata.merge(&mut sealed, orphans, time)? {
                 return Err(Failure::Full);
             }
         } else {
-            self.write_stages(metadata, fs, sealed, orphans)?;
+            self.write_stages(metadata, fs, &mut sealed, orphans)?;
         }
-        self.forget_maps(&inodes);
-        Ok(result)
+        self.forget_maps(&sealed.inodes);
+        Ok((result, sealed))
     }
 
     pub(super) fn new_change<'a>(
@@ -152,21 +154,25 @@ impl ExtWriter {
         &self,
         metadata: &mut Metadata,
         fs: &mut T,
-        mut sealed: Sealed,
+        sealed: &mut Sealed,
         orphans: Vec<u32>,
     ) -> Result<()> {
         let block_size = u64::from(self.ext.block_size());
-        let superblock = sealed.superblock.take();
-        let stages = core::mem::take(&mut sealed.stages);
         let mut write = || -> Result<()> {
-            for stage in &stages {
-                // The stage before this one and the data must arrive first.
-                fs.flush()?;
+            for (number, stage) in sealed.stages.iter().enumerate() {
+                // The stage before this one and the data must arrive first. The first
+                // stage does not depend on the last one of another operation, and marks
+                // do not depend on the data.
+                let needs_data = number > 0 || !sealed.starts_with_marks;
+                let has_data = needs_data && self.has_new_data.swap(false, Ordering::AcqRel);
+                if number > 0 || has_data {
+                    fs.flush()?;
+                }
                 for (block, content) in stage {
                     write_at(fs, block * block_size, content)?;
                 }
             }
-            if let Some(content) = &superblock {
+            if let Some(content) = &sealed.superblock {
                 write_at(fs, self.ext.superblock_host().0 * block_size, content)?;
             }
             if !sealed.freed.is_empty() {
@@ -180,7 +186,7 @@ impl ExtWriter {
             metadata.stopped = true;
             return Err(error);
         }
-        metadata.apply(superblock, sealed.groups, orphans);
+        metadata.apply(sealed, orphans);
         Ok(())
     }
 
@@ -383,19 +389,18 @@ impl ExtWriter {
         result
     }
 
-    /// Frees the removed files that no handle uses, and marks the volume as
-    /// clean. Call it at the end.
+    /// Ends the changes: it frees all removed files, and marks the volume as clean.
     ///
-    /// Drop all handles before. With a journal, the next
-    /// [`recover`](Self::recover) or mount frees a removed file that still has one.
-    /// A volume without a journal stays dirty then, and also if it was dirty
-    /// before. `time` becomes the time of the deletions.
+    /// The handles of removed files become invalid. A volume without a journal stays
+    /// dirty if it was dirty before. `time` becomes the time of the deletions.
     ///
     /// # Errors
     ///
     /// See [`sync`](Self::sync).
-    pub fn finish<T: Read + Write + Seek>(&self, fs: &mut T, time: ExtTimestamp) -> Result<()> {
-        self.release_leftovers(fs, time)?;
+    pub fn finish<T: Read + Write + Seek>(&mut self, fs: &mut T, time: ExtTimestamp) -> Result<()> {
+        while let Some(number) = self.take_removed() {
+            self.free_leftover(fs, number, time)?;
+        }
         self.flush(fs)
     }
 
@@ -433,11 +438,13 @@ pub(super) struct Reservation<'w> {
 
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
-        let mut metadata = self.writer.metadata.lock();
-        for blocks in self.segments.iter().filter_map(Segment::new_blocks) {
-            if let Some(index) = metadata.reserved.iter().position(|&other| other == blocks) {
-                metadata.reserved.swap_remove(index);
-            }
+        // A write that ends well does this with its change.
+        if self
+            .segments
+            .iter()
+            .any(|segment| segment.new_blocks().is_some())
+        {
+            self.writer.metadata.lock().unreserve(&self.segments);
         }
     }
 }

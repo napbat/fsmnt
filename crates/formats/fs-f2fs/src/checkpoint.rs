@@ -4,6 +4,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use fsmnt_parser_core::bytes::{le_u16, le_u32, le_u64};
+use fsmnt_parser_core::is_checksum;
 use fsmnt_parser_core::memory::{try_push, try_to_vec, try_zeroed};
 
 use crate::checksum::{checksum, update};
@@ -372,7 +373,7 @@ fn checked_version(block: &[u8]) -> Result<u64> {
     if offset < last {
         actual = update(actual, &block[offset + 4..]);
     }
-    if actual != le_u32(block, offset) {
+    if !is_checksum(actual, le_u32(block, offset)) {
         return Err(F2fsError::NoValidCheckpoint("the checksum is wrong"));
     }
     Ok(le_u64(block, 0))

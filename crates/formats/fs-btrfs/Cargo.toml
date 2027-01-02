@@ -12,6 +12,7 @@ fsmnt-parser-core = { workspace = true, default-features = false }
 lzokay = { workspace = true }
 miniz_oxide = { workspace = true }
 sha2 = { workspace = true }
+spin = { workspace = true, features = ["once"] }
 structured-zstd = { workspace = true, optional = true, features = ["caller-workspace", "hash", "kernel-scalar"] }
 thiserror = { workspace = true }
 xxhash-rust = { workspace = true }

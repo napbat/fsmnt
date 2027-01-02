@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use fs_ntfs::{NtfsError, NtfsHandle};
+use fs_ntfs::{NtfsEaChange, NtfsEaCondition, NtfsError, NtfsHandle};
 use fsmnt_parser_core::io::WriteAt;
 use fsmnt_testkit::Random;
 
@@ -128,7 +128,7 @@ impl Model {
         let now = time(self.clock);
         let writer = &open.writer;
         let fs = &mut open.fs();
-        match random.below(24) {
+        match random.below(26) {
             0..4 => {
                 let path = self.place(random);
                 match writer.create_file(fs, &path, now) {
@@ -189,6 +189,7 @@ impl Model {
                 }
             }
             21..23 => self.change_streams(open, random),
+            23..25 => self.change_extra(open, random),
             _ => {
                 let Some(path) = self.pick(random, None) else {
                     return;
@@ -208,6 +209,39 @@ impl Model {
             }
         }
         self.clean();
+    }
+
+    /// Changes the security descriptor or the extended attributes of a file. The checker
+    /// reads them.
+    fn change_extra<S: WriteAt>(&mut self, open: &Open<S>, random: &mut Random) {
+        let (writer, fs) = (&open.writer, &mut open.fs());
+        let Some(path) = self.pick(random, None) else {
+            return;
+        };
+        let now = time(self.clock);
+        let result = if random.below(3) == 0 {
+            // `S-1-5-32-` and a number that only this file has.
+            let mut descriptor = vec![1, 0, 0, 0x80, 20, 0, 0, 0];
+            descriptor.extend([0; 12]);
+            descriptor.extend([1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0]);
+            let user = u32::try_from(random.below(1000)).expect("a small number");
+            descriptor.extend(user.to_le_bytes());
+            writer.set_security_descriptor(fs, &path, &descriptor, now)
+        } else {
+            let length = [0, 30, 900, 9000][random.below(4)];
+            let value = pattern(7, length);
+            let names = [&b"ONE"[..], b"TWO", b"THREE"];
+            let change = NtfsEaChange {
+                name: names[random.below(3)],
+                value: (random.below(3) > 0).then_some(&value),
+                condition: NtfsEaCondition::Always,
+            };
+            let result = writer.change_extended_attributes(fs, &path, &[change], now);
+            result.map(|is_changed| assert!(is_changed))
+        };
+        if let Err(error) = result {
+            assert!(is_expected(&error), "extra: {error:?}");
+        }
     }
 
     fn open<S: WriteAt>(&mut self, open: &Open<S>, random: &mut Random) {

@@ -49,8 +49,8 @@ mod space;
 mod system;
 mod tree;
 
-pub use file::Qnx6Handle;
-pub use namespace::{Qnx6AttributeChange, Qnx6NewObject};
+pub use file::{Qnx6Handle, Qnx6Object};
+pub use namespace::{Qnx6AttributeChange, Qnx6NewObject, Qnx6Times};
 
 use blocks::BlockMap;
 use change::{Change, View};
@@ -203,8 +203,8 @@ impl<S: WriteAt> Qnx6Writer<S> {
         })
     }
 
-    /// Replaces a damaged superblock with a copy of the other one. It does nothing if
-    /// both are valid.
+    /// Replaces a damaged superblock with a copy of the other one, and returns the one
+    /// that was damaged. It does nothing if both are valid.
     ///
     /// The volume then has the snapshot of the valid superblock. If that one is the
     /// older snapshot, the changes after it are lost, and some of its blocks can have
@@ -212,20 +212,24 @@ impl<S: WriteAt> Qnx6Writer<S> {
     ///
     /// # Errors
     ///
-    /// Returns an error if no superblock is valid, or if the source fails.
-    pub fn repair_superblock(source: &S) -> Result<()> {
+    /// Returns an error if no superblock is valid, [`Qnx6Error::NotWritable`] if the
+    /// writer does not know the volume, and an error if the source fails.
+    pub fn repair_superblock(source: &S) -> Result<Option<SuperblockCopy>> {
         let volume = Qnx6::new(source)?;
         let primary = QNX6_BOOT_AREA_SIZE;
         let secondary = volume.secondary_superblock_offset();
-        let (from, to) = match (volume.primary_copy_valid(), volume.secondary_copy_valid()) {
-            (true, false) => (primary, secondary),
-            (false, true) => (secondary, primary),
-            _ => return Ok(()),
+        let (damaged, from, to) = match (volume.primary_copy_valid(), volume.secondary_copy_valid())
+        {
+            (true, false) => (SuperblockCopy::Secondary, primary, secondary),
+            (false, true) => (SuperblockCopy::Primary, secondary, primary),
+            _ => return Ok(None),
         };
+        check_layout(&volume, &read_superblock(&volume)?)?;
         let mut bytes = try_zeroed(QNX6_SUPERBLOCK_SIZE)?;
         source.read_exact_at(from, &mut bytes)?;
         source.write_all_at(to, &bytes)?;
-        Ok(source.flush()?)
+        source.flush()?;
+        Ok(Some(damaged))
     }
 
     /// The source of the volume. It has the last snapshot.

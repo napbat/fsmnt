@@ -1,3 +1,4 @@
+pub(crate) mod edit;
 pub(crate) mod inline;
 
 use alloc::string::String;

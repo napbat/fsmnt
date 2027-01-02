@@ -49,6 +49,16 @@ pub const FS_DETECT_PROBE_SIZE: usize = qnx6::VOLUME_PROBE_SIZE;
 /// Boot signature value (little-endian: 0x55 at offset 510, 0xAA at offset 511)
 pub const BOOT_SIGNATURE: u16 = 0xAA55;
 
+/// The identifier in the boot sector of a `BitLocker` volume.
+pub const BITLOCKER_IDENTIFIER: [u8; 16] = [
+    0x3B, 0xD6, 0x67, 0x49, 0x29, 0x2E, 0xD8, 0x4A, 0x83, 0x99, 0xF6, 0xA3, 0x39, 0xE3, 0xD0, 0x01,
+];
+
+/// The offset of [`BITLOCKER_IDENTIFIER`] in the boot sector of a `BitLocker` To Go
+/// volume. This sector is otherwise one of FAT32: a system without `BitLocker` sees a
+/// small volume with a program that reads the encrypted one.
+pub const BITLOCKER_TO_GO_OFFSET: usize = 424;
+
 mod ext;
 pub mod f2fs;
 /// Minimal QNX6 identification and volume-geometry parsing.

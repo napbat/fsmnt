@@ -43,6 +43,18 @@ impl Partition {
         &self.layout
     }
 
+    /// Returns whether a driver of the [disk](Disk::with_drivers) is for the content of the
+    /// partition.
+    ///
+    /// It can still need a key. A `BitLocker` partition needs its driver, which is not one of
+    /// the default drivers. But [`open`](Self::open) reads a partition of a drive without it
+    /// if the system has unlocked the volume.
+    #[must_use]
+    pub fn has_driver(&self) -> bool {
+        let detected = self.layout.detected;
+        detected.is_some_and(|detected| self.disk.registry().supports(detected))
+    }
+
     /// Returns the volumes that the system shows for a partition of a drive.
     /// There is more than one for some formats, and none for an image.
     ///

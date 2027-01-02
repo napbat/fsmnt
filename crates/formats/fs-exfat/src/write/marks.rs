@@ -45,12 +45,13 @@ impl Marks {
     pub(super) fn set<T: Read + Write + Seek>(&mut self, fs: &mut T) -> Result<()> {
         if !self.set {
             write_flags(fs, true)?;
+            fs.flush()?;
             self.set = true;
         }
         Ok(())
     }
 
-    /// Marks the volume as clean after its last change.
+    /// Marks the volume as clean after its last change. No change may wait.
     pub(super) fn clear<T: Read + Write + Seek>(&mut self, fs: &mut T) -> Result<()> {
         if self.set && !self.keep {
             write_flags(fs, false)?;

@@ -2,9 +2,9 @@
 
 use std::io::{self, BufWriter, Write};
 
-use fsmnt::{DeletedContent, DeletedFile};
+use fsmnt::{DeletedContent, DeletedEvidence, DeletedFile};
 use serde::Serialize;
-use tracing::info;
+use tracing::{info, warn};
 
 use super::extract::finish;
 use crate::args::DeletedArgs;
@@ -45,6 +45,23 @@ pub(crate) fn handle_deleted(
         );
     }
 
+    if args.to.is_some() {
+        let count = |evidence| {
+            let files = files.iter().filter(|file| !file.is_dir);
+            files.filter(|file| file.evidence == evidence).count()
+        };
+        let (earlier, guessed) = (
+            count(DeletedEvidence::Earlier),
+            count(DeletedEvidence::Guessed),
+        );
+        if earlier != 0 {
+            warn!("{earlier} files come from older metadata, so their last changes can be missing");
+        }
+        if guessed != 0 {
+            warn!("the place of {guessed} files is a guess, so a part of them can be wrong");
+        }
+    }
+
     let result = if let Some(target) = &args.to {
         let report = {
             let mut line = ByteProgress::new("copying");
@@ -82,8 +99,11 @@ struct DeletedEvent<'a> {
     directory: bool,
     size_bytes: u64,
     modified: Option<String>,
-    /// `free`, `partly-reused`, `reused` or `unknown`.
+    /// `free`, `partly-reused`, `reused`, `unknown` or `record-reused`.
     content: &'static str,
+    /// Whether the size and the place of the content are the `last` ones, come from an
+    /// `earlier` state, or are `guessed`.
+    evidence: &'static str,
 }
 
 fn write_list(files: &[DeletedFile], output: Output) -> io::Result<()> {
@@ -94,6 +114,12 @@ fn write_list(files: &[DeletedFile], output: Output) -> io::Result<()> {
             DeletedContent::PartlyReused => "partly-reused",
             DeletedContent::Reused => "reused",
             DeletedContent::Unknown => "unknown",
+            DeletedContent::RecordReused => "record-reused",
+        };
+        let evidence = match file.evidence {
+            DeletedEvidence::Last => "last",
+            DeletedEvidence::Earlier => "earlier",
+            DeletedEvidence::Guessed => "guessed",
         };
         match output {
             Output::Json => {
@@ -108,6 +134,7 @@ fn write_list(files: &[DeletedFile], output: Output) -> io::Result<()> {
                         size_bytes: file.size,
                         modified: file.modified.map(|time| time.to_rfc3339()),
                         content,
+                        evidence,
                     },
                 )?;
                 writeln!(out)?;
@@ -117,7 +144,7 @@ fn write_list(files: &[DeletedFile], output: Output) -> io::Result<()> {
                 let end = if file.is_dir { "/" } else { "" };
                 writeln!(
                     out,
-                    "{content:13} {:>14}  {start}{}{end}",
+                    "{content:13} {evidence:7} {:>14}  {start}{}{end}",
                     file.size, file.path
                 )?;
             }

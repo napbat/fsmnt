@@ -18,12 +18,14 @@ use crate::inode::InodeFlags;
 use crate::io::{Read, Seek, SeekFrom};
 
 mod entry;
+mod listing;
 mod raw;
 mod scan;
 
 use raw::RawDirIterVariant;
 
 pub use entry::ExtTraversalEntry;
+pub use listing::ExtListedName;
 pub use raw::{ExtRawDirEntry, ExtRawDirectoryIter};
 pub use scan::{DirectoryBlocks, DirectoryScan, ScannedEntry};
 
@@ -771,6 +773,7 @@ impl<'e> BlockDirectoryIter<'e> {
             file_type: info.file_type,
             encrypted: self.crypto.is_encrypted,
             dirhash,
+            offset: self.stream_pos + (info.name_start - 8) as u64,
         }))
     }
 }
@@ -872,6 +875,7 @@ impl<'e> InlineDirectoryIter<'e> {
             file_type: info.file_type,
             encrypted: self.crypto.is_encrypted,
             dirhash,
+            offset: (info.name_start - 8) as u64,
         }))
     }
 }

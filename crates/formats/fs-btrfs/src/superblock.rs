@@ -116,7 +116,7 @@ pub(crate) struct RawSuperblock {
     pub(crate) device: RawDeviceItem,
     pub(crate) label: [u8; LABEL_SIZE],
     _cache_generation: U64<LE>,
-    _uuid_tree_generation: U64<LE>,
+    pub(crate) uuid_tree_generation: U64<LE>,
     pub(crate) metadata_uuid: [u8; 16],
     pub(crate) global_root_count: U64<LE>,
     pub(crate) remap_root: U64<LE>,
@@ -302,6 +302,11 @@ impl BtrfsSuperblock {
     #[must_use]
     pub const fn physical_address(&self) -> u64 {
         self.physical_address
+    }
+
+    /// The state bits of the filesystem.
+    pub(crate) const fn flags(&self) -> u64 {
+        self.flags
     }
 
     /// Whether this member is a read-only seed filesystem.

@@ -22,8 +22,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 FORMATS = ROOT / "crates" / "formats"
-# Targets without std. rust-toolchain.toml and the `ci` task install them. The
-# second one has soft floats, so its x86_64 code cannot enable SSE or AVX.
+# Targets without std. rust-toolchain.toml and the `ci` task install them.
+# The first one stands for small systems: it has no 64-bit atomics, so `AtomicU64`
+# does not exist, and a `usize` has 32 bits.
+# The second one stands for a kernel on a PC: it has soft floats, so its x86_64 code
+# cannot enable SSE or AVX.
 BARE_TARGETS = ("thumbv7em-none-eabi", "x86_64-unknown-none")
 # The packages outside of crates/formats that build without std.
 NO_STD_PACKAGES = {

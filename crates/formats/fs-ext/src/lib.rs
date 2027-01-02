@@ -16,6 +16,7 @@ mod block_group;
 mod block_map;
 mod casefold;
 mod checksum;
+mod deleted;
 mod directory;
 mod extent;
 mod feature_flags;
@@ -68,6 +69,7 @@ mod write;
 mod test_support;
 
 pub use checksum::ChecksumState;
+pub use deleted::{DeletedEvidence, DeletedSpace, ExtDeletedFile, ExtDeletedFiles};
 pub use error::{ExtError, Result};
 pub use ext::Ext;
 pub use file::ExtFile;
@@ -93,12 +95,15 @@ pub use quota::{QuotaIter, QuotaKind, QuotaRecord};
 pub use superblock::{ExtSuperblockError, ExtSuperblockForensics};
 pub use time::ExtTimestamp;
 pub use traverse::{
-    DirectoryBlocks, DirectoryScan, ExtDirectory, ExtLookupEntry, ExtRawDirEntry,
+    DirectoryBlocks, DirectoryScan, ExtDirectory, ExtListedName, ExtLookupEntry, ExtRawDirEntry,
     ExtRawDirectoryIter, ExtTraversalEntry, ScannedEntry,
 };
 #[cfg(feature = "verity")]
 pub use verity::{VerityDescriptor, VerityHashAlgorithm};
-pub use write::{ExtAttributeChange, ExtCreate, ExtHandle, ExtWriter};
+pub use write::{
+    ExtAttributeChange, ExtCreate, ExtHandle, ExtRecovery, ExtSpecialFile, ExtView, ExtWriter,
+    ExtXattrWrite,
+};
 pub use xattr::{Xattr, XattrBlockHashReport, XattrEntryHashStatus, verify_xattr_block_hashes};
 
 /// Validate a directory entry name against the kernel's strict-mode

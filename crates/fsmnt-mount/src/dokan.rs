@@ -9,7 +9,9 @@ mod cache;
 mod convert;
 mod handler;
 mod node;
+mod security;
 mod status;
+mod stream;
 mod volume;
 
 use std::path::Path;
@@ -18,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use fsmnt_vfs::{MountConfig, TargetFilesystem};
 
-use dokan::{MountFlags, MountOptions, RequestError};
+use dokan::{MountOptions, RequestError};
 use tracing::{debug, warn};
 use windows_sys::Win32::{
     Storage::FileSystem::{
@@ -151,12 +153,9 @@ pub(crate) fn mount(
         .map_err(|error| MountError::Backend(error.into()))?;
     // Dokany has one thread for each processor, but at least 2 and at most 16, and a request
     // keeps its thread while it waits for the source. `ALLOW_IPC_BATCHING` promises more
-    // threads, but Dokany 2.3.1 then loses requests until they time out.
-    let flags = if config.is_writable() {
-        MountFlags::empty()
-    } else {
-        MountFlags::WRITE_PROTECT
-    };
+    // threads. But with it, the library of Dokany 2.3.1 takes only the first one of several
+    // requests, and the others time out.
+    let flags = handler.mount_flags();
     let volume = MountOptions::new()
         .flags(flags)
         .mount(handler, mountpoint)

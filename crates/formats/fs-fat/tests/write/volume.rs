@@ -35,6 +35,7 @@ fn a_write_beyond_the_end_leaves_zeros() {
         content.truncate(count);
         assert!(content == expected, "{layout:?}");
         volume.finish(&mut fs).expect("finish");
+        volume.flush(&mut fs).expect("flush");
         assert!(check(fs.get_ref()).files["/file"] == expected);
     }
 }
@@ -68,6 +69,7 @@ fn a_full_volume_keeps_what_fits() {
             .expect("overwrite");
 
         volume.finish(&mut fs).expect("finish");
+        volume.flush(&mut fs).expect("flush");
         let found = check(fs.get_ref());
         assert_eq!(found.lost, 0);
         assert_eq!(found.files["/BIG"].len(), space);
@@ -109,6 +111,7 @@ fn a_handle_outlives_the_name() {
     volume
         .write(&mut fs, &second, 1500, b"more", TIME)
         .expect("write after the move");
+    volume.flush(&mut fs).expect("flush");
     assert_eq!(
         check(fs.get_ref()).files["/sub/a long new name"].len(),
         1504
@@ -134,6 +137,7 @@ fn a_handle_outlives_the_name() {
     assert_eq!(content[..1500], pattern(1, 1500));
 
     drop((file, second, new));
+    volume.flush(&mut fs).expect("flush");
     let found = check(fs.get_ref());
     assert_eq!(found.files["/sub/a long new name"], pattern(2, 3000));
     assert_eq!(found.lost, 4);
@@ -166,6 +170,7 @@ fn the_marks_follow_the_changes() {
         let again = FatWriter::new(&mut fs, checked_locks()).expect("open the clean volume");
         assert!(!again.was_dirty());
 
+        volume.flush(&mut fs).expect("flush");
         let fat = Fat::new(&mut fs).expect("open the volume");
         let size = usize::try_from(fat.sectors_per_fat()).expect("small") * 512;
         let start = usize::try_from(fat.fat_start_sector()).expect("small") * 512;
@@ -209,6 +214,7 @@ fn one_active_copy_of_the_table_is_the_only_one_to_change() {
             .iter()
             .all(|&byte| byte == 0xAB)
     );
+    volume.flush(&mut fs).expect("flush");
     let found = check(fs.get_ref());
     assert_eq!(found.files["/file"], pattern(1, 5000));
     assert_eq!(found.lost, 0);
@@ -256,6 +262,7 @@ fn a_damaged_chain_is_an_error_and_changes_nothing() {
             assert!(result.is_err(), "{link}");
         }
         assert!(volume.write(&mut fs, &file, 0, b"x", TIME).is_err());
+        volume.flush(&mut fs).expect("flush");
         let fat = Fat::new(&mut fs).expect("open the volume");
         let file = fat.open(&mut fs, "file").expect("the file is there");
         assert_eq!(file.file_size(), 4096);
@@ -275,7 +282,44 @@ fn entries_of_all_widths_cross_sectors() {
     let file = volume.create_file(&mut fs, "file", TIME).expect("create");
     volume.write(&mut fs, &file, 0, &data, TIME).expect("write");
     volume.finish(&mut fs).expect("finish");
+    volume.flush(&mut fs).expect("flush");
     let found = check(fs.get_ref());
     assert!(found.files["/file"] == data);
     assert_eq!(found.lost, 0);
+}
+
+/// Two files that grow in turns do not take turns with the clusters.
+#[test]
+fn files_that_grow_together_stay_in_a_few_pieces() {
+    let mut fs = Cursor::new(FAT16.build());
+    let mut volume = FatWriter::new(&mut fs, checked_locks()).expect("open for writes");
+    let paths = ["one", "two"];
+    let files = paths.map(|path| volume.create_file(&mut fs, path, TIME).expect("create"));
+    let size = 1024;
+    for index in 0..150 {
+        for (file, seed) in files.iter().zip(1..) {
+            let data = pattern(seed, size);
+            let offset = index * size as u64;
+            volume
+                .write(&mut fs, file, offset, &data, TIME)
+                .expect("write");
+        }
+    }
+    drop(files);
+    // What nobody used is free for the next file.
+    let free = volume.free_clusters();
+    volume.finish(&mut fs).expect("finish");
+    assert_eq!(volume.free_clusters(), free);
+    assert_eq!(check(fs.get_ref()).lost, 0);
+    for path in paths {
+        let fat = Fat::new(&mut fs).expect("open the volume");
+        let file = fat.open(&mut fs, path).expect("open the file");
+        let mut cluster = file.first_cluster().expect("a cluster");
+        let mut pieces = 1;
+        while let Some(next) = fat.next_cluster(&mut fs, cluster).expect("the next one") {
+            pieces += u32::from(next != cluster + 1);
+            cluster = next;
+        }
+        assert!(pieces <= 10, "{path} has {pieces} pieces");
+    }
 }

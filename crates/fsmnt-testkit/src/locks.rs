@@ -1,8 +1,9 @@
 //! Locks that check how a volume uses them.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::ops::Range;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Condvar, Mutex, PoisonError};
 
 use fsmnt_parser_core::io::{ReadAt, Result, WriteAt};
@@ -12,6 +13,9 @@ thread_local! {
     /// The locks of this thread, with one bit for each rank. It needs no allocation,
     /// so it does not change what a test counts.
     static HELD: Cell<u8> = const { Cell::new(0) };
+
+    /// What waits for a moment of this thread without a lock. See [`at_unlock`].
+    static PAUSE: RefCell<Option<Pause>> = const { RefCell::new(None) };
 }
 
 const fn bit(rank: LockRank) -> u8 {
@@ -31,6 +35,65 @@ pub fn checked_locks() -> Locks {
             changed: Condvar::new(),
         })?;
         Ok(lock)
+    })
+}
+
+/// A thread that stops at one of its unlocks.
+struct Pause {
+    /// The unlocks before that one.
+    left: usize,
+    reached: Sender<()>,
+    /// Nobody sends. The other end is gone when the thread can go on.
+    end: Receiver<()>,
+}
+
+fn pause() {
+    let now = PAUSE.with_borrow_mut(|pause| {
+        let left = &mut pause.as_mut()?.left;
+        if *left == 0 {
+            return pause.take();
+        }
+        *left -= 1;
+        None
+    });
+    if let Some(pause) = now {
+        pause.reached.send(()).expect("the other thread waits");
+        // The result is always an error, because the sender only goes away.
+        let _ = pause.end.recv();
+    }
+}
+
+/// Runs `operation`, and all of `other` in between, in another thread: after the unlock
+/// `number` of `operation`, from 0, that leaves it without a lock. Returns whether
+/// `operation` has so many.
+///
+/// A system can stop a thread there for any time. Open the volume with
+/// [`checked_locks`], and try each number until the result is `false`. Then no order of
+/// the two is left to chance.
+///
+/// # Panics
+///
+/// Panics if `operation` or `other` panics.
+pub fn at_unlock(number: usize, operation: impl FnOnce(), other: impl FnOnce() + Send) -> bool {
+    let (reached, start) = channel();
+    let (done, end) = channel();
+    std::thread::scope(|scope| {
+        let other = scope.spawn(move || {
+            let _done = done;
+            let is_reached = start.recv().is_ok();
+            if is_reached {
+                other();
+            }
+            is_reached
+        });
+        PAUSE.set(Some(Pause {
+            left: number,
+            reached,
+            end,
+        }));
+        operation();
+        PAUSE.set(None);
+        other.join().expect("the other thread")
     })
 }
 
@@ -69,6 +132,9 @@ impl CheckedLock {
         give(&mut self.state.lock().unwrap_or_else(PoisonError::into_inner));
         self.changed.notify_all();
         HELD.set(HELD.get() & !bit(self.rank));
+        if HELD.get() == 0 {
+            pause();
+        }
     }
 }
 
@@ -190,6 +256,26 @@ mod tests {
         let (file, metadata) = (lock(LockRank::File), lock(LockRank::Metadata));
         let _metadata = metadata.share();
         let _file = file.share();
+    }
+
+    #[test]
+    fn another_thread_runs_after_each_unlock() {
+        let (file, metadata) = (lock(LockRank::File), lock(LockRank::Metadata));
+        let change = || {
+            drop((file.lock(), metadata.lock()));
+            *file.lock() += 1;
+        };
+        let seen = Mutex::new(Vec::new());
+        let look = || {
+            seen.lock()
+                .expect("lock")
+                .push((*file.share(), *metadata.share()));
+        };
+        let mut number = 0;
+        while at_unlock(number, change, look) {
+            number += 1;
+        }
+        assert_eq!(*seen.lock().expect("lock"), [(0, 0), (2, 0)]);
     }
 
     #[test]

@@ -4,6 +4,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use fsmnt_parser_core::io::ReadAt;
+use fsmnt_parser_core::is_checksum;
 use fsmnt_parser_core::memory::{OutOfMemory, try_push, try_zeroed};
 
 use super::VhdError;
@@ -274,7 +275,7 @@ pub(super) fn checksum(bytes: &[u8], offset: usize) -> u32 {
 }
 
 fn check_checksum(bytes: &[u8], offset: usize, structure: &'static str) -> Result<(), VhdError> {
-    if be_u32(bytes, offset) != checksum(bytes, offset) {
+    if !is_checksum(checksum(bytes, offset), be_u32(bytes, offset)) {
         return Err(VhdError::InvalidChecksum { structure });
     }
     Ok(())

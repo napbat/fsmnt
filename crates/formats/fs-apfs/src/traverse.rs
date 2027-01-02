@@ -43,6 +43,7 @@ pub struct Volume {
     omap: Omap,
     /// Object id of the volume's snapshot-metadata tree.
     snap_meta_tree_oid: Oid,
+    is_snap_meta_tree_physical: bool,
     /// Object id of the volume's integrity-metadata object; zero when
     /// the volume is not sealed.
     integrity_meta_oid: Oid,
@@ -91,6 +92,7 @@ impl Volume {
             cmp,
             omap,
             snap_meta_tree_oid: superblock.snap_meta_tree_oid,
+            is_snap_meta_tree_physical: superblock.is_snap_meta_tree_physical,
             integrity_meta_oid: superblock.integrity_meta_oid,
             fext_tree_oid: superblock.fext_tree_oid,
             xid,
@@ -121,19 +123,18 @@ impl Volume {
     ///
     /// Propagates snapshot-metadata-tree walk and parsing errors.
     pub fn snapshots<T: Read + Seek>(&self, reader: &mut T) -> Result<Vec<Snapshot>> {
-        let tree = Catalog::new(
-            self.snap_meta_tree_oid,
-            self.omap.clone(),
-            self.block_size,
-            self.xid,
-        );
+        let (root, block_size) = (self.snap_meta_tree_oid, self.block_size);
+        let tree = if self.is_snap_meta_tree_physical {
+            Catalog::physical(root, block_size)
+        } else {
+            Catalog::new(root, self.omap.clone(), block_size, self.xid)
+        };
         Snapshot::list(&tree, reader)
     }
 
     /// Opens `snapshot` as a read-only point-in-time [`Volume`] view.
     ///
-    /// The snapshot's volume superblock locates its own object map and
-    /// root file-system tree; the catalog is bound to the snapshot's
+    /// The snapshot's volume superblock locates its root file-system tree; the catalog is bound to the snapshot's
     /// transaction id, so catalog, extent, and metadata lookups resolve
     /// the snapshot state — including files since deleted from the live
     /// volume.
@@ -148,8 +149,8 @@ impl Volume {
     ) -> Result<Self> {
         let sb_block = read_block(reader, self.block_size, snapshot.sblock_oid)?;
         let superblock = ApfsSuperblock::parse(&sb_block)?;
-        let omap_block = read_block(reader, self.block_size, superblock.omap_oid.0)?;
-        let omap = Omap::parse(&omap_block)?;
+        // The object map of the volume has the versions of all snapshots.
+        let omap = self.omap.clone();
         let xid = Xid(snapshot.xid);
         let catalog = Catalog::new(superblock.root_tree_oid, omap.clone(), self.block_size, xid);
         Ok(Self {
@@ -158,6 +159,7 @@ impl Volume {
             cmp: self.cmp,
             omap,
             snap_meta_tree_oid: superblock.snap_meta_tree_oid,
+            is_snap_meta_tree_physical: superblock.is_snap_meta_tree_physical,
             integrity_meta_oid: superblock.integrity_meta_oid,
             fext_tree_oid: superblock.fext_tree_oid,
             xid,
@@ -416,7 +418,7 @@ mod tests {
     use super::*;
     use crate::catalog::{JObjType, OBJ_TYPE_SHIFT};
     use crate::directory::J_DREC_LEN_MASK;
-    use crate::test_image::{BLK, catalog_at, catalog_leaf, omap_phys, omap_tree, volume_image};
+    use crate::test_image::{BLK, catalog_at, catalog_leaf, omap_phys, omap_tree_of, volume_image};
     use crate::types::{Oid, Xid};
     use fsmnt_parser_core::traverse::{FsIdSet, walk_dir};
     use fsmnt_testkit::Cursor;
@@ -455,6 +457,7 @@ mod tests {
             },
             omap,
             snap_meta_tree_oid: Oid(0),
+            is_snap_meta_tree_physical: false,
             integrity_meta_oid: Oid(0),
             fext_tree_oid: Oid(0),
             xid: Xid(1),
@@ -545,27 +548,31 @@ mod tests {
     }
 
     /// Builds a volume whose snapshot-metadata tree holds `snaps`, and an
-    /// image carrying — for each snapshot — its superblock, object map, and
-    /// a catalog leaf with one file `deleted.txt` (object id 11).
+    /// image carrying — for each snapshot — its superblock and a catalog leaf
+    /// with one file `deleted.txt` (object id 11). The object map has both, as on a
+    /// real volume, and the superblock of a snapshot names none.
     fn volume_with_snapshots(snaps: &[(u64, &str)]) -> (Volume, Cursor<Vec<u8>>) {
         // Blocks 0..3: the snapshot-metadata tree. Each snapshot then adds
-        // four blocks: superblock, omap, omap tree, catalog leaf.
+        // two blocks: superblock, catalog leaf.
         let records: Vec<(Vec<u8>, Vec<u8>)> = snaps
             .iter()
             .enumerate()
             .map(|(i, &(xid, name))| {
-                let sblock = 3 + (i as u64) * 4;
+                let sblock = 3 + (i as u64) * 2;
                 snap_metadata_record(xid, name, sblock)
             })
             .collect();
-        let mut image = omap_phys(1); // block 0: snap-meta omap
-        image.extend(omap_tree(300, 2)); // block 1: snap-meta omap tree -> block 2
+        let mut places: Vec<_> = (4..)
+            .step_by(2)
+            .zip(snaps)
+            .map(|(leaf, &(xid, _))| (200, xid, leaf))
+            .collect();
+        places.push((300, 1, 2));
+        let mut image = omap_phys(1); // block 0: omap
+        image.extend(omap_tree_of(&places)); // block 1: its tree
         image.extend(catalog_leaf(&records)); // block 2: snap-meta leaf
-        for (i, _) in snaps.iter().enumerate() {
-            let base = 3 + (i as u64) * 4;
-            image.extend(apfs_superblock(base + 1, 200)); // superblock
-            image.extend(omap_phys(base + 2)); // snapshot omap
-            image.extend(omap_tree(200, base + 3)); // omap tree -> catalog leaf
+        for _ in snaps {
+            image.extend(apfs_superblock(0, 200)); // superblock
             image.extend(catalog_leaf(&[drec(2, "deleted.txt", 11, 8)]));
         }
         let omap = Omap::parse(&image[..BLK]).unwrap();
@@ -579,6 +586,7 @@ mod tests {
             },
             omap,
             snap_meta_tree_oid: Oid(300),
+            is_snap_meta_tree_physical: false,
             integrity_meta_oid: Oid(0),
             fext_tree_oid: Oid(0),
             xid: Xid(1),
@@ -721,6 +729,7 @@ mod tests {
             },
             omap,
             snap_meta_tree_oid: Oid(0),
+            is_snap_meta_tree_physical: false,
             integrity_meta_oid: Oid(0),
             fext_tree_oid: Oid(0),
             xid: Xid(1),

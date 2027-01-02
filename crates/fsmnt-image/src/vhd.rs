@@ -56,6 +56,10 @@ pub enum VhdError {
     /// A structure or a block is outside of the file.
     #[error("VHD structure offset or length is outside the container")]
     OutOfBounds,
+    /// Two blocks, or a block and a structure, have the same place in the file. It can be
+    /// read, but a change of one would damage the other.
+    #[error("VHD blocks or structures overlap, so the file cannot be changed")]
+    Overlap,
 }
 
 /// A fixed, a dynamic or a differencing VHD file.
@@ -109,7 +113,13 @@ impl<R: ReadAt> VhdLayer<R> {
             (None, None)
         } else {
             let header = DynamicHeader::load(&reader, &footer, file_length)?;
-            let blocks = BlockTable::load(&reader, &header, footer.current_size, file_length)?;
+            let blocks = BlockTable::load(
+                &reader,
+                &header,
+                footer.data_offset,
+                footer.current_size,
+                file_length,
+            )?;
             let parent = if footer.disk_type == DiskType::Differencing {
                 Some(Parent {
                     unique_id: header.parent_unique_id,
@@ -180,6 +190,8 @@ impl<R: ReadAt> ImageLayer for VhdLayer<R> {
 
 /// The blocks of a dynamic or a differencing disk.
 struct BlockTable {
+    /// Where the dynamic header starts.
+    header_offset: u64,
     block_size: u64,
     /// Where the table starts. It has the sector of each block.
     table_offset: u64,
@@ -196,6 +208,7 @@ impl BlockTable {
     fn load(
         reader: &impl ReadAt,
         header: &DynamicHeader,
+        header_offset: u64,
         disk_length: u64,
         file_length: u64,
     ) -> Result<Self, ImageError> {
@@ -221,6 +234,7 @@ impl BlockTable {
         let sectors = header.block_size.div_ceil(format::SECTOR_SIZE_U32);
         let bitmap_length = (sectors.div_ceil(8)).next_multiple_of(format::SECTOR_SIZE_U32);
         let table = Self {
+            header_offset,
             block_size,
             table_offset: header.table_offset,
             count,

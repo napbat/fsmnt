@@ -9,7 +9,7 @@ use fs_ntfs::{
 };
 use fsmnt_parser_core::io::{Read, ReadAt, ReadCursor, Seek};
 use fsmnt_parser_core::memory::{OutOfMemory, TryMap, try_collect, try_push, try_to_string};
-use fsmnt_vfs::{DeletedContent, DeletedFile, FsError, FsResult, Progress};
+use fsmnt_vfs::{DeletedContent, DeletedEvidence, DeletedFile, FsError, FsResult, Progress};
 
 use super::{NtfsNode, ntfs_time_to_datetime, readable};
 use crate::adapter::{AtPath, with_read_ahead};
@@ -122,6 +122,7 @@ fn describe<R: Read + Seek>(
         size: file.logical_size,
         modified: file.modified.and_then(ntfs_time_to_datetime),
         content: content(file),
+        evidence: DeletedEvidence::Last,
     })
 }
 
@@ -258,5 +259,5 @@ pub(super) fn open<R: Read + Seek>(
         .to_attribute()
         .and_then(|attribute| attribute.value(reader)?.into_owned(reader))
         .at(&deleted.path)?;
-    Ok((NtfsNode(record), data))
+    Ok((NtfsNode::new(record), data))
 }

@@ -22,7 +22,7 @@ use crate::indexes::{NtfsIndexEntryKey, NtfsIndexEntryType};
 use crate::io::{Read, Seek};
 use crate::ntfs::Ntfs;
 use crate::structured_values::NtfsIndexRoot;
-use crate::types::NtfsPosition;
+use crate::types::{NtfsPosition, Vcn};
 
 /// Maximum allowed B-tree depth for index traversal.
 ///
@@ -135,6 +135,10 @@ where
         })
     }
 
+    pub(crate) fn ntfs(&self) -> &'n Ntfs {
+        self.ntfs
+    }
+
     /// Returns an [`NtfsIndexEntries`] iterator to perform an in-order traversal of this index.
     ///
     /// The returned iterator borrows from this index via `'i`.
@@ -142,6 +146,23 @@ where
     #[must_use]
     pub fn entries<'i>(&'i self) -> NtfsIndexEntries<'n, 'i, E> {
         NtfsIndexEntries::new(self)
+    }
+
+    /// Does the same as [`entries`](Self::entries), but begins with the first entry for which
+    /// `is_after` returns `true`. This function must return `true` for all entries after that
+    /// one. The walk to it reads one node for each level.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the index is malformed or cannot be read.
+    pub fn entries_from<'i, T: Read + Seek>(
+        &'i self,
+        fs: &mut T,
+        is_after: impl for<'k> Fn(&<E::KeyType as NtfsIndexEntryKey>::Ref<'k>) -> bool,
+    ) -> Result<NtfsIndexEntries<'n, 'i, E>> {
+        let mut entries = NtfsIndexEntries::new(self);
+        entries.walk.skip(self, fs, is_after)?;
+        Ok(entries)
     }
 
     /// Consumes this index and returns an [`NtfsOwnedIndexEntries`]
@@ -190,7 +211,7 @@ where
     fn read_subnode<T: Read + Seek>(
         &self,
         fs: &mut T,
-        vcn: crate::types::Vcn,
+        vcn: Vcn,
         buffer: &mut Vec<u8>,
     ) -> Result<IndexNodeCursor<E>> {
         let alloc = self
@@ -275,6 +296,64 @@ where
         }
     }
 
+    /// Moves a walk that did not begin to the first entry for which `is_after` is true.
+    fn skip<T: Read + Seek>(
+        &mut self,
+        index: &NtfsIndex<'_, E>,
+        fs: &mut T,
+        is_after: impl for<'k> Fn(&<E::KeyType as NtfsIndexEntryKey>::Ref<'k>) -> bool,
+    ) -> Result<()> {
+        loop {
+            let (cursor, data) = match self.levels.last_mut() {
+                Some(level) => (&mut level.cursor, &level.data),
+                None => (&mut self.root, &index.root_data),
+            };
+            let before = cursor.clone();
+            let Some(entry_range) = cursor.next(data) else {
+                return Ok(());
+            };
+            let entry_range = entry_range?;
+            let entry = entry_range.to_entry(data)?;
+            let key = entry.key_ref().transpose()?;
+            // The entries below this one come before it, so the walk skips them too.
+            if key.as_ref().is_some_and(|key| !is_after(key)) {
+                continue;
+            }
+            let has_key = key.is_some();
+            drop(key);
+            let Some(subnode) = entry.subnode_vcn().transpose()? else {
+                *cursor = before;
+                return Ok(());
+            };
+            self.enter(index, fs, subnode, has_key.then_some(entry_range))?;
+        }
+    }
+
+    /// Goes to the first entry of a node below the current one. `following` comes after it.
+    fn enter<T: Read + Seek>(
+        &mut self,
+        index: &NtfsIndex<'_, E>,
+        fs: &mut T,
+        subnode: Vcn,
+        following: Option<IndexEntryRange<E>>,
+    ) -> Result<()> {
+        // The Index Root is a level, too.
+        if self.levels.len() + 1 >= MAX_INDEX_DEPTH {
+            return Err(NtfsError::IndexBTreeTooDeep {
+                position: index.index_root_position,
+                max_depth: MAX_INDEX_DEPTH,
+            });
+        }
+        let mut data = core::mem::take(&mut self.spare);
+        let cursor = index.read_subnode(fs, subnode, &mut data)?;
+        let level = TreeLevel {
+            data,
+            cursor,
+            following,
+        };
+        Ok(try_push(&mut self.levels, level)?)
+    }
+
     /// Returns the next entry of `index`, which is the same for each call.
     fn next<'a, T>(
         &'a mut self,
@@ -322,23 +401,9 @@ where
                 // Does this entry have a subnode that needs to be iterated first?
                 if let Some(subnode_vcn) = entry.subnode_vcn() {
                     let subnode_vcn = iter_try!(subnode_vcn);
-                    // The Index Root is a level, too.
-                    if self.levels.len() + 1 >= MAX_INDEX_DEPTH {
-                        return Some(Err(NtfsError::IndexBTreeTooDeep {
-                            position: index.index_root_position,
-                            max_depth: MAX_INDEX_DEPTH,
-                        }));
-                    }
-
-                    let mut data = core::mem::take(&mut self.spare);
-                    let cursor = iter_try!(index.read_subnode(fs, subnode_vcn, &mut data));
-                    let level = TreeLevel {
-                        data,
-                        cursor,
-                        // This entry comes after the subnode lexicographically.
-                        following: has_key.then_some(entry_range),
-                    };
-                    iter_try!(try_push(&mut self.levels, level));
+                    // This entry comes after the subnode lexicographically.
+                    let following = has_key.then_some(entry_range);
+                    iter_try!(self.enter(index, fs, subnode_vcn, following));
                 } else if has_key {
                     // There is no subnode, this is not the empty "last entry",
                     // and the entry has a valid key — yield it.

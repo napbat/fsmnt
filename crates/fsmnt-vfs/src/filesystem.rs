@@ -437,6 +437,17 @@ pub trait TargetFilesystem: Send + Sync {
         read_directories(self, progress)
     }
 
+    /// Return in how many places a directory with one
+    /// [`file_id`](crate::FsEntry::file_id) can be.
+    ///
+    /// Directories of a damaged volume can hold each other, and then they have paths without
+    /// an end, and more of them than any computer can list. A walk over all directories uses
+    /// this number to stop. With `None`, which is the default, directories with one number
+    /// can be different ones, as on a host with several volumes.
+    fn directory_places(&self) -> Option<usize> {
+        None
+    }
+
     /// Find the files that are deleted, but that the filesystem still describes.
     ///
     /// `progress` works as for [`tree_with_progress`](Self::tree_with_progress).

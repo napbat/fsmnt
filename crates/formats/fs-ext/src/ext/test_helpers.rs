@@ -41,6 +41,7 @@ impl Ext {
             prj_quota_inum: 0,
             is_64bit: false,
             uuid: [0u8; 16],
+            volume_name: [0; 16],
             hash_seed: [0u32; 4],
             default_hash_version: 1,
             unsigned_hash: false,

@@ -64,7 +64,7 @@ fn attributes_and_times_survive() {
     let change = MetadataChange {
         created: Some(time),
         modified: Some(time),
-        // FAT cannot store this time, so it keeps the old one.
+        // FAT cannot store this time, so it takes the nearest one.
         accessed: Utc.timestamp_opt(0, 0).single(),
         readonly: Some(true),
         hidden: Some(true),
@@ -77,11 +77,11 @@ fn attributes_and_times_survive() {
         } else {
             fs.create_directory(path).expect("create a directory");
         }
-        let before = fs.metadata(path).expect("read the metadata");
         fs.set_metadata(path, &change).expect("change it");
         let after = fs.metadata(path).expect("read the metadata");
         assert_eq!((after.created, after.modified), (Some(time), Some(time)));
-        assert_eq!(after.accessed, before.accessed);
+        let first = Utc.with_ymd_and_hms(1980, 1, 1, 0, 0, 0).single();
+        assert_eq!(after.accessed, first);
         assert_eq!(
             (after.readonly, after.hidden, after.system),
             (true, true, false)

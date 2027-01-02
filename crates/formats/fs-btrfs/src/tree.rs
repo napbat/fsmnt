@@ -155,9 +155,14 @@ impl BlockHeader {
         checksum_type: ChecksumType,
         sector_size: u32,
     ) -> Result<Self> {
-        let malformed = BtrfsError::MalformedTreeBlock { logical };
+        Self::verify(data, logical, checksum_type)?;
+        Self::parse_verified(data, logical, expected_level, tree_uuids, sector_size)
+    }
+
+    /// Validates the checksum of a complete block.
+    pub(crate) fn verify(data: &[u8], logical: u64, checksum_type: ChecksumType) -> Result<()> {
         if data.len() < HEADER_SIZE {
-            return Err(malformed);
+            return Err(BtrfsError::MalformedTreeBlock { logical });
         }
         if !checksum_type.verify(&data[..32], &data[32..]) {
             return Err(BtrfsError::InvalidChecksum {
@@ -165,6 +170,18 @@ impl BlockHeader {
                 logical,
             });
         }
+        Ok(())
+    }
+
+    /// Validates all of a block that [`verify`](Self::verify) accepted.
+    pub(crate) fn parse_verified(
+        data: &[u8],
+        logical: u64,
+        expected_level: u8,
+        tree_uuids: &[[u8; 16]],
+        sector_size: u32,
+    ) -> Result<Self> {
+        let malformed = BtrfsError::MalformedTreeBlock { logical };
         let Ok(raw) = RawTreeHeader::ref_from_bytes(&data[..HEADER_SIZE]) else {
             return Err(malformed);
         };

@@ -22,12 +22,12 @@ required, and nothing is ever written back to an image or a device.
 | NTFS         | NTFS 3.x, as used from Windows 2000 through Windows 11           |
 | FAT12/16/32  |                                                                  |
 | exFAT        |                                                                  |
-| ext2/3/4     | fscrypt decryption with `--fscrypt-key` (Android FBE) and fs-verity; journal and orphan replay applied as overlays, never to the source |
-| APFS         | containers with multiple volumes, selectable by name, role, or index |
+| ext2/3/4     | fscrypt decryption with `--fscrypt-key` (Android FBE) and fs-verity; journal and orphan replay applied as overlays, and to the image only with `--read-write --repair` |
+| APFS         | containers with multiple volumes, selectable by name, role, or index; no macOS has checked what `--read-write --unproven-writes` makes |
 | Btrfs        | subvolumes, single/DUP/RAID0/1/1C3/1C4/10/5/6 profiles, zlib/LZO/Zstd compression, seed devices |
 | F2FS         | the filesystem of most Android phones: fscrypt decryption with `--fscrypt-key`, LZO/LZ4/Zstd compression, several devices; files that `fsync` wrote before an unclean stop are recovered in memory |
-| QNX6         | Power-Safe filesystems in either byte order; newest valid superblock snapshot selected automatically |
-| BitLocker    | unlocks to the NTFS volume inside (recovery password or `.BEK`)  |
+| QNX6         | Power-Safe filesystems in either byte order; newest valid superblock snapshot selected automatically; no QNX system has checked what `--read-write` makes |
+| BitLocker    | NTFS, FAT or exFAT inside, also on a BitLocker To Go drive; all ciphers of Windows 7 and later; unlocks with a recovery password, a `.BEK` file, or the clear key of a suspended volume |
 
 Partition tables (GPT and MBR, including extended/logical MBR partitions) and
 bare unpartitioned filesystems are both handled, and filesystem type is
@@ -39,9 +39,45 @@ The `fsmnt` program never writes to a drive, and it writes to an image only if t
 mount has `--read-write`. Without that option it opens each source read-only, and
 the volume is presented write-protected (Dokan `WRITE_PROTECT`, FUSE `ro`).
 `--read-write` takes a host directory, or a raw image or a fixed VHD with FAT12,
-FAT16, FAT32 or exFAT. Two points that matter for evidence handling:
+FAT16, FAT32, exFAT, ext2, ext3, ext4, NTFS, QNX6 or APFS. If the volume needs a repair before the
+first change, the mount fails, unless `--repair` permits it. For ext, the repair replays
+the journal and removes the files that were open without a name. For QNX6, the repair
+replaces a damaged superblock with a copy of the other one, and the last changes before
+the damage can be lost.
 
-- **Journals are never replayed onto the source.** If an ext volume has a
+With `--read-write`, an APFS volume also needs `--unproven-writes`, because no macOS has
+checked the result. The tools of Linux have: `apfsck` and the kernel module `linux-apfs-rw`.
+Keep a copy of the image. An encrypted or sealed volume, a Fusion drive, a container above
+about 3 TB and one with unfinished work of macOS are refused. A container that the last
+program did not close needs `--repair`, which goes on from its last checkpoint. Files that
+macOS compressed do not change.
+
+With `--read-write`, an ext volume is refused if the superblock has recorded errors, or if
+it has `bigalloc`, `quota`, `project`, `mmp` or an external journal. Encrypted files,
+fs-verity files and immutable files do not change, and neither do the names in encrypted
+or casefolded directories. A change is safe from a stop of the system after a flush, which
+the mount does every 5 seconds. On a volume without a journal, run `e2fsck` after such a
+stop.
+
+With `--read-write`, an NTFS volume is refused if a change could damage it, and the message
+says what to do:
+
+- The volume is dirty: run `chkdsk /f` on it first.
+- Windows sleeps on it (hibernation, or a shutdown with fast startup): start that Windows, and
+  shut it down fully with `shutdown /s /t 0`.
+- Its log has changes that are not on the volume: attach it to Windows, which writes them.
+- The version is not 3.0 or 3.1, or its `$MFT` needs more than one
+  file record.
+
+Files that NTFS compresses or encrypts do not change, but they can move and go. New files get
+the security descriptor that Windows would give them. The owner and the rights of Unix are
+stored as WSL stores them. The mount marks the volume as dirty and empties its log before the
+first change, and marks it as clean at the end. So run `chkdsk /f` after a stop of the system
+in between. Checkers of Linux accept the result; nobody has run `chkdsk` on it yet.
+
+Two points that matter for evidence handling:
+
+- **A mount that reads never replays a journal onto the source.** If an ext volume has a
   dirty journal (`INCOMPAT_RECOVER`) or pending orphans
   (`RO_COMPAT_ORPHAN_PRESENT`), the recovery is computed into an
   in-memory overlay and reads are served through it; the image bytes —
@@ -263,6 +299,29 @@ name that this system could not have, and each entry that it could not read
 completely.
 `fsmnt::extract` does the same in a program.
 
+A copy on another system loses the owner, the rights and the attributes of a file.
+`--metadata` keeps them in a file of their own:
+
+```sh
+fsmnt extract disk.img --partition 2 --to ./copy --metadata copy.jsonl
+```
+
+The file has one line of JSON for each entry, also for the links, devices and pipes
+that the copy does not have:
+
+- `path` is the path in the filesystem, and `copy` the one of the copy or `null`.
+- `type`, `mode`, `uid`, `gid`, `links`, `device` (major and minor number), `file_id`,
+  and the times `created`, `modified`, `accessed` and `changed`. `null` means that the
+  filesystem has no such value. If fsmnt does not read a value that can exist, its key
+  is also in `unknown`.
+- `link_target`, `attributes` (extended attributes, with the access lists of POSIX),
+  `streams` (named streams of NTFS) and `security` (the security descriptor of
+  Windows). Each value has its `size_bytes`, and one of `text`, `hex` and `file`.
+- `errors` tells what could not be read.
+
+A value with more than 1,024 bytes is in a file of the directory `copy.jsonl.data`, and
+`file` is its name. The command replaces neither the file nor the directory.
+
 ### Find deleted files
 
 ```sh
@@ -270,12 +329,24 @@ fsmnt deleted 0 --partition 2 --find report                 # list them
 fsmnt deleted disk.img --find report --to ./recovered       # copy them
 ```
 
-On NTFS, the record of a deleted file stays until another file needs it. The
-command lists the files whose space no other file uses now; `--all` adds the
-rest. Free space does not prove that the content is still there: another file
-could have had the space for some time, and an SSD erases it. Look at each copy
-before you trust it. `TargetFilesystem::deleted_files` and `fsmnt::recover` do the
-same in a program.
+The command works on NTFS, ext, FAT and exFAT. It lists the files whose space no other
+file uses now; `--all` adds the rest. Free space does not prove that the content is
+still there: another file could have had the space for some time, and an SSD erases it.
+Look at each copy before you trust it.
+
+The list also tells how much the filesystem knows about the size and the place of the
+content:
+
+- `last`: both are as they were at the deletion.
+- `earlier`: they come from an older state in the journal of ext3 or ext4, so the last
+  changes can be missing. These drivers clear the inode of a deleted file, and only the
+  last files are in the journal.
+- `guessed`: a part is a guess. FAT keeps only the start of a file, and the command takes
+  the space after it. The copy is wrong if the file had more than one part.
+
+On ext2, Linux keeps the inode of a deleted file, but the name without its inode. So
+both are in the list, and nothing connects them. `TargetFilesystem::deleted_files` and
+`fsmnt::recover` do the same in a program.
 
 ### Copy a disk to an image
 
@@ -297,7 +368,9 @@ replaces a file, and the empty parts of a disk need no space in the image. With
 ```sh
 fsmnt mount ./export Z: --volname Evidence               # a host directory
 fsmnt mount ./work Z: --read-write                       # a directory that programs can change
-fsmnt mount stick.img Z: --read-write                    # a FAT or exFAT image that programs can change
+fsmnt mount stick.img Z: --read-write                    # a FAT, exFAT, ext, NTFS or QNX6 image that programs can change
+fsmnt mount mac.img Z: --read-write --unproven-writes    # an APFS image; keep a copy of it
+fsmnt mount root.img /mnt/root --read-write --repair        # an ext image that nobody closed
 fsmnt mount disk.img Z:                                  # an image that is one filesystem
 fsmnt mount disk.bin Z: --partition 3                    # one partition of a whole-disk image
 fsmnt mount evidence.E01 /mnt/evidence --partition 2
@@ -307,6 +380,17 @@ fsmnt mount sda /mnt/evidence --partition 1
 fsmnt mount disk.img /mnt/img --offset 1048576
 fsmnt mount disk.img /mnt/img --offset 1M                # the same offset, written for humans
 ```
+
+**What a volume shows beside the content** — as far as the filesystem has it and the system
+can show it:
+
+- On Linux and macOS: the owner, the group, the rights, symbolic and hard links, pipes,
+  sockets and device numbers, extended attributes and access lists. Only the user of the mount
+  and the administrator reach the volume, and they can read each file in it. The mount has
+  `nosuid` and `nodev`, so a program in an image does not get the rights of its owner.
+- On Windows: named streams (`file:stream`), security descriptors, and the number of names of a
+  file. Dokan passes no requests for links and extended attributes. So a link of a host
+  directory shows its target, and one of an image shows an empty file.
 
 **Where the filesystem is** — three answers, identical for an image and a
 drive:
@@ -404,6 +488,7 @@ say where the filesystem is are the ones of `mount`.
 fsmnt list disk.vhdx --partition 2              # an image
 fsmnt list 0 --partition 2 -o files.txt         # a live drive, into a file
 fsmnt list 0 --partition 2 --json               # with sizes, times and file numbers
+fsmnt list disk.vhdx --partition 2 --details    # with type, rights, owner, size and time
 ```
 
 A directory ends with `/`. On NTFS, the command reads the Master File Table in
@@ -411,6 +496,11 @@ one pass instead of each directory: a live volume with 8.7 million entries took
 about 10 seconds on an NVMe drive. `--all` adds the system files such as `$MFT`,
 and the files whose directory is gone; the path of such a file starts with
 `<orphan>/`. If the volume is in use, the list can miss the latest changes.
+
+`--details` puts the type and the rights, the owner, the group, the number of names, the
+size and the time of the last change before each path. `-` means that the filesystem has
+no such value, and `?` that fsmnt does not read it. With `--json`, each event has the
+object `details`. This option reads each file by itself, so it is slower.
 
 On Windows, use `--output` and not `>`: PowerShell 5 changes the encoding of
 redirected text.
@@ -850,6 +940,13 @@ fsmnt mount 0 Z: --partition 2 --bek-file startup.bek
 
 Volumes whose protection is suspended unlock via the clear key with no
 credentials.
+
+With `--read-write`, the filesystem inside can change, if `fsmnt` can write its format.
+Each write is encrypted as Windows does it, and the metadata of BitLocker never changes. A
+suspended volume stays suspended, and what you write to it is encrypted like the rest.
+`fsmnt` only reads a volume while Windows encrypts or decrypts it. It does not open a
+volume that encrypts on write, which is the state of an operating system drive before its
+encryption is complete.
 
 ### Logging
 

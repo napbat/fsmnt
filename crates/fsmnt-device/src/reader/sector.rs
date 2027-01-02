@@ -9,6 +9,7 @@ use fsmnt_parser_core::io::{self, ErrorKind, ReadAt};
 use fsmnt_parser_core::memory::{Spare, try_zeroed};
 use fsmnt_parser_core::sync::LockError;
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 use super::clamp;
 
@@ -77,7 +78,7 @@ pub struct SectorReader<S> {
 /// The bytes of one sector.
 struct Buffer {
     /// The sector, and the bytes that align it.
-    memory: Vec<u8>,
+    memory: Zeroizing<Vec<u8>>,
     /// The place of the sector in `memory`.
     place: Range<usize>,
     /// The offset of the sector, and the number of writes before the read.
@@ -86,7 +87,7 @@ struct Buffer {
 
 impl Buffer {
     fn new(sector_size: usize, alignment: usize) -> io::Result<Self> {
-        let memory = try_zeroed(sector_size + alignment - 1)?;
+        let memory = Zeroizing::new(try_zeroed(sector_size + alignment - 1)?);
         let start = bytes_before_aligned(&memory, alignment);
         Ok(Self {
             memory,

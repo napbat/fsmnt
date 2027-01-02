@@ -10,7 +10,7 @@ mod recovery;
 mod remap;
 mod scan;
 mod subvolume;
-mod validation;
+pub(crate) mod validation;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -36,9 +36,16 @@ use validation::{
     should_replace_root, should_select_primary, validate_devices, validate_tree_identity,
 };
 
-struct Device<R> {
-    reader: R,
-    superblock: Box<BtrfsSuperblock>,
+pub(crate) struct Device<R> {
+    pub(crate) reader: R,
+    pub(crate) superblock: Box<BtrfsSuperblock>,
+}
+
+/// What a writer needs from an open volume.
+pub(crate) struct Parts<R> {
+    pub(crate) devices: Vec<Device<R>>,
+    pub(crate) chunks: Vec<ChunkMapping>,
+    pub(crate) default_tree_id: u64,
 }
 
 #[inline(never)]
@@ -492,6 +499,20 @@ impl<R: ReadAt> Btrfs<R> {
                 .map(|device| device.reader),
         );
         Ok(readers)
+    }
+
+    /// Returns the devices, the newest one first, and the chunks of the volume.
+    pub(crate) fn into_parts(self) -> Result<Parts<R>> {
+        let state = *self.state;
+        let mut devices = Vec::new();
+        devices.try_reserve_exact(state.additional.len() + 1)?;
+        devices.push(state.primary);
+        devices.extend(state.additional);
+        Ok(Parts {
+            devices,
+            chunks: state.chunks,
+            default_tree_id: state.default_tree_id,
+        })
     }
 
     /// Root directory of the configured default subvolume.

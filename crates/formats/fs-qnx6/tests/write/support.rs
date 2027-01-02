@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use fs_qnx6::{Qnx6, Qnx6NewObject, qnx6_crc32};
+use fs_qnx6::{Qnx6, Qnx6NewObject, Qnx6Times, qnx6_crc32};
 use fsmnt_testkit::qnx6::{EmptyQnx6, FixtureByteOrder};
 
 pub(crate) const TIME: u32 = 1_700_000_000;
@@ -14,6 +14,11 @@ pub(crate) const NEW: Qnx6NewObject = Qnx6NewObject {
     uid: 7,
     gid: 8,
     time: TIME,
+    times: Qnx6Times {
+        created: None,
+        modified: None,
+        accessed: None,
+    },
 };
 
 pub(crate) const SMALL: EmptyQnx6 = EmptyQnx6 {

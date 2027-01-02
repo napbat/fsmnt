@@ -181,6 +181,11 @@ pub trait Format: Send + Sync {
         None
     }
 
+    /// See [`TargetFilesystem::directory_places`]. Most formats have no links to directories.
+    fn directory_places(&self) -> Option<usize> {
+        Some(1)
+    }
+
     /// See [`TargetFilesystem::deleted_files`].
     fn deleted_files(&self, _progress: &mut dyn Progress) -> FsResult<Vec<DeletedFile>> {
         Err(FsError::Unsupported("find deleted files"))
@@ -468,6 +473,10 @@ impl<F: Format> TargetFilesystem for FormatFilesystem<F> {
         self.format.read_link(&self.format.resolve(path)?, path)
     }
 
+    fn directory_places(&self) -> Option<usize> {
+        self.format.directory_places()
+    }
+
     /// NTFS, ext, Btrfs and F2FS read their tables of files instead of each
     /// directory. The progress of NTFS is the number of file records, that of
     /// ext is an estimate in bytes, and that of Btrfs and F2FS is the number of
@@ -479,9 +488,9 @@ impl<F: Format> TargetFilesystem for FormatFilesystem<F> {
         }
     }
 
-    /// Only NTFS finds deleted files. The progress is the number of file
-    /// records. A file with more than one record can miss a part of its
-    /// content.
+    /// NTFS, ext, FAT and exFAT find deleted files. The progress is the number of file
+    /// records, inodes or directories. On NTFS, a file with more than one record can miss
+    /// a part of its content.
     fn deleted_files(&self, progress: &mut dyn Progress) -> FsResult<Vec<DeletedFile>> {
         self.format.deleted_files(progress)
     }

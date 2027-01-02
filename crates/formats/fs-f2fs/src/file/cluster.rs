@@ -3,6 +3,7 @@
 use alloc::vec::Vec;
 
 use fsmnt_parser_core::bytes::le_u32;
+use fsmnt_parser_core::is_checksum;
 use fsmnt_parser_core::memory::{try_push, try_resize};
 
 use super::{FileMemory, Reader, lz4, lzo};
@@ -175,7 +176,7 @@ fn decode(
         .ok()
         .and_then(|length| data.get(..length))
         .ok_or(DecompressionFault::Truncated)?;
-    if clusters.has_checksum && checksum(data) != le_u32(header, 4) {
+    if clusters.has_checksum && !is_checksum(checksum(data), le_u32(header, 4)) {
         return Err(DecompressionFault::Checksum.into());
     }
     let actual = match clusters.algorithm {

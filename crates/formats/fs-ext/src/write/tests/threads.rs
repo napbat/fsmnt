@@ -1,10 +1,11 @@
 //! Many threads that use one volume.
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use fsmnt_parser_core::io::{ReadAt, ReadCursor};
 use fsmnt_testkit::{
-    BlockingSource, Cursor, DataSource, FailingAllocator, SharedImage, checked_locks,
+    BlockingSource, Cursor, DataSource, FailingAllocator, SharedImage, at_unlock, checked_locks,
     fail_each_allocation, stress,
 };
 
@@ -22,6 +23,9 @@ const MODE: ExtCreate = ExtCreate {
     mode: 0o644,
     uid: 0,
     gid: 0,
+    accessed: None,
+    modified: None,
+    created: None,
 };
 
 fn bytes(image: &SharedImage) -> Vec<u8> {
@@ -32,7 +36,7 @@ fn bytes(image: &SharedImage) -> Vec<u8> {
 }
 
 /// Ends the work, and checks the volume.
-fn close(volume: &ExtWriter, image: &SharedImage) {
+fn close(volume: &mut ExtWriter, image: &SharedImage) {
     volume.finish(&mut ReadCursor::new(image), NOW).unwrap();
     check(&bytes(image));
 }
@@ -41,7 +45,7 @@ fn close(volume: &ExtWriter, image: &SharedImage) {
 fn threads_that_change_their_own_files_do_not_disturb_each_other() {
     for layout in LAYOUTS {
         let image = SharedImage::new(layout.format());
-        let volume = ExtWriter::new(&mut ReadCursor::new(&image), checked_locks()).unwrap();
+        let mut volume = ExtWriter::new(&mut ReadCursor::new(&image), checked_locks()).unwrap();
         stress(6, 60, |thread, random| {
             let mut fs = ReadCursor::new(&image);
             let name = |number: usize| format!("{thread}-{number}");
@@ -71,7 +75,49 @@ fn threads_that_change_their_own_files_do_not_disturb_each_other() {
             assert!(found[..offset].iter().all(|&byte| byte == 0));
             assert!(found[offset..count] == data);
         });
-        close(&volume, &image);
+        close(&mut volume, &image);
+    }
+}
+
+/// A system can stop a thread while it frees a file. Another file can have the same inode
+/// then, and lose its name too.
+#[test]
+fn a_new_file_can_have_the_inode_of_one_that_just_became_free() {
+    for layout in [EXT2, EXT4] {
+        for number in 0.. {
+            let image = SharedImage::new(layout.format());
+            let mut fs = ReadCursor::new(&image);
+            let mut volume = ExtWriter::new(&mut fs, checked_locks()).unwrap();
+            let data = pattern(1, 3000);
+            let old = volume.create_file(&mut fs, "old", &MODE, NOW).unwrap();
+            volume.write(&mut fs, &old, 0, &data, NOW).unwrap();
+            let kept = Mutex::new(None);
+            let free = || {
+                let mut fs = ReadCursor::new(&image);
+                volume.remove_file(&mut fs, "old", NOW).unwrap();
+                drop(old);
+                volume.free_blocks(&mut fs, NOW).unwrap();
+            };
+            let replace = || {
+                let mut fs = ReadCursor::new(&image);
+                let new = volume.create_file(&mut fs, "new", &MODE, NOW).unwrap();
+                volume.write(&mut fs, &new, 0, &data, NOW).unwrap();
+                volume.create_file(&mut fs, "other", &MODE, NOW).unwrap();
+                volume.rename(&mut fs, "other", "new", true, NOW).unwrap();
+                *kept.lock().unwrap() = Some(new);
+            };
+            let is_reached = at_unlock(number, free, replace);
+            if let Some(new) = kept.into_inner().unwrap() {
+                let mut found = vec![0; data.len()];
+                volume.read(&mut fs, &new, 0, &mut found).unwrap();
+                assert!(found == data);
+            }
+            close(&mut volume, &image);
+            if !is_reached {
+                assert!(number > 2);
+                break;
+            }
+        }
     }
 }
 
@@ -81,7 +127,7 @@ fn threads_that_grow_one_file_keep_all_bytes() {
 
     for layout in [EXT2, EXT3, EXT4, LARGE_BLOCKS] {
         let image = SharedImage::new(layout.format());
-        let volume = ExtWriter::new(&mut ReadCursor::new(&image), checked_locks()).unwrap();
+        let mut volume = ExtWriter::new(&mut ReadCursor::new(&image), checked_locks()).unwrap();
         let file = volume
             .create_file(&mut ReadCursor::new(&image), "file", &MODE, NOW)
             .unwrap();
@@ -114,14 +160,14 @@ fn threads_that_grow_one_file_keep_all_bytes() {
         for number in 0..800 {
             assert!(found[number * PIECE..][..PIECE] == pattern(number, PIECE));
         }
-        close(&volume, &image);
+        close(&mut volume, &image);
     }
 }
 
 #[test]
 fn reads_see_one_state_while_others_cut_and_remove() {
     let image = SharedImage::new(EXT4.format());
-    let volume = ExtWriter::new(&mut ReadCursor::new(&image), checked_locks()).unwrap();
+    let mut volume = ExtWriter::new(&mut ReadCursor::new(&image), checked_locks()).unwrap();
     let store = |fs: &mut ReadCursor<'_, SharedImage>, file: &ExtHandle, value: u8| {
         volume
             .write(fs, file, 0, &vec![value; 30_000], NOW)
@@ -159,13 +205,13 @@ fn reads_see_one_state_while_others_cut_and_remove() {
             }
         }
     });
-    close(&volume, &image);
+    close(&mut volume, &image);
 }
 
 #[test]
 fn a_rename_is_one_step_for_other_threads() {
     let image = SharedImage::new(EXT4.format());
-    let volume = ExtWriter::new(&mut ReadCursor::new(&image), checked_locks()).unwrap();
+    let mut volume = ExtWriter::new(&mut ReadCursor::new(&image), checked_locks()).unwrap();
     for name in ["d", "e"] {
         let mut fs = ReadCursor::new(&image);
         volume.create_directory(&mut fs, name, &MODE, NOW).unwrap();
@@ -192,14 +238,14 @@ fn a_rename_is_one_step_for_other_threads() {
         };
         volume.rename(&mut fs, from, to, false, NOW).unwrap();
     });
-    close(&volume, &image);
+    close(&mut volume, &image);
 }
 
 /// Makes a volume with two files on the disk. Returns it with the handles and
 /// the place of the data of the first file in the volume.
 fn two_files(layout: Layout) -> (Vec<u8>, core::ops::Range<u64>) {
     let mut fs = Cursor::new(layout.format());
-    let volume = ExtWriter::new(&mut fs, checked_locks()).unwrap();
+    let mut volume = ExtWriter::new(&mut fs, checked_locks()).unwrap();
     for name in ["first", "second"] {
         let file = volume.create_file(&mut fs, name, &MODE, NOW).unwrap();
         volume
@@ -222,7 +268,7 @@ fn a_write_that_waits_for_the_device_stops_nobody_else() {
         let (image, place) = two_files(layout);
         let (source, gate) = BlockingSource::new(SharedImage::new(image.clone()));
         let source = DataSource::new(source, place.clone());
-        let volume = ExtWriter::new(&mut ReadCursor::new(&source), checked_locks()).unwrap();
+        let mut volume = ExtWriter::new(&mut ReadCursor::new(&source), checked_locks()).unwrap();
         let open = |name| volume.open(&mut ReadCursor::new(&source), name).unwrap();
         let (first, second) = (open("first"), open("second"));
         let write = |file: &ExtHandle, offset| {
@@ -259,7 +305,7 @@ fn a_write_that_waits_for_the_device_stops_nobody_else() {
 #[test]
 fn one_transaction_has_the_operations_of_all_threads() {
     let image = SharedImage::new(EXT4.format());
-    let volume = ExtWriter::new(&mut ReadCursor::new(&image), checked_locks()).unwrap();
+    let mut volume = ExtWriter::new(&mut ReadCursor::new(&image), checked_locks()).unwrap();
     stress(6, 5, |thread, random| {
         let mut fs = ReadCursor::new(&image);
         let name = format!("{thread}-{}", random.next());
@@ -272,7 +318,7 @@ fn one_transaction_has_the_operations_of_all_threads() {
         volume.sync(&mut ReadCursor::new(&image)).unwrap();
     });
     assert_eq!(committed(), 1);
-    close(&volume, &image);
+    close(&mut volume, &image);
 }
 
 fn is_out_of_memory(error: &ExtError) -> bool {
@@ -298,7 +344,7 @@ fn work(volume: &ExtWriter, fs: &mut Cursor<Vec<u8>>) -> crate::Result<()> {
     volume.sync(fs)?;
     volume.set_size(fs, &file, 6000, NOW)?;
     volume.create_symlink(fs, "l", [b't'; 120], &MODE, NOW)?;
-    volume.create_link(fs, "a", "d/b", NOW)?;
+    volume.create_link(fs, &file, "d/b", NOW)?;
     volume.rename(fs, "l", "d/b", true, NOW)?;
     volume.remove_file(fs, "a", NOW)?;
     volume.read(fs, &file, 0, &mut [0; 100])?;
@@ -315,7 +361,7 @@ fn an_operation_without_memory_is_an_error_and_has_no_effect() {
                 let volume = ExtWriter::new(&mut fs, checked_locks()).unwrap();
                 (volume, fs)
             },
-            |(volume, mut fs)| {
+            |(mut volume, mut fs)| {
                 let result = work(&volume, &mut fs);
                 // The writer still works, and the volume has no damage.
                 if result.is_err() {

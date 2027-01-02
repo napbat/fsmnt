@@ -35,13 +35,46 @@ impl HardLinks {
     }
 }
 
+/// Ends a walk in directories that hold each other.
+#[derive(Debug)]
+pub(crate) struct DirectoryPlaces {
+    limit: Option<usize>,
+    /// How often the walk saw each directory. A directory without a number counts as one,
+    /// because only damage takes the number away.
+    seen: TryMap<Option<u64>, usize>,
+}
+
+impl DirectoryPlaces {
+    /// `starts` is the number of directories where the walk starts. One can be in another.
+    pub(crate) fn new<F: TargetFilesystem + ?Sized>(filesystem: &F, starts: usize) -> Self {
+        let places = filesystem.directory_places();
+        Self {
+            limit: places.map(|places| places.saturating_mul(starts)),
+            seen: TryMap::default(),
+        }
+    }
+
+    /// Returns whether the walk can go into a directory.
+    pub(crate) fn enter(&mut self, file_id: Option<u64>) -> Result<bool, OutOfMemory> {
+        let Some(limit) = self.limit else {
+            return Ok(true);
+        };
+        if let Some(count) = self.seen.get_mut(&file_id) {
+            *count += 1;
+            return Ok(*count <= limit);
+        }
+        self.seen.insert(file_id, 1)
+    }
+}
+
 /// Lists each directory of `filesystem`, from the root down. The progress is
 /// the number of directories, without a total.
 ///
 /// # Errors
 ///
 /// Returns an error if the root cannot be listed, or if `progress` cancels.
-/// Another directory that cannot be listed counts as unreadable.
+/// Another directory that cannot be listed counts as unreadable, and so does one that is in
+/// more places than [`TargetFilesystem::directory_places`] permits.
 pub fn read_directories<F>(filesystem: &F, progress: &mut dyn Progress) -> FsResult<FsTree>
 where
     F: TargetFilesystem + ?Sized,
@@ -49,6 +82,7 @@ where
     let mut builder = FsTreeBuilder::new(ROOT);
     let mut last_id = ROOT;
     let mut links = HardLinks::default();
+    let mut places = DirectoryPlaces::new(filesystem, 1);
     let mut done = 0;
     let mut waiting = Vec::new();
     try_push(&mut waiting, (ROOT, String::new(), 0))?;
@@ -86,8 +120,7 @@ where
             if !entry.metadata.is_dir {
                 continue;
             }
-            // Damaged directories can hold each other.
-            if depth == MAX_DEPTH {
+            if depth == MAX_DEPTH || !places.enter(entry.file_id)? {
                 builder.add_unreadable(1);
                 continue;
             }

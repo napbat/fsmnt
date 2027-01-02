@@ -2,11 +2,15 @@
 
 use std::collections::BTreeMap;
 
+use fsmnt_device::DetectedBootSector;
 use fsmnt_testkit::{BlockingSource, DataSource, Random, stress};
-use fsmnt_vfs::{FsError, FsResult, OpenedFile, TargetFilesystem, WritableFilesystem};
+use fsmnt_vfs::{
+    FsEntry, FsEntryFlags, FsError, FsResult, OpenedFile, TargetFilesystem, WritableFilesystem,
+};
 
 use crate::images::{
-    File, Image, bytes_of, open_writable, pattern, writable_images, writable_images_with,
+    File, Image, bytes_of, open_writable, pattern, snapshot_images, writable_images,
+    writable_images_with,
 };
 use crate::threads::{open_file, read_all};
 
@@ -20,7 +24,7 @@ fn writer(volume: &dyn TargetFilesystem) -> &dyn WritableFilesystem {
 
 /// The place where `change` writes the start of `data` on a copy of the image.
 fn place_of(image: &Image, data: &[u8], change: impl FnOnce(&dyn WritableFilesystem)) -> u64 {
-    let copy = Image::new(image.name, bytes_of(image));
+    let copy = image.in_clear_text();
     let volume = open_writable(copy.kind(), copy.source.clone()).expect("open for writes");
     change(writer(&*volume));
     drop(volume);
@@ -29,6 +33,13 @@ fn place_of(image: &Image, data: &[u8], change: impl FnOnce(&dyn WritableFilesys
         content: data.to_vec(),
     };
     copy.place(&written).expect("the data is in one place")
+}
+
+/// Counts the entries of a directory without the files of the filesystem itself.
+fn count_files(volume: &dyn TargetFilesystem, path: &str) -> usize {
+    let entries = volume.read_dir(path).expect("list");
+    let is_system = |entry: &FsEntry| entry.flags.contains(FsEntryFlags::SYSTEM_FILE);
+    entries.iter().filter(|entry| !is_system(entry)).count()
 }
 
 /// Uses each operation, but no data of the first file.
@@ -48,7 +59,7 @@ fn use_other_files(volume: &dyn TargetFilesystem) {
     writer.sync_open_file(&new).expect("flush");
     writer.remove_file("below/moved").expect("remove");
     writer.remove_directory("below").expect("remove");
-    assert_eq!(volume.read_dir("").expect("list").len(), 2);
+    assert_eq!(count_files(volume, ""), 2);
     assert_eq!(volume.read(SECOND).expect("read").len(), 12_000);
 }
 
@@ -123,8 +134,35 @@ fn a_file_that_grows_stops_no_other_request() {
 }
 
 #[test]
+fn a_sync_writes_what_waits() {
+    for image in writable_images().into_iter().chain(snapshot_images()) {
+        let volume = open_writable(image.kind(), image.source.clone()).expect("open for writes");
+        let writer = writer(&*volume);
+        let content = pattern(4, 9000);
+        let file = writer.create_file("new").expect("create");
+        for (index, part) in content.chunks(700).enumerate() {
+            let offset = index as u64 * 700;
+            writer.write_open_file(&file, offset, part).expect("write");
+        }
+        // The path shows the changes before they are in the image.
+        assert!(
+            volume.read("new").expect("read") == content,
+            "{}",
+            image.name
+        );
+        writer.sync().expect("sync");
+        let other = image.open();
+        assert!(
+            other.read("new").expect("read") == content,
+            "{}",
+            image.name
+        );
+    }
+}
+
+#[test]
 fn a_new_file_has_the_metadata_of_its_entry() {
-    for image in writable_images() {
+    for image in writable_images().into_iter().chain(snapshot_images()) {
         let volume = open_writable(image.kind(), image.source.clone()).expect("open for writes");
         let file = writer(&*volume).create_file("new").expect("create");
         let found = volume.metadata("new").expect("read the metadata");
@@ -285,7 +323,8 @@ fn spoil_free_space(image: &Image) -> u64 {
     let file = writer.create_file("spoiled").expect("create");
     let length = usize::try_from(free).expect("a small volume");
     let count = writer.write_open_file(&file, 0, &vec![0xEE; length]);
-    assert_eq!(count.expect("write"), length);
+    // ext needs some of the blocks for the pointers to the other ones.
+    assert!(count.expect("write") >= length / 100 * 99);
     drop(file);
     writer.remove_file("spoiled").expect("remove");
     free
@@ -350,7 +389,7 @@ fn check_result(
             image.name
         );
     }
-    let count = ["", "directory"].map(|path| volume.read_dir(path).expect("list").len());
+    let count = ["", "directory"].map(|path| count_files(volume, path));
     // The directory itself and its two files are there from the start.
     assert_eq!(count[0] + count[1], expected.len() + 3, "{}", image.name);
 }
@@ -367,7 +406,10 @@ fn check_space(image: &Image, free: u64) {
     for directory in ["", "directory"] {
         for entry in volume.read_dir(directory).expect("list") {
             let path = format!("{directory}/{}", entry.name);
-            if !entry.metadata.is_dir && !["/first file", "directory/second file"].contains(&&*path)
+            let is_system = entry.flags.contains(FsEntryFlags::SYSTEM_FILE);
+            if !entry.metadata.is_dir
+                && !is_system
+                && !["/first file", "directory/second file"].contains(&&*path)
             {
                 writer(&*volume).remove_file(&path).expect("remove");
             }
@@ -392,8 +434,15 @@ fn threads_change_files_at_the_same_time() {
 
 #[test]
 fn no_data_is_read_or_written_under_the_lock_of_the_metadata() {
-    // The clusters are large, so the directories do not get longer.
+    // The clusters are large, so the directories do not get longer. ext and NTFS put their
+    // structures between the files, and their parsers have tests of their own.
     for image in writable_images_with(32, 4200) {
+        if matches!(
+            image.kind(),
+            DetectedBootSector::Ext | DetectedBootSector::Ntfs
+        ) {
+            continue;
+        }
         let bytes = bytes_of(&image);
         let first = File {
             path: String::new(),

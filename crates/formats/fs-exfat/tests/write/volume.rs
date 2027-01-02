@@ -1,6 +1,6 @@
 //! File data, the allocation and the marks of the volume.
 
-use fs_exfat::{ExFatError, ExFatWriter};
+use fs_exfat::{ExFat, ExFatError, ExFatWriter};
 use fsmnt_testkit::{Cursor, checked_locks};
 
 use crate::support::{
@@ -30,6 +30,7 @@ fn bytes_that_nobody_wrote_are_zeros() {
         volume
             .set_size(&mut fs, &file, 20_000, TIME)
             .expect("extend");
+        volume.flush(&mut fs).expect("flush");
         let stored = entry(&mut fs, "file");
         assert_eq!(stored.valid_data_length(), 5000, "the zeros need no writes");
 
@@ -40,6 +41,7 @@ fn bytes_that_nobody_wrote_are_zeros() {
             .read(&mut fs, &file, 0, &mut content)
             .expect("read the file");
         assert!(content[..count] == expected, "{layout:?}");
+        volume.flush(&mut fs).expect("flush");
         assert!(check(fs.get_ref()).files["/file"] == expected);
 
         // A write after the valid bytes stores the zeros before it.
@@ -48,7 +50,9 @@ fn bytes_that_nobody_wrote_are_zeros() {
             .expect("write");
         expected[9000..9003].copy_from_slice(b"end");
         volume.finish(&mut fs).expect("finish");
+        volume.flush(&mut fs).expect("flush");
         assert_eq!(entry(&mut fs, "file").valid_data_length(), 9003);
+        volume.flush(&mut fs).expect("flush");
         assert!(check(fs.get_ref()).files["/file"] == expected);
     }
 }
@@ -66,6 +70,7 @@ fn a_file_gets_a_chain_when_it_is_no_longer_contiguous() {
         volume
             .write(&mut fs, &one, 0, &data[..3 * size], TIME)
             .expect("write");
+        volume.flush(&mut fs).expect("flush");
         assert!(entry(&mut fs, "one").no_fat_chain());
         volume
             .write(&mut fs, &two, 0, &pattern(2, 2 * size), TIME)
@@ -76,16 +81,21 @@ fn a_file_gets_a_chain_when_it_is_no_longer_contiguous() {
                 .write(&mut fs, &one, offset, &data[start..start + 3 * size], TIME)
                 .expect("append");
         }
+        volume.flush(&mut fs).expect("flush");
         assert!(!entry(&mut fs, "one").no_fat_chain());
+        volume.flush(&mut fs).expect("flush");
         assert!(entry(&mut fs, "two").no_fat_chain());
+        volume.flush(&mut fs).expect("flush");
         let found = check(fs.get_ref());
         assert!(found.files["/one"] == data);
         assert_eq!(found.lost, 0);
 
         let keep = u64::try_from(4 * size).expect("small");
         volume.set_size(&mut fs, &one, keep, TIME).expect("cut");
+        volume.flush(&mut fs).expect("flush");
         assert!(check(fs.get_ref()).files["/one"] == data[..4 * size]);
         volume.set_size(&mut fs, &one, 0, TIME).expect("cut");
+        volume.flush(&mut fs).expect("flush");
         assert_eq!(entry(&mut fs, "one").first_cluster(), 0);
         volume.remove_file(&mut fs, "two").expect("remove");
         drop(two);
@@ -127,6 +137,7 @@ fn a_full_volume_keeps_what_fits() {
 
         volume.finish(&mut fs).expect("finish");
         assert_eq!(fs.get_ref()[112], 100, "percent in use");
+        volume.flush(&mut fs).expect("flush");
         let found = check(fs.get_ref());
         assert_eq!(found.lost, 0);
         assert_eq!(found.files["/big"].len(), space);
@@ -157,6 +168,7 @@ fn a_handle_outlives_the_name() {
     volume
         .write(&mut fs, &second, 1500, b"more", TIME)
         .expect("write after the move");
+    volume.flush(&mut fs).expect("flush");
     assert_eq!(check(fs.get_ref()).files[&format!("/{name}")].len(), 1504);
 
     volume.remove_file(&mut fs, &name).expect("remove");
@@ -180,9 +192,9 @@ fn a_handle_outlives_the_name() {
     volume
         .create_file(&mut fs, &name.replace("name", "other"), TIME)
         .expect("create");
-    let count = volume.list(&directory, |mut entries| {
+    let count = volume.list(&mut fs, &directory, |mut entries, fs| {
         let mut count = 0;
-        while let Some(item) = entries.next(&mut fs) {
+        while let Some(item) = entries.next(fs) {
             item.expect("read an entry set");
             count += 1;
         }
@@ -191,6 +203,7 @@ fn a_handle_outlives_the_name() {
     assert_eq!(count.expect("list"), 2);
 
     drop((file, second, new));
+    volume.flush(&mut fs).expect("flush");
     let found = check(fs.get_ref());
     assert_eq!(found.files[&format!("/{name}")], pattern(2, 3000));
     assert_eq!(found.lost, 4);
@@ -299,6 +312,7 @@ fn a_damaged_chain_is_an_error_and_changes_nothing() {
 
         // Damage the link of the second cluster. 2 is the bitmap, whose chain
         // is too short, and 390 is a free cluster.
+        volume.flush(&mut fs).expect("flush");
         let second = entry(&mut fs, "file").first_cluster() + 2;
         let place = usize::try_from(MEDIUM.fat_offset() + second * 4).expect("small");
         let mut image = fs.into_inner();
@@ -314,5 +328,43 @@ fn a_damaged_chain_is_an_error_and_changes_nothing() {
         assert!(volume.write(&mut fs, &file, 0, b"x", TIME).is_err());
         volume.finish(&mut fs).expect("finish");
         assert!(*fs.get_ref() == image, "{link}");
+    }
+}
+
+/// Two files that grow in turns do not take turns with the clusters.
+#[test]
+fn files_that_grow_together_stay_in_a_few_pieces() {
+    let mut fs = Cursor::new(SMALL.build());
+    let mut volume = ExFatWriter::new(&mut fs, checked_locks()).expect("open for writes");
+    let paths = ["one", "two"];
+    let files = paths.map(|path| volume.create_file(&mut fs, path, TIME).expect("create"));
+    let size = 1024;
+    for index in 0..80 {
+        for (file, seed) in files.iter().zip(1..) {
+            let data = pattern(seed, size);
+            let offset = index * size as u64;
+            volume
+                .write(&mut fs, file, offset, &data, TIME)
+                .expect("write");
+        }
+    }
+    drop(files);
+    // What nobody used is free for the next file.
+    let free = volume.free_clusters();
+    volume.finish(&mut fs).expect("finish");
+    assert_eq!(volume.free_clusters(), free);
+    assert_eq!(check(fs.get_ref()).lost, 0);
+    for path in paths {
+        let set = entry(&mut fs, path);
+        let exfat = ExFat::new(&mut fs).expect("open the volume");
+        let mut cluster = set.first_cluster();
+        let mut pieces = 1;
+        if !set.no_fat_chain() {
+            while let Some(next) = exfat.next_cluster(&mut fs, cluster).expect("the next one") {
+                pieces += u32::from(next != cluster + 1);
+                cluster = next;
+            }
+        }
+        assert!(pieces <= 10, "{path} has {pieces} pieces");
     }
 }

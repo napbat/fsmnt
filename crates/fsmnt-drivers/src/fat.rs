@@ -13,20 +13,22 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use fs_fat::{Fat, FatAttributes, FatDirEntries, FatDirEntry, FatError, FatFileValue, FatTime};
 use fsmnt_device::DetectedBootSector;
 use fsmnt_driver_api::{FilesystemDriver, FilesystemOpenOptions};
 use fsmnt_parser_core::io::{Read, ReadAt, ReadCursor, Seek, WriteAt};
 use fsmnt_parser_core::iter::FsTryIterator;
-use fsmnt_parser_core::memory::try_push;
 use fsmnt_vfs::{
-    FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, TargetFilesystem, relative_path,
+    DeletedFile, DetailMask, FsDetails, FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult,
+    ListDetail, ListOutcome, ListPosition, Progress, TargetFilesystem, VolumeInfo, relative_path,
 };
 use tracing::debug;
 
+use crate::adapter::slots::{self, SlotVisitor, TimeSteps};
 use crate::adapter::{
-    AtPath, Format, FormatFilesystem, NodeKind, fat_error, open_writable, root_metadata,
+    AtPath, Format, FormatFilesystem, ListVisitor, NodeKind, deleted_files, fat_error,
+    open_writable, root_metadata,
 };
 use crate::boot_backup;
 use crate::identity;
@@ -72,31 +74,40 @@ fn metadata_of(entry: &FatDirEntry) -> FsMetadata {
     }
 }
 
-/// Read all entries of a directory.
-fn list<T: Read + Seek>(
+/// The steps of the three times.
+const TIME_STEPS: TimeSteps = TimeSteps {
+    created: TimeDelta::milliseconds(10),
+    modified: TimeDelta::seconds(2),
+    accessed: TimeDelta::days(1),
+};
+
+/// Gives the entries of a directory to `visit`, from the slot `from` on.
+fn read_entries<T: Read + Seek>(
     mut entries: FatDirEntries<'_>,
     reader: &mut T,
-) -> Result<Vec<FsEntry>, FatError> {
-    let mut listing = Vec::new();
+    from: u32,
+    visit: &mut SlotVisitor<'_>,
+) -> Result<(), FatError> {
+    if from != 0 {
+        entries.start_at(reader, from)?;
+    }
     while let Some(entry) = entries.try_next(reader)? {
         // `.`/`..` are real on-disk entries in FAT, and the volume
         // label is filesystem metadata rather than a child.
         if entry.is_dot_or_dotdot() || entry.is_volume_id() {
             continue;
         }
-
-        let first_cluster = entry.first_cluster();
         let found = FsEntry {
             name: entry.name()?,
             flags: FsEntryFlags::empty(),
-            // Cluster 0 means "no allocation yet" (an empty file), so
-            // it identifies nothing.
-            file_id: (first_cluster != 0).then(|| u64::from(first_cluster)),
+            file_id: slots::file_id(entry.first_cluster()),
             metadata: metadata_of(&entry),
         };
-        try_push(&mut listing, found)?;
+        if visit(found, entries.position())?.is_break() {
+            break;
+        }
     }
-    Ok(listing)
+    Ok(())
 }
 
 /// The FAT part of a [`FatFilesystem`].
@@ -144,6 +155,22 @@ impl<T: ReadAt> FormatFilesystem<FatFormat<T>> {
     }
 }
 
+impl<T: ReadAt> FatFormat<T> {
+    fn read_directory(
+        &self,
+        node: Option<&FatDirEntry>,
+        path: &str,
+        from: u32,
+        visit: &mut SlotVisitor<'_>,
+    ) -> FsResult<()> {
+        let entries = match node {
+            None => self.fat.root_dir_entries(),
+            Some(entry) => self.fat.dir_entries_of(entry).at(path)?,
+        };
+        read_entries(entries, &mut ReadCursor::new(&self.reader), from, visit).at(path)
+    }
+}
+
 /// The root directory has no entry.
 impl<T: ReadAt> Format for FatFormat<T> {
     type Node = Option<FatDirEntry>;
@@ -165,11 +192,37 @@ impl<T: ReadAt> Format for FatFormat<T> {
     }
 
     fn list(&self, node: &Self::Node, path: &str) -> FsResult<Vec<FsEntry>> {
-        let entries = match node {
-            None => self.fat.root_dir_entries(),
-            Some(entry) => self.fat.dir_entries_of(entry).at(path)?,
-        };
-        list(entries, &mut ReadCursor::new(&self.reader)).at(path)
+        let mut entries = Vec::new();
+        self.read_directory(node.as_ref(), path, 0, &mut slots::keep_all(&mut entries))?;
+        Ok(entries)
+    }
+
+    fn list_from(
+        &self,
+        node: &Self::Node,
+        path: &str,
+        from: ListPosition,
+        _detail: ListDetail,
+        visit: &mut ListVisitor<'_>,
+    ) -> Option<FsResult<ListOutcome>> {
+        Some(slots::list_slots(from, visit, |from, visit| {
+            self.read_directory(node.as_ref(), path, from, visit)
+        }))
+    }
+
+    fn details(&self, node: &Self::Node, _path: &str, _want: DetailMask) -> FsResult<FsDetails> {
+        let (is_directory, cluster) = node.as_ref().map_or((true, 0), |entry| {
+            (entry.is_directory(), entry.first_cluster())
+        });
+        Ok(slots::details(is_directory, slots::file_id(cluster)))
+    }
+
+    fn volume_info(&self) -> FsResult<VolumeInfo> {
+        let label = self.fat.volume_name(&mut ReadCursor::new(&self.reader));
+        Ok(slots::volume_info(
+            label.at("/")?.unwrap_or_default(),
+            &TIME_STEPS,
+        ))
     }
 
     fn open_stream(&self, node: &Self::Node, path: &str) -> FsResult<FatFileValue> {
@@ -195,6 +248,25 @@ impl<T: ReadAt> Format for FatFormat<T> {
         buffer: &mut [u8],
     ) -> Result<usize, FatError> {
         stream.read_at(&mut ReadCursor::new(&self.reader), offset, buffer)
+    }
+
+    fn deleted_files(&self, progress: &mut dyn Progress) -> FsResult<Vec<DeletedFile>> {
+        let mut reader = ReadCursor::new(&self.reader);
+        let found = self.fat.deleted_files(&mut reader, progress).at("/")?;
+        Ok(deleted_files(found, |times| {
+            fat_time_to_datetime(times.modified)
+        })?)
+    }
+
+    fn open_deleted(&self, file: &DeletedFile) -> FsResult<(Self::Node, Self::Stream)> {
+        let mut reader = ReadCursor::new(&self.reader);
+        let opened = self.fat.open_deleted(&mut reader, file.id);
+        let (entry, stream) = opened.at(&file.path)?;
+        // Another entry can be there after a change of the volume.
+        if u64::from(entry.file_size()) != file.size {
+            return Err(FsError::with_path(FsError::NotFound, &file.path));
+        }
+        Ok((Some(entry), stream))
     }
 
     fn total_size(&self) -> Option<u64> {

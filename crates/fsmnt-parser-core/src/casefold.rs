@@ -14,7 +14,7 @@ pub fn folded(name: &str) -> impl Iterator<Item = char> + '_ {
 /// For almost each character, this is the lowercase form of its uppercase form. The
 /// exceptions are the dotless `ı`, which stays, the capital `ẞ`, whose uppercase
 /// form is not `SS`, and the Cherokee letters, which fold to uppercase.
-fn case_fold(character: char) -> impl Iterator<Item = char> {
+pub fn case_fold(character: char) -> impl Iterator<Item = char> {
     let stays = character == 'ı';
     let to_uppercase = matches!(character, '\u{13A0}'..='\u{13FD}' | '\u{AB70}'..='\u{ABBF}');
     let source = if character == 'ẞ' { 'ß' } else { character };

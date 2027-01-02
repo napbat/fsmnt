@@ -11,6 +11,8 @@ use crate::io::{self, Read, Seek, SeekFrom, Write};
 pub(super) struct Recorder {
     pub(super) inner: Cursor<Vec<u8>>,
     pub(super) writes: Vec<(u64, Vec<u8>)>,
+    /// The number of writes before each flush.
+    pub(super) flushes: Vec<usize>,
     pub(super) fail_at: Option<usize>,
 }
 
@@ -19,6 +21,7 @@ impl Recorder {
         Self {
             inner: Cursor::new(image),
             writes: Vec::new(),
+            flushes: Vec::new(),
             fail_at: None,
         }
     }
@@ -46,6 +49,7 @@ impl Write for Recorder {
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        self.flushes.push(self.writes.len());
         Ok(())
     }
 }

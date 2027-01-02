@@ -3,7 +3,9 @@
 use fsmnt_testkit::{SharedImage, count_allocations, fail_each_allocation};
 use fsmnt_vfs::{FsError, FsErrorKind, FsResult, OpenedFile, TargetFilesystem};
 
-use crate::images::{Parts, bytes_of, files, images, open_writable, pattern, writable_images};
+use crate::images::{
+    Parts, bytes_of, files, images, open_writable, pattern, snapshot_images, writable_images,
+};
 
 fn is_out_of_memory(error: &FsError) -> bool {
     error.kind() == FsErrorKind::OutOfMemory
@@ -90,7 +92,7 @@ fn change(volume: &dyn TargetFilesystem, data: &[u8]) -> FsResult<()> {
 #[test]
 fn changing_without_memory_is_an_error() {
     let data = pattern(3, 5000);
-    for image in writable_images() {
+    for image in writable_images().into_iter().chain(snapshot_images()) {
         let bytes = bytes_of(&image);
         let count = fail_each_allocation(
             || {
@@ -127,7 +129,7 @@ fn a_read_of_an_open_file_keeps_its_buffers() {
 
 #[test]
 fn a_file_without_a_handle_is_not_created() {
-    for image in writable_images() {
+    for image in writable_images().into_iter().chain(snapshot_images()) {
         let bytes = bytes_of(&image);
         fail_each_allocation(
             || {

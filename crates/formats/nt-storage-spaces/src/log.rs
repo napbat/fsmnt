@@ -7,6 +7,7 @@
 use alloc::vec::Vec;
 
 use fsmnt_parser_core::bytes::{le_u32, le_u64};
+use fsmnt_parser_core::is_checksum;
 use fsmnt_parser_core::memory::{OutOfMemory, try_push, try_zeroed};
 
 use crate::checksum::{crc32, crc32_without};
@@ -88,7 +89,7 @@ impl State {
         let unit = length
             .filter(|&length| length >= least)
             .and_then(|length| bytes.get(..length))
-            .filter(|unit| crc32_without(unit, CHECKSUM) == checksum);
+            .filter(|unit| is_checksum(crc32_without(unit, CHECKSUM), checksum));
         if unit.is_none() {
             return Self::Damaged;
         }
@@ -330,7 +331,7 @@ impl<'a> Log<'a> {
     ) -> Result<bool> {
         for copy in 0..self.disk.copies() {
             let result = of_copy(self.disk.read(copy, offset, bytes))?;
-            if result.is_ok() && crc32(&bytes[changes..]) == checksum {
+            if result.is_ok() && is_checksum(crc32(&bytes[changes..]), checksum) {
                 return Ok(true);
             }
         }

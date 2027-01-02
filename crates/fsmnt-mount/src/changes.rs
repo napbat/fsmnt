@@ -10,7 +10,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use fsmnt_vfs::{FsError, FsResult, TargetFilesystem, WritableFilesystem};
+use fsmnt_vfs::{FsError, FsResult, OpenedFile, TargetFilesystem, WritableFilesystem};
 use tracing::warn;
 
 use crate::volume::writer;
@@ -88,6 +88,16 @@ impl Changes {
     pub(crate) fn sync(&self) -> FsResult<()> {
         let earlier = self.state().error.take();
         self.flush()?;
+        earlier.map_or(Ok(()), Err)
+    }
+
+    /// Makes one file durable, because a program asks for it. The changes of other files
+    /// still wait for their time.
+    ///
+    /// Returns also the error of an earlier flush that no program asked for.
+    pub(crate) fn sync_file(&self, file: &OpenedFile) -> FsResult<()> {
+        let earlier = self.state().error.take();
+        writer(&*self.fs)?.sync_open_file(file)?;
         earlier.map_or(Ok(()), Err)
     }
 

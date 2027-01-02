@@ -55,6 +55,15 @@ impl DriverRegistry {
         self.drivers.iter().map(|d| d.name()).collect()
     }
 
+    /// Whether a registered driver can open `detected`.
+    ///
+    /// Ask this to choose the partitions to open. `DetectedBootSector::is_filesystem` is
+    /// about the format only: it is false for a `BitLocker` volume, which a driver can open.
+    #[must_use]
+    pub fn supports(&self, detected: DetectedBootSector) -> bool {
+        self.find(detected).is_some()
+    }
+
     /// Find the first registered driver that supports `detected`.
     #[must_use]
     pub fn find(&self, detected: DetectedBootSector) -> Option<&dyn FilesystemDriver> {

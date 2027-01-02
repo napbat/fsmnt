@@ -134,7 +134,6 @@ impl Change<'_> {
                 inode,
                 file_type: if has_filetype { 2 } else { 0 },
                 name: try_to_vec(name)?,
-                order: 0,
                 hash: 0,
             })
         };

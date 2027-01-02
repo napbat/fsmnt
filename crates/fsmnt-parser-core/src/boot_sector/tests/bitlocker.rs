@@ -87,3 +87,24 @@ fn test_malformed_bitlocker_falls_through_to_partition_table() {
     let result = parse_boot_sector(&buffer);
     assert_eq!(result.unwrap_err(), ParseError::UnknownFilesystem);
 }
+
+#[test]
+fn a_to_go_volume_is_not_the_fat_volume_that_hides_it() {
+    let mut sector = [0u8; 512];
+    sector[3..11].copy_from_slice(b"MSWIN4.1");
+    sector[0x0B..0x0D].copy_from_slice(&512u16.to_le_bytes());
+    sector[0x0D] = 2;
+    sector[0x10] = 2;
+    sector[0x20..0x24].copy_from_slice(&204_800_u32.to_le_bytes());
+    sector[510..].copy_from_slice(&[0x55, 0xAA]);
+    assert_eq!(
+        DetectedBootSector::from_bytes(&sector),
+        DetectedBootSector::Fat32
+    );
+
+    sector[BITLOCKER_TO_GO_OFFSET..][..16].copy_from_slice(&BITLOCKER_IDENTIFIER);
+    let Ok(ParsedBootSector::BitLocker { total_sectors, .. }) = parse_boot_sector(&sector) else {
+        panic!("the identifier is there");
+    };
+    assert_eq!(total_sectors, 204_800);
+}

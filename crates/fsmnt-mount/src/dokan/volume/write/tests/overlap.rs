@@ -106,8 +106,8 @@ fn a_listing_has_the_size_after_the_last_program_closed_the_file() {
     file.closed_by_program();
     let mut sizes = Vec::new();
     volume
-        .list(&root, |entry| {
-            sizes.push(entry.metadata.size);
+        .list(&root, |_, metadata| {
+            sizes.push(metadata.size);
             true
         })
         .expect("list the root");

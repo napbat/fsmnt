@@ -6,6 +6,7 @@ use core::cmp::Reverse;
 
 use fsmnt_parser_core::bytes::{le_u32, le_u64};
 use fsmnt_parser_core::io::ReadAt;
+use fsmnt_parser_core::is_checksum;
 use fsmnt_parser_core::memory::{OutOfMemory, try_push, try_zeroed};
 use tracing::debug;
 
@@ -240,7 +241,7 @@ fn validate_entry(
     log_length: usize,
     expected_guid: Guid,
 ) -> Option<EntryInfo> {
-    if checksum(entry, 4) != le_u32(entry, 4) {
+    if !is_checksum(checksum(entry, 4), le_u32(entry, 4)) {
         return None;
     }
     if guid_at(entry, 32) != expected_guid {

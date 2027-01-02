@@ -2,8 +2,9 @@
 
 use alloc::vec::Vec;
 
-use fs_ntfs::NtfsError;
 use fs_ntfs::structured_values::{NtfsReparsePoint, NtfsReparseTag};
+use fs_ntfs::{NtfsError, NtfsFile};
+use fsmnt_parser_core::io::{Read, Seek};
 use fsmnt_parser_core::memory::{OutOfMemory, try_to_vec};
 
 /// The start of an absolute path in the form of the Windows kernel.
@@ -17,6 +18,17 @@ pub(super) fn is_link(tag: u32) -> bool {
         NtfsReparseTag::from_u32(tag),
         NtfsReparseTag::SymbolicLink | NtfsReparseTag::MountPoint | NtfsReparseTag::LxSymlink
     )
+}
+
+/// Return where a file leads, if it is a link.
+pub(super) fn of<R: Read + Seek>(
+    file: &NtfsFile<'_>,
+    reader: &mut R,
+) -> Result<Option<Vec<u8>>, NtfsError> {
+    match file.reparse_point(reader) {
+        Some(point) => target(&point?),
+        None => Ok(None),
+    }
 }
 
 /// Return where a link leads, or `None` for another kind of reparse point.

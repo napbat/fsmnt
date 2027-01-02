@@ -151,7 +151,8 @@ impl Drop for PathLock<'_> {
 /// Returns what follows `top` in a path that is at or below it.
 ///
 /// This ignores the case, because Windows and some formats do. For a filesystem that
-/// knows case, two requests can then wait for each other without need.
+/// knows case, two requests can then wait for each other without need. On Windows, the
+/// streams of a file are below it: `file:stream`.
 pub(crate) fn rest_below<'a>(path: &'a str, top: &str) -> Option<&'a str> {
     let mut rest = path.chars();
     for expected in top.chars() {
@@ -161,7 +162,8 @@ pub(crate) fn rest_below<'a>(path: &'a str, top: &str) -> Option<&'a str> {
         }
     }
     let rest = rest.as_str();
-    (top.is_empty() || rest.is_empty() || rest.starts_with('/')).then_some(rest)
+    let is_below = rest.starts_with('/') || cfg!(windows) && rest.starts_with(':');
+    (top.is_empty() || rest.is_empty() || is_below).then_some(rest)
 }
 
 #[cfg(test)]
@@ -230,6 +232,8 @@ mod tests {
         assert_eq!(rest_below("É/x", "é"), Some("/x"));
         assert_eq!(rest_below("file", ""), Some("file"));
         assert_eq!(rest_below("directory", "dir"), None);
+        let stream = rest_below("file:stream", "file");
+        assert_eq!(stream.is_some(), cfg!(windows));
         assert_eq!(rest_below("di", "dir"), None);
     }
 }

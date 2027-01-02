@@ -89,8 +89,8 @@ The root `Cargo.toml` is only the workspace. From the lowest layer to the highes
 - Each crate up to `fsmnt-drivers` and `fsmnt-image` also serves inside the driver of an operating
   system, so it is `no_std` (see [Crates without std](#crates-without-std)). `fsmnt-hostfile`,
   `fsmnt-proxy`, `fsmnt-host`, `fsmnt-mount`, `fsmnt` and `fsmnt-cli` need a host.
-- Only `[dev-dependencies]` name `fsmnt-testkit`. The one exception is the build script of
-  `fsmnt-kernel-check`, which makes its images.
+- Only `[dev-dependencies]` name `fsmnt-testkit`. The exceptions are the build script of
+  `fsmnt-kernel-check`, which makes its images, and `fsmnt-fuzz`, whose programs need them.
 
 A platform crate compiles to an empty library on the other systems. Put its dependencies in
 `[target.'cfg(...)'.dependencies]` and its modules behind `#[cfg(...)]`. A workspace build then

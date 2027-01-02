@@ -7,8 +7,8 @@ The script checks these rules:
 2. A format crate (`crates/formats/`) depends only on `fsmnt-parser-core` and
    on other format crates.
 3. Only the crates of `FORMAT_CONSUMERS` depend on a format crate.
-4. `fsmnt-testkit` is only in `[dev-dependencies]`, and in the
-   `[build-dependencies]` of `fsmnt-kernel-check`.
+4. `fsmnt-testkit` is only in `[dev-dependencies]`, in the `[build-dependencies]`
+   of `fsmnt-kernel-check`, and in the `[dependencies]` of `fsmnt-fuzz`.
 5. Each package inherits `version`, `edition`, `rust-version` and the lints of
    the workspace, and takes each dependency from `[workspace.dependencies]`.
 6. The root `Cargo.toml` keeps each lint of `REQUIRED_LINTS` at `deny`.
@@ -42,8 +42,12 @@ FORMAT_DIRECTORY = "crates/formats/"
 FORMAT_CONSUMERS = frozenset({"fsmnt-drivers", "fsmnt-fuzz"})
 PARSER_CORE = "fsmnt-parser-core"
 TESTKIT = "fsmnt-testkit"
-# Its build script makes the images of the test volumes.
+# The build script of the first one makes the images of the test volumes. The second one is
+# not published, and its programs need the images.
 KERNEL_CHECK = "fsmnt-kernel-check"
+TESTKIT_CONSUMERS = frozenset(
+    {(KERNEL_CHECK, "build-dependencies"), ("fsmnt-fuzz", "dependencies")}
+)
 FOUNDATION_DEPENDENCIES: dict[str, frozenset[str]] = {
     "fsmnt-vfs": frozenset({"fsmnt-hostfile", PARSER_CORE}),
     PARSER_CORE: frozenset(),
@@ -183,7 +187,7 @@ def check_layers(packages: list[Package]) -> Iterator[str]:
             edge = f"{package.path}: `{package.name}` depends on `{name}`"
             allowed = FOUNDATION_DEPENDENCIES.get(package.name)
             if name == TESTKIT:
-                if (package.name, table) != (KERNEL_CHECK, "build-dependencies"):
+                if (package.name, table) not in TESTKIT_CONSUMERS:
                     yield f"{edge} outside [dev-dependencies]"
             elif allowed is not None and name not in allowed:
                 yield f"{edge}, which is not below this foundation crate"

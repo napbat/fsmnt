@@ -13,6 +13,8 @@ fsmnt-parser-core = { workspace = true }
 spin = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+# A sector can have the plaintext of an encrypted volume.
+zeroize = { workspace = true }
 
 [dev-dependencies]
 fsmnt-testkit = { workspace = true }

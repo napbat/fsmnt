@@ -593,6 +593,22 @@ impl Volume {
         self.release(&core::mem::take(&mut inode.list))
     }
 
+    /// Removes an attribute of a file, if it is there, and frees its clusters. The caller
+    /// stores the file.
+    pub(super) fn remove_attribute(
+        &mut self,
+        inode: &mut Inode,
+        kind: u32,
+        name: &[u8],
+    ) -> Result<()> {
+        if let Some(attribute) = inode.remove(kind, name) {
+            let mut removed = Inode::new(inode.number, Vec::new());
+            try_push(&mut removed.attributes, attribute)?;
+            self.free_attributes(&removed)?;
+        }
+        Ok(())
+    }
+
     /// Frees the clusters of all attributes.
     pub(super) fn free_attributes(&mut self, inode: &Inode) -> Result<()> {
         for attribute in &inode.attributes {

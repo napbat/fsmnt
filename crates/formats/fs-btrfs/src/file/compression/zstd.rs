@@ -9,7 +9,7 @@ use structured_zstd::decoding::workspace::{
     WorkspaceDecodeError, WorkspaceDecoder, workspace_bytes,
 };
 
-use super::{Failure, check_decoded_length, resize_output};
+use super::{Failure, resize_output};
 use crate::DecompressionFault;
 
 /// The largest window that Btrfs writes, `ZSTD_BTRFS_MAX_WINDOWLOG`.
@@ -23,7 +23,7 @@ const MAX_WINDOW: u64 = 8 * 1024 * 1024;
 
 const MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 
-/// Decodes the first frame of `data` into `output`.
+/// Decodes the first frame of `data` into `output`. Returns the length of its content.
 ///
 /// `workspace` is the memory of the decoder. It grows for the window of the
 /// frame, and its content has no meaning between two calls.
@@ -32,7 +32,7 @@ pub(super) fn decompress(
     output_length: usize,
     workspace: &mut Vec<u8>,
     output: &mut Vec<u8>,
-) -> Result<(), Failure> {
+) -> Result<usize, Failure> {
     resize_output(output, output_length)?;
     let frame = first_frame(data);
     let decoded_length = match decode_frame(frame, BTRFS_WINDOW, workspace, output) {
@@ -43,7 +43,7 @@ pub(super) fn decompress(
         }
         decoded => decoded?,
     };
-    check_decoded_length(decoded_length, output_length)
+    Ok(decoded_length)
 }
 
 /// Decodes `frame` until its end or until `output` is full.

@@ -11,7 +11,7 @@ use fsmnt_driver_api::{DriverRegistry, FilesystemOpenOptions};
 use fsmnt_drivers::{SourceKind, UnreadableVolume, VolumeManager, VolumeSource, find_volumes};
 use tracing::warn;
 
-use super::{Disk, DiskError, Partition, Volume};
+use super::{Disk, DiskError, Partition, SelectVolumeError, Volume};
 use crate::layout::media::{MediaEntries, media_layout};
 use crate::layout::{LayoutKind, LayoutPartition};
 
@@ -62,6 +62,45 @@ pub struct ManagedVolumes {
     pub volumes: Vec<ManagedVolume>,
     /// The volumes that exist, but that cannot be read, with the reason.
     pub unreadable: Vec<UnreadableVolume>,
+}
+
+impl ManagedVolumes {
+    /// Returns the volume with this name or this identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no such volume, if more than one has the name, or if it
+    /// is in [`unreadable`](Self::unreadable). If no volume has the name, the error has the
+    /// names of all.
+    pub fn by_name(&self, name: &str) -> Result<&ManagedVolume, SelectVolumeError> {
+        let matches = || {
+            let volumes = self.volumes.iter();
+            volumes.filter(|volume| volume.name == name || volume.id == name)
+        };
+        let mut first = matches();
+        match (first.next(), first.next()) {
+            (Some(volume), None) => Ok(volume),
+            (Some(_), Some(_)) => Err(SelectVolumeError::Ambiguous {
+                name: name.to_owned(),
+                ids: matches().map(|volume| volume.id.clone()).collect(),
+            }),
+            (None, _) => Err(self.missing(name)),
+        }
+    }
+
+    fn missing(&self, name: &str) -> SelectVolumeError {
+        let name = name.to_owned();
+        if let Some(volume) = self.unreadable.iter().find(|volume| volume.name == name) {
+            let reason = volume.reason.clone();
+            return SelectVolumeError::Unreadable { name, reason };
+        }
+        let known = self.volumes.iter().map(|volume| {
+            let has_name = !volume.name.is_empty();
+            if has_name { &volume.name } else { &volume.id }.clone()
+        });
+        let known = known.collect();
+        SelectVolumeError::NotFound { name, known }
+    }
 }
 
 /// Bytes that can be a part of a volume.

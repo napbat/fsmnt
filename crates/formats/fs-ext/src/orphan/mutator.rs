@@ -335,7 +335,10 @@ pub(crate) struct Mutator<'a> {
     blocks: SortedMap<u64, ScratchBlock>,
     group_tallies: SortedMap<u32, GroupTally>,
     initialized_block_groups: SortedSet<u32>,
-    sb_host_scratch: Box<[u8]>,
+    /// The block with the superblock before the change. Most changes of a mounted volume
+    /// leave it as it is, so they need no copy.
+    sb_host: &'a [u8],
+    sb_host_scratch: Option<Box<[u8]>>,
     sb_dirty: bool,
     total_clusters_freed: u64,
     total_clusters_allocated: u64,
@@ -357,7 +360,7 @@ impl OverlaySource for Mutator<'_> {
     }
 
     fn sb_host_block_content(&self) -> &[u8] {
-        &self.sb_host_scratch
+        self.superblock_bytes()
     }
 
     fn overlay_block(&self, fs_block: u64) -> Option<&[u8]> {
@@ -374,20 +377,30 @@ impl<'a> Mutator<'a> {
     /// from the journal-replayed state (`INCOMPAT_RECOVER` cleared, etc.)
     /// rather than the raw image.
     pub(crate) fn new(ext: &'a Ext, journal_sb_host_block: &[u8]) -> MutatorResult<Self> {
-        Ok(Self {
+        let content = try_to_vec(journal_sb_host_block)?.into_boxed_slice();
+        Ok(Self::with_superblock(ext, &[], Some(content)))
+    }
+
+    fn with_superblock(
+        ext: &'a Ext,
+        sb_host: &'a [u8],
+        sb_host_scratch: Option<Box<[u8]>>,
+    ) -> Self {
+        Self {
             ext,
             groups: &ext.group_descs,
             blocks: SortedMap::new(),
             group_tallies: SortedMap::new(),
             initialized_block_groups: SortedSet::new(),
-            sb_host_scratch: try_to_vec(journal_sb_host_block)?.into_boxed_slice(),
+            sb_host,
+            sb_host_scratch,
             sb_dirty: false,
             total_clusters_freed: 0,
             total_clusters_allocated: 0,
             total_inodes_freed: 0,
             total_inodes_allocated: 0,
             live: None,
-        })
+        }
     }
 
     /// A reader over `fs` that returns the scratch state where there is one.
@@ -400,7 +413,15 @@ impl<'a> Mutator<'a> {
 
     /// The current content of the block that has the superblock.
     pub(crate) fn superblock_bytes(&self) -> &[u8] {
-        &self.sb_host_scratch
+        self.sb_host_scratch.as_deref().unwrap_or(self.sb_host)
+    }
+
+    fn superblock_scratch(&mut self) -> MutatorResult<&mut [u8]> {
+        let content = match self.sb_host_scratch.take() {
+            Some(content) => content,
+            None => try_to_vec(self.sb_host)?.into_boxed_slice(),
+        };
+        Ok(self.sb_host_scratch.insert(content))
     }
 
     /// Blocks that this mutator allocated, minus the blocks that it freed.
@@ -418,7 +439,7 @@ impl<'a> Mutator<'a> {
     where
         F: FnOnce(&mut [u8]) -> MutatorResult<()>,
     {
-        f(&mut self.sb_host_scratch)?;
+        f(self.superblock_scratch()?)?;
         self.sb_dirty = true;
         Ok(())
     }
@@ -549,6 +570,11 @@ impl<'a> Mutator<'a> {
         f(&mut scratch.content[offset..offset + size])?;
         scratch.mutated_inodes.insert(inum)?;
         Ok(())
+    }
+
+    /// Whether the change has new content for a block.
+    pub(crate) fn has_changed(&self, block: u64) -> bool {
+        self.blocks.contains_key(&block)
     }
 
     /// Stages a new block of attributes.

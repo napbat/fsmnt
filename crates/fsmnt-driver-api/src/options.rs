@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::str::FromStr;
 
+use fsmnt_parser_core::io::DEFAULT_STAGE_BYTES;
 use fsmnt_parser_core::sync::Locks;
 
 use crate::{Clock, FscryptKeySpec};
@@ -100,6 +101,10 @@ fn invalid_root_selector(value: &str) -> FilesystemRootParseError {
 ///
 /// `Debug` is safe to log: the only secret here is the fscrypt key
 /// material, and [`FscryptKeySpec`] redacts its own.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each one is an option of its own"
+)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FilesystemOpenOptions {
     root: FilesystemRoot,
@@ -107,9 +112,11 @@ pub struct FilesystemOpenOptions {
     ext_backup_superblock: Option<u32>,
     salvage: bool,
     repair: bool,
+    unproven_writes: bool,
     fscrypt_keys: Vec<FscryptKeySpec>,
     clock: Clock,
     locks: Locks,
+    stage_bytes: usize,
 }
 
 impl FilesystemOpenOptions {
@@ -124,9 +131,11 @@ impl FilesystemOpenOptions {
             ext_backup_superblock: None,
             salvage: false,
             repair: false,
+            unproven_writes: false,
             fscrypt_keys: Vec::new(),
             clock: Clock::DEFAULT,
             locks: Locks::DEFAULT,
+            stage_bytes: DEFAULT_STAGE_BYTES,
         }
     }
 
@@ -228,6 +237,24 @@ impl FilesystemOpenOptions {
         self.repair
     }
 
+    /// Set whether a driver can change a volume if no system of the vendor has checked what
+    /// it writes. The caller accepts then that the vendor's system could refuse or damage
+    /// the volume.
+    ///
+    /// A driver that needs this fails without it in
+    /// [`open_writable`](crate::FilesystemDriver::open_writable), and other drivers ignore it.
+    #[must_use]
+    pub const fn with_unproven_writes(mut self, accepted: bool) -> Self {
+        self.unproven_writes = accepted;
+        self
+    }
+
+    /// Whether the caller accepts changes that no system of the vendor has checked.
+    #[must_use]
+    pub const fn unproven_writes(&self) -> bool {
+        self.unproven_writes
+    }
+
     /// Supply the fscrypt master keys a driver should register before it
     /// serves reads.
     ///
@@ -266,6 +293,24 @@ impl FilesystemOpenOptions {
     #[must_use]
     pub const fn locks(&self) -> Locks {
         self.locks
+    }
+
+    /// Set the memory in bytes for the changes that a writer holds back. An open for
+    /// changes allocates all of it.
+    ///
+    /// The default is 256 KiB, and 64 KiB without the feature `std`. With less, large
+    /// copies are slower, because the writer flushes the device more often. Each driver
+    /// has a smallest value of its own. FAT and exFAT use this option.
+    #[must_use]
+    pub const fn with_stage_bytes(mut self, bytes: usize) -> Self {
+        self.stage_bytes = bytes;
+        self
+    }
+
+    /// The memory in bytes for the changes that a writer holds back.
+    #[must_use]
+    pub const fn stage_bytes(&self) -> usize {
+        self.stage_bytes
     }
 
     /// Set the clock for the timestamps that a driver writes.

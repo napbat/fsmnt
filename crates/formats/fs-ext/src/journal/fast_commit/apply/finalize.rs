@@ -123,7 +123,7 @@ pub(crate) fn finalize_pass<'a, T: Read + Seek>(
     'inode: for &inum in modified_inodes {
         let inode = match ext.inode(reader, inum) {
             Ok(inode) => inode,
-            Err(ExtError::Io(err)) => return Err(ExtError::Io(err)),
+            Err(error @ (ExtError::Io(_) | ExtError::OutOfMemory)) => return Err(error),
             Err(_) => {
                 push_finalizer_extent_walk_failed(plan, inum);
                 continue;
@@ -174,7 +174,7 @@ pub(crate) fn finalize_pass<'a, T: Read + Seek>(
             &mut allocations,
         ) {
             Ok(()) => {}
-            Err(ExtError::Io(err)) => return Err(ExtError::Io(err)),
+            Err(error @ (ExtError::Io(_) | ExtError::OutOfMemory)) => return Err(error),
             Err(_) => {
                 push_finalizer_extent_walk_failed(plan, inum);
                 continue;
@@ -193,7 +193,9 @@ pub(crate) fn finalize_pass<'a, T: Read + Seek>(
             let (pblk, len) = allocation_physical_range(allocation);
             let changed = match mutator.mark_block_range_allocated(reader, pblk, len) {
                 Ok(changed) => changed,
-                Err(MutatorError::Ext(ExtError::Io(err))) => return Err(ExtError::Io(err)),
+                Err(MutatorError::Ext(error @ (ExtError::Io(_) | ExtError::OutOfMemory))) => {
+                    return Err(error);
+                }
                 Err(_) => {
                     push_finalizer_extent_walk_failed(plan, inum);
                     continue 'inode;

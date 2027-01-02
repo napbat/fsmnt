@@ -1,5 +1,8 @@
 //! QNX6 Power-Safe adapter over the `fs-qnx6` parser.
 
+mod details;
+mod write;
+
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -8,10 +11,14 @@ use core::fmt;
 use chrono::{DateTime, Utc};
 use fs_qnx6::{Qnx6, Qnx6Error, Qnx6Inode};
 use fsmnt_device::DetectedBootSector;
-use fsmnt_driver_api::FilesystemDriver;
-use fsmnt_parser_core::io::ReadAt;
+use fsmnt_driver_api::{
+    FilesystemDriver, FilesystemOpenOptions, reject_unsupported_recovery, reject_unsupported_root,
+};
+use fsmnt_parser_core::io::{ReadAt, WriteAt};
+use fsmnt_parser_core::memory::try_box;
 use fsmnt_vfs::{
-    FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, TargetFilesystem, relative_path,
+    DetailMask, FsDetails, FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, TargetFilesystem,
+    VolumeInfo, relative_path,
 };
 use tracing::debug;
 
@@ -21,16 +28,27 @@ use crate::adapter::{
 };
 use crate::identity;
 
+pub use write::WritableQnx6Filesystem;
+
 impl FormatError for Qnx6Error {
     fn at(self, path: &str) -> FsError {
-        match self {
-            Self::NotFound => FsError::with_path(FsError::NotFound, path),
-            Self::NotADirectory(_) => FsError::with_path(FsError::NotADirectory, path),
-            Self::NotAFile(_) => FsError::with_path(FsError::NotAFile, path),
-            Self::Io(error) => FsError::Io(error),
-            Self::ObjectTooLarge(_) | Self::AllocationFailed => FsError::OutOfMemory,
-            error => FsError::format(error),
-        }
+        let kind: fn(String) -> FsError = match self {
+            Self::NotFound => FsError::NotFound,
+            Self::NotADirectory(_) => FsError::NotADirectory,
+            Self::NotAFile(_) => FsError::NotAFile,
+            Self::AlreadyExists => FsError::AlreadyExists,
+            Self::DirectoryNotEmpty => FsError::DirectoryNotEmpty,
+            Self::InvalidName | Self::MoveIntoItself => FsError::InvalidPath,
+            Self::SystemInode(_) => FsError::PermissionDenied,
+            Self::Io(error) => return FsError::Io(error),
+            Self::ObjectTooLarge(_) | Self::AllocationFailed => return FsError::OutOfMemory,
+            Self::DiskFull | Self::NoFreeInode => return FsError::NoSpace,
+            Self::FileTooLarge => return FsError::FileTooLarge,
+            Self::InvalidLinkTarget => return FsError::InvalidArgument,
+            Self::UnknownHandle => return FsError::ForeignHandle,
+            error => return FsError::format(error),
+        };
+        FsError::with_path(kind, path)
     }
 }
 
@@ -212,6 +230,14 @@ impl<R: ReadAt> Format for Qnx6Format<R> {
         })
     }
 
+    fn details(&self, node: &Qnx6Inode, _path: &str, _want: DetailMask) -> FsResult<FsDetails> {
+        Ok(details::of(node))
+    }
+
+    fn volume_info(&self) -> FsResult<VolumeInfo> {
+        Ok(details::volume())
+    }
+
     fn total_size(&self) -> Option<u64> {
         self.volume.superblock().volume_size().ok()
     }
@@ -247,6 +273,21 @@ impl FilesystemDriver for Qnx6Driver {
         _detected: DetectedBootSector,
     ) -> FsResult<Box<dyn TargetFilesystem>> {
         Qnx6Filesystem::new(reader)?.boxed()
+    }
+
+    /// Without the option for a repair, a volume with a damaged superblock only opens for
+    /// reads.
+    fn open_writable(
+        &self,
+        device: Box<dyn WriteAt>,
+        _detected: DetectedBootSector,
+        options: &FilesystemOpenOptions,
+    ) -> FsResult<Box<dyn TargetFilesystem>> {
+        reject_unsupported_root(self.name(), options)?;
+        reject_unsupported_recovery(self.name(), options)?;
+        Ok(try_box(WritableQnx6Filesystem::with_options(
+            device, options,
+        )?)?)
     }
 }
 

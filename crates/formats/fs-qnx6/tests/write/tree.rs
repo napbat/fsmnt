@@ -1,6 +1,6 @@
 //! Names: create, remove, link and move.
 
-use fs_qnx6::{Qnx6AttributeChange, Qnx6Error, Qnx6FileType, Qnx6Writer};
+use fs_qnx6::{Qnx6AttributeChange, Qnx6Error, Qnx6FileType, Qnx6Object, Qnx6Times, Qnx6Writer};
 use fsmnt_testkit::{SharedImage, checked_locks};
 
 use crate::support::{LAYOUTS, NEW, SMALL, TIME, check, pattern};
@@ -227,7 +227,10 @@ fn a_symbolic_link_keeps_its_target() {
                 .expect("link");
             assert_eq!(volume.read_link(name.as_bytes()).expect("read"), target);
             let handle = volume.open(name.as_bytes()).expect("open");
-            assert!(volume.read(&handle, 0, &mut [0]).is_err());
+            let mut content = vec![0; length + 1];
+            let count = volume.read(&handle, 0, &mut content).expect("read");
+            assert_eq!(content[..count], target);
+            assert!(volume.write(&handle, 0, b"x", TIME).is_err());
         }
         for target in [&b""[..], b"a\0", &[b'a'; 1024]] {
             let result = volume.create_symbolic_link(b"bad", target, &NEW);
@@ -284,7 +287,10 @@ fn attributes_change_alone() {
         let change = Qnx6AttributeChange {
             permissions: Some(0o177_751),
             gid: Some(9),
-            accessed: Some(5),
+            times: Qnx6Times {
+                accessed: Some(5),
+                ..Qnx6Times::default()
+            },
             ..Qnx6AttributeChange::default()
         };
         volume
@@ -305,4 +311,51 @@ fn attributes_change_alone() {
             assert_eq!((inode.accessed_time(), inode.changed_time()), (5, TIME + 2));
         }
     }
+}
+
+#[test]
+fn a_handle_names_the_object_after_a_move() {
+    let image = SharedImage::new(SMALL.build());
+    let volume = open(&image);
+    volume.create_directory(b"d", &NEW).expect("create");
+    let file = volume.create_file(b"d/old", &NEW).expect("create");
+    let directory = volume.open(b"d").expect("open");
+    volume
+        .rename(b"d/old", b"d/new", false, TIME)
+        .expect("move");
+    volume.rename(b"d", b"e", false, TIME).expect("move");
+    // Another file has the old path.
+    volume.create_directory(b"d", &NEW).expect("create");
+    volume.create_file(b"d/old", &NEW).expect("create");
+
+    for (read_only, permissions) in [(true, 0o444), (true, 0o444), (false, 0o644)] {
+        let change = Qnx6AttributeChange {
+            read_only: Some(read_only),
+            permissions: (!read_only).then_some(0o644),
+            ..Qnx6AttributeChange::default()
+        };
+        volume.set_attributes(&file, &change, TIME).expect("change");
+        let inode = volume.inode(b"e/new").expect("inode");
+        assert_eq!(inode.permissions(), permissions);
+    }
+    volume.create_link(&file, b"link", TIME).expect("link");
+    assert_eq!(volume.inode(b"e/new").expect("inode").link_count(), 2);
+    let mut names = Vec::new();
+    volume
+        .visit_directory(&directory, |name, inode| {
+            names.push((name.to_vec(), inode.link_count()));
+            Ok(())
+        })
+        .expect("list");
+    assert_eq!(names, [(b"new".to_vec(), 2)]);
+
+    volume.remove_file(b"e/new", TIME).expect("remove");
+    assert!(volume.inode(&file).is_ok());
+    volume.remove_file(b"link", TIME).expect("remove");
+    let object = Qnx6Object::from(&file);
+    assert!(matches!(volume.inode(object), Err(Qnx6Error::NotFound)));
+    let result = volume.create_link(object, b"again", TIME);
+    assert!(matches!(result, Err(Qnx6Error::NotFound)));
+    let result = volume.create_at(&file, b"again", &NEW);
+    assert!(matches!(result, Err(Qnx6Error::UnknownHandle)));
 }

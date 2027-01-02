@@ -2,12 +2,13 @@
 
 use alloc::vec::Vec;
 
+use fsmnt_parser_core::io::{Rank, Staged};
 use fsmnt_parser_core::memory::{OutOfMemory, try_push};
 
 use super::set::{DataPlace, EntrySet, SlotBytes};
 use super::slots::{Item, MAX_SLOTS, Offsets, SlotWalk};
 use super::stream::Stream;
-use super::{Metadata, read_at, write_at};
+use super::{Metadata, read_at};
 use crate::dir_entry::DIR_ENTRY_SIZE;
 use crate::error::{ExFatError, Result};
 use crate::io::{Read, Seek, Write};
@@ -16,7 +17,7 @@ use crate::io::{Read, Seek, Write};
 const SLOT: u64 = 32;
 
 /// Bit of an entry type: the entry is in use.
-const IN_USE: u8 = 0x80;
+pub(super) const IN_USE: u8 = 0x80;
 
 /// The type of a file entry that is not in use.
 const REMOVED_FILE: u8 = 0x05;
@@ -225,7 +226,7 @@ impl Metadata {
                         }
                     }
                 }
-                Item::Set(..) | Item::Other => place.slots.clear(),
+                Item::Set(..) | Item::Label(_) | Item::Other => place.slots.clear(),
             }
             if place.slots.len() == needed {
                 return Ok(place);
@@ -249,7 +250,7 @@ impl Metadata {
     /// Makes sure that all slots of `place` exist.
     pub(super) fn reserve<T: Read + Write + Seek>(
         &mut self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         directory: &mut Directory,
         place: &mut Place,
     ) -> Result<()> {
@@ -268,7 +269,7 @@ impl Metadata {
                 fs,
                 start,
                 missing * SLOT,
-                |_, offset, length| {
+                |offset, length| {
                     (0..length / SLOT).try_for_each(|index| slots.push(offset + index * SLOT))
                 },
             );
@@ -282,10 +283,10 @@ impl Metadata {
         // The old bytes go first, from the last one on. So the end of the
         // directory is always before them.
         for offset in place.stale.drain(..).rev() {
-            write_at(fs, offset, &[0; DIR_ENTRY_SIZE])?;
+            fs.put(Rank::Tail, offset, &[0; DIR_ENTRY_SIZE])?;
         }
         if let Some(gap) = place.gap.take() {
-            write_at(fs, gap, &[REMOVED_FILE])?;
+            fs.put(Rank::Head, gap, &[REMOVED_FILE])?;
         }
         Ok(())
     }
@@ -293,7 +294,7 @@ impl Metadata {
     /// Stores the new length of a directory.
     fn store_directory<T: Read + Write + Seek>(
         &mut self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         directory: &Directory,
     ) -> Result<()> {
         let stream = &directory.stream;
@@ -301,7 +302,6 @@ impl Metadata {
             self.root = *stream;
             return Ok(());
         };
-        self.space.flush(fs)?;
         let size = self.space.bytes(stream.count());
         let data = DataPlace {
             first: stream.first(),
@@ -309,7 +309,8 @@ impl Metadata {
             size,
             valid: size,
         };
-        Self::edit_set(fs, slots, |set| set.set_data(data))?;
+        // A new set can start in the old clusters and end in the new ones.
+        Self::edit_set(fs, Rank::Tail, slots, |set| set.set_data(data))?;
         self.update_directory_node(slots[0], *stream);
         Ok(())
     }
@@ -318,21 +319,20 @@ impl Metadata {
     /// [`reserve`](Self::reserve) prepared the place.
     pub(super) fn store<T: Read + Write + Seek>(
         &mut self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         place: &Place,
         set: &mut EntrySet,
     ) -> Result<Offsets> {
-        // The bitmap must have the clusters before an entry set uses them.
-        self.space.flush(fs)?;
-        self.write_slots(fs, &place.slots, set.sealed())?;
+        self.write_slots(fs, Rank::Tail, &place.slots, set.sealed())?;
         Ok(place.slots)
     }
 
     /// Writes slots, one sector at a time, and the first one last. Nothing uses
-    /// the other slots without the file entry.
-    fn write_slots<T: Write + Seek>(
+    /// the other slots without the file entry. `rank` is for the other sectors.
+    fn write_slots<T: Read + Write + Seek>(
         &self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
+        rank: Rank,
         offsets: &[u64],
         slots: &[SlotBytes],
     ) -> Result<()> {
@@ -343,29 +343,74 @@ impl Metadata {
                 .iter()
                 .rposition(|offset| offset / sector != last / sector)
                 .map_or(0, |before| before + 1);
-            write_at(fs, offsets[start], slots[start..end].as_flattened())?;
+            let rank = if start == 0 { Rank::Head } else { rank };
+            // One change, because a commit can happen before each one.
+            fs.put(rank, offsets[start], slots[start..end].as_flattened())?;
             end = start;
         }
         Ok(())
     }
 
+    /// Writes the one slot of the volume label.
+    pub(super) fn store_label<T: Read + Write + Seek>(
+        fs: &mut Staged<'_, T>,
+        place: &Place,
+        slot: &SlotBytes,
+    ) -> Result<()> {
+        let &offset = place.slots.first().ok_or(ExFatError::DirectoryFull)?;
+        Ok(fs.put(Rank::Head, offset, slot)?)
+    }
+
+    /// Returns the offset of the volume label.
+    pub(super) fn find_label<T: Read + Seek>(&self, fs: &mut T) -> Result<Option<u64>> {
+        let mut walk = SlotWalk::new(&self.exfat, &self.root);
+        while let Some(item) = walk.next(&self.exfat, fs)? {
+            match item {
+                Item::Unused(..) => break,
+                Item::Label(offset) => return Ok(Some(offset)),
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
+
     /// Removes an entry set from its directory. The clusters stay allocated.
-    pub(super) fn erase<T: Write + Seek>(fs: &mut T, entry: &Located) -> Result<()> {
-        // The file entry goes first, because nothing uses the others without it.
+    pub(super) fn erase<T: Read + Write + Seek>(
+        fs: &mut Staged<'_, T>,
+        entry: &Located,
+    ) -> Result<()> {
+        // The source can have the set already, or only after an earlier operation. It
+        // goes at the same time, so that a moved file never has two sets. The file
+        // entry goes first, because nothing uses the others without it.
+        let sector = fs.stage().sector_size();
+        let Some(&first) = entry.slots.first() else {
+            return Ok(());
+        };
+        let ranks = [Rank::Erase, Rank::Head];
+        let found = fs.first_rank(&ranks, first, |kind| kind & IN_USE != 0)?;
+        let head = found.unwrap_or(Rank::Head);
+        let tail = if head == Rank::Erase { Rank::End } else { head };
         for (&offset, slot) in entry.slots.iter().zip(entry.set.slots()) {
-            write_at(fs, offset, &[slot[0] & !IN_USE])?;
+            let is_near = offset / sector == first / sector;
+            let rank = if is_near { head } else { tail };
+            fs.put(rank, offset, &[slot[0] & !IN_USE])?;
         }
         Ok(())
     }
 
     /// Writes an erased entry set again, after a later step failed.
-    pub(super) fn restore<T: Write + Seek>(&self, fs: &mut T, entry: &Located) -> Result<()> {
-        self.write_slots(fs, &entry.slots, entry.set.slots())
+    pub(super) fn restore<T: Read + Write + Seek>(
+        &self,
+        fs: &mut Staged<'_, T>,
+        entry: &Located,
+    ) -> Result<()> {
+        self.write_slots(fs, Rank::Head, &entry.slots, entry.set.slots())
     }
 
     /// Changes the file entry and the stream entry of a set.
     pub(super) fn edit_set<T: Read + Write + Seek>(
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
+        rank: Rank,
         offsets: &[u64],
         edit: impl FnOnce(&mut EntrySet),
     ) -> Result<()> {
@@ -380,13 +425,14 @@ impl Metadata {
         }
         let mut set = EntrySet::from_slots(slots, offsets[0])?;
         edit(&mut set);
-        Self::write_head(fs, offsets, &mut set)
+        Self::write_head(fs, rank, offsets, &mut set)
     }
 
     /// Writes the file entry and the stream entry of a set, whose name is in
     /// its place already.
-    pub(super) fn write_head<T: Write + Seek>(
-        fs: &mut T,
+    pub(super) fn write_head<T: Read + Write + Seek>(
+        fs: &mut Staged<'_, T>,
+        rank: Rank,
         offsets: &[u64],
         set: &mut EntrySet,
     ) -> Result<()> {
@@ -395,9 +441,9 @@ impl Metadata {
             && file + SLOT != *stream
         {
             // Another tool put them into two clusters.
-            write_at(fs, *stream, &slots[1])?;
-            return write_at(fs, *file, &slots[0]);
+            fs.put(rank, *stream, &slots[1])?;
+            return Ok(fs.put(rank, *file, &slots[0])?);
         }
-        write_at(fs, offsets[0], slots[..2].as_flattened())
+        Ok(fs.put(rank, offsets[0], slots[..2].as_flattened())?)
     }
 }

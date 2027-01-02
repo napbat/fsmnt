@@ -3,6 +3,7 @@
 use alloc::string::String;
 
 use fsmnt_parser_core::io::ReadAt;
+use fsmnt_parser_core::is_checksum;
 use fsmnt_parser_core::memory::{OutOfMemory, try_lossy_string};
 
 use crate::error::{LdmError, Result, Structure, malformed};
@@ -50,7 +51,8 @@ pub(crate) fn padded_text(bytes: &[u8]) -> Result<String, OutOfMemory> {
 /// Checks the sum of all bytes except the checksum itself.
 pub(crate) fn check_sum(block: &Block, structure: Structure) -> Result<()> {
     let sum = |bytes: &[u8]| bytes.iter().map(|&byte| u32::from(byte)).sum::<u32>();
-    if sum(block) - sum(&block[CHECKSUM]) == be_u32(block, CHECKSUM.start) {
+    let actual = sum(block) - sum(&block[CHECKSUM]);
+    if is_checksum(actual, be_u32(block, CHECKSUM.start)) {
         Ok(())
     } else {
         Err(LdmError::Checksum(structure))

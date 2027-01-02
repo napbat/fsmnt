@@ -124,19 +124,97 @@ impl Xattr {
             XattrValue::Stream {
                 xattr_obj_id,
                 dstream,
-            } => {
-                let file = File::open(catalog, reader, *xattr_obj_id, dstream.size)?;
-                // An attribute value has no holes.
-                if !file.is_fully_mapped() {
-                    return Err(ApfsError::Malformed {
-                        structure: "j_xattr_dstream_t",
-                        reason: "attribute value is longer than its extents",
-                    });
-                }
-                file.read_all(reader, block_size)
-            }
+            } => open_value(catalog, reader, *xattr_obj_id, dstream)?.read_all(reader, block_size),
         }
     }
+
+    /// Returns the length of the value in bytes.
+    #[must_use]
+    pub fn len(&self) -> u64 {
+        match &self.value {
+            XattrValue::Embedded(bytes) => bytes.len() as u64,
+            XattrValue::Stream { dstream, .. } => dstream.size,
+        }
+    }
+
+    /// Returns whether the value has no bytes.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Reads a part of the value, and returns the number of bytes. A resource fork can be
+    /// too large for the memory.
+    ///
+    /// # Errors
+    ///
+    /// Propagates catalog-walk and I/O errors.
+    pub fn read_at<T: Read + Seek>(
+        &self,
+        catalog: &Catalog,
+        reader: &mut T,
+        block_size: u32,
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> Result<usize> {
+        match &self.value {
+            XattrValue::Embedded(bytes) => {
+                let rest = usize::try_from(offset)
+                    .ok()
+                    .and_then(|offset| bytes.get(offset..))
+                    .unwrap_or_default();
+                let count = rest.len().min(buffer.len());
+                buffer[..count].copy_from_slice(&rest[..count]);
+                Ok(count)
+            }
+            XattrValue::Stream {
+                xattr_obj_id,
+                dstream,
+            } => open_value(catalog, reader, *xattr_obj_id, dstream)?
+                .read_at(reader, block_size, offset, buffer),
+        }
+    }
+
+    /// Reads one extended attribute of the object `obj_id`, or `None` if it has none with
+    /// this name. Nothing of the other attributes goes to memory.
+    ///
+    /// # Errors
+    ///
+    /// Propagates catalog-walk and parsing errors.
+    pub fn find<T: Read + Seek>(
+        catalog: &Catalog,
+        reader: &mut T,
+        obj_id: u64,
+        name: &[u8],
+    ) -> Result<Option<Self>> {
+        let mut found = None;
+        catalog.any_record_for(reader, obj_id, |header, key, value| {
+            if header.kind != JObjType::Xattr || parse_xattr_name(key)? != name {
+                return Ok(false);
+            }
+            found = Some(parse_xattr(key, value)?);
+            Ok(true)
+        })?;
+        Ok(found)
+    }
+}
+
+/// Opens the data stream of a value.
+fn open_value<T: Read + Seek>(
+    catalog: &Catalog,
+    reader: &mut T,
+    obj_id: u64,
+    dstream: &DataStream,
+) -> Result<File> {
+    let file = File::open(catalog, reader, obj_id, dstream.size)?;
+    // An attribute value has no holes.
+    if !file.is_fully_mapped() {
+        return Err(ApfsError::Malformed {
+            structure: "j_xattr_dstream_t",
+            reason: "attribute value is longer than its extents",
+        });
+    }
+    Ok(file)
 }
 
 /// Whether both the data-stream and embedded flags are set.

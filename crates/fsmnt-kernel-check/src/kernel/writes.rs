@@ -81,7 +81,9 @@ impl Next {
 }
 
 pub(super) fn check(registry: &DriverRegistry, format: DetectedBootSector, disk: &Disk) {
-    let options = FilesystemOpenOptions::new().with_locks(LOCKS);
+    let options = FilesystemOpenOptions::new()
+        .with_locks(LOCKS)
+        .with_unproven_writes(true);
     let device = Box::new(Source(disk.clone()));
     let volume = registry.open_writable(device, format, &options);
     let volume: Arc<dyn TargetFilesystem> = volume.expect("open for changes").into();

@@ -139,6 +139,8 @@ pub struct Fat {
     active_fat: Option<u8>,
     /// Sector of the `FSInfo` structure (FAT32 only, 0 for none).
     fs_info_sector: u16,
+    /// Sector of the copy of the boot sector, or 0.
+    backup_boot_sector: u16,
     /// Number of sectors in the root directory (FAT12/16 only, 0 for FAT32).
     root_dir_sectors: u32,
     /// First data sector (where cluster 2 begins).
@@ -164,6 +166,8 @@ pub(crate) struct FatFileGeometry {
     table_start_sector: u32,
     data_start_sector: u32,
     cluster_count: u32,
+    /// The clusters follow each other, because the table does not have them any more.
+    pub(crate) is_contiguous: bool,
 }
 
 impl FatFileGeometry {
@@ -175,7 +179,26 @@ impl FatFileGeometry {
             table_start_sector: fat.table_start_sector(),
             data_start_sector: fat.first_data_sector,
             cluster_count: fat.total_clusters,
+            is_contiguous: false,
         }
+    }
+
+    /// Reads the entry of a cluster from the table.
+    pub(crate) fn table_value<T: Read + Seek>(
+        &self,
+        fs: &mut T,
+        cluster: u32,
+        cache: &mut BlockCache,
+    ) -> Result<u32> {
+        if cluster < 2 || cluster > self.cluster_count.saturating_add(1) {
+            return Err(FatError::InvalidCluster { cluster });
+        }
+        let (offset, length) = self.kind.entry_position(cluster);
+        let start = u64::from(self.table_start_sector) * u64::from(self.sector_size);
+        let mut bytes = [0_u8; 4];
+        cache.reserve()?;
+        cache.read_exact_at(fs, start + offset, &mut bytes[..length])?;
+        Ok(self.kind.entry_value(cluster, bytes))
     }
 }
 
@@ -207,17 +230,11 @@ impl ClusterChains for FatFileGeometry {
     where
         T: Read + Seek,
     {
-        if cluster < 2 || cluster > self.cluster_count.saturating_add(1) {
-            return Err(FatError::InvalidCluster { cluster });
+        if self.is_contiguous {
+            return Ok(Some(cluster + 1));
         }
-
-        let (offset, length) = self.kind.entry_position(cluster);
-        let start = u64::from(self.table_start_sector) * u64::from(self.sector_size);
-        let mut bytes = [0_u8; 4];
-        cache.reserve()?;
-        cache.read_exact_at(fs, start + offset, &mut bytes[..length])?;
-        self.kind
-            .link(cluster, self.kind.entry_value(cluster, bytes))
+        let value = self.table_value(fs, cluster, cache)?;
+        self.kind.link(cluster, value)
     }
 
     fn check_index(&self, index: u32) -> Result<()> {
@@ -377,6 +394,7 @@ impl Fat {
             fat.active_fat = Some(active);
         }
         fat.fs_info_sector = ebpb.fs_info_sector.get();
+        fat.backup_boot_sector = ebpb.backup_boot_sector.get();
         Ok(fat)
     }
 
@@ -445,6 +463,7 @@ impl Fat {
             fat_count: bpb.num_fats,
             active_fat: None,
             fs_info_sector: 0,
+            backup_boot_sector: 0,
             root_dir_sectors,
             first_data_sector,
             total_clusters,
@@ -508,6 +527,13 @@ impl Fat {
         (self.fs_info_sector != 0).then_some(self.fs_info_sector)
     }
 
+    /// Returns the sector of the copy of the boot sector, which only FAT32 has.
+    #[must_use]
+    pub fn backup_boot_sector(&self) -> Option<u16> {
+        let sector = self.backup_boot_sector;
+        (sector != 0 && u32::from(sector) < self.fat_start_sector).then_some(sector)
+    }
+
     /// The first sector of the copy to read.
     fn table_start_sector(&self) -> u32 {
         match self.active_fat {
@@ -520,6 +546,17 @@ impl Fat {
     /// The byte offset of the copy of the FAT to read.
     pub(crate) fn table_offset(&self) -> u64 {
         u64::from(self.table_start_sector()) * u64::from(self.sector_size)
+    }
+
+    /// The offset and the length of the first copy of the FAT to write, and the number
+    /// of copies.
+    pub(crate) fn written_tables(&self) -> (u64, u64, u8) {
+        let length = u64::from(self.sectors_per_fat) * u64::from(self.sector_size);
+        let copies = match self.active_fat {
+            Some(_) => 1,
+            None => self.fat_count(),
+        };
+        (self.table_offset(), length, copies)
     }
 
     /// Returns the number of sectors in the root directory (FAT12/16 only).

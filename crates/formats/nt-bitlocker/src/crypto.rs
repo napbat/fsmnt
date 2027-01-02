@@ -1,83 +1,72 @@
-pub mod cbc;
-/// Elephant diffuser transformations used by legacy CBC+diffuser volumes.
-pub mod diffuser;
-pub mod xts;
+//! The ciphers that Windows uses for the sectors of a volume.
 
-use zeroize::{Zeroize, ZeroizeOnDrop};
+mod block;
+mod cbc;
+mod diffuser;
+mod xts;
 
-/// Internal trait for sector-level decryption dispatch.
+use block::Aes;
+use cbc::{AesCbc, AesCbcElephant};
+use xts::AesXts;
+
+use crate::{BitLockerError, EncryptionMethod, Result};
+
+/// The cipher of a volume with its expanded keys, which the drop zeroizes.
 ///
-/// All implementations decrypt **in-place**: the caller fills the buffer with
-/// ciphertext and the method overwrites it with plaintext.  No intermediate
-/// copies, no allocations.
-pub(crate) trait SectorDecryptor: Zeroize + ZeroizeOnDrop {
-    fn decrypt_sector_in_place(&self, sector_num: u64, data: &mut [u8]);
-}
-
-/// Enum-based sector decryptor dispatch (avoids object safety issues).
+/// It works in the buffer of the caller and allocates nothing.
 #[derive(Debug)]
-pub enum Decryptor {
-    /// AES-CBC sector decryption without the legacy diffuser.
-    Cbc(cbc::AesCbcDecryptor),
-    /// AES-CBC sector decryption followed by Elephant diffusion.
-    CbcDiffuser(cbc::AesCbcDiffuserDecryptor),
-    /// AES-XTS sector decryption.
-    Xts(xts::AesXtsDecryptor),
+pub(crate) enum SectorCipher {
+    Cbc(AesCbc),
+    Elephant(AesCbcElephant),
+    Xts(AesXts),
 }
 
-impl Zeroize for Decryptor {
-    fn zeroize(&mut self) {
+impl SectorCipher {
+    /// Expands the keys in `key`, the full volume encryption key.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `key` is too short for `method`, or without memory.
+    pub(crate) fn new(method: EncryptionMethod, key: &[u8]) -> Result<Self> {
+        let part = |start: usize, length: usize| {
+            key.get(start..start + length)
+                .ok_or(BitLockerError::SectorLayoutError {
+                    detail: "the volume key is too short for the encryption method",
+                })
+        };
+        Ok(match method {
+            EncryptionMethod::Aes128Cbc => Self::Cbc(AesCbc::new(part(0, 16)?)?),
+            EncryptionMethod::Aes256Cbc => Self::Cbc(AesCbc::new(part(0, 32)?)?),
+            // The second key always starts at 32, also after a short first one.
+            EncryptionMethod::Aes128CbcDiffuser => {
+                Self::Elephant(AesCbcElephant::new(part(0, 16)?, part(32, 16)?)?)
+            }
+            EncryptionMethod::Aes256CbcDiffuser => {
+                Self::Elephant(AesCbcElephant::new(part(0, 32)?, part(32, 32)?)?)
+            }
+            EncryptionMethod::Aes128Xts => Self::Xts(AesXts::new(part(0, 16)?, part(16, 16)?)?),
+            EncryptionMethod::Aes256Xts => Self::Xts(AesXts::new(part(0, 32)?, part(32, 32)?)?),
+        })
+    }
+
+    /// Decrypts the sector with the number `number` on the disk.
+    pub(crate) fn decrypt(&self, number: u64, sector: &mut [u8]) {
         match self {
-            Self::Cbc(d) => d.zeroize(),
-            Self::CbcDiffuser(d) => d.zeroize(),
-            Self::Xts(d) => d.zeroize(),
+            Self::Cbc(cipher) => cipher.decrypt(number, sector),
+            Self::Elephant(cipher) => cipher.decrypt(number, sector),
+            Self::Xts(cipher) => cipher.decrypt(number, sector),
         }
     }
-}
 
-impl Drop for Decryptor {
-    fn drop(&mut self) {
-        self.zeroize();
-    }
-}
-
-impl ZeroizeOnDrop for Decryptor {}
-
-impl Decryptor {
-    /// Decrypt a single sector in-place.
-    ///
-    /// `data` must contain the ciphertext on entry; it is overwritten with
-    /// plaintext on return.  `sector_num` is the logical sector number used
-    /// to derive the per-sector tweak / IV.
-    pub fn decrypt_sector_in_place(&self, sector_num: u64, data: &mut [u8]) {
+    /// Encrypts the sector with the number `number` on the disk.
+    pub(crate) fn encrypt(&self, number: u64, sector: &mut [u8]) {
         match self {
-            Self::Cbc(d) => d.decrypt_sector_in_place(sector_num, data),
-            Self::CbcDiffuser(d) => d.decrypt_sector_in_place(sector_num, data),
-            Self::Xts(d) => d.decrypt_sector_in_place(sector_num, data),
+            Self::Cbc(cipher) => cipher.encrypt(number, sector),
+            Self::Elephant(cipher) => cipher.encrypt(number, sector),
+            Self::Xts(cipher) => cipher.encrypt(number, sector),
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use alloc::format;
-    use alloc::vec;
-
-    use super::*;
-
-    #[test]
-    fn debug_output_holds_no_key() {
-        let key = vec![0xA5_u8; 32];
-        let decryptors = [
-            Decryptor::Cbc(cbc::AesCbcDecryptor::new(key.clone()).unwrap()),
-            Decryptor::CbcDiffuser(
-                cbc::AesCbcDiffuserDecryptor::new(key.clone(), key.clone()).unwrap(),
-            ),
-            Decryptor::Xts(xts::AesXtsDecryptor::new(key).unwrap()),
-        ];
-        for decryptor in decryptors {
-            let output = format!("{decryptor:?}");
-            assert!(!output.contains("165"), "{output}");
-        }
-    }
-}
+mod tests;

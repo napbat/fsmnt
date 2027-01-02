@@ -11,6 +11,7 @@
 //! A thread locks `data`, then `growth`, then the metadata of the volume, and
 //! then a spin lock. It never has the locks of two open files.
 
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use fsmnt_parser_core::memory::{Shared, try_push, try_to_vec};
@@ -34,6 +35,36 @@ pub struct NtfsHandle {
 impl core::fmt::Debug for NtfsHandle {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("NtfsHandle").finish_non_exhaustive()
+    }
+}
+
+/// A file or directory that an operation works on.
+///
+/// Most methods of an [`NtfsWriter`](super::NtfsWriter) take a path or a handle for it. A
+/// handle also finds the file after a move, but not after its last name is removed.
+#[derive(Clone, Copy, Debug)]
+pub enum NtfsTarget<'a> {
+    /// A path from the root directory.
+    Path(&'a str),
+    /// An open file, or an open stream of it.
+    Handle(&'a NtfsHandle),
+}
+
+impl<'a> From<&'a str> for NtfsTarget<'a> {
+    fn from(path: &'a str) -> Self {
+        Self::Path(path)
+    }
+}
+
+impl<'a> From<&'a String> for NtfsTarget<'a> {
+    fn from(path: &'a String) -> Self {
+        Self::Path(path)
+    }
+}
+
+impl<'a> From<&'a NtfsHandle> for NtfsTarget<'a> {
+    fn from(handle: &'a NtfsHandle) -> Self {
+        Self::Handle(handle)
     }
 }
 
@@ -147,6 +178,16 @@ impl Node {
         }
         state.unlogged &= !logged;
         state.logged |= logged;
+    }
+
+    /// Returns the time of writes that the file record does not have yet.
+    pub(super) fn written(&self) -> Option<u64> {
+        self.state.read().written
+    }
+
+    /// Forgets the time of the writes, because the file got another one.
+    pub(super) fn forget_time(&self) {
+        self.state.write().written = None;
     }
 
     fn has_work(&self) -> bool {

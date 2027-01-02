@@ -3,17 +3,22 @@
 //! [`list`] is the body of [`Format::list`](crate::adapter::Format::list).
 
 use alloc::vec::Vec;
+use core::ops::ControlFlow;
 
 use fs_ext::{Ext, ExtError};
 use fsmnt_parser_core::io::{Read, Seek};
 use fsmnt_parser_core::iter::FsTryIterator;
 use fsmnt_parser_core::memory::{OutOfMemory, try_push, try_to_vec};
 use fsmnt_parser_core::traverse::{EntryKind, FsDirectory};
-use fsmnt_vfs::{FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult};
+use fsmnt_vfs::{
+    FileKind, FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, ListDetail, ListEntry,
+    ListOutcome, ListPosition,
+};
 use tracing::debug;
 
-use super::{Reader, metadata_of};
-use crate::adapter::{AtPath, FormatError, link_flags, string_from_bytes};
+use super::metadata_of;
+use crate::adapter::{AtPath, FormatError, ListVisitor, link_flags, string_from_bytes};
+use crate::posix::{Attempt, text};
 
 /// Directory-entry `file_type` byte for a directory (`EXT4_FT_DIR`).
 ///
@@ -31,7 +36,7 @@ pub(super) const EXT4_FT_SYMLINK: u8 = 7;
 /// entry is reported as an unknown kind: neither directory nor symlink.
 fn describe<R: Read + Seek>(
     ext: &Ext,
-    reader: &mut Reader<'_, R>,
+    reader: &mut R,
     inum: u32,
     file_type: u8,
 ) -> FsResult<(FsMetadata, FsEntryFlags)> {
@@ -66,7 +71,7 @@ fn describe<R: Read + Seek>(
 /// cannot be parsed.
 pub(super) fn list<R: Read + Seek>(
     ext: &Ext,
-    reader: &mut Reader<'_, R>,
+    reader: &mut R,
     inum: u32,
     path: &str,
 ) -> FsResult<Vec<FsEntry>> {
@@ -89,6 +94,56 @@ pub(super) fn list<R: Read + Seek>(
     Ok(entries)
 }
 
+/// The type that the byte of a directory entry states.
+const fn kind_of(file_type: u8) -> Option<FileKind> {
+    Some(match file_type {
+        1 => FileKind::File,
+        EXT4_FT_DIR => FileKind::Directory,
+        3 => FileKind::CharDevice,
+        4 => FileKind::BlockDevice,
+        5 => FileKind::Pipe,
+        6 => FileKind::Socket,
+        EXT4_FT_SYMLINK => FileKind::Symlink,
+        _ => return None,
+    })
+}
+
+/// List the directory at `inum` from a position, in the order of the hashes.
+///
+/// # Errors
+///
+/// As [`list`].
+pub(super) fn list_from<R: Read + Seek>(
+    ext: &Ext,
+    reader: &mut R,
+    (inum, path): (u32, &str),
+    from: ListPosition,
+    detail: ListDetail,
+    visit: &mut ListVisitor<'_>,
+) -> FsResult<ListOutcome> {
+    // The names of some blocks are in memory first, so the source is free for the inodes.
+    let mut attempt = Attempt::new();
+    let mut directory = ext.directory_at(inum);
+    let flow = directory.list_from(reader, from.to_raw(), |reader, found| {
+        let mut show = || -> FsResult<ControlFlow<()>> {
+            let name = text(found.name())?;
+            let mut entry = ListEntry::new(&name, ListPosition::from_raw(found.next()));
+            entry.file_id = Some(found.inode_number().into());
+            entry.kind = kind_of(found.file_type());
+            entry.flags = link_flags(found.file_type() == EXT4_FT_SYMLINK);
+            if detail == ListDetail::Names {
+                return Ok(visit(&entry));
+            }
+            let (metadata, flags) = describe(ext, reader, found.inode_number(), found.file_type())?;
+            entry.flags = flags;
+            entry.metadata = Some(&metadata);
+            Ok(visit(&entry))
+        };
+        attempt.step(show())
+    });
+    attempt.finish(flow.at(path)?)
+}
+
 /// The `(name, inode, file_type)` triple of every entry in `inum`.
 ///
 /// Structural by preference: `raw_entries` never reads a child inode, so a
@@ -104,7 +159,7 @@ pub(super) fn list<R: Read + Seek>(
 ///   would reach the mount as a run of replacement characters.
 fn names<R: Read + Seek>(
     ext: &Ext,
-    reader: &mut Reader<'_, R>,
+    reader: &mut R,
     inum: u32,
     path: &str,
 ) -> FsResult<Vec<(Vec<u8>, u32, u8)>> {
@@ -135,7 +190,7 @@ fn names<R: Read + Seek>(
 /// presentation form when the directory is encrypted.
 fn structural_names<R: Read + Seek>(
     ext: &Ext,
-    reader: &mut Reader<'_, R>,
+    reader: &mut R,
     inum: u32,
     path: &str,
     encrypted: bool,
@@ -167,7 +222,7 @@ fn structural_names<R: Read + Seek>(
 /// presentation.
 fn decrypted_names<R: Read + Seek>(
     ext: &Ext,
-    reader: &mut Reader<'_, R>,
+    reader: &mut R,
     inum: u32,
 ) -> Result<Vec<(Vec<u8>, u32, u8)>, ExtError> {
     let mut named = Vec::new();

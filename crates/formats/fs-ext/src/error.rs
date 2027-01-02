@@ -463,6 +463,18 @@ pub enum ExtError {
     /// root directory.
     #[error("invalid name")]
     InvalidName,
+    /// The name or the value of an attribute is not valid.
+    #[error("invalid attribute: {reason}")]
+    InvalidAttribute {
+        /// What is wrong with it.
+        reason: &'static str,
+    },
+    /// The inode cannot hold the number of the device.
+    #[error("the number of the device is too large")]
+    InvalidDevice,
+    /// The attributes of the file do not fit in its inode and one block.
+    #[error("no space is left for the attributes of the file")]
+    AttributeTooLarge,
     /// A directory cannot move into itself.
     #[error("a directory cannot move into itself")]
     MoveIntoItself,

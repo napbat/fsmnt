@@ -4,6 +4,7 @@
 //! the volume: each method gets it, as in the reader.
 //!
 //! - `metadata` is the state that all requests share.
+//! - `attribute` changes extended attributes and access control lists.
 //! - `change` is one operation: its changes of the metadata.
 //! - `commit` runs operations, and brings them to the disk.
 //! - `journal` writes transactions to the jbd2 journal.
@@ -53,8 +54,11 @@
 //! cannot get a new leaf in this order. So such a directory loses its index
 //! when a leaf is full, and goes on without one.
 
+use alloc::boxed::Box;
+use core::sync::atomic::AtomicBool;
+
 use fsmnt_parser_core::bytes::{le_u16, le_u32};
-use fsmnt_parser_core::memory::try_zeroed;
+use fsmnt_parser_core::memory::{try_box, try_zeroed};
 use fsmnt_parser_core::open_files::OpenFiles;
 use fsmnt_parser_core::sync::{Lock, LockRank, Locks};
 
@@ -66,6 +70,7 @@ use crate::feature_flags::{CompatFeatures, IncompatFeatures, RoCompatFeatures};
 use crate::io::{Read, Seek, SeekFrom, Write};
 use crate::time::ExtTimestamp;
 
+mod attribute;
 mod change;
 mod commit;
 mod data;
@@ -79,8 +84,10 @@ mod path;
 mod recover;
 mod tree;
 
-pub use file::ExtHandle;
-pub use tree::{ExtAttributeChange, ExtCreate};
+pub use attribute::ExtXattrWrite;
+pub use file::{ExtHandle, ExtView};
+pub use recover::ExtRecovery;
+pub use tree::{ExtAttributeChange, ExtCreate, ExtSpecialFile};
 
 use file::Node;
 use journal::Log;
@@ -92,8 +99,10 @@ mod superblock {
     pub(super) const FREE_INODES: usize = 0x10;
     pub(super) const STATE: usize = 0x3A;
     pub(super) const CREATOR_OS: usize = 0x48;
+    pub(super) const COMPAT: usize = 0x5C;
     pub(super) const INCOMPAT: usize = 0x60;
     pub(super) const RO_COMPAT: usize = 0x64;
+    pub(super) const LABEL: core::ops::Range<usize> = 0x78..0x88;
     pub(super) const JOURNAL_DEVICE: usize = 0xE4;
     pub(super) const LAST_ORPHAN: usize = 0xE8;
     pub(super) const FREE_BLOCKS_HIGH: usize = 0x158;
@@ -131,13 +140,18 @@ const WRITE_BYTES: usize = 16 << 20;
 #[derive(Debug)]
 pub struct ExtWriter {
     /// The layout of the volume. Its counts are from the time of the open.
-    ext: Ext,
+    /// It is on the heap, because it is large for the stack of a kernel.
+    ext: Box<Ext>,
     system: SystemBlocks,
     metadata: Lock<Metadata>,
     log: Option<Lock<Log>>,
     files: OpenFiles<Node>,
     locks: Locks,
     was_dirty: bool,
+    recovery: Option<ExtRecovery>,
+    /// New blocks of files have data that no flush followed. The metadata that leads to
+    /// them must wait for one.
+    has_new_data: AtomicBool,
 }
 
 impl ExtWriter {
@@ -157,7 +171,7 @@ impl ExtWriter {
     /// - [`ExtError::NotWritable`] if the superblock has recorded errors or if
     ///   the layout is not safe to change.
     pub fn new<T: Read + Write + Seek>(fs: &mut T, locks: Locks) -> Result<Self> {
-        let ext = Ext::new(fs)?;
+        let ext = open_layout(fs, Ext::new)?;
         let mut writer = Self::open_recovered(ext, fs, locks)?;
         if writer
             .metadata
@@ -171,7 +185,11 @@ impl ExtWriter {
     }
 
     /// Opens a volume that can still have orphans.
-    fn open_recovered<T: Read + Write + Seek>(ext: Ext, fs: &mut T, locks: Locks) -> Result<Self> {
+    fn open_recovered<T: Read + Write + Seek>(
+        ext: Box<Ext>,
+        fs: &mut T,
+        locks: Locks,
+    ) -> Result<Self> {
         check_features(&ext)?;
         let (host, offset) = ext.superblock_host();
         let mut block = try_zeroed(ext.block_size() as usize)?;
@@ -195,6 +213,8 @@ impl ExtWriter {
             files: OpenFiles::new()?,
             locks,
             was_dirty,
+            recovery: None,
+            has_new_data: AtomicBool::new(false),
         })
     }
 
@@ -204,6 +224,52 @@ impl ExtWriter {
     #[must_use]
     pub fn ext(&self) -> &Ext {
         &self.ext
+    }
+
+    /// The layout of the volume, to add keys for encrypted files.
+    #[must_use]
+    pub fn ext_mut(&mut self) -> &mut Ext {
+        &mut self.ext
+    }
+
+    /// What [`recover`](Self::recover) did. `None` if the volume was clean.
+    #[must_use]
+    pub const fn recovery(&self) -> Option<&ExtRecovery> {
+        self.recovery.as_ref()
+    }
+
+    /// Returns the label of the volume. The bytes after its end are zeros.
+    #[must_use]
+    pub fn label(&self) -> [u8; 16] {
+        let metadata = self.metadata.share();
+        let (_, superblock) = metadata.superblock();
+        let mut label = [0; 16];
+        label.copy_from_slice(&superblock[superblock::LABEL]);
+        label
+    }
+
+    /// Changes the label of the volume. An empty one removes it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExtError::InvalidName`] if the label has more than 16 bytes or a
+    /// zero byte, and an error if a write fails.
+    pub fn set_label<T: Read + Write + Seek>(
+        &self,
+        fs: &mut T,
+        label: &[u8],
+        time: ExtTimestamp,
+    ) -> Result<()> {
+        if label.len() > superblock::LABEL.len() || label.contains(&0) {
+            return Err(ExtError::InvalidName);
+        }
+        let set = |change: &mut change::Change<'_>, _: &mut metadata::View<'_, '_, T>| {
+            change.edit_superblock(|bytes| {
+                bytes[superblock::LABEL].fill(0);
+                bytes[superblock::LABEL][..label.len()].copy_from_slice(label);
+            })
+        };
+        self.run(fs, time, set, |(), _| {})
     }
 
     /// Whether the last writer did not close a volume without a journal, so it
@@ -247,6 +313,12 @@ impl ExtWriter {
         self.release_leftovers(fs, time)?;
         Ok(self.metadata.share().free_inodes())
     }
+}
+
+/// Reads the layout of a volume with `open`, and moves it to the heap.
+#[inline(never)]
+fn open_layout<T>(fs: &mut T, open: fn(&mut T) -> Result<Ext>) -> Result<Box<Ext>> {
+    Ok(try_box(open(fs)?)?)
 }
 
 /// Sets the checksum of the superblock, if the volume has checksums.

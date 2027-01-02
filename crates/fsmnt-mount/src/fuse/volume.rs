@@ -20,43 +20,40 @@
 //!
 //! A read, a write and a flush use the open file and not its path, so they never wait for
 //! a rename. The kernel itself knows the end of a file for an append, and runs the
-//! appends of a file one after the other.
+//! appends of a file one after the other. A listing uses the open directory in the same
+//! way. It takes no lock during its visits, because the filesystem can answer other
+//! requests of the same program at that time.
+
+mod attributes;
+mod extended;
+mod listing;
+mod tree;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
-use std::time::SystemTime;
 
 use fsmnt_vfs::{
-    FsError, FsMetadata, FsResult, MetadataChange, MountConfig, OpenedFile, TargetFilesystem,
-    WritableFilesystem, filter_entries, from_system_time, to_system_time,
+    FsError, FsMetadata, FsResult, MountConfig, NameLimit, NameUnit, OpenedFile, TargetFilesystem,
+    VolumeFeatures, VolumeInfo, WritableFilesystem,
 };
-use fuser::{FileAttr, FileType, INodeNo};
+use fuser::FileAttr;
 use tracing::warn;
 
-use super::inodes::{Inodes, ROOT_INO};
+use self::extended::Names;
+use self::listing::Listing;
+use super::inodes::{Identity, Inodes};
 use crate::changes::{Change, Changes};
 use crate::paths::{PathLock, Paths};
 use crate::volume::{advance, read_all, total_bytes, write_all, writer};
 
-/// The mode bits that let someone write.
-const WRITE_BITS: u32 = 0o222;
+pub(super) use self::attributes::AttributeChange;
+pub(super) use self::extended::Value;
+pub(super) use self::tree::{New, kind_of_node};
 
-/// One entry of a directory listing.
-pub(super) struct ListedEntry {
-    pub(super) name: String,
-    pub(super) ino: u64,
-    pub(super) kind: FileType,
-}
-
-/// The attributes that a program changes. `None` keeps a value.
-#[derive(Clone, Copy, Default)]
-pub(super) struct AttributeChange {
-    pub(super) size: Option<u64>,
-    pub(super) mode: Option<u32>,
-    pub(super) created: Option<SystemTime>,
-    pub(super) modified: Option<SystemTime>,
-    pub(super) accessed: Option<SystemTime>,
-}
+/// The longest name that the kernel sends to a FUSE volume, in bytes.
+const MAX_NAME: u32 = 1024;
+/// The limit of Linux and macOS for a filesystem that does not tell its own.
+const DEFAULT_NAME: u32 = 255;
 
 /// A file that programs have open.
 ///
@@ -73,6 +70,7 @@ struct OpenFile {
     /// Whether the programs bypass the cache of the kernel.
     direct: bool,
     users: u64,
+    set_ids: SetIds,
     /// Whether a rename gave the name to another file. The file then stays open until the
     /// kernel forgets it, also without a user. See [`Volume::keep_replaced`].
     is_replaced: bool,
@@ -89,9 +87,18 @@ impl OpenFile {
             writable,
             direct,
             users: 1,
+            set_ids: SetIds::Unknown,
             is_replaced: false,
         }
     }
+}
+
+/// Whether a file has a set-user-ID or a set-group-ID bit. A write of a user must take
+/// them away.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SetIds {
+    Unknown,
+    Absent,
 }
 
 /// What the FUSE callbacks share. The module documentation tells the order of the locks.
@@ -102,6 +109,8 @@ pub(super) struct Volume {
     state: Mutex<State>,
     writable: bool,
     total_bytes: u64,
+    info: VolumeInfo,
+    attribute_names: Names,
 }
 
 /// The names, the open files and the listings that the kernel knows.
@@ -109,27 +118,25 @@ struct State {
     inodes: Inodes,
     /// The open files, by inode number.
     open_files: HashMap<u64, OpenFile>,
-    /// The listing of each open directory. A program can remove entries while
-    /// it reads a directory, and the offsets must stay valid.
-    listings: HashMap<u64, Option<Arc<[ListedEntry]>>>,
+    listings: HashMap<u64, Listing>,
     next_listing: u64,
 }
 
 impl State {
     /// Give `name` an inode number and the kernel a reference to it.
-    fn entry(&mut self, parent: u64, name: &str) -> FsResult<u64> {
-        let ino = self
-            .inodes
-            .insert(parent, name)
-            .ok_or_else(|| unknown_inode(parent))?;
+    fn entry(&mut self, parent: u64, name: &str, identity: Identity) -> FsResult<u64> {
+        let ino = self.inodes.found(parent, name, identity);
+        let ino = ino.ok_or_else(|| unknown_inode(parent))?;
         self.inodes.remember(ino);
         Ok(ino)
     }
 
     /// Do the same for a new object. It is not the one that had the name before.
-    fn new_entry(&mut self, parent: u64, name: &str) -> FsResult<u64> {
-        self.inodes.remove(parent, name);
-        self.entry(parent, name)
+    fn new_entry(&mut self, parent: u64, name: &str, identity: Identity) -> FsResult<u64> {
+        let ino = self.inodes.created(parent, name, identity);
+        let ino = ino.ok_or_else(|| unknown_inode(parent))?;
+        self.inodes.remember(ino);
+        Ok(ino)
     }
 
     fn path(&self, ino: u64) -> FsResult<String> {
@@ -207,6 +214,11 @@ impl State {
 impl Volume {
     pub(super) fn new(fs: Box<dyn TargetFilesystem>, config: &MountConfig) -> Self {
         let total_bytes = total_bytes(&*fs, config);
+        let info = fs.volume_info().unwrap_or_else(|error| {
+            warn!(%error, "could not read the limits of the volume");
+            VolumeInfo::default()
+        });
+        let attribute_names = Names::of(&*fs, &info);
         let fs = Arc::from(fs);
         Self {
             changes: Changes::new(Arc::clone(&fs)),
@@ -220,6 +232,8 @@ impl Volume {
             }),
             writable: config.is_writable(),
             total_bytes,
+            info,
+            attribute_names,
         }
     }
 
@@ -290,18 +304,18 @@ impl Volume {
             |state| state.child_path(parent, name),
             |paths, path| paths.share(path),
         )?;
-        let metadata = self.fs.metadata(&path).map_err(|error| match error {
+        let found = self.look(&path).map_err(|error| match error {
             // A name that cannot exist does not exist.
             FsError::InvalidPath(path) => FsError::NotFound(path),
             error => error,
         });
         let mut state = self.state();
-        if matches!(metadata, Err(FsError::NotFound(_))) {
+        if matches!(found, Err(FsError::NotFound(_))) {
             state.inodes.remove(parent, name);
         }
-        let metadata = metadata?;
-        let ino = state.entry(parent, name)?;
-        Ok(self.file_attr(&state, ino, &metadata))
+        let found = found?;
+        let ino = state.entry(parent, name, self.identity(&found))?;
+        Ok(self.file_attr(&state, ino, &found))
     }
 
     pub(super) fn forget(&self, ino: u64, count: u64) {
@@ -311,109 +325,6 @@ impl Volume {
             state.take_unused(ino)
         };
         drop(unused);
-    }
-
-    // ── Attributes ─────────────────────────────────────────────
-
-    pub(super) fn attributes(&self, ino: u64) -> FsResult<FileAttr> {
-        if ino == ROOT_INO && !self.writable {
-            let root = FsMetadata {
-                is_dir: true,
-                ..FsMetadata::default()
-            };
-            return Ok(self.file_attr(&self.state(), ino, &root));
-        }
-        let metadata = self.metadata(ino)?;
-        Ok(self.file_attr(&self.state(), ino, &metadata))
-    }
-
-    /// Return the metadata of a file, also of an open file without a name.
-    fn metadata(&self, ino: u64) -> FsResult<FsMetadata> {
-        let current = self
-            .share(ino)
-            .and_then(|(_name, path)| self.fs.metadata(&path));
-        match (current, self.state().open_files.get(&ino)) {
-            (Err(FsError::NotFound(_)), Some(open)) => Ok(open.metadata.clone()),
-            (current, _) => current,
-        }
-    }
-
-    fn file_attr(&self, state: &State, ino: u64, metadata: &FsMetadata) -> FileAttr {
-        // Only a file shows its read-only state. On many formats the state of
-        // a directory does not protect the entries in it.
-        let perm = match (metadata.is_dir, self.writable && !metadata.readonly) {
-            _ if metadata.is_symlink => 0o777,
-            (true, _) if self.writable => 0o755,
-            (true, _) => 0o555,
-            (false, true) => 0o644,
-            (false, false) => 0o444,
-        };
-        FileAttr {
-            ino: INodeNo(ino),
-            size: metadata.size,
-            blocks: metadata.allocated.unwrap_or(metadata.size).div_ceil(512),
-            atime: to_system_time(metadata.accessed),
-            mtime: to_system_time(metadata.modified),
-            ctime: to_system_time(metadata.modified),
-            crtime: to_system_time(metadata.created),
-            kind: file_type(metadata),
-            perm,
-            nlink: match (ino == ROOT_INO, state.inodes.path(ino)) {
-                (false, None) => 0,
-                _ if metadata.is_dir => 2,
-                _ => 1,
-            },
-            uid: current_uid(),
-            gid: current_gid(),
-            rdev: 0,
-            blksize: 512,
-            flags: 0,
-        }
-    }
-
-    pub(super) fn read_link(&self, ino: u64) -> FsResult<Vec<u8>> {
-        let (_name, path) = self.share(ino)?;
-        self.fs.read_link(&path)
-    }
-
-    pub(super) fn set_attributes(&self, ino: u64, change: &AttributeChange) -> FsResult<FileAttr> {
-        let fs = self.change(ino)?;
-        if let Some(size) = change.size {
-            self.set_size(&*fs, ino, size)?;
-        }
-
-        let mut update = MetadataChange {
-            created: change.created.map(checked_time).transpose()?,
-            modified: change.modified.map(checked_time).transpose()?,
-            accessed: change.accessed.map(checked_time).transpose()?,
-            ..MetadataChange::default()
-        };
-        if let Some(mode) = change.mode {
-            // The write bits are the only ones that a format can store.
-            let current = self.metadata(ino)?;
-            let readonly = mode & WRITE_BITS == 0;
-            update.readonly = (!current.is_dir && current.readonly != readonly).then_some(readonly);
-        }
-        if update != MetadataChange::default() {
-            let (_name, path) = self.share(ino)?;
-            fs.set_metadata(&path, &update)?;
-        }
-        let metadata = self.metadata(ino)?;
-        Ok(self.file_attr(&self.state(), ino, &metadata))
-    }
-
-    fn set_size(&self, fs: &dyn WritableFilesystem, ino: u64, size: u64) -> FsResult<()> {
-        let open = self.state().writable_file(ino);
-        if let Some((file, end)) = open {
-            let _end = end.write().unwrap_or_else(PoisonError::into_inner);
-            fs.set_open_file_size(&file, size)?;
-            if let Some(open) = self.state().open_files.get_mut(&ino) {
-                open.metadata.size = size;
-            }
-            return Ok(());
-        }
-        let (_name, path) = self.share(ino)?;
-        fs.set_file_size(&path, size)
     }
 
     // ── Open files ─────────────────────────────────────────────
@@ -453,16 +364,18 @@ impl Volume {
         drop(unused);
     }
 
+    fn open_file(&self, ino: u64) -> FsResult<Arc<OpenedFile>> {
+        let state = self.state();
+        let open = state.open_files.get(&ino);
+        Ok(Arc::clone(&open.ok_or_else(|| unknown_inode(ino))?.file))
+    }
+
     /// Fill `buffer` from `offset`, and return the number of bytes read.
     ///
     /// The count is short only at the end of the file, because the kernel takes
     /// a short read for the end.
     pub(super) fn read(&self, ino: u64, offset: u64, buffer: &mut [u8]) -> FsResult<usize> {
-        let file = {
-            let state = self.state();
-            let open = state.open_files.get(&ino);
-            Arc::clone(&open.ok_or_else(|| unknown_inode(ino))?.file)
-        };
+        let file = self.open_file(ino)?;
         read_all(offset, buffer, |offset, rest| {
             self.fs.read_open_file(&file, offset, rest)
         })
@@ -484,242 +397,21 @@ impl Volume {
         Ok(written)
     }
 
-    /// Make the written data of a file durable, and the other changes of the volume.
+    /// Make a file durable.
     pub(super) fn sync(&self, ino: u64) -> FsResult<()> {
-        // Without such a file, no program wrote to it through this mount.
+        self.writer(ino)?;
         let open = self.state().writable_file(ino);
-        if let Some((file, _)) = open {
-            self.writer(ino)?.sync_open_file(&file)?;
+        match open {
+            Some((file, _)) => self.changes.sync_file(&file),
+            // Each program that wrote to it closed it. Its changes are somewhere in the
+            // volume.
+            None => self.sync_all(),
         }
-        self.sync_all()
     }
 
     /// Make all changes of the volume durable.
     pub(super) fn sync_all(&self) -> FsResult<()> {
         self.changes.sync()
-    }
-
-    // ── Changes to the tree ────────────────────────────────────
-
-    /// Create a file, or open an existing one unless `exclusive` is set.
-    ///
-    /// Success also opens the file for writes. For `direct` and the second result, see
-    /// [`open`](Self::open).
-    pub(super) fn create(
-        &self,
-        parent: u64,
-        name: &str,
-        mode: u32,
-        exclusive: bool,
-        direct: bool,
-    ) -> FsResult<(FileAttr, bool)> {
-        let fs = self.change(parent)?;
-        let (_name, path) = self.change_child(parent, name)?;
-        let (file, created) = match fs.create_file(&path) {
-            Ok(file) => (file, true),
-            // Another program added the file to the source after the lookup.
-            Err(FsError::AlreadyExists(_)) if !exclusive => (fs.open_writable(&path)?, false),
-            Err(error) => return Err(error),
-        };
-        if created && mode & WRITE_BITS == 0 {
-            let change = MetadataChange {
-                readonly: Some(true),
-                ..MetadataChange::default()
-            };
-            if let Err(error) = fs.set_metadata(&path, &change) {
-                warn!(%path, %error, "could not make a new file read-only");
-            }
-        }
-        let metadata = self.fs.metadata(&path)?;
-        let (attr, direct, unused) = {
-            let mut state = self.state();
-            let ino = if created {
-                state.new_entry(parent, name)?
-            } else {
-                state.entry(parent, name)?
-            };
-            let (direct, unused) = state.attach(ino, file, true, direct);
-            (self.file_attr(&state, ino, &metadata), direct, unused)
-        };
-        drop(unused);
-        Ok((attr, direct))
-    }
-
-    pub(super) fn create_directory(&self, parent: u64, name: &str) -> FsResult<FileAttr> {
-        let fs = self.change(parent)?;
-        let (_name, path) = self.change_child(parent, name)?;
-        fs.create_directory(&path)?;
-        let metadata = self.fs.metadata(&path)?;
-        let mut state = self.state();
-        let ino = state.new_entry(parent, name)?;
-        Ok(self.file_attr(&state, ino, &metadata))
-    }
-
-    pub(super) fn remove_file(&self, parent: u64, name: &str) -> FsResult<()> {
-        let fs = self.change(parent)?;
-        let (_name, path) = self.change_child(parent, name)?;
-        self.refresh_open(parent, name, &path);
-        fs.remove_file(&path)?;
-        self.state().inodes.remove(parent, name);
-        Ok(())
-    }
-
-    pub(super) fn remove_directory(&self, parent: u64, name: &str) -> FsResult<()> {
-        let fs = self.change(parent)?;
-        let (_name, path) = self.change_child(parent, name)?;
-        fs.remove_directory(&path)?;
-        self.state().inodes.remove(parent, name);
-        Ok(())
-    }
-
-    pub(super) fn rename(&self, from: (u64, &str), to: (u64, &str), replace: bool) -> FsResult<()> {
-        let fs = self.change(from.0)?;
-        let (_names, (source, target)) = self.locked(
-            |state| {
-                let source = state.child_path(from.0, from.1)?;
-                Ok((source, state.child_path(to.0, to.1)?))
-            },
-            |paths, (source, target)| paths.change_both(source, target),
-        )?;
-        if from == to {
-            return fs.rename(&source, &target, replace);
-        }
-        let replaced = self.keep_replaced(&*fs, to.0, to.1, &target);
-        self.refresh_open(to.0, to.1, &target);
-        let result = fs.rename(&source, &target, replace);
-        let unused = {
-            let mut state = self.state();
-            if result.is_ok() {
-                state.inodes.rename(from, to);
-            } else if let Some(open) = replaced.and_then(|ino| state.open_files.get_mut(&ino)) {
-                open.is_replaced = false;
-            }
-            replaced.and_then(|ino| state.take_unused(ino))
-        };
-        drop(unused);
-        result
-    }
-
-    /// Open a file that a rename is about to replace, if the kernel knows it. Returns its
-    /// number.
-    ///
-    /// A program can look a name up before the rename, and the kernel then opens the old
-    /// file after it. The name was there all the time, so this must not fail. The caller
-    /// has the path alone.
-    fn keep_replaced(
-        &self,
-        fs: &dyn WritableFilesystem,
-        parent: u64,
-        name: &str,
-        path: &str,
-    ) -> Option<u64> {
-        let ino = {
-            let mut state = self.state();
-            let ino = state.inodes.child(parent, name)?;
-            if let Some(open) = state.open_files.get_mut(&ino) {
-                open.is_replaced = true;
-                return Some(ino);
-            }
-            state.inodes.is_known(ino).then_some(ino)?
-        };
-        let (file, writable) = match fs.open_writable(path) {
-            Ok(file) => (file, true),
-            Err(_) => (self.fs.open(path).ok()?.into_file().ok()?, false),
-        };
-        // No other request can open the file, because this one has the path alone.
-        let open = OpenFile {
-            users: 0,
-            is_replaced: true,
-            ..OpenFile::new(file, writable, false)
-        };
-        self.state().open_files.insert(ino, open);
-        Some(ino)
-    }
-
-    /// Store the metadata of an open file that is about to lose its name.
-    ///
-    /// The caller has the path alone. From now on, each write and each change of the size
-    /// keeps the stored size up to date.
-    fn refresh_open(&self, parent: u64, name: &str, path: &str) {
-        let open = {
-            let state = self.state();
-            let ino = state.inodes.child(parent, name);
-            ino.and_then(|ino| Some((ino, Arc::clone(&state.open_files.get(&ino)?.end))))
-        };
-        let Some((ino, end)) = open else {
-            return;
-        };
-        let _end = end.write().unwrap_or_else(PoisonError::into_inner);
-        // An error leaves the last known metadata.
-        if let Ok(metadata) = self.fs.metadata(path)
-            && let Some(open) = self.state().open_files.get_mut(&ino)
-        {
-            open.metadata = metadata;
-        }
-    }
-
-    // ── Directories ────────────────────────────────────────────
-
-    /// Open a directory and return the handle of its listing.
-    pub(super) fn open_directory(&self) -> u64 {
-        let mut state = self.state();
-        let handle = state.next_listing;
-        state.next_listing += 1;
-        state.listings.insert(handle, None);
-        handle
-    }
-
-    pub(super) fn release_directory(&self, handle: u64) {
-        self.state().listings.remove(&handle);
-    }
-
-    /// Return the listing of an open directory. The entries from `offset` on are
-    /// still to send.
-    ///
-    /// Offset zero reads the directory again, as `rewinddir` expects.
-    pub(super) fn list(
-        &self,
-        ino: u64,
-        handle: u64,
-        offset: usize,
-    ) -> FsResult<Arc<[ListedEntry]>> {
-        if offset != 0
-            && let Some(Some(listing)) = self.state().listings.get(&handle)
-        {
-            return Ok(Arc::clone(listing));
-        }
-        let listing = self.load_listing(ino)?;
-        self.state()
-            .listings
-            .insert(handle, Some(Arc::clone(&listing)));
-        Ok(listing)
-    }
-
-    fn load_listing(&self, ino: u64) -> FsResult<Arc<[ListedEntry]>> {
-        let (_name, path) = self.share(ino)?;
-        let entries = self.fs.read_dir(&path)?;
-
-        let mut listing = Vec::with_capacity(entries.len() + 2);
-        for name in [".", ".."] {
-            listing.push(ListedEntry {
-                name: name.to_string(),
-                ino,
-                kind: FileType::Directory,
-            });
-        }
-        let mut state = self.state();
-        for entry in filter_entries(&entries)? {
-            let ino = state
-                .inodes
-                .insert(ino, &entry.name)
-                .ok_or_else(|| unknown_inode(ino))?;
-            listing.push(ListedEntry {
-                name: entry.name.clone(),
-                ino,
-                kind: file_type(&entry.metadata),
-            });
-        }
-        Ok(listing.into())
     }
 
     // ── Volume ─────────────────────────────────────────────────
@@ -731,38 +423,38 @@ impl Volume {
             (self.total_bytes, free.unwrap_or(0))
         })
     }
+
+    /// Return the longest name of a file in bytes.
+    pub(super) fn name_length(&self) -> u32 {
+        self.info
+            .name_limit
+            .known()
+            .map_or(DEFAULT_NAME, name_length)
+    }
+
+    /// Return whether two names with the same identifier are one file.
+    fn has_unique_ids(&self) -> bool {
+        self.info.has(VolumeFeatures::UNIQUE_FILE_IDS) == Some(true)
+    }
+
+    /// Return whether a file can have an owner and rights.
+    fn stores_owners(&self) -> bool {
+        self.info.has(VolumeFeatures::OWNERS) != Some(false)
+    }
+}
+
+/// Returns a limit in bytes of UTF-8.
+fn name_length(limit: NameLimit) -> u32 {
+    let bytes = match limit.unit {
+        NameUnit::Byte => limit.length,
+        // A unit needs at most three bytes, and a pair of units four.
+        NameUnit::Utf16 => limit.length.saturating_mul(3),
+    };
+    bytes.min(MAX_NAME)
 }
 
 fn unknown_inode(ino: u64) -> FsError {
     FsError::NotFound(format!("inode {ino}"))
-}
-
-fn checked_time(time: SystemTime) -> FsResult<chrono::DateTime<chrono::Utc>> {
-    from_system_time(time).ok_or(FsError::InvalidArgument)
-}
-
-fn file_type(metadata: &FsMetadata) -> FileType {
-    if metadata.is_symlink {
-        FileType::Symlink
-    } else if metadata.is_dir {
-        FileType::Directory
-    } else {
-        FileType::RegularFile
-    }
-}
-
-#[expect(unsafe_code, reason = "std has no API for the user ID of the process")]
-pub(super) fn current_uid() -> u32 {
-    // SAFETY: `getuid` takes no arguments, always succeeds, and does not
-    // touch the memory of the process.
-    unsafe { libc::getuid() }
-}
-
-#[expect(unsafe_code, reason = "std has no API for the group ID of the process")]
-pub(super) fn current_gid() -> u32 {
-    // SAFETY: `getgid` takes no arguments, always succeeds, and does not
-    // touch the memory of the process.
-    unsafe { libc::getgid() }
 }
 
 #[cfg(test)]

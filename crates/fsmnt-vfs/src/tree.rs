@@ -13,6 +13,8 @@ use chrono::{DateTime, Utc};
 use crate::FsEntryFlags;
 
 pub use build::FsTreeBuilder;
+#[cfg(feature = "std")]
+pub(crate) use walk::DirectoryPlaces;
 pub use walk::read_directories;
 
 /// The largest number of directories above an entry.
@@ -136,11 +138,28 @@ impl FsTree {
     ///
     /// The name of a file can differ from the path only in upper and lower case,
     /// as NTFS and FAT permit it. A name that is equal comes first.
+    ///
+    /// The root has no name and no metadata, so it is not an entry, and an empty path gives
+    /// `None`. To list a directory that can be the root, use [`list`](Self::list).
     #[must_use]
     pub fn find(&self, path: &str) -> Option<TreeEntry<'_>> {
         let mut names = path.split('/').filter(|name| !name.is_empty());
         let first = child_with_name(self.root(), names.next()?)?;
         names.try_fold(first, |entry, name| child_with_name(entry.children(), name))
+    }
+
+    /// Returns the content of the directory with this path, as [`find`](Self::find) finds it.
+    /// An empty path is the root. A file has no content.
+    #[must_use]
+    pub fn list(
+        &self,
+        path: &str,
+    ) -> Option<impl DoubleEndedIterator<Item = TreeEntry<'_>> + ExactSizeIterator> {
+        if path.split('/').all(str::is_empty) {
+            return Some(self.range(0, self.root_count));
+        }
+        let node = self.find(path)?.node();
+        Some(self.range(to_usize(node.first_child), to_usize(node.child_count)))
     }
 
     /// Calls `visit` with the path of each entry below the root, and with the

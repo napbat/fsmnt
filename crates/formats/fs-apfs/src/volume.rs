@@ -13,7 +13,7 @@ use fsmnt_parser_core::memory::{OutOfMemory, try_lossy_string};
 use zerocopy::{FromBytes, Immutable, KnownLayout, LittleEndian as LE, U16, U32, U64, Unaligned};
 
 use crate::error::{ApfsError, Result};
-use crate::object::{OBJ_PHYS_SIZE, ObjPhys};
+use crate::object::{OBJ_PHYS_SIZE, OBJ_PHYSICAL, ObjPhys};
 use crate::types::{ObjectType, Oid, Uuid};
 
 /// Volume superblock magic (`APFS_MAGIC` `'BSPA'`) as the little-endian `u32`
@@ -242,6 +242,8 @@ pub struct ApfsSuperblock {
     pub extentref_tree_oid: Oid,
     /// Object id of the snapshot-metadata tree.
     pub snap_meta_tree_oid: Oid,
+    /// Whether that is the block of the tree, and not a virtual object.
+    pub is_snap_meta_tree_physical: bool,
     /// Object id of the integrity-metadata object (sealed volumes).
     pub integrity_meta_oid: Oid,
     /// Object id of the file-extent tree (sealed volumes).
@@ -318,6 +320,7 @@ impl ApfsSuperblock {
             root_tree_oid: Oid(raw.apfs_root_tree_oid.get()),
             extentref_tree_oid: Oid(raw.apfs_extentref_tree_oid.get()),
             snap_meta_tree_oid: Oid(raw.apfs_snap_meta_tree_oid.get()),
+            is_snap_meta_tree_physical: raw.apfs_snap_meta_tree_type.get() & OBJ_PHYSICAL != 0,
             integrity_meta_oid: Oid(raw.apfs_integrity_meta_oid.get()),
             fext_tree_oid: Oid(raw.apfs_fext_tree_oid.get()),
             num_files: raw.apfs_num_files.get(),

@@ -36,7 +36,7 @@ crc32c = { workspace = true }
 # compile when annotating a function/expression as equivalent or
 # diagnostic-only for `cargo-mutants`. See
 # crates/formats/fs-ext/docs/mutation-testing.md.
-fsmnt-testkit = { workspace = true }
+fsmnt-testkit = { workspace = true, features = ["zstd"] }
 mutants = { workspace = true }
 # The fscrypt fixture keys are SHA-512 digests of fixed labels, so the
 # integration suite hashes for itself. Listed here rather than relying

@@ -23,23 +23,30 @@
 //!
 //! # Order of the writes
 //!
-//! Each operation writes in an order that never gives one cluster to two
-//! files. The bitmap gets new clusters first, then the data, the FAT,
-//! and the entry set that uses them. An entry set goes before its clusters
-//! become free. A crash can leave clusters that no entry set uses. The dirty
-//! flag tells a checker to look for them.
+//! Changes of the bitmap, the FAT and the directories wait in a [`StagedSectors`]. They
+//! go to the source in groups: when the caller flushes, and when many sectors wait. The
+//! data of files goes there at once.
+//!
+//! The [`Rank`](fsmnt_parser_core::io::Rank) of each change makes sure that no cluster
+//! ever has two files. The bitmap gets new clusters first, then comes the link to them,
+//! and then the entry set that uses them. An entry set goes before its clusters become
+//! free, and a new file gets such clusters only after that. A crash can leave clusters
+//! that no entry set uses, also on a device that reorders its writes between two
+//! flushes. The dirty flag tells a checker to look for them.
 //!
 //! One write changes the file entry and the stream entry together, because
 //! their checksum covers both. So they are never in two sectors.
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use fsmnt_parser_core::io::{DEFAULT_STAGE_BYTES, Mirrors, Staged, StagedSectors};
 use fsmnt_parser_core::memory::Shared;
 use fsmnt_parser_core::open_files::{FilesOwner, OpenFiles};
 use fsmnt_parser_core::sync::{Lock, LockRank, Locks};
 
 use crate::error::{ExFatError, Result};
 use crate::exfat::ExFat;
+use crate::fat::sector_size;
 use crate::io::{Read, Seek, SeekFrom, Write};
 
 mod bitmap;
@@ -60,9 +67,21 @@ use file::Node;
 use marks::Marks;
 use stream::{Space, Stream};
 
+/// The smallest number of sectors that wait. An operation needs space for its own ones.
+const STAGE_SECTORS: usize = 64;
+
+/// The most sectors that an operation on a name changes.
+const SECTORS_OF_CHANGE: usize = 32;
+
 /// Changes the files and directories of an exFAT volume.
 ///
 /// Call [`finish`](Self::finish) at the end. It marks the volume as clean.
+///
+/// The changes of the bitmap, the FAT and the directories wait in memory. Call
+/// [`flush`](Self::flush) when a program wants its changes to be durable, and some
+/// seconds after the last change. A crash loses the operations after the last flush,
+/// but it never damages a file that did not change. While changes wait, only
+/// [`stage`](Self::stage) shows the volume as it is.
 ///
 /// While an `ExFatWriter` exists, nothing else can write to the volume.
 ///
@@ -85,12 +104,12 @@ pub struct ExFatWriter {
     owner: FilesOwner,
     /// Whether the volume is surely marked as dirty.
     is_marked: AtomicBool,
+    stage: Shared<StagedSectors>,
 }
 
 /// The tables and the directories, which one request changes at a time.
 ///
-/// Between two changes, the source has all of it. So a request that reads a
-/// directory only shares the lock.
+/// A request that reads a directory only shares the lock.
 #[derive(Debug)]
 struct Metadata {
     exfat: Shared<ExFat>,
@@ -102,6 +121,8 @@ struct Metadata {
     files: OpenFiles<Node>,
     /// How to make the locks of an open file.
     locks: Locks,
+    /// Identifies the next open file.
+    next_id: AtomicUsize,
 }
 
 impl ExFatWriter {
@@ -114,12 +135,39 @@ impl ExFatWriter {
     /// if `locks` gives no lock. A volume with two FATs, which `TexFAT` uses, is not
     /// safe to change.
     pub fn new<T: Read + Write + Seek>(fs: &mut T, locks: Locks) -> Result<Self> {
+        Self::with_stage(fs, locks, DEFAULT_STAGE_BYTES)
+    }
+
+    /// Does the same, and chooses the memory for the changes that wait. The open
+    /// allocates all of it.
+    ///
+    /// With less, the changes go to the device more often. The smallest value is 64
+    /// sectors, also for zero.
+    ///
+    /// # Errors
+    ///
+    /// See [`new`](Self::new).
+    pub fn with_stage<T: Read + Write + Seek>(
+        fs: &mut T,
+        locks: Locks,
+        stage_bytes: usize,
+    ) -> Result<Self> {
         let mut exfat = ExFat::new(fs)?;
         check_layout(&exfat, fs)?;
         exfat.load_metadata(fs)?;
         let system = exfat.system_files().ok_or(ExFatError::MetadataNotLoaded)?;
         let bitmap = Bitmap::open(&exfat, fs, system.bitmap.0)?;
         let mut space = Space::new(&exfat, bitmap)?;
+        let sector_size = sector_size(&exfat);
+        // The volume has one FAT.
+        let mirrors = Mirrors {
+            start: 0,
+            length: 0,
+            copies: 1,
+        };
+        let count = (stage_bytes / sector_size).max(STAGE_SECTORS);
+        let stage = Shared::try_new(StagedSectors::new(sector_size, count, mirrors)?)?;
+        let fs = &mut stage.on(fs);
         // A system file in free clusters would get the data of another file.
         for (first, size) in [system.bitmap, system.upcase_table] {
             let count = space.clusters_for(size)?;
@@ -143,8 +191,10 @@ impl ExFatWriter {
                     marks,
                     files,
                     locks,
+                    next_id: AtomicUsize::new(0),
                 },
             )?,
+            stage,
             exfat,
         })
     }
@@ -164,8 +214,15 @@ impl ExFatWriter {
         self.was_dirty
     }
 
+    /// The changes that wait. Give a reader of the volume a
+    /// [`StagedSource`](fsmnt_parser_core::io::StagedSource) with them.
+    #[must_use]
+    pub const fn stage(&self) -> &Shared<StagedSectors> {
+        &self.stage
+    }
+
     /// Calls `read` while no directory and no table changes. So `read` can use
-    /// [`ExFat`] on the same source.
+    /// [`ExFat`] on the same source with the [`stage`](Self::stage).
     ///
     /// `read` must not use this writer, because a thread cannot lock two times.
     pub fn without_changes<R>(&self, read: impl FnOnce() -> R) -> R {
@@ -189,13 +246,14 @@ impl ExFatWriter {
         free
     }
 
-    /// Writes the share of clusters in use and flushes the source.
+    /// Writes all changes that wait and the share of clusters in use, and flushes the
+    /// source. Then the operations that ended before are durable.
     ///
     /// # Errors
     ///
     /// Returns an error if a write fails.
     pub fn flush<T: Read + Write + Seek>(&self, fs: &mut T) -> Result<()> {
-        self.metadata.lock().flush(fs)?;
+        self.metadata.lock().flush(&mut self.stage.on(fs))?;
         Ok(fs.flush()?)
     }
 
@@ -210,6 +268,7 @@ impl ExFatWriter {
     /// Returns an error if a write fails.
     pub fn finish<T: Read + Write + Seek>(&mut self, fs: &mut T) -> Result<()> {
         *self.is_marked.get_mut() = false;
+        let fs = &mut self.stage.on(fs);
         let metadata = self.metadata.get_mut();
         metadata.free_removed(fs, true);
         metadata.flush(fs)?;
@@ -230,36 +289,26 @@ impl ExFatWriter {
 }
 
 impl Metadata {
-    fn flush<T: Write + Seek>(&mut self, fs: &mut T) -> Result<()> {
-        self.space.flush(fs)?;
+    fn flush<T: Read + Write + Seek>(&mut self, fs: &mut Staged<'_, T>) -> Result<()> {
+        let result = fs.commit().map_err(ExFatError::from);
+        self.note_damage(&result);
+        result?;
         self.marks.write_percent(&self.space.bitmap, fs)
     }
 
-    /// Runs one operation that changes the volume.
+    /// Runs one operation that changes the volume. The changes wait in the stage.
     fn change<T: Read + Write + Seek, R>(
         &mut self,
-        fs: &mut T,
-        operation: impl FnOnce(&mut Self, &mut T) -> Result<R>,
-    ) -> Result<R> {
-        self.prepare(fs, |metadata, fs| {
-            let result = operation(metadata, fs);
-            match metadata.space.flush(fs) {
-                Ok(()) => result,
-                Err(error) => result.and(Err(error)),
-            }
-        })
-    }
-
-    /// Runs the first part of an operation. Its changes of the bitmap can stay in
-    /// memory until the next change.
-    fn prepare<T: Read + Write + Seek, R>(
-        &mut self,
-        fs: &mut T,
-        operation: impl FnOnce(&mut Self, &mut T) -> Result<R>,
+        fs: &mut Staged<'_, T>,
+        operation: impl FnOnce(&mut Self, &mut Staged<'_, T>) -> Result<R>,
     ) -> Result<R> {
         self.marks.set(fs)?;
         self.free_removed(fs, false);
-        let result = operation(self, fs);
+        // If the device fails, it should do so before the operation starts.
+        let result = match fs.make_room(SECTORS_OF_CHANGE) {
+            Ok(()) => operation(self, fs),
+            Err(error) => Err(error.into()),
+        };
         self.note_damage(&result);
         result
     }
@@ -274,9 +323,12 @@ impl Metadata {
 
     /// Frees the clusters of the removed files without a handle, or of all
     /// removed files. The handles of a file without clusters are invalid.
-    fn free_removed<T: Read + Write + Seek>(&mut self, fs: &mut T, all: bool) {
+    fn free_removed<T: Read + Write + Seek>(&mut self, fs: &mut Staged<'_, T>, all: bool) {
         let (space, marks) = (&mut self.space, &mut self.marks);
         self.files.retain(|node, is_open| {
+            if !is_open {
+                space.bitmap.release_reserved(node.id());
+            }
             if !node.is_removed() || is_open && !all {
                 return true;
             }

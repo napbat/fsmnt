@@ -22,14 +22,21 @@
 //!
 //! A flush of the volume holds none of these locks, so the other requests go on.
 
+mod object;
 mod write;
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use dokan::{CreatedFile, DiskSpace, EntryKind, FileInfo, NtStatus, OperationResult};
-use fsmnt_vfs::{FsEntry, FsError, FsMetadata, MountConfig, OpenedTarget, TargetFilesystem};
+use dokan::{
+    CreatedFile, DiskSpace, EntryKind, FileInfo, MountFlags, NtStatus, OperationResult,
+    VolumeFeatures as Shown,
+};
+use fsmnt_vfs::{
+    CaseRule, Detail, FsError, FsMetadata, MountConfig, OpenedTarget, TargetFilesystem,
+    VolumeFeatures, VolumeInfo,
+};
+use tracing::warn;
 
-use super::convert::meta_to_file_info;
 use super::node::{FileHandle, Node, Nodes};
 use super::status::failed;
 use crate::changes::Changes;
@@ -38,6 +45,9 @@ use crate::paths::Paths;
 use crate::volume::{read_all, total_bytes};
 
 pub(super) use write::CreateRequest;
+
+/// The longest name that Windows expects. A filesystem can have a shorter limit.
+const DEFAULT_NAME: u32 = 255;
 
 /// Answers the callbacks that Dokan makes on several threads. The module
 /// documentation tells the order of the locks.
@@ -56,6 +66,12 @@ pub(super) struct DokanFs {
     total_bytes: u64,
     /// The free space of a read-only volume. It cannot change there.
     free_bytes: u64,
+    /// The longest name of a file, in units of UTF-16.
+    pub(super) name_length: u32,
+    /// Whether `a` and `A` can be two files.
+    knows_case: bool,
+    /// What the filesystem can store.
+    stored: VolumeFeatures,
 }
 
 impl DokanFs {
@@ -66,6 +82,10 @@ impl DokanFs {
         // allocation bitmap). Falls back to the full volume size.
         let free_bytes = fs.free_space().unwrap_or(total_bytes);
 
+        let info = fs.volume_info().unwrap_or_else(|error| {
+            warn!(%error, "could not read the limits of the volume");
+            VolumeInfo::default()
+        });
         let fs = Arc::from(fs);
         Self {
             changes: Changes::new(Arc::clone(&fs)),
@@ -74,11 +94,62 @@ impl DokanFs {
             metadata: MetadataCache::new(),
             nodes: Mutex::new(Nodes::default()),
             filesystem_name: config.fsname.as_str().into(),
-            volume_name: config.volname.as_str().into(),
+            volume_name: if config.volname.is_empty() {
+                info.label.clone().known().unwrap_or_default().into()
+            } else {
+                config.volname.as_str().into()
+            },
             writable: config.is_writable(),
             total_bytes,
             free_bytes,
+            // A limit in bytes is right for a name in ASCII.
+            name_length: info
+                .name_limit
+                .known()
+                .map_or(DEFAULT_NAME, |limit| limit.length.min(DEFAULT_NAME)),
+            knows_case: matches!(
+                info.case_rule,
+                Detail::Known(CaseRule::Sensitive | CaseRule::PerDirectory)
+            ),
+            stored: info.features,
         }
+    }
+
+    /// Returns whether the filesystem has a feature.
+    fn has(&self, feature: VolumeFeatures) -> bool {
+        self.stored.contains(feature)
+    }
+
+    /// Returns what the driver must know about the volume.
+    pub(super) fn mount_flags(&self) -> MountFlags {
+        let mut flags = MountFlags::empty();
+        flags.set(MountFlags::WRITE_PROTECT, !self.writable);
+        flags.set(
+            MountFlags::ALT_STREAM,
+            self.has(VolumeFeatures::NAMED_STREAMS),
+        );
+        // Without this, the driver takes `a` and `A` for one file, with one cache.
+        flags.set(MountFlags::CASE_SENSITIVE, self.knows_case);
+        flags
+    }
+
+    /// Returns the features that programs can use.
+    ///
+    /// Dokany passes no request for hard links, links, holes, compression, encryption and
+    /// extended attributes. So the volume does not claim them, also if the filesystem has
+    /// them.
+    pub(super) fn features(&self) -> Shown {
+        let mut features = Shown::CASE_PRESERVED_NAMES | Shown::UNICODE_ON_DISK;
+        features.set(Shown::CASE_SENSITIVE_SEARCH, self.knows_case);
+        features.set(
+            Shown::NAMED_STREAMS,
+            self.has(VolumeFeatures::NAMED_STREAMS),
+        );
+        features.set(
+            Shown::PERSISTENT_ACLS,
+            self.has(VolumeFeatures::SECURITY_DESCRIPTORS),
+        );
+        features
     }
 
     /// Returns what the volume must store at some time.
@@ -115,7 +186,7 @@ impl DokanFs {
     /// Resolve a target through the parser. A read-only volume records the
     /// result.
     fn resolve_target(&self, path: &str) -> OperationResult<OpenedTarget> {
-        let result = self.fs.open(path);
+        let result = self.open_target(path);
         if !self.writable {
             match &result {
                 Ok(target) => self.metadata.insert_found(path, target.metadata().clone()),
@@ -137,55 +208,28 @@ impl DokanFs {
         Ok(node.keep_target(&Arc::new(self.resolve_target(&path)?)))
     }
 
-    /// Seed child metadata from the listing that already supplied it.
-    fn cache_directory_entries<'a>(
-        &self,
-        parent: &str,
-        entries: impl IntoIterator<Item = &'a FsEntry>,
-    ) {
-        for entry in entries {
-            let path = if parent.is_empty() {
-                entry.name.clone()
-            } else {
-                format!("{parent}/{}", entry.name)
-            };
-            self.metadata.insert_found(&path, entry.metadata.clone());
-        }
-    }
-
-    /// Call `visit` for each visible entry of an open directory, until it
-    /// returns `false`.
+    /// Call `visit` with the name and the metadata of each visible entry of an open
+    /// directory, until it returns `false`.
     pub(super) fn list(
         &self,
         handle: &FileHandle,
-        visit: impl FnMut(&FsEntry) -> bool,
+        visit: impl FnMut(&str, &FsMetadata) -> bool,
     ) -> OperationResult<()> {
         let node = &handle.node;
-        let shared = node.share();
-        if self.writable {
-            // The directory can have changed since the handle was opened.
-            let path = node.lock().path.clone();
-            let entries = self.fs.read_dir(&path).map_err(failed("list", &path))?;
-            drop(shared);
-            fsmnt_vfs::filter_entries(&entries)
-                .map_err(failed("list", &path))?
-                .all(visit);
-            return Ok(());
-        }
-
-        let target = self.target(node)?;
+        let _shared = node.share();
+        let target = if self.writable {
+            // The directory can have changed since the handle was opened. An open directory
+            // also stops its own rename on some hosts, so the node does not keep it.
+            let path = node.path().ok_or(NtStatus::OBJECT_NAME_NOT_FOUND)?;
+            Arc::new(self.fs.open(&path).map_err(failed("list", &path))?)
+        } else {
+            self.target(node)?
+        };
         let OpenedTarget::Directory(directory) = &*target else {
             return Err(NtStatus::UNSUCCESSFUL);
         };
-        let entries = self
-            .fs
-            .opened_directory_entries(directory)
-            .map_err(failed("list", directory.path()))?;
-        let visible =
-            || fsmnt_vfs::filter_entries(entries).map_err(failed("list", directory.path()));
-        self.cache_directory_entries(directory.path(), visible()?);
-        visible()?.all(visit);
-        Ok(())
+        self.visit_entries(directory, visit)
+            .map_err(failed("list", directory.path()))
     }
 
     /// Read from an open file, and return the number of bytes read. It is short
@@ -210,9 +254,10 @@ impl DokanFs {
     pub(super) fn file_info(&self, handle: &FileHandle) -> FileInfo {
         if self.writable {
             let _shared = handle.node.share();
-            return meta_to_file_info(&self.refreshed(&handle.node), true);
+            return self.describe(&handle.node, &self.refreshed(&handle.node));
         }
-        meta_to_file_info(&handle.node.lock().metadata, false)
+        let metadata = handle.node.lock().metadata.clone();
+        self.describe(&handle.node, &metadata)
     }
 
     /// Returns the metadata of a node on a writable volume, and stores them. The caller
@@ -220,7 +265,7 @@ impl DokanFs {
     ///
     /// A removed file keeps the last known metadata.
     fn refreshed(&self, node: &Node) -> FsMetadata {
-        let current = node.path().and_then(|path| self.fs.metadata(&path).ok());
+        let current = node.path().and_then(|path| self.metadata(&path).ok());
         let mut state = node.lock();
         if let Some(metadata) = current {
             state.metadata = metadata;

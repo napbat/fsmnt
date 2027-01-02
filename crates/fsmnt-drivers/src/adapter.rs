@@ -1,18 +1,24 @@
 //! Mechanics shared by the format-specific adapters.
 
+#[cfg(any(feature = "exfat", feature = "fat"))]
+mod deleted;
 mod error;
 mod filesystem;
 mod read;
 #[cfg(any(feature = "ext", feature = "ntfs"))]
 mod read_ahead;
 #[cfg(any(feature = "exfat", feature = "fat"))]
+pub(crate) mod slots;
+#[cfg(any(feature = "exfat", feature = "fat"))]
 mod writable;
 
+#[cfg(any(feature = "exfat", feature = "fat"))]
+pub(crate) use deleted::deleted_files;
 pub(crate) use error::{AtPath, FormatError};
 pub use filesystem::FormatFilesystem;
 #[cfg(any(feature = "exfat", feature = "fat"))]
 pub(crate) use filesystem::root_metadata;
-pub(crate) use filesystem::{Format, NodeKind};
+pub(crate) use filesystem::{Format, ListVisitor, NodeKind};
 #[cfg(any(feature = "exfat", feature = "ext", feature = "fat", feature = "ntfs"))]
 pub(crate) use read::read_available;
 #[cfg(any(feature = "ext", feature = "ntfs"))]

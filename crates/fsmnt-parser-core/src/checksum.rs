@@ -13,6 +13,16 @@ const POLYNOMIAL: u32 = 0x82F6_3B78;
 /// `SLICES[n][byte]` is the remainder of `byte` with `n` zero bytes after it.
 static SLICES: [[u32; 256]; 8] = slices();
 
+/// Returns whether a structure has the checksum that it states.
+///
+/// A build for a fuzzer (`--cfg fuzzing`, which `cargo fuzz` sets) accepts each value. Almost
+/// all damage of a fuzzer would otherwise end here, and not reach the code after the check.
+/// Each new comparison of a checksum uses this function.
+#[must_use]
+pub fn is_checksum<T: Copy + PartialEq>(actual: T, stated: T) -> bool {
+    actual == stated || cfg!(fuzzing)
+}
+
 /// Returns the CRC-32C of `data`.
 #[must_use]
 pub fn crc32c(data: &[u8]) -> u32 {

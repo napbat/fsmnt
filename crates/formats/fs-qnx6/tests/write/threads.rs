@@ -2,8 +2,8 @@
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Barrier, Mutex};
 
 use fs_qnx6::io::{self, ReadAt, WriteAt};
 use fs_qnx6::{Qnx6Error, Qnx6Writer};
@@ -239,14 +239,17 @@ fn several_syncs_share_a_snapshot() {
         flushes: AtomicU64::new(0),
     };
     let volume = Qnx6Writer::new(source, checked_locks()).expect("open");
+    // The first flush has the files of all threads, so the others have nothing to write.
+    let all_created = Barrier::new(16);
     stress(16, 1, |thread, _| {
         let path = format!("{thread}");
         volume.create_file(path.as_bytes(), &NEW).expect("create");
+        all_created.wait();
         volume.flush().expect("flush");
         assert!(check(&bytes(&image)).contains_key(&format!("/{path}")));
     });
     let snapshots = newest(&bytes(&image)).1 - 1;
-    assert!(snapshots < 8, "{snapshots} snapshots for 16 calls");
+    assert_eq!(snapshots, 1);
     assert_eq!(
         volume.source().flushes.load(Ordering::Relaxed),
         2 * snapshots

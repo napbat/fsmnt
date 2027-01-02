@@ -370,6 +370,9 @@ impl TargetFilesystem for MountNamespace {
         let mut info = self.root.volume_info()?;
         // The other filesystems can have other rules for their positions.
         info.features.remove(VolumeFeatures::STABLE_POSITIONS);
+        if !self.mounts.is_empty() {
+            info.features.remove(VolumeFeatures::UNIQUE_FILE_IDS);
+        }
         Ok(info)
     }
 

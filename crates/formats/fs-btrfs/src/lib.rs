@@ -1,4 +1,4 @@
-//! Read-only Btrfs format support.
+//! Btrfs format support: [`Btrfs`] reads a volume, and [`BtrfsWriter`] changes it.
 //!
 //! The parser validates superblocks, metadata blocks, and data checksums;
 //! traverses filesystem trees and subvolumes; maps common single- and
@@ -42,6 +42,7 @@ mod raid56;
 mod superblock;
 mod tree;
 mod volume;
+mod write;
 
 pub use checksum::ChecksumType;
 pub use error::{BtrfsError, DecompressionFault, Result};
@@ -57,6 +58,11 @@ pub use superblock::{
 };
 pub use volume::{
     Btrfs, BtrfsDeviceIdentity, BtrfsDirEntry, BtrfsEntry, BtrfsMembers, BtrfsRecord, BtrfsRecovery,
+};
+
+pub use write::{
+    BtrfsAttributeChange, BtrfsCreate, BtrfsHandle, BtrfsListEntry, BtrfsSpace, BtrfsWriter,
+    BtrfsXattr,
 };
 
 #[cfg(test)]

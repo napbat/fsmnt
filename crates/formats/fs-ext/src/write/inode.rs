@@ -1,8 +1,7 @@
 //! Makes inodes, and changes their fields.
 
-use alloc::vec::Vec;
-
 use fsmnt_parser_core::bytes::{le_u16, le_u32};
+use fsmnt_parser_core::memory::try_collect;
 
 use super::change::Change;
 use super::inline::attributes;
@@ -15,14 +14,17 @@ use crate::feature_flags::{IncompatFeatures, RoCompatFeatures};
 use crate::inode::InodeFlags;
 use crate::io::{Read, Seek};
 use crate::orphan::mapping;
+use crate::posix_acl;
 use crate::time::ExtTimestamp;
-use crate::xattr::{parse_block_entries, set_block_acl_mode, set_ibody_acl_mode};
+use crate::xattr::{set_block_acl_mode, set_ibody_acl_mode};
 
 /// The file type bits of a mode.
 pub(super) const TYPE_MASK: u16 = 0xF000;
 pub(super) const TYPE_DIRECTORY: u16 = 0x4000;
 pub(super) const TYPE_REGULAR: u16 = 0x8000;
 pub(super) const TYPE_SYMLINK: u16 = 0xA000;
+/// New files of a directory with this bit get its group.
+const SET_GID: u16 = 0o2000;
 
 /// The largest number of links (`EXT4_LINK_MAX`).
 const MAX_LINKS: u16 = 65_000;
@@ -207,13 +209,24 @@ impl Change<'_> {
         let before = self.mutator.net_blocks();
         let result = operation(self, fs)?;
         let delta = self.mutator.net_blocks() - before;
-        if delta != 0 {
-            let ext = self.ext;
-            self.mutator.patch_inode_scratch(fs, inode, |bytes| {
-                Ok(add_blocks(ext, inode, bytes, delta)?)
-            })?;
-        }
+        self.adjust_block_count(fs, inode, delta)?;
         Ok(result)
+    }
+
+    /// Changes the block count of an inode.
+    pub(super) fn adjust_block_count<T: Read + Seek>(
+        &mut self,
+        fs: &mut T,
+        inode: u32,
+        delta: i128,
+    ) -> Result<()> {
+        if delta == 0 {
+            return Ok(());
+        }
+        let ext = self.ext;
+        Ok(self
+            .mutator
+            .patch_inode_scratch(fs, inode, |bytes| Ok(add_blocks(ext, inode, bytes, delta)?))?)
     }
 
     /// Frees the last blocks of a file, down to the logical block `keep`.
@@ -334,7 +347,27 @@ impl Change<'_> {
             .union(InodeFlags::DIRSYNC_FL);
 
         let is_directory = kind == TYPE_DIRECTORY;
-        let parent_flags = self.inode(fs, parent)?.flags();
+        let directory = self.inode(fs, parent)?;
+        let (parent_flags, parent_mode) = (directory.flags(), directory.mode());
+        let mut mode = create.mode & !TYPE_MASK;
+        let mut gid = create.gid;
+        if parent_mode & SET_GID != 0 {
+            gid = directory.gid();
+            if is_directory {
+                mode |= SET_GID;
+            }
+        }
+        let default = if kind == TYPE_SYMLINK {
+            None
+        } else {
+            self.default_acl(fs, parent)?
+        };
+        let mut access = None;
+        if let Some(list) = &default {
+            let mut list = try_collect(list.iter().cloned())?;
+            mode = posix_acl::inherit(&mut list, mode);
+            access = (!posix_acl::mode(&list).1).then_some(list);
+        }
         let flags = parent_flags
             & match kind {
                 TYPE_DIRECTORY => INHERITED,
@@ -359,18 +392,25 @@ impl Change<'_> {
                 let size = EXTRA_SIZE.min(u16::try_from(space).unwrap_or(u16::MAX));
                 set_u16(bytes, 0x80, size);
             }
-            set_mode(bytes, kind | create.mode & !TYPE_MASK);
-            set_owner(bytes, Some(create.uid), Some(create.gid));
+            set_mode(bytes, kind | mode);
+            set_owner(bytes, Some(create.uid), Some(gid));
             set_u16(bytes, 0x1A, if is_directory { 2 } else { 1 });
             set_u32(bytes, 0x64, generation);
             set_flags(bytes, flags);
-            for field in [ACCESSED, CHANGED, MODIFIED, CREATED] {
-                set_time(bytes, field, time);
+            for (field, own) in [
+                (ACCESSED, create.accessed),
+                (CHANGED, None),
+                (MODIFIED, create.modified),
+                (CREATED, create.created),
+            ] {
+                set_time(bytes, field, own.unwrap_or(time));
             }
-            if kind != TYPE_SYMLINK {
+            if matches!(kind, TYPE_DIRECTORY | TYPE_REGULAR) {
                 set_empty_map(ext, bytes);
             }
         })?;
+        let default = default.as_deref().filter(|_| is_directory);
+        self.inherit_acl(fs, number, default, access.as_deref())?;
         Ok(number)
     }
 
@@ -408,45 +448,11 @@ impl Change<'_> {
         block: u64,
         mode: u16,
     ) -> Result<()> {
-        const REFERENCES: usize = 4;
-
-        self.check_blocks(block, 1)?;
-        let mut bytes = self.read_block(fs, block)?;
+        let mut bytes = self.read_attribute_block(fs, number, block)?;
         if !set_block_acl_mode(&mut bytes, number, mode)? {
             return Ok(());
         }
-        let references = le_u32(&bytes, REFERENCES);
-        if references <= 1 {
-            return Ok(self.mutator.patch_xattr_block(fs, block, |old| {
-                old.copy_from_slice(&bytes);
-                Ok(())
-            })?);
-        }
-        if self.ext.has_ea_inodes() {
-            let mut attributes = Vec::new();
-            parse_block_entries(&bytes, number, &mut attributes)?;
-            if attributes.iter().any(|entry| entry.ea_inode().is_some()) {
-                return Err(ExtError::ReadOnlyInode {
-                    inode: number,
-                    reason: "it shares large attributes with other inodes",
-                });
-            }
-        }
-        set_u32(&mut bytes, REFERENCES, 1);
-        let (copy, _) = self.mutator.allocate_run(fs, block, 1, 1 << 48)?;
-        self.mutator
-            .new_xattr_block(copy, bytes.into_boxed_slice())?;
-        self.edit_inode(fs, number, |bytes| {
-            let copy = copy.to_le_bytes();
-            bytes[0x68..0x6C].copy_from_slice(&copy[..4]);
-            bytes[0x76..0x78].copy_from_slice(&copy[4..6]);
-        })?;
-        // The old block loses its user only after the inode has the new one.
-        self.mutator.barrier()?;
-        Ok(self.mutator.patch_xattr_block(fs, block, |old| {
-            set_u32(old, REFERENCES, references - 1);
-            Ok(())
-        })?)
+        self.put_attribute_block(fs, number, block, Some(bytes))
     }
 
     /// The block of the volume to start the search for space for a file.

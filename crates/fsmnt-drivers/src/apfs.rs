@@ -9,10 +9,14 @@
 //! `decmpfs`-compressed files and `FileVault`-encrypted volumes surface as
 //! typed errors rather than as empty or garbage data.
 
+mod details;
+mod write;
+
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
+use core::ops::ControlFlow;
 
 use chrono::{DateTime, Utc};
 use fs_apfs::{
@@ -23,13 +27,20 @@ use fsmnt_device::DetectedBootSector;
 use fsmnt_driver_api::{
     FilesystemDriver, FilesystemOpenOptions, FilesystemRoot, OpenError, reject_unsupported_recovery,
 };
-use fsmnt_parser_core::io::{ReadAt, ReadCursor};
-use fsmnt_parser_core::memory::OutOfMemory;
-use fsmnt_vfs::{FsEntry, FsError, FsMetadata, FsResult, TargetFilesystem};
+use fsmnt_parser_core::io::{ReadAt, ReadCursor, WriteAt};
+use fsmnt_parser_core::memory::{OutOfMemory, try_box};
+use fsmnt_vfs::{
+    AttributeEntry, DetailMask, FsDetails, FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult,
+    ListDetail, ListOutcome, ListPosition, TargetFilesystem, VolumeInfo,
+};
 use tracing::debug;
 
-use crate::adapter::{AtPath, Format, FormatError, FormatFilesystem, NodeKind, link_flags};
+use crate::adapter::{
+    AtPath, Format, FormatError, FormatFilesystem, ListVisitor, NodeKind, link_flags,
+};
 use crate::identity;
+
+pub use write::WritableApfsFilesystem;
 
 /// The name of the driver.
 const NAME: &str = "apfs";
@@ -77,6 +88,18 @@ impl FormatError for ApfsError {
     fn at(self, path: &str) -> FsError {
         match self {
             Self::NotFound { .. } => FsError::with_path(FsError::NotFound, path),
+            Self::NotADirectory => FsError::with_path(FsError::NotADirectory, path),
+            Self::NotAFile => FsError::with_path(FsError::NotAFile, path),
+            Self::AlreadyExists => FsError::with_path(FsError::AlreadyExists, path),
+            Self::NotEmpty => FsError::with_path(FsError::DirectoryNotEmpty, path),
+            Self::InvalidName | Self::MoveIntoItself => {
+                FsError::with_path(FsError::InvalidPath, path)
+            }
+            Self::SystemObject => FsError::with_path(FsError::PermissionDenied, path),
+            Self::NoSpace => FsError::NoSpace,
+            Self::FileTooLarge => FsError::FileTooLarge,
+            Self::InvalidLinkTarget => FsError::InvalidArgument,
+            Self::UnknownHandle => FsError::ForeignHandle,
             Self::Io(error) => FsError::Io(error),
             Self::OutOfMemory => FsError::OutOfMemory,
             error => FsError::format(error),
@@ -189,6 +212,23 @@ fn select_volume_index(
     }
 }
 
+/// Finds the volume for `selector`, which must not be encrypted.
+fn readable_volume<R: ReadAt>(
+    apfs: &Apfs,
+    cursor: &mut ReadCursor<'_, R>,
+    selector: &VolumeSelector,
+) -> FsResult<(usize, ApfsSuperblock)> {
+    let mut volumes = apfs.volumes(cursor).at("/")?;
+    let index = select_volume_index(&volumes, selector)?;
+    let superblock = volumes.swap_remove(index);
+    if superblock.is_encrypted() {
+        return Err(FsError::key_required(ApfsVolumeError::Encrypted(
+            superblock.name,
+        )));
+    }
+    Ok((index, superblock))
+}
+
 /// The BSD flag of a file whose content is compressed in an attribute
 /// (`UF_COMPRESSED`).
 const BSD_COMPRESSED: u32 = 0x20;
@@ -236,7 +276,7 @@ fn metadata_of(inode: &Inode, sizes: &StreamSizes) -> FsMetadata {
         created: ts_to_utc(inode.created()),
         modified: ts_to_utc(inode.modified()),
         accessed: ts_to_utc(inode.accessed()),
-        readonly: false,
+        readonly: inode.permissions() & 0o222 == 0,
         hidden: false,
         system: false,
     }
@@ -253,6 +293,7 @@ pub struct ApfsNode {
 pub struct ApfsFormat<R> {
     reader: R,
     volume: Volume,
+    label: String,
     volume_uuid: [u8; 16],
     block_size: u32,
     total_size: u64,
@@ -291,13 +332,7 @@ impl<R: ReadAt> FormatFilesystem<ApfsFormat<R>> {
     pub fn open(reader: R, selector: &VolumeSelector) -> FsResult<Self> {
         let mut cursor = ReadCursor::new(&reader);
         let apfs = Apfs::new(&mut cursor).at("/")?;
-        let volumes = apfs.volumes(&mut cursor).at("/")?;
-        let index = select_volume_index(&volumes, selector)?;
-        let superblock = &volumes[index];
-        if superblock.is_encrypted() {
-            let error = ApfsVolumeError::Encrypted(superblock.name.clone());
-            return Err(FsError::key_required(error));
-        }
+        let (index, mut superblock) = readable_volume(&apfs, &mut cursor, selector)?;
         let block_size = apfs.block_size();
         let total_size = apfs.block_count().saturating_mul(u64::from(block_size));
         let volume_uuid = superblock.vol_uuid.0;
@@ -305,7 +340,6 @@ impl<R: ReadAt> FormatFilesystem<ApfsFormat<R>> {
             volume = %superblock.name,
             role = ?superblock.role,
             index,
-            volumes = volumes.len(),
             block_size,
             size_bytes = total_size,
             "opened an APFS volume from its container"
@@ -314,6 +348,7 @@ impl<R: ReadAt> FormatFilesystem<ApfsFormat<R>> {
         Self::from_format(ApfsFormat {
             reader,
             volume,
+            label: core::mem::take(&mut superblock.name),
             volume_uuid,
             block_size,
             total_size,
@@ -327,13 +362,9 @@ impl<R: ReadAt> ApfsFormat<R> {
         ReadCursor::new(&self.reader)
     }
 
-    /// Convert an APFS [`DirEntry`] to an [`FsEntry`].
-    ///
-    /// The child inode is looked up best-effort: on failure the entry still
-    /// appears, classified by the directory record's own type byte, so one
-    /// unreadable inode never aborts a listing.
-    fn entry_to_fs_entry(&self, entry: DirEntry) -> FsResult<FsEntry> {
-        let metadata = match self.volume.inode(&mut self.cursor(), entry.file_id) {
+    /// Reads the metadata of the file `id`, whose directory entry states `file_type`.
+    fn describe(&self, id: u64, file_type: DirEntryType) -> FsResult<(FsMetadata, FsEntryFlags)> {
+        let metadata = match self.volume.inode(&mut self.cursor(), id) {
             Ok(Some(inode)) => metadata_of(
                 &inode,
                 &stream_sizes(&inode).unwrap_or(StreamSizes {
@@ -344,14 +375,23 @@ impl<R: ReadAt> ApfsFormat<R> {
             // This is no damage of the inode.
             Err(ApfsError::OutOfMemory) => return Err(FsError::OutOfMemory),
             Ok(None) | Err(_) => FsMetadata {
-                is_dir: entry.file_type == DirEntryType::Directory,
+                is_dir: file_type == DirEntryType::Directory,
                 ..FsMetadata::default()
             },
         };
+        Ok((metadata, link_flags(file_type == DirEntryType::Symlink)))
+    }
 
+    /// Convert an APFS [`DirEntry`] to an [`FsEntry`].
+    ///
+    /// The child inode is looked up best-effort: on failure the entry still
+    /// appears, classified by the directory record's own type byte, so one
+    /// unreadable inode never aborts a listing.
+    fn entry_to_fs_entry(&self, entry: DirEntry) -> FsResult<FsEntry> {
+        let (metadata, flags) = self.describe(entry.file_id, entry.file_type)?;
         Ok(FsEntry {
             name: entry.name,
-            flags: link_flags(entry.file_type == DirEntryType::Symlink),
+            flags,
             file_id: Some(entry.file_id),
             metadata,
         })
@@ -403,6 +443,45 @@ impl<R: ReadAt> Format for ApfsFormat<R> {
             entries.push(self.entry_to_fs_entry(entry)?);
         }
         Ok(entries)
+    }
+
+    fn list_from(
+        &self,
+        node: &ApfsNode,
+        path: &str,
+        from: ListPosition,
+        detail: ListDetail,
+        visit: &mut ListVisitor<'_>,
+    ) -> Option<FsResult<ListOutcome>> {
+        Some(self.list_names(node, path, from, detail, visit))
+    }
+
+    fn details(&self, node: &ApfsNode, path: &str, want: DetailMask) -> FsResult<FsDetails> {
+        details::of(node, want).at(path)
+    }
+
+    fn list_attributes(
+        &self,
+        node: &ApfsNode,
+        path: &str,
+        visit: &mut dyn FnMut(&AttributeEntry<'_>) -> ControlFlow<()>,
+    ) -> FsResult<()> {
+        self.list_xattrs(node, path, visit)
+    }
+
+    fn read_attribute(
+        &self,
+        node: &ApfsNode,
+        path: &str,
+        name: &[u8],
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> FsResult<Option<usize>> {
+        self.read_xattr(node, path, name, offset, buffer)
+    }
+
+    fn volume_info(&self) -> FsResult<VolumeInfo> {
+        Ok(details::volume(&self.label, self.volume.name_comparison())?)
     }
 
     fn open_stream(&self, node: &ApfsNode, path: &str) -> FsResult<File> {
@@ -486,6 +565,20 @@ impl FilesystemDriver for ApfsDriver {
     ) -> FsResult<Box<dyn TargetFilesystem>> {
         reject_unsupported_recovery(self.name(), options)?;
         ApfsFilesystem::open(reader, &requested_volume(options.root())?)?.boxed()
+    }
+
+    /// Fails without [the option](FilesystemOpenOptions::with_unproven_writes) for changes
+    /// that no macOS has checked.
+    fn open_writable(
+        &self,
+        device: Box<dyn WriteAt>,
+        _detected: DetectedBootSector,
+        options: &FilesystemOpenOptions,
+    ) -> FsResult<Box<dyn TargetFilesystem>> {
+        reject_unsupported_recovery(self.name(), options)?;
+        Ok(try_box(WritableApfsFilesystem::with_options(
+            device, options,
+        )?)?)
     }
 }
 

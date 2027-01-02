@@ -6,6 +6,7 @@ use core::fmt;
 
 use fsmnt_parser_core::bytes::{le_u16, le_u32, le_u64};
 use fsmnt_parser_core::crc32c_update;
+use fsmnt_parser_core::is_checksum;
 use fsmnt_parser_core::memory::try_push;
 
 use super::VhdxError;
@@ -651,7 +652,10 @@ fn validate_crc32c(
     checksum_offset: usize,
     structure: &'static str,
 ) -> Result<(), VhdxError> {
-    if le_u32(bytes, checksum_offset) != checksum(bytes, checksum_offset) {
+    if !is_checksum(
+        checksum(bytes, checksum_offset),
+        le_u32(bytes, checksum_offset),
+    ) {
         return Err(VhdxError::InvalidChecksum { structure });
     }
     Ok(())

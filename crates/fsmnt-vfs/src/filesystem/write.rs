@@ -92,7 +92,12 @@ pub trait WritableFilesystem: TargetFilesystem {
         Err(FsError::Unsupported("write to a file"))
     }
 
-    /// Make the written data of an open file durable.
+    /// Make the written data of an open file durable, and what the filesystem needs to find
+    /// them again: the size and a new name.
+    ///
+    /// This is `fsync` of a program, so it does not have to store other files. A mount does
+    /// not call [`sync`](Self::sync) after it. A filesystem that can only store all its
+    /// changes at once does that here too.
     ///
     /// # Errors
     ///
@@ -104,7 +109,8 @@ pub trait WritableFilesystem: TargetFilesystem {
     /// Make all complete changes of the volume durable.
     ///
     /// A filesystem that holds changes in memory must implement this. A mount calls it
-    /// some seconds after a change, when the system asks for it, and at the end. Other
+    /// some seconds after a change, when the system asks for the whole volume or for a
+    /// directory, and at the end. Other
     /// requests can run during the call. Their changes can wait for the next one.
     ///
     /// The default does nothing, for a filesystem that holds nothing back.

@@ -135,8 +135,8 @@ fn directory_handles_load_their_listing_once() {
     for _ in 0..2 {
         let mut names = Vec::new();
         filesystem
-            .list(&opened.context, |entry| {
-                names.push(entry.name.clone());
+            .list(&opened.context, |name, _| {
+                names.push(name.to_string());
                 true
             })
             .expect("list the directory");

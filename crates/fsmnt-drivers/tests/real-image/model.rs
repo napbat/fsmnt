@@ -6,7 +6,10 @@ use fsmnt_device::DetectedBootSector;
 use fsmnt_driver_api::FilesystemOpenOptions;
 use fsmnt_drivers::default_registry;
 pub(crate) use fsmnt_testkit::SharedImage;
-use fsmnt_vfs::{FsError, FsResult, OpenedFile, TargetFilesystem, WritableFilesystem};
+use fsmnt_vfs::{
+    CaseRule, Detail, FsEntryFlags, FsError, FsResult, OpenedFile, TargetFilesystem,
+    WritableFilesystem,
+};
 
 pub(crate) fn open_writable(
     image: &SharedImage,
@@ -16,7 +19,7 @@ pub(crate) fn open_writable(
         .open_writable(
             Box::new(image.clone()),
             kind,
-            &FilesystemOpenOptions::default(),
+            &FilesystemOpenOptions::default().with_unproven_writes(true),
         )
         .expect("open the volume for writes")
 }
@@ -60,6 +63,10 @@ pub(crate) struct Model {
     contents: Vec<Vec<u8>>,
     handles: Vec<Handle>,
     names: usize,
+    /// Whether `a` and `A` are two files.
+    case_sensitive: bool,
+    /// What the root directory of an empty volume has.
+    system: Vec<String>,
 }
 
 impl Model {
@@ -253,10 +260,12 @@ fn step(model: &mut Model, fs: &dyn WritableFilesystem, random: &mut Random) {
         5 => {
             if let Some(path) = model.pick(random, false) {
                 let content = model.paths[&path].expect("a file");
-                // The case does not matter.
-                let file = fs
-                    .open_writable(&path.to_ascii_uppercase())
-                    .expect("open a file");
+                let path = if model.case_sensitive {
+                    path
+                } else {
+                    path.to_ascii_uppercase()
+                };
+                let file = fs.open_writable(&path).expect("open a file");
                 model.handles.push(Handle { file, content });
             }
         }
@@ -281,6 +290,10 @@ fn compare(model: &mut Model, fs: &dyn TargetFilesystem) {
     let mut directories = vec![String::new()];
     while let Some(directory) = directories.pop() {
         for entry in fs.read_dir(&directory).expect("list a directory") {
+            let is_system = directory.is_empty() && model.system.contains(&entry.name);
+            if is_system || entry.flags.contains(FsEntryFlags::DELETED) {
+                continue;
+            }
             let path = format!("{directory}/{}", entry.name);
             if entry.metadata.is_dir {
                 directories.push(path.clone());
@@ -323,8 +336,18 @@ pub(crate) fn change(
     batches: usize,
 ) -> Model {
     let mut random = Random(seed);
-    let mut model = Model::default();
     let mut fs = open_writable(image, kind);
+    let info = fs.volume_info().expect("the rules of the volume");
+    let mut model = Model {
+        case_sensitive: info.case_rule == Detail::Known(CaseRule::Sensitive),
+        system: fs
+            .read_dir("")
+            .expect("list the empty volume")
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect(),
+        ..Model::default()
+    };
     for batch in 0..batches {
         for _ in 0..40 {
             step(&mut model, writer(fs.as_ref()), &mut random);
@@ -341,7 +364,13 @@ pub(crate) fn change(
             let free = reader.free_space();
             fs = open_writable(image, kind);
             assert_eq!(fs.notices(), [] as [String; 0], "the volume is clean");
-            assert_eq!(fs.free_space(), free);
+            match kind {
+                // The reader does not tell it.
+                DetectedBootSector::Apfs => assert_eq!(free, None),
+                // The writer keeps some blocks for its next snapshot.
+                DetectedBootSector::Qnx6 => assert!(fs.free_space() <= free),
+                _ => assert_eq!(fs.free_space(), free),
+            }
         }
     }
     drop(fs);

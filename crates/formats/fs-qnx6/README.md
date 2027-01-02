@@ -20,7 +20,8 @@ both byte orders, for many threads at the same time.
 **No QNX system has checked its volumes.** The judges were the reader of this
 crate, a checker in the tests that compares all trees with the bitmap, and the
 Linux driver (`testdata/check-with-linux.sh`). So keep a copy of a volume that a
-QNX system needs.
+QNX system needs. `fsmnt mount --read-write` uses the writer, and stores the changes
+every few seconds.
 
 - A change never writes to a block of the last snapshot. A stop at any point
   leaves that snapshot.

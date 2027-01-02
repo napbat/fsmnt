@@ -37,14 +37,22 @@ fn a_change_is_durable_after_five_seconds_a_flush_or_the_end() {
         println!("a flush after {:?}", start.elapsed());
         assert!(start.elapsed() < Duration::from_secs(8));
 
-        let before = count();
+        let (files, before) = (flushes.files.load(Ordering::SeqCst), count());
         drop(write(root).expect("write a file"));
         file.sync_all().expect("flush a file");
-        assert_eq!(count(), before + 1, "a program asks for it");
-        file.sync_all().expect("flush a file");
-        assert_eq!(count(), before + 1, "nothing changed");
+        assert_eq!(flushes.files.load(Ordering::SeqCst), files + 1);
+        assert_eq!(count(), before, "a file does not need the others");
+        #[cfg(unix)]
+        let before = {
+            let directory = File::open(root).expect("open the directory");
+            for _ in 0..2 {
+                directory.sync_all().expect("flush a directory");
+                assert_eq!(count(), before + 1, "a flush stores everything");
+            }
+            before + 1
+        };
         drop(write(root).expect("write a file"));
-        before + 1
+        before
     });
     if let Some(before) = mounted {
         assert_eq!(count(), before + 1, "the end of the mount");

@@ -74,7 +74,7 @@ pub(super) fn validate_devices<R>(primary: &Device<R>, additional: &[Device<R>])
     Ok(())
 }
 
-pub(super) fn validate_tree_identity(
+pub(crate) fn validate_tree_identity(
     expected_owner: u64,
     expected_generation: Option<u64>,
     expected_first_key: Option<DiskKey>,

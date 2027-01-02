@@ -2,14 +2,15 @@
 
 use alloc::vec::Vec;
 
+use fsmnt_parser_core::io::{Rank, Staged};
 use fsmnt_parser_core::memory::OutOfMemory;
 use zerocopy::{FromBytes, IntoBytes};
 
 use super::name::{NewName, ShortNames};
 use super::slots::{Directory, Slot, SlotWalk};
-use super::{Metadata, read_at, write_at, write_zeros};
+use super::{Metadata, read_at, write_zeros};
 use crate::dir_entry::{
-    DIR_ENTRY_DELETED, DIR_ENTRY_SIZE, DIR_MAX_SLOTS, DirFileEntryData, SFN_SIZE,
+    DIR_ENTRY_DELETED, DIR_ENTRY_END, DIR_ENTRY_SIZE, DIR_MAX_SLOTS, DirFileEntryData, SFN_SIZE,
 };
 use crate::error::{FatError, Result};
 use crate::fat::FatType;
@@ -215,22 +216,24 @@ impl Metadata {
     /// Makes sure that all slots of `place` exist.
     pub(super) fn reserve<T: Read + Write + Seek>(
         &mut self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         place: &mut Place,
     ) -> Result<()> {
         let count = self.clusters_for(place)?;
         if let Some(directory_end) = place.last_cluster.filter(|_| count > 0) {
-            let first = self.table.allocate(fs, count)?.first;
+            let first = self.table.allocate(fs, count, None)?.first;
             if let Err(error) = self.add_clusters(fs, place, first) {
                 // Nothing uses the clusters yet. Report the first error.
                 let _ = self.table.free_chain(fs, first);
                 return Err(error);
             }
-            self.table.link(fs, directory_end, Some(first))?;
-            self.table.flush(fs)?;
+            // The new slots must be zeros before the directory has them.
+            self.table
+                .link(fs, Rank::Link, directory_end, Some(first))?;
         }
         if let Some(end) = place.end.take() {
-            write_at(fs, end, &[0; DIR_ENTRY_SIZE])?;
+            let rank = self.rank_of(place, end);
+            fs.put(rank, end, &[0; DIR_ENTRY_SIZE])?;
         }
         Ok(())
     }
@@ -238,7 +241,7 @@ impl Metadata {
     /// Clears the new clusters from `first` on and takes their slots.
     fn add_clusters<T: Read + Write + Seek>(
         &mut self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         place: &mut Place,
         first: u32,
     ) -> Result<()> {
@@ -252,59 +255,97 @@ impl Metadata {
             place.slots.extend(offsets.take(missing));
             next = self.table.next(fs, cluster)?;
         }
-        self.table.flush(fs)
+        Ok(())
+    }
+
+    /// When a slot of a new entry changes. The sector with the first slot comes last:
+    /// if it was the end of the directory, nobody sees the other ones before it.
+    fn rank_of(&self, place: &Place, offset: u64) -> Rank {
+        let size = u64::from(self.fat.sector_size());
+        let first = place.slots.first();
+        if first.is_some_and(|first| first / size == offset / size) {
+            Rank::Head
+        } else {
+            Rank::Tail
+        }
     }
 
     /// Writes an entry with a new name, and returns the offset of its short
     /// entry. [`reserve`](Self::reserve) prepared the place.
     pub(super) fn store<T: Read + Write + Seek>(
         &mut self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         place: &Place,
         name: &NewName,
         mut data: DirFileEntryData,
     ) -> Result<u64> {
-        // The clusters must belong to a chain before an entry uses them.
-        self.table.flush(fs)?;
         data.name = place.short;
         data.nt_reserved = name.case();
         let bytes = name.slots(&place.short, &data)?;
-
         let (slots, _) = bytes.as_chunks::<DIR_ENTRY_SIZE>();
-        let mut written = 0;
-        while let Some(&start) = place.slots.get(written) {
-            let contiguous = (start..)
-                .step_by(DIR_ENTRY_SIZE)
-                .zip(&place.slots[written..])
-                .take_while(|(expected, offset)| expected == *offset)
-                .count();
-            let part = &slots[written..written + contiguous];
-            write_at(fs, start, part.as_flattened())?;
-            written += contiguous;
+        for (&offset, slot) in place.slots.iter().zip(slots).rev() {
+            fs.put(self.rank_of(place, offset), offset, slot)?;
         }
         place.slots.last().copied().ok_or(FatError::DirectoryFull)
     }
 
+    /// Writes the entry of the volume label. A file can have the same short name.
+    pub(super) fn store_label<T: Read + Write + Seek>(
+        fs: &mut Staged<'_, T>,
+        place: &Place,
+        data: &DirFileEntryData,
+    ) -> Result<()> {
+        let &offset = place.slots.first().ok_or(FatError::DirectoryFull)?;
+        Ok(fs.put(Rank::Head, offset, data.as_bytes())?)
+    }
+
+    /// Returns the offset of the entry of the volume label.
+    pub(super) fn find_label<T: Read + Seek>(&self, fs: &mut T) -> Result<Option<u64>> {
+        let mut walk = SlotWalk::new(&self.fat, self.root());
+        while let Some(slot) = walk.next(&self.fat, fs)? {
+            match slot {
+                Slot::Unused(..) => break,
+                Slot::Entry(offset, data) if data.is_volume_id() => return Ok(Some(offset)),
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
+
     /// Removes an entry from its directory. The clusters stay allocated.
-    pub(super) fn erase<T: Write + Seek>(fs: &mut T, entry: &Located) -> Result<()> {
-        write_at(fs, entry.offset, &[DIR_ENTRY_DELETED])?;
-        for &(offset, _) in &entry.long {
-            write_at(fs, offset, &[DIR_ENTRY_DELETED])?;
+    ///
+    /// The source can have the entry already, or only after a rank of an earlier
+    /// operation. It goes at the same time, so that a moved file never has two
+    /// entries.
+    pub(super) fn erase<T: Read + Write + Seek>(
+        fs: &mut Staged<'_, T>,
+        entry: &Located,
+    ) -> Result<()> {
+        let is_used = |first| first != DIR_ENTRY_END && first != DIR_ENTRY_DELETED;
+        let long = entry.long.iter().map(|&(offset, _)| offset);
+        for offset in [entry.offset].into_iter().chain(long) {
+            let ranks = [Rank::Erase, Rank::Tail, Rank::Head];
+            let rank = fs.first_rank(&ranks, offset, is_used)?;
+            fs.put(rank.unwrap_or(Rank::Head), offset, &[DIR_ENTRY_DELETED])?;
         }
         Ok(())
     }
 
     /// Writes an erased entry again, after a later step failed.
-    pub(super) fn restore<T: Write + Seek>(fs: &mut T, entry: &Located) -> Result<()> {
+    pub(super) fn restore<T: Read + Write + Seek>(
+        fs: &mut Staged<'_, T>,
+        entry: &Located,
+    ) -> Result<()> {
         for &(offset, first) in &entry.long {
-            write_at(fs, offset, &[first])?;
+            fs.put(Rank::Head, offset, &[first])?;
         }
-        write_at(fs, entry.offset, entry.data.as_bytes())
+        Ok(fs.put(Rank::Head, entry.offset, entry.data.as_bytes())?)
     }
 
     /// Changes the short entry at `offset`.
     pub(super) fn edit_entry<T: Read + Write + Seek>(
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
+        rank: Rank,
         offset: u64,
         edit: impl FnOnce(&mut DirFileEntryData),
     ) -> Result<()> {
@@ -315,6 +356,6 @@ impl Metadata {
                 byte_offset: offset,
             })?;
         edit(&mut entry);
-        write_at(fs, offset, entry.as_bytes())
+        Ok(fs.put(rank, offset, entry.as_bytes())?)
     }
 }

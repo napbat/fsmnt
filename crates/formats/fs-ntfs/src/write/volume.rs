@@ -156,13 +156,17 @@ impl Volume {
         /// The header of version 3.0 ends before the number of the record.
         const OLD_HEADER: u16 = 42;
 
+        let has_many_records = NtfsError::NotWritable {
+            reason: "its $MFT has more than one record",
+        };
+        if self.ntfs.mft_map().is_some() {
+            return Err(has_many_records);
+        }
         let data = self.read_record(fs, MFT_RECORD)?;
         let has_record_numbers = u16_at(&data, 4).is_some_and(|offset| offset > OLD_HEADER);
         let inode = self.load_inode(fs, MFT_RECORD)?;
         if inode.has_extensions() {
-            return Err(NtfsError::NotWritable {
-                reason: "its $MFT has more than one record",
-            });
+            return Err(has_many_records);
         }
         let (mft, size) = mapped_data(&inode, kind::DATA)?;
         let (bitmap, bitmap_size) = mapped_data(&inode, kind::BITMAP)?;
@@ -406,6 +410,10 @@ impl Volume {
             data.runs = mft.try_clone()?;
             data.size = size;
             data.initialized = size;
+        }
+        // The records after the first one would have to be in the part before the new one.
+        if !self.fits(&inode) {
+            return Err(NtfsError::DiskFull);
         }
         self.store_inode_as(fs, &mut inode, Rank::Table)?;
 

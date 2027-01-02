@@ -33,6 +33,8 @@ pub(crate) struct Slow {
 /// The calls of [`WritableFilesystem::sync`].
 #[derive(Default)]
 pub(crate) struct Flushes {
+    /// The calls of [`WritableFilesystem::sync_open_file`].
+    pub(crate) files: AtomicUsize,
     pub(crate) count: AtomicUsize,
     /// Whether they fail.
     pub(crate) fail: AtomicBool,
@@ -150,6 +152,10 @@ impl WritableFilesystem for Slow {
     }
 
     fn sync_open_file(&self, _file: &OpenedFile) -> FsResult<()> {
+        self.flushes.files.fetch_add(1, Ordering::SeqCst);
+        if self.flushes.fail.load(Ordering::SeqCst) {
+            return Err(FsError::NoSpace);
+        }
         Ok(())
     }
 

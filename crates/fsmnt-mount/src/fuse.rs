@@ -49,7 +49,7 @@ const END_POLL: Duration = Duration::from_millis(5);
 ///   `SIGHUP`, all handled through `ctrlc`'s `termination` feature — after
 ///   which the session is dropped, which unmounts the volume; or
 /// - the volume is unmounted from elsewhere ([`unmount`], `fusermount -u`,
-///   `umount`), which [`is_mounted`] detects.
+///   `umount`), which [`is_over`] detects.
 ///
 /// Either way the volume is unmounted by the time this returns.
 ///
@@ -98,28 +98,44 @@ pub(crate) fn mount(
             debug!(mountpoint, "termination signal received, unmounting");
             break;
         }
-        if !is_mounted(mountpoint) {
+        if is_over(&session, mountpoint) {
             debug!(mountpoint, "volume unmounted from outside this process");
             break;
         }
         std::thread::sleep(LIVENESS_POLL);
     }
 
-    let requests = unmount_session(session);
-    let deadline = Instant::now() + END_TIMEOUT;
-    while !requests.is_finished() {
-        if Instant::now() >= deadline {
-            warn!(mountpoint, "a program still uses the volume");
-            break;
+    if session.guard.is_finished() {
+        // The volume is gone. `fuser` 0.17 takes that for a volume that is still there, and its
+        // drop would unmount what was at this place before. So one open file of the dead
+        // session stays until the process ends.
+        std::mem::forget(session);
+    } else {
+        let requests = unmount_session(session);
+        let deadline = Instant::now() + END_TIMEOUT;
+        while !requests.is_finished() {
+            if Instant::now() >= deadline {
+                warn!(mountpoint, "a program still uses the volume");
+                break;
+            }
+            std::thread::sleep(END_POLL);
         }
-        std::thread::sleep(END_POLL);
     }
     flusher
         .map_or(Ok(()), Flusher::finish)
         .map_err(MountError::Flush)
 }
 
-/// Unmounts the volume of this process, unless something else did that before.
+/// Returns whether something else unmounted the volume.
+///
+/// The session ends with the volume. On Linux, this is all that it looks at: a look at the
+/// mount point would use the volume for a moment, and the system refuses an unmount at that
+/// moment. Nobody tested the end of a session of macFUSE, so there it looks at both.
+fn is_over(session: &BackgroundSession, mountpoint: &str) -> bool {
+    session.guard.is_finished() || cfg!(not(target_os = "linux")) && !is_mounted(mountpoint)
+}
+
+/// Unmounts the volume of this process.
 ///
 /// Returns the thread that ends after the last request.
 fn unmount_session(session: BackgroundSession) -> JoinHandle<io::Result<()>> {
@@ -184,7 +200,14 @@ fn mount_error(mountpoint: &str, error: io::Error) -> MountError {
 
 /// The options that the kernel and the mount helper get.
 fn mount_options(config: &MountConfig) -> Vec<MountOption> {
-    let mut options = vec![MountOption::FSName(config.fsname.clone())];
+    // A volume shows the owners, the rights and the devices of its source. A program in it
+    // must not get the rights of its owner here, and a device must not open one of this
+    // computer.
+    let mut options = vec![
+        MountOption::FSName(config.fsname.clone()),
+        MountOption::NoSuid,
+        MountOption::NoDev,
+    ];
     // Only macFUSE knows these. The Linux kernel refuses a mount with an
     // option that it does not know.
     if cfg!(target_os = "macos") {
@@ -193,13 +216,14 @@ fn mount_options(config: &MountConfig) -> Vec<MountOption> {
             MountOption::CUSTOM(format!("volname={}", config.volname)),
         ]);
     }
-    if config.is_writable() {
-        // The kernel then checks the mode bits, so a program cannot open a
-        // read-only file for writes.
-        options.extend([MountOption::RW, MountOption::DefaultPermissions]);
+    // `DefaultPermissions` is not here. The kernel would compare the users of this computer
+    // with those of the source, which can be another computer. `Volume::check_write` has the
+    // rules of a volume.
+    options.push(if config.is_writable() {
+        MountOption::RW
     } else {
-        options.push(MountOption::RO);
-    }
+        MountOption::RO
+    });
     options
 }
 

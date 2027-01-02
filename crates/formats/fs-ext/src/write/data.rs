@@ -6,6 +6,7 @@
 //! or a failure in between leaves the file as it was.
 
 use alloc::vec::Vec;
+use core::sync::atomic::Ordering;
 
 use fsmnt_parser_core::memory::{try_push, try_zeroed};
 
@@ -114,7 +115,7 @@ impl ExtWriter {
         end: u64,
         appends: impl FnOnce(u64) -> bool,
     ) -> Result<FileMap> {
-        let map = self.file_map(&self.metadata.share(), fs, node)?;
+        let map = self.present_map(fs, node)?;
         let flags = map.mapping.flags;
         let refuse = |reason| {
             Err(ExtError::ReadOnlyInode {
@@ -194,7 +195,7 @@ impl ExtWriter {
         let unpack = |change: &mut Change<'_>, view: &mut View<'_, '_, T>| {
             change.unpack_file(view, node.inode)
         };
-        self.run(fs, time, unpack, |()| {})
+        self.run(fs, time, unpack, |(), _| {})
     }
 
     fn blocks(&self, offset: u64, length: usize) -> Result<Blocks> {
@@ -236,10 +237,13 @@ impl ExtWriter {
             }
         }
         self.write_segments(fs, &segments, offset, data)?;
+        if is_recent(map.modified, time) {
+            return Ok(true);
+        }
         let touch = |change: &mut Change<'_>, view: &mut View<'_, '_, T>| {
             change.touch(view, node.inode, true)
         };
-        self.run(fs, time, touch, |()| {})?;
+        self.run(fs, time, touch, |(), _| {})?;
         Ok(true)
     }
 
@@ -256,7 +260,7 @@ impl ExtWriter {
         data: &[u8],
         time: ExtTimestamp,
     ) -> Result<usize> {
-        let map = self.file_map(&self.metadata.share(), fs, node)?;
+        let map = self.present_map(fs, node)?;
         if offset > map.size {
             self.clear_tail(fs, node, map.size, offset, time)?;
         }
@@ -272,7 +276,7 @@ impl ExtWriter {
             }
             Ok(segments)
         };
-        let reserved = self.reserve(fs, time, find)?;
+        let mut reserved = self.reserve(fs, time, find)?;
         let segments = &reserved.segments;
         let Some(last) = segments.last() else {
             return Err(ExtError::DiskFull);
@@ -285,7 +289,9 @@ impl ExtWriter {
         let add = |change: &mut Change<'_>, view: &mut View<'_, '_, T>| {
             change.add_segments(view, node.inode, segments, end)
         };
-        self.run(fs, time, add, |()| {})?;
+        self.run(fs, time, add, |(), metadata| metadata.unreserve(segments))?;
+        // The file has the blocks now.
+        reserved.segments.clear();
         Ok(count)
     }
 
@@ -313,6 +319,7 @@ impl ExtWriter {
                 write_at(fs, place + skip as u64, part)?;
             } else {
                 self.write_new_blocks(fs, place, skip, part)?;
+                self.has_new_data.store(true, Ordering::Release);
             }
             done += length;
         }
@@ -412,14 +419,14 @@ impl ExtWriter {
             let unpack = |change: &mut Change<'_>, view: &mut View<'_, '_, T>| {
                 change.unpack_file(view, number)
             };
-            self.run(fs, time, unpack, |()| {})?;
+            self.run(fs, time, unpack, |(), _| {})?;
         }
         if size >= map.size {
             self.clear_tail(fs, node, map.size, size, time)?;
             let grow = |change: &mut Change<'_>, view: &mut View<'_, '_, T>| {
                 change.set_file_size(view, number, size)
             };
-            return self.run(fs, time, grow, |()| {});
+            return self.run(fs, time, grow, |(), _| {});
         }
         let keep = size.div_ceil(self.ext.block_size().into());
         let cut = |change: &mut Change<'_>, view: &mut View<'_, '_, T>, limit| {
@@ -432,7 +439,7 @@ impl ExtWriter {
             }
             Ok(more)
         };
-        let mut more = self.run_with_limit(fs, time, cut, |_| {})?;
+        let mut more = self.run_with_limit(fs, time, cut, |_, _| {})?;
         while more {
             let cut = |change: &mut Change<'_>, view: &mut View<'_, '_, T>, limit| {
                 let more = change.cut(view, number, keep, limit)?;
@@ -441,10 +448,21 @@ impl ExtWriter {
                 }
                 Ok(more)
             };
-            more = self.run_with_limit(fs, time, cut, |_| {})?;
+            more = self.run_with_limit(fs, time, cut, |_, _| {})?;
         }
         Ok(())
     }
+}
+
+/// Whether the stored time of the last change is good enough. Linux also keeps a time
+/// for some milliseconds, so that not each write changes the inode.
+fn is_recent(stored: ExtTimestamp, now: ExtTimestamp) -> bool {
+    const STEP: i128 = 4_000_000;
+
+    let count = |time: ExtTimestamp| {
+        i128::from(time.seconds) * 1_000_000_000 + i128::from(time.nanoseconds)
+    };
+    (0..STEP).contains(&(count(now) - count(stored)))
 }
 
 /// Returns the part of a run with data up to the logical block `end`, or `None`

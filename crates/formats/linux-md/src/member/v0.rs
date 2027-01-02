@@ -3,6 +3,7 @@
 
 use alloc::string::String;
 
+use fsmnt_parser_core::is_checksum;
 use fsmnt_parser_core::memory::try_collect;
 
 use super::{Candidate, Layout, Level, MAGIC, Member, Role, SECTOR, Version, checksum};
@@ -50,7 +51,7 @@ pub(super) fn parse(candidate: &Candidate<'_>) -> Result<Option<Member>> {
             .map(word),
     );
     // Some computers stored a sum that is already folded to 16 bits.
-    if fold(stored) != fold(actual) {
+    if !is_checksum(fold(actual), fold(stored)) {
         return Err(candidate.checksum(stored, actual));
     }
 

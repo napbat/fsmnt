@@ -57,6 +57,17 @@ pub enum OpenError {
         driver: &'static str,
     },
 
+    /// The driver writes a format that no system of the vendor has checked, and the options
+    /// do not accept that.
+    #[error(
+        "filesystem driver {driver:?} can change this volume, but no system of its vendor has \
+         checked the result; keep a copy, and accept that with --unproven-writes"
+    )]
+    UnprovenWrites {
+        /// The name of the driver.
+        driver: &'static str,
+    },
+
     /// The driver cannot repair a volume.
     #[error("filesystem driver {driver:?} cannot repair a volume before it changes it")]
     UnsupportedRepair {

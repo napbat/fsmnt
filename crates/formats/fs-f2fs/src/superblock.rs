@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use fsmnt_parser_core::bytes::{le_u16, le_u32, le_u64};
+use fsmnt_parser_core::is_checksum;
 use fsmnt_parser_core::memory::{try_lossy_string, try_push, try_string, try_zeroed};
 
 use crate::checksum::checksum;
@@ -41,6 +42,7 @@ pub(crate) mod feature {
     pub(crate) const FLEXIBLE_INLINE_XATTR: u32 = 0x40;
     pub(crate) const INODE_CREATION_TIME: u32 = 0x100;
     pub(crate) const SUPERBLOCK_CHECKSUM: u32 = 0x800;
+    pub(crate) const CASEFOLD: u32 = 0x1000;
     pub(crate) const COMPRESSION: u32 = 0x2000;
     pub(crate) const PACKED_SUMMARY: u32 = 0x1_0000;
 }
@@ -122,7 +124,10 @@ impl F2fsSuperblock {
         let features = le_u32(bytes, 2180);
         if features & feature::SUPERBLOCK_CHECKSUM != 0
             && (le_u32(bytes, 32) as usize != CHECKSUM_OFFSET
-                || checksum(&bytes[..CHECKSUM_OFFSET]) != le_u32(bytes, CHECKSUM_OFFSET))
+                || !is_checksum(
+                    checksum(&bytes[..CHECKSUM_OFFSET]),
+                    le_u32(bytes, CHECKSUM_OFFSET),
+                ))
         {
             return Err(F2fsError::InvalidSuperblock("the checksum is wrong"));
         }
@@ -235,6 +240,24 @@ impl F2fsSuperblock {
     #[must_use]
     pub const fn supports_encryption(&self) -> bool {
         self.has(feature::ENCRYPTION)
+    }
+
+    /// Returns whether the volume can have compressed files.
+    #[must_use]
+    pub const fn supports_compression(&self) -> bool {
+        self.has(feature::COMPRESSION)
+    }
+
+    /// Returns whether a directory can ignore the case of its names.
+    #[must_use]
+    pub const fn supports_casefold(&self) -> bool {
+        self.has(feature::CASEFOLD)
+    }
+
+    /// Returns whether the files have the time when they were made.
+    #[must_use]
+    pub const fn has_creation_time(&self) -> bool {
+        self.has(feature::INODE_CREATION_TIME)
     }
 
     /// Returns the inode numbers of the quota files for users, groups and projects, or

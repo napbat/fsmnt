@@ -1,7 +1,7 @@
 //! Names, directories and moves.
 
 use fs_exfat::{
-    ExFatAttributeChange, ExFatError, ExFatFileAttributes, ExFatTimestamp, ExFatWriter,
+    ExFat, ExFatAttributeChange, ExFatError, ExFatFileAttributes, ExFatTimestamp, ExFatWriter,
 };
 use fsmnt_testkit::{Cursor, checked_locks};
 
@@ -20,6 +20,7 @@ fn names_ignore_the_case_as_the_volume_says() {
         let result = volume.create_file(&mut fs, taken, TIME);
         assert!(matches!(result, Err(ExFatError::AlreadyExists)), "{taken}");
     }
+    volume.flush(&mut fs).expect("flush");
     let found = check(fs.get_ref());
     assert!(found.files.contains_key("/Größe 日本.txt"));
     assert_eq!(found.files.len(), 4);
@@ -38,6 +39,7 @@ fn a_name_that_exfat_cannot_store_is_an_error() {
     volume
         .create_file(&mut fs, &longest, TIME)
         .expect("create a file");
+    volume.flush(&mut fs).expect("flush");
     assert!(
         check(fs.get_ref())
             .files
@@ -63,8 +65,10 @@ fn directories_grow_and_give_their_slots_back() {
         }
         // The two directories took turns, so neither is contiguous.
         if layout.cluster_size() == 512 {
+            volume.flush(&mut fs).expect("flush");
             assert!(!entry(&mut fs, "sub").no_fat_chain());
         }
+        volume.flush(&mut fs).expect("flush");
         let size = entry(&mut fs, "sub").data_length();
         for number in 0..60 {
             let name = format!("sub/{number} {}", "long ".repeat(number % 20 + 1) + "x");
@@ -75,8 +79,10 @@ fn directories_grow_and_give_their_slots_back() {
                 .create_file(&mut fs, &format!("sub/again {number}"), TIME)
                 .expect("create a file");
         }
+        volume.flush(&mut fs).expect("flush");
         assert_eq!(entry(&mut fs, "sub").data_length(), size);
         volume.finish(&mut fs).expect("finish");
+        volume.flush(&mut fs).expect("flush");
         let found = check(fs.get_ref());
         assert_eq!((found.files.len(), found.lost), (120, 0), "{layout:?}");
     }
@@ -106,6 +112,7 @@ fn slots_after_the_end_of_a_directory_stay_hidden() {
         volume
             .create_file(&mut fs, name, TIME)
             .expect("create a file");
+        volume.flush(&mut fs).expect("flush");
         assert_eq!(check(fs.get_ref()).files.len(), count);
     }
 }
@@ -156,6 +163,7 @@ fn rename_moves_replaces_and_changes_the_case() {
             .expect("change the case");
         volume.finish(fs).expect("finish");
 
+        volume.flush(fs).expect("flush");
         let found = check(fs.get_ref());
         assert_eq!(found.lost, 0);
         let directories: Vec<_> = found.directories.iter().map(String::as_str).collect();
@@ -216,7 +224,9 @@ fn attributes_and_times_change_alone() {
     volume
         .set_attributes(&mut fs, "/", &change)
         .expect("the root ignores the change");
+    volume.flush(&mut fs).expect("flush");
     check(fs.get_ref());
+    volume.flush(&mut fs).expect("flush");
     let entry = entry(&mut fs, "file");
     assert_eq!(
         entry.file_attributes(),
@@ -245,6 +255,7 @@ fn vendor_entries_move_and_go_with_their_file() {
     drop(data);
 
     // Give the clusters of the second file to the first one.
+    volume.flush(&mut fs).expect("flush");
     let cluster = entry(&mut fs, "data").first_cluster();
     let root = volume.exfat().root_directory_cluster();
     let root = volume
@@ -273,6 +284,7 @@ fn vendor_entries_move_and_go_with_their_file() {
     volume
         .rename(&mut fs, "file", "a longer name for the file", false)
         .expect("rename");
+    volume.flush(&mut fs).expect("flush");
     let moved = entry(&mut fs, "a longer name for the file");
     assert!(moved.checksum_valid());
     assert_eq!(moved.secondary_count(), 4);
@@ -296,8 +308,35 @@ fn a_contiguous_directory_has_all_its_files() {
             .create_file(&mut fs, &format!("sub/{number}"), TIME)
             .expect("create a file");
     }
+    volume.flush(&mut fs).expect("flush");
     let directory = entry(&mut fs, "sub");
     assert!(directory.no_fat_chain());
     assert!(directory.data_length() > 512);
+    volume.flush(&mut fs).expect("flush");
     assert_eq!(check(fs.get_ref()).files.len(), 40);
+}
+
+#[test]
+fn a_label_changes_in_the_root_directory() {
+    for layout in LAYOUTS {
+        let mut fs = Cursor::new(layout.build());
+        let volume = ExFatWriter::new(&mut fs, checked_locks()).expect("open for writes");
+        for label in [
+            "",
+            "My Label",
+            "gr\u{F6}\u{DF}e \u{1F4BE}",
+            "",
+            "12345678901",
+        ] {
+            volume.set_label(&mut fs, label).expect("set");
+            volume.flush(&mut fs).expect("flush");
+            let exfat = ExFat::new(&mut fs).expect("open the volume");
+            let name = exfat.volume_name(&mut fs).expect("read the label");
+            assert_eq!(name.unwrap_or_default(), label);
+        }
+        for label in ["123456789012", "a/b", "a\n"] {
+            let result = volume.set_label(&mut fs, label);
+            assert!(matches!(result, Err(ExFatError::InvalidName)), "{label:?}");
+        }
+    }
 }

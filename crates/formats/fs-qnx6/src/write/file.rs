@@ -28,6 +28,36 @@ use crate::{Qnx6Error, Result};
 #[derive(Clone, Debug)]
 pub struct Qnx6Handle(OpenFile<Node>);
 
+/// An object of a [`Qnx6Writer`]: a path, or something open.
+///
+/// An open file can have another name by now, so use the handle if there is one. A path
+/// names a symbolic link itself, and not its target.
+#[derive(Clone, Copy, Debug)]
+pub enum Qnx6Object<'a> {
+    /// A path from the root directory.
+    Path(&'a [u8]),
+    /// An open file or directory.
+    Handle(&'a Qnx6Handle),
+}
+
+impl<'a> From<&'a [u8]> for Qnx6Object<'a> {
+    fn from(path: &'a [u8]) -> Self {
+        Self::Path(path)
+    }
+}
+
+impl<'a, const LENGTH: usize> From<&'a [u8; LENGTH]> for Qnx6Object<'a> {
+    fn from(path: &'a [u8; LENGTH]) -> Self {
+        Self::Path(path)
+    }
+}
+
+impl<'a> From<&'a Qnx6Handle> for Qnx6Object<'a> {
+    fn from(handle: &'a Qnx6Handle) -> Self {
+        Self::Handle(handle)
+    }
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Life {
     /// The file does not exist yet.
@@ -158,8 +188,12 @@ impl<S: WriteAt> Qnx6Writer<S> {
         })
     }
 
-    /// Makes a handle for a new regular file.
-    pub(super) fn new_handle(&self) -> Result<Qnx6Handle> {
+    /// Makes a handle for [`create_at`](Self::create_at).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error without memory or a lock for it.
+    pub fn new_handle(&self) -> Result<Qnx6Handle> {
         self.view(|view| {
             let state = State {
                 life: Life::New,
@@ -176,6 +210,25 @@ impl<S: WriteAt> Qnx6Writer<S> {
 
     pub(super) fn node<'h>(&self, handle: &'h Qnx6Handle) -> Result<&'h Node> {
         self.owner.get(&handle.0).ok_or(Qnx6Error::UnknownHandle)
+    }
+
+    /// Returns the inode of an open object that still has a name.
+    pub(super) fn number_of(&self, handle: &Qnx6Handle) -> Result<u32> {
+        let state = self.node(handle)?.state()?;
+        if state.life == Life::Present {
+            Ok(state.number)
+        } else {
+            Err(Qnx6Error::NotFound)
+        }
+    }
+
+    /// Checks that a handle can become a new file.
+    pub(super) fn check_new(&self, handle: &Qnx6Handle) -> Result<()> {
+        if self.node(handle)?.is(Life::New) {
+            Ok(())
+        } else {
+            Err(Qnx6Error::UnknownHandle)
+        }
     }
 
     fn file_node<'h>(&self, handle: &'h Qnx6Handle) -> Result<&'h Node> {
@@ -197,20 +250,32 @@ impl<S: WriteAt> Qnx6Writer<S> {
         Ok(self.node(handle)?.state()?.tree.size)
     }
 
-    /// Reads from an open regular file, and returns the number of bytes. It is smaller
+    /// Reads from an open file, and returns the number of bytes. The content of a
+    /// symbolic link is its target. The number is smaller
     /// than the buffer only at the end of the file.
     ///
     /// # Errors
     ///
-    /// Returns an error if the handle is not an open file of this volume, or if the
-    /// data cannot be read.
+    /// Returns an error for a directory, for a handle of another volume, and if the data
+    /// cannot be read.
     pub fn read(&self, handle: &Qnx6Handle, offset: u64, buffer: &mut [u8]) -> Result<usize> {
-        let node = self.file_node(handle)?;
+        let node = self.node(handle)?;
         let _content = node.content.share();
-        let tree = node.state()?.tree;
+        let State {
+            kind, tree, number, ..
+        } = node.state()?;
+        if kind.is_directory() {
+            return Err(Qnx6Error::NotAFile(number));
+        }
         let rest = tree.size.saturating_sub(offset);
         let length = usize::try_from(rest).map_or(buffer.len(), |rest| rest.min(buffer.len()));
-        self.read_data(node, &tree, offset, &mut buffer[..length])?;
+        let buffer = &mut buffer[..length];
+        if kind.is_symbolic_link() {
+            // The target is metadata, so it can be in memory only.
+            self.view(|view| read(view, &tree, offset, buffer, &mut *Cursor::try_new()?))?;
+        } else {
+            self.read_data(node, &tree, offset, buffer)?;
+        }
         Ok(length)
     }
 
@@ -467,10 +532,11 @@ impl<S: WriteAt> Qnx6Writer<S> {
     /// # Errors
     ///
     /// Returns [`Qnx6Error::InvalidLinkTarget`] if the object is no symbolic link or has
-    /// no valid target, and an error if the path cannot be read.
-    pub fn read_link(&self, path: &[u8]) -> Result<Vec<u8>> {
+    /// no valid target, and an error if the object cannot be read.
+    pub fn read_link<'a>(&self, object: impl Into<Qnx6Object<'a>>) -> Result<Vec<u8>> {
+        let object = object.into();
         self.view(|view| {
-            let inode = view.resolve(path)?;
+            let inode = self.find_in(view, object)?;
             let length = usize::try_from(inode.size()).unwrap_or(usize::MAX);
             if !inode.file_type().is_symbolic_link() || length > super::namespace::MAX_TARGET {
                 return Err(Qnx6Error::InvalidLinkTarget);

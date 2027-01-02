@@ -1,8 +1,7 @@
 //! Changes to the host directory.
 
-use std::fs::{self, File, FileTimes, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 use fsmnt_hostfile::HostFile;
 use fsmnt_parser_core::io::WriteAt as _;
@@ -68,24 +67,33 @@ impl WritableFilesystem for DirFilesystem {
             .map_err(|e| io_error(file.path(), e))
     }
 
+    /// Makes the changes of the whole volume of the host durable, also those of other
+    /// programs.
+    ///
+    /// Linux and macOS do this for the volume of the root. If the directory also has other
+    /// volumes below it, their changes stay with the host. Windows lets only an administrator
+    /// flush a volume. For each other user this does nothing, and the host stores new names
+    /// and attributes some seconds later. [`sync_open_file`](Self::sync_open_file) needs no
+    /// such right, so the content of a file is durable after it on each system.
+    fn sync(&self) -> FsResult<()> {
+        self.host_sync()
+    }
+
     fn set_metadata(&self, path: &str, change: &MetadataChange) -> FsResult<()> {
-        let resolved = self.resolve(path)?;
-        let current = fs::metadata(&resolved).map_err(|e| io_error(path, e))?;
-        let mut times = FileTimes::new();
-        if let Some(accessed) = change.accessed {
-            times = times.set_accessed(SystemTime::from(accessed));
-        }
-        if let Some(modified) = change.modified {
-            times = times.set_modified(SystemTime::from(modified));
-        }
         if change.accessed.is_some() || change.modified.is_some() {
-            open_for_times(&resolved)
-                .and_then(|file| file.set_times(times))
-                .map_err(|e| io_error(path, e))?;
+            self.change_times(path, change)?;
         }
         if let Some(readonly) = change.readonly {
+            let resolved = self.resolve(path)?;
+            // A link has no rights of its own.
+            let current = if cfg!(unix) {
+                fs::symlink_metadata(&resolved)
+            } else {
+                fs::metadata(&resolved)
+            };
+            let current = current.map_err(|e| io_error(path, e))?;
             let mut permissions = current.permissions();
-            if permissions.readonly() != readonly {
+            if !current.is_symlink() && permissions.readonly() != readonly {
                 set_readonly(&mut permissions, readonly);
                 fs::set_permissions(&resolved, permissions).map_err(|e| io_error(path, e))?;
             }
@@ -183,26 +191,6 @@ fn is_same_name(first: &Path, second: &Path) -> bool {
         && first
             .canonicalize()
             .is_ok_and(|first| second.canonicalize().is_ok_and(|second| first == second))
-}
-
-/// Open a file or directory with the right to set its times.
-#[cfg(windows)]
-fn open_for_times(path: &Path) -> std::io::Result<File> {
-    use std::os::windows::fs::OpenOptionsExt;
-
-    const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
-    // Windows opens a directory only with this flag.
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    OpenOptions::new()
-        .access_mode(FILE_WRITE_ATTRIBUTES)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(path)
-}
-
-/// Open a file or directory. The owner can set its times through any handle.
-#[cfg(not(windows))]
-fn open_for_times(path: &Path) -> std::io::Result<File> {
-    File::open(path)
 }
 
 /// Take the write permission from everyone, or give it to the owner.

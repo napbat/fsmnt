@@ -14,6 +14,12 @@ const OBJECT_IDS: &[u8] = b"$\0O\0";
 
 const SYMBOLIC_LINK: u32 = 0xA000_000C;
 const JUNCTION: u32 = 0xA000_0003;
+const WSL_LINK: u32 = 0xA000_001D;
+/// The special files of WSL.
+pub(super) const SOCKET: u32 = 0x8000_0023;
+pub(super) const PIPE: u32 = 0x8000_0024;
+pub(super) const CHAR_DEVICE: u32 = 0x8000_0025;
+pub(super) const BLOCK_DEVICE: u32 = 0x8000_0026;
 /// The largest value that Windows accepts.
 const MAX_VALUE: usize = 16 * 1024;
 
@@ -102,6 +108,36 @@ pub(super) fn junction(target: &str) -> Result<Vec<u8>> {
     let (prefix, rest) = absolute(target).ok_or(NtfsError::InvalidName)?;
     let real = encode(&[prefix, rest], true)?;
     link_value(JUNCTION, None, &real, &encode(&[target], true)?, 2)
+}
+
+/// Makes a link of WSL, which keeps the bytes of `target`.
+pub(super) fn wsl_link(target: &[u8]) -> Result<Vec<u8>> {
+    const VERSION: u32 = 2;
+
+    if target.is_empty() || target.len() + 12 > MAX_VALUE {
+        return Err(NtfsError::InvalidName);
+    }
+    let mut value = tagged(WSL_LINK, 4 + target.len())?;
+    append(&mut value, &VERSION.to_le_bytes())?;
+    append(&mut value, target)?;
+    Ok(value)
+}
+
+/// Makes the start of a value whose data has `length` bytes.
+pub(super) fn tagged(tag: u32, length: usize) -> Result<Vec<u8>> {
+    let mut value = Vec::new();
+    append(&mut value, &tag.to_le_bytes())?;
+    append(&mut value, &short(length).to_le_bytes())?;
+    append(&mut value, &[0; 2])?;
+    Ok(value)
+}
+
+/// Whether a file or directory only leads to another path.
+pub(super) fn is_link(inode: &Inode) -> bool {
+    let tag = inode
+        .value(kind::REPARSE_POINT)
+        .and_then(|value| u32_at(value, 0));
+    matches!(tag, Some(SYMBOLIC_LINK | JUNCTION | WSL_LINK))
 }
 
 /// The key of a file in the index of the reparse points.

@@ -1,9 +1,17 @@
+use fsmnt_parser_core::boot_sector::{BITLOCKER_IDENTIFIER, BITLOCKER_TO_GO_OFFSET};
+use fsmnt_parser_core::bytes::{le_u32, le_u64};
 use zerocopy::FromBytes;
 
 use super::layout::BitLockerVolumeHeader;
 use crate::{BitLockerError, MetadataFailure, Result};
 
 const BITLOCKER_OEM_ID: &[u8; 8] = b"-FVE-FS-";
+/// The place of the identifier, unless the volume is one of `BitLocker` To Go.
+const IDENTIFIER_OFFSET: usize = 0xA0;
+/// The identifier of a volume that encrypts on write.
+const ENCRYPT_ON_WRITE: [u8; 16] = [
+    0x3B, 0x4D, 0xA8, 0x92, 0x80, 0xDD, 0x0E, 0x4D, 0x9E, 0x4E, 0xB1, 0xE3, 0x28, 0x4E, 0xAE, 0xD8,
+];
 const BOOT_SIGNATURE: [u8; 2] = [0x55, 0xAA];
 const VOLUME_HEADER_SIZE: usize = size_of::<BitLockerVolumeHeader>();
 
@@ -18,17 +26,20 @@ pub struct VolumeHeader {
     total_sectors: u64,
     volume_serial_number: u64,
     fve_metadata_offsets: [u64; 3],
+    has_identifier: bool,
 }
 
 impl VolumeHeader {
     /// Parse a 512-byte volume header from raw bytes.
     ///
-    /// Validates the OEM ID (`-FVE-FS-`) and boot signature (0x55AA).
+    /// Validates the OEM ID (`-FVE-FS-`), or the identifier of `BitLocker` To Go, and
+    /// the boot signature (0x55AA).
     ///
     /// # Errors
     ///
-    /// Returns `InvalidMetadata` if the buffer is too small, the OEM ID
-    /// is not `-FVE-FS-`, or the boot signature is missing.
+    /// Returns `InvalidMetadata` if the buffer is too small, if it is not the header of
+    /// a `BitLocker` volume, or if the boot signature is missing, and `EncryptOnWrite`
+    /// for a volume that encrypts on write.
     pub fn from_bytes(buf: &[u8]) -> Result<Self> {
         let raw = BitLockerVolumeHeader::read_from_bytes(buf.get(..VOLUME_HEADER_SIZE).ok_or(
             BitLockerError::InvalidMetadata {
@@ -47,7 +58,8 @@ impl VolumeHeader {
             },
         })?;
 
-        if &raw.oem_id != BITLOCKER_OEM_ID {
+        let is_to_go = buf[BITLOCKER_TO_GO_OFFSET..].starts_with(&BITLOCKER_IDENTIFIER);
+        if &raw.oem_id != BITLOCKER_OEM_ID && !is_to_go {
             return Err(BitLockerError::InvalidMetadata {
                 block_index: 0,
                 reason: MetadataFailure::InvalidSignature,
@@ -72,6 +84,28 @@ impl VolumeHeader {
             });
         }
 
+        let identifier = if is_to_go {
+            BITLOCKER_TO_GO_OFFSET
+        } else {
+            IDENTIFIER_OFFSET
+        };
+        if buf[identifier..].starts_with(&ENCRYPT_ON_WRITE) {
+            return Err(BitLockerError::EncryptOnWrite);
+        }
+        let has_identifier = buf[identifier..].starts_with(&BITLOCKER_IDENTIFIER);
+        if is_to_go {
+            return Ok(Self {
+                bytes_per_sector,
+                sectors_per_cluster: raw.sectors_per_cluster,
+                // The fields of FAT32.
+                total_sectors: u64::from(le_u32(buf, 0x20)),
+                volume_serial_number: u64::from(le_u32(buf, 0x43)),
+                fve_metadata_offsets: [0, 1, 2]
+                    .map(|index| le_u64(buf, identifier + 16 + 8 * index)),
+                has_identifier,
+            });
+        }
+
         Ok(Self {
             bytes_per_sector,
             sectors_per_cluster: raw.sectors_per_cluster,
@@ -82,13 +116,15 @@ impl VolumeHeader {
                 raw.fve_metadata_offsets[1].get(),
                 raw.fve_metadata_offsets[2].get(),
             ],
+            has_identifier,
         })
     }
 
     #[must_use]
-    /// Returns `true`; construction succeeds only for a validated FVE header.
-    pub fn is_bitlocker(&self) -> bool {
-        true // Validated in from_bytes
+    /// Returns whether the header has the identifier of a volume without a special form.
+    /// Windows Vista did not write one.
+    pub fn has_identifier(&self) -> bool {
+        self.has_identifier
     }
 
     #[must_use]
@@ -148,7 +184,7 @@ mod tests {
     fn parse_volume_header_oem_id() {
         let buf = make_volume_header();
         let header = VolumeHeader::from_bytes(&buf).unwrap();
-        assert!(header.is_bitlocker());
+        assert!(!header.has_identifier());
         assert_eq!(header.bytes_per_sector(), 512);
         assert_eq!(header.sectors_per_cluster(), 8);
     }

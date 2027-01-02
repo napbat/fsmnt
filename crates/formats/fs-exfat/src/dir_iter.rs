@@ -40,6 +40,8 @@ pub struct ExFatDirEntries<'e> {
     current_cluster_offset: u64,
     include_deleted: bool,
     include_benign: bool,
+    /// The number of the next slot in the directory.
+    slot: u32,
 }
 
 impl core::fmt::Debug for ExFatDirEntries<'_> {
@@ -67,6 +69,7 @@ impl<'e> ExFatDirEntries<'e> {
             current_cluster_offset: 0,
             include_deleted: false,
             include_benign: false,
+            slot: 0,
         }
     }
 
@@ -89,6 +92,41 @@ impl<'e> ExFatDirEntries<'e> {
     pub fn with_benign(mut self) -> Self {
         self.include_benign = true;
         self
+    }
+
+    /// Returns the number of the slot after the last item. An entry set never moves to
+    /// other slots, so a later listing can [start](Self::start_at) there.
+    #[must_use]
+    pub const fn position(&self) -> u32 {
+        self.slot
+    }
+
+    /// Continues with the items that start at the slot `slot` or after it. Call this
+    /// before the first [`next`](Self::next).
+    ///
+    /// It follows the chain of the directory, but it does not read the clusters before
+    /// the slot. If a new entry set is over the slot now, its rest does not appear.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the chain is damaged or cannot be read.
+    pub fn start_at<T>(&mut self, fs: &mut T, slot: u32) -> Result<()>
+    where
+        T: Read + Seek,
+    {
+        self.slot = slot;
+        let in_cluster = self.exfat.cluster_size() / 32;
+        for _ in 0..slot / in_cluster {
+            let Some(cluster) = self.cluster_iter.next(fs) else {
+                self.finished = true;
+                return Ok(());
+            };
+            cluster?;
+        }
+        self.load_next_cluster(fs)?;
+        let within = usize::try_from(slot % in_cluster).unwrap_or(usize::MAX);
+        self.buffer_offset = within.saturating_mul(DIR_ENTRY_SIZE).min(self.buffer_valid);
+        Ok(())
     }
 
     /// Advances the iterator and returns the next directory item.
@@ -200,6 +238,7 @@ impl<'e> ExFatDirEntries<'e> {
         entry
             .copy_from_slice(&self.buffer[self.buffer_offset..self.buffer_offset + DIR_ENTRY_SIZE]);
         self.buffer_offset += DIR_ENTRY_SIZE;
+        self.slot = self.slot.saturating_add(1);
         Some(Ok(entry))
     }
 

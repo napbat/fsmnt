@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dokan::{
     AccessRights, CreateDisposition, CreateOptions, FileAttributes, NtStatus, OperationResult,
+    SecurityInformation,
 };
 use fsmnt_vfs::{DirFilesystem, MetadataChange, MountAccess, MountConfig, from_system_time};
 use tempfile::TempDir;
@@ -19,6 +20,7 @@ const READ: CreateRequest = CreateRequest {
     attributes: FileAttributes::empty(),
     disposition: CreateDisposition::Open,
     options: CreateOptions::empty(),
+    security: None,
 };
 const WRITE: CreateRequest = CreateRequest {
     access: AccessRights::WRITE_DATA,
@@ -343,8 +345,8 @@ fn a_listing_shows_each_change() {
     let names = || {
         let mut names = Vec::new();
         volume
-            .list(&root, |entry| {
-                names.push(entry.name.clone());
+            .list(&root, |name, _| {
+                names.push(name.to_string());
                 true
             })
             .expect("list the root");
@@ -400,4 +402,134 @@ fn a_read_only_volume_refuses_each_change() {
     }
     assert_eq!(host(&directory, "file"), b"data");
     assert!(directory.path().join("folder").exists());
+}
+
+fn streams(volume: &DokanFs, handle: &FileHandle) -> Vec<(String, u64)> {
+    let mut streams = Vec::new();
+    volume
+        .list_streams(handle, |name, size| {
+            streams.push((name.to_string(), size));
+            true
+        })
+        .expect("list the streams");
+    streams
+}
+
+#[test]
+fn a_stream_lives_and_dies_with_its_file() {
+    let (directory, volume) = writable();
+    // The stream makes the file too, as on NTFS.
+    create(&volume, "file:notes", b"in a stream");
+    assert_eq!(host(&directory, "file"), b"");
+    create(&volume, "file:other", b"");
+    let file = open(&volume, "file", &WRITE).expect("open the file");
+    assert_eq!(volume.write(&file, Some(0), b"data", false), Ok(4));
+    let name = |name: &str| format!(":{name}:$DATA");
+    let all = [(name(""), 4), (name("notes"), 11), (name("other"), 0)];
+    assert_eq!(streams(&volume, &file), all);
+    close(&volume, file);
+
+    // Windows ignores the case.
+    let stream = open(&volume, "file:NOTES", &WRITE).expect("open the stream");
+    assert_eq!(volume.file_info(&stream).size, 11);
+    assert_eq!(volume.write(&stream, None, b"!", false), Ok(1));
+    assert_eq!(volume.set_size(&stream, 12), Ok(()));
+    let missing = open(&volume, "file:none", &READ);
+    assert_eq!(missing.err(), Some(NtStatus::OBJECT_NAME_NOT_FOUND));
+    assert_eq!(
+        open(&volume, "file:notes", &CREATE).err(),
+        Some(NtStatus::OBJECT_NAME_COLLISION)
+    );
+
+    // A rename of the file moves its open stream.
+    let file = open(&volume, "file", &READ).expect("open the file");
+    assert_eq!(volume.rename(&file, "moved", false), Ok(()));
+    assert_eq!(read(&volume, &stream), b"in a stream!");
+    assert_eq!(
+        volume.rename(&stream, "other", false),
+        Err(NtStatus::OBJECT_NAME_INVALID)
+    );
+    let other = open(&volume, "moved:other", &READ).expect("open the stream");
+    assert_eq!(volume.remove(&other), Ok(()));
+    assert_eq!(streams(&volume, &file).len(), 2);
+
+    // New content takes the streams away, also an open one.
+    let overwrite = CreateRequest {
+        disposition: CreateDisposition::Overwrite,
+        ..WRITE
+    };
+    let new = open(&volume, "moved", &overwrite).expect("replace the content");
+    assert_eq!(streams(&volume, &new), [(name(""), 0)]);
+    assert_eq!(
+        volume.read(&stream, 0, &mut [0; 4]),
+        Err(NtStatus::OBJECT_NAME_NOT_FOUND)
+    );
+    close(&volume, stream);
+
+    create(&volume, "moved:last", b"x");
+    let last = open(&volume, "moved:last", &WRITE).expect("open the stream");
+    assert_eq!(read(&volume, &last), b"x");
+    assert_eq!(volume.remove(&new), Ok(()));
+    assert!(!directory.path().join("moved").exists());
+    assert!(volume.write(&last, Some(0), b"y", false).is_err());
+    close(&volume, last);
+    assert!(volume.nodes().get("moved:last").is_none());
+}
+
+#[test]
+fn a_security_descriptor_reaches_the_source() {
+    let (_directory, volume) = writable();
+    create(&volume, "file", b"");
+    let handle = open(&volume, "file", &READ).expect("open");
+    let owner = volume.security(&handle, SecurityInformation::OWNER);
+    let owner = owner.expect("read the owner");
+    let list = SecurityInformation::DACL;
+    let before = volume.security(&handle, list).expect("read the list");
+    assert!(owner.len() > 20 && before.len() > owner.len());
+
+    // Everybody can do everything, and the list takes nothing from the directory.
+    let mut everybody = vec![1, 0, 0x04, 0x80];
+    everybody.extend([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20, 0, 0, 0]);
+    everybody.extend([2, 0, 28, 0, 1, 0, 0, 0, 0, 0, 20, 0, 0xff, 1, 0x1f, 0]);
+    everybody.extend([1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]);
+    let parts = list | SecurityInformation::PROTECTED_DACL;
+    assert_eq!(volume.set_security(&handle, parts, &everybody), Ok(()));
+    let after = volume.security(&handle, list).expect("read the list");
+    assert_eq!(after[20..], everybody[20..]);
+    assert_eq!(after[3] & 0x10, 0x10, "the list is protected");
+    assert_eq!(
+        volume.security(&handle, SecurityInformation::OWNER),
+        Ok(owner)
+    );
+    assert_eq!(
+        volume.set_security(&handle, list, b"no descriptor"),
+        Err(NtStatus::INVALID_PARAMETER)
+    );
+
+    let request = CreateRequest {
+        security: Some(everybody.clone()),
+        ..CREATE_DIRECTORY
+    };
+    let folder = open(&volume, "folder", &request).expect("create");
+    let list = volume.security(&folder, list).expect("read the list");
+    assert_eq!(list[20..], everybody[20..]);
+}
+
+#[test]
+fn hard_links_have_one_number() {
+    let (directory, volume) = writable();
+    create(&volume, "first", b"data");
+    fs::hard_link(
+        directory.path().join("first"),
+        directory.path().join("second"),
+    )
+    .expect("link");
+    let numbers = ["first", "second"].map(|name| {
+        let handle = open(&volume, name, &READ).expect("open");
+        let info = volume.file_info(&handle);
+        (info.number_of_links, info.file_index)
+    });
+    assert_eq!(numbers[0], numbers[1]);
+    assert_eq!(numbers[0].0, 2);
+    assert_ne!(numbers[0].1, 0);
 }

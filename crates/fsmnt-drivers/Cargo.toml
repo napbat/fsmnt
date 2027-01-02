@@ -12,6 +12,7 @@ fsmnt-driver-api = { workspace = true }
 fsmnt-parser-core = { workspace = true }
 fsmnt-vfs = { workspace = true }
 once_cell = { workspace = true, optional = true }
+spin = { workspace = true, features = ["once", "spin_mutex"], optional = true }
 thiserror = { workspace = true }
 # Diagnostics for the decisions each adapter makes while opening a volume
 # (backup boot sectors, journal replay, salvage, protector used).
@@ -87,17 +88,17 @@ all = [
     "zstd",
 ]
 apfs = ["dep:fs-apfs"]
-# An unlocked volume has NTFS.
+# An unlocked volume has NTFS. With `fat` and `exfat`, it can also have these formats.
 bitlocker = ["dep:nt-bitlocker", "ntfs"]
 btrfs = ["dep:fs-btrfs"]
 exfat = ["dep:fs-exfat"]
-ext = ["dep:fs-ext", "dep:linux-fscrypt", "dep:once_cell"]
+ext = ["dep:fs-ext", "dep:linux-fscrypt", "dep:once_cell", "dep:spin"]
 f2fs = ["dep:fs-f2fs", "dep:linux-fscrypt"]
 fat = ["dep:fs-fat"]
 ldm = ["dep:nt-ldm"]
 lvm = ["dep:linux-lvm"]
 md = ["dep:linux-md"]
-ntfs = ["dep:fs-ntfs"]
+ntfs = ["dep:fs-ntfs", "dep:spin"]
 qnx6 = ["dep:fs-qnx6"]
 storage-spaces = ["dep:nt-storage-spaces"]
 # Files of Btrfs and F2FS with Zstandard compression. The decoder has the license

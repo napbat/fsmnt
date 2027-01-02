@@ -73,6 +73,16 @@ impl NewName {
         })
     }
 
+    /// The name of a volume label, which is only a short name.
+    pub(super) const fn label(bytes: [u8; SFN_SIZE]) -> Self {
+        Self {
+            long: None,
+            case: 0,
+            short: bytes,
+            exact: true,
+        }
+    }
+
     /// The value of `nt_reserved`.
     pub(super) const fn case(&self) -> u8 {
         self.case

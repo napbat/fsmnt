@@ -47,8 +47,9 @@ pub trait ClusterChains {
 pub struct ChainStart {
     /// The first cluster.
     pub first: u32,
-    /// A number that changes with each change of a link of the chain. A request
-    /// does not use a cursor of another version, whose links can be old.
+    /// A number that changes when the chain gets longer. Then a cursor keeps its
+    /// place, but it reads the links again. After a cut, drop the cursors with
+    /// [`Spare::clear`].
     pub version: u64,
 }
 
@@ -148,7 +149,7 @@ pub fn visit_chain<C: ClusterChains, R: Read + Seek>(
         cache: BlockCache::new(volume.table_block()),
     });
     if cursor.version != version {
-        (cursor.version, cursor.index, cursor.cluster) = (version, 0, first);
+        cursor.version = version;
         cursor.cache.clear();
     }
     cursor.cache.reserve()?;

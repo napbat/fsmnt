@@ -148,6 +148,9 @@ fn the_volume_tells_its_limits() {
     );
     assert_eq!(info.has(VolumeFeatures::NAMED_STREAMS), Some(cfg!(windows)));
     assert_eq!(info.has(VolumeFeatures::STABLE_POSITIONS), None);
+    // The two directories could be on two disks.
+    assert_eq!(info.has(VolumeFeatures::UNIQUE_FILE_IDS), None);
+    writer(&namespace).sync().expect("sync");
 }
 
 #[cfg(windows)]
@@ -328,14 +331,12 @@ mod unix {
             .expect("details");
         assert_eq!(details.kind, Detail::Known(FileKind::Symlink));
 
-        // The time would go to the target, so the link must not stay.
+        // The target does not exist, so the time can only go to the link.
         let mut new = NewEntry::new(kind);
         new.metadata.modified = Some(chrono_time());
-        assert!(matches!(
-            writer.create_entry("home/other", &new),
-            Err(FsError::Unsupported(_))
-        ));
-        assert!(!directory.path().join("home/other").is_symlink());
+        writer.create_entry("home/other", &new).expect("create");
+        let link = fs::symlink_metadata(directory.path().join("home/other")).expect("stat");
+        assert_eq!(link.mtime(), chrono_time().timestamp());
     }
 
     #[cfg(target_os = "linux")]

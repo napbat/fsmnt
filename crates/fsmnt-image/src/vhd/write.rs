@@ -12,12 +12,12 @@ use fsmnt_parser_core::memory::try_zeroed;
 use fsmnt_parser_core::sync::{Lock, LockRank, Locks};
 use spin::Mutex;
 
-use super::format::SECTOR_SIZE;
+use super::format::{DYNAMIC_HEADER_SIZE, SECTOR_SIZE};
 use super::{BAT_UNALLOCATED, BlockTable, FOOTER_SIZE, PAGE, VhdError, VhdLayer, load_from};
 use crate::ImageError;
 use crate::layer::{LayerWrite, ReadDisk, WritableLayer, complete_sector, with_lock};
 use crate::pages::LIMIT;
-use crate::util::{BitOrder, in_block, is_zero, sectors, to_u64, writable_bytes};
+use crate::util::{BitOrder, Places, in_block, is_zero, sectors, to_u64, writable_bytes};
 
 /// The data of a new block starts at a multiple of this, which fits drives with large
 /// sectors.
@@ -44,9 +44,11 @@ impl<W: WriteAt> VhdLayer<W> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the file cannot be read or its structures are not valid.
+    /// Returns an error if the file cannot be read or its structures are not valid, and
+    /// [`VhdError::Overlap`] if two blocks have the same place.
     pub fn open_for_changes(file: W, locks: Locks) -> Result<Self, ImageError> {
         let (mut layer, footer) = Self::load(file)?;
+        layer.check_blocks(footer.file_length)?;
         let end = if footer.is_at_end {
             footer.file_length - to_u64(FOOTER_SIZE)
         } else {
@@ -68,6 +70,31 @@ impl<W: WriteAt> VhdLayer<W> {
             )?,
         });
         Ok(layer)
+    }
+
+    /// Checks that no byte of the file belongs to two blocks, or to a block and a structure.
+    /// A write to one of them would change the other one.
+    fn check_blocks(&self, file_length: u64) -> Result<(), ImageError> {
+        let Some(blocks) = &self.blocks else {
+            return Ok(());
+        };
+        let mut places = Places::new(file_length);
+        let is_free = places.add(0, to_u64(FOOTER_SIZE))?
+            && places.add(blocks.header_offset, to_u64(DYNAMIC_HEADER_SIZE))?
+            && places.add(blocks.table_offset, blocks.count * 4)?;
+        let mut is_valid = is_free;
+        for block in 0..blocks.count {
+            if let Some(start) = blocks.block(&self.reader, block)? {
+                is_valid &= places.add(start, blocks.stored_length())?;
+            }
+            if !is_valid {
+                break;
+            }
+        }
+        if is_valid && !places.overlap() {
+            return Ok(());
+        }
+        Err(VhdError::Overlap.into())
     }
 
     /// Returns where a block starts in the file, and gives it a place if it has none. The
