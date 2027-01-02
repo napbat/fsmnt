@@ -1,5 +1,7 @@
 //! The clusters of one file.
 
+use fsmnt_parser_core::io::{Rank, Staged};
+
 use super::table::{NewClusters, Table};
 use crate::error::{FatError, Result};
 use crate::io::{Read, Seek, Write};
@@ -32,7 +34,7 @@ impl Chain {
     pub(super) fn len<T: Read + Write + Seek>(
         &mut self,
         table: &mut Table,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
     ) -> Result<u32> {
         Ok(self.extent(table, fs)?.map_or(0, |(count, _)| count))
     }
@@ -46,10 +48,15 @@ impl Chain {
         }
     }
 
+    /// Returns the last cluster and the number of clusters, if somebody counted them.
+    pub(super) fn known_end(&self) -> Option<(u32, u32)> {
+        self.extent.map(|(count, last)| (last, count))
+    }
+
     fn extent<T: Read + Write + Seek>(
         &mut self,
         table: &mut Table,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
     ) -> Result<Option<(u32, u32)>> {
         if self.extent.is_none()
             && let Some(first) = self.first
@@ -63,7 +70,7 @@ impl Chain {
     fn cluster_at<T: Read + Write + Seek>(
         &mut self,
         table: &mut Table,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         index: u32,
     ) -> Result<u32> {
         let front = (0, self.first.unwrap_or(0));
@@ -86,13 +93,16 @@ impl Chain {
     pub(super) fn append<T: Read + Write + Seek>(
         &mut self,
         table: &mut Table,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         new: NewClusters,
     ) -> Result<()> {
         let linked = match self.extent(table, fs) {
-            Ok(Some((old_count, old_last))) => table
-                .link(fs, old_last, Some(new.first))
-                .map(|()| old_count),
+            Ok(Some((old_count, old_last))) => {
+                let rank = table.link_rank(old_last, &new);
+                table
+                    .link(fs, rank, old_last, Some(new.first))
+                    .map(|()| old_count)
+            }
             Ok(None) => {
                 self.first = Some(new.first);
                 Ok(0)
@@ -116,7 +126,7 @@ impl Chain {
     pub(super) fn cut<T: Read + Write + Seek>(
         &mut self,
         table: &mut Table,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         keep: u32,
     ) -> Result<()> {
         if self.len(table, fs)? <= keep {
@@ -128,9 +138,8 @@ impl Chain {
         } else {
             let last = self.cluster_at(table, fs, keep - 1)?;
             let rest = table.next(fs, last)?;
-            table.link(fs, last, None)?;
-            // The chain must end before its old clusters become free.
-            table.flush(fs)?;
+            // The chain ends before its old clusters become free.
+            table.link(fs, Rank::End, last, None)?;
             self.extent = Some((keep, last));
             rest
         };

@@ -17,7 +17,7 @@ use fsmnt_parser_core::memory::{try_box, try_collect};
 use fsmnt_testkit::exfat::EmptyExFat;
 use fsmnt_testkit::fat::EmptyFat;
 use fsmnt_testkit::ldm::{self, Group, Part};
-use fsmnt_testkit::qnx6::{self, FixtureByteOrder};
+use fsmnt_testkit::qnx6::{self, EmptyQnx6, FixtureByteOrder};
 use fsmnt_testkit::{
     SharedImage, apfs, bitlocker, checked_locks, fixture_path, read_optional_fixture,
     read_zstd_fixture,
@@ -184,13 +184,21 @@ pub(crate) fn open_writable(
 }
 
 fn unpack(path: &str) -> Vec<u8> {
-    let path = format!("../fsmnt/testdata/{path}.img.gz");
+    unpack_file(&format!("../fsmnt/testdata/{path}.img.gz"))
+}
+
+fn unpack_file(path: &str) -> Vec<u8> {
     let bytes = std::fs::read(fixture_path(env!("CARGO_MANIFEST_DIR"), path));
     let mut image = Vec::new();
     GzDecoder::new(bytes.expect("Git tracks this fixture").as_slice())
         .read_to_end(&mut image)
         .expect("unpack an image");
     image
+}
+
+/// An empty volume with clusters of 512 bytes.
+fn ntfs() -> Vec<u8> {
+    unpack_file("../formats/fs-ntfs/testdata/empty-512.gz")
 }
 
 /// A volume of Windows with stripes on two dynamic disks.
@@ -297,24 +305,43 @@ pub(crate) fn writable_images_with(sectors_per_cluster: u8, clusters: u32) -> Ve
         sectors_per_cluster: sectors_per_cluster.into(),
         clusters,
     };
-    let images = [("FAT", fat.build()), ("exFAT", exfat.build())];
+    let images = [
+        ("FAT", fat.build()),
+        ("exFAT", exfat.build()),
+        ("ext2 for changes", unpack("ext/ext2")),
+        ("ext4 for changes", unpack("ext/ext4")),
+        ("NTFS for changes", ntfs()),
+    ];
     images
         .into_iter()
-        .map(|(name, image)| {
-            let image = Image::new(name, image);
-            let volume =
-                open_writable(image.kind(), image.source.clone()).expect("open for writes");
-            let writer = volume.writer().expect("the volume can change");
-            writer.create_directory("directory").expect("create");
-            for (path, seed) in [("first file", 1), ("directory/second file", 2)] {
-                let file = writer.create_file(path).expect("create");
-                let content = pattern(seed, 20_000);
-                writer.write_open_file(&file, 0, &content).expect("write");
-            }
-            drop(volume);
-            image
-        })
+        .map(|(name, image)| with_files(Image::new(name, image)))
         .collect()
+}
+
+/// Does the same for the formats that never write to a block of the last snapshot, so
+/// that a write of data has no fixed place.
+pub(crate) fn snapshot_images() -> Vec<Image> {
+    let qnx6 = EmptyQnx6 {
+        byte_order: FixtureByteOrder::Little,
+        block_size: 1024,
+        blocks: 2000,
+        inodes: 256,
+        reserve: 3,
+    };
+    vec![with_files(Image::new("QNX6 for changes", qnx6.build()))]
+}
+
+fn with_files(image: Image) -> Image {
+    let volume = open_writable(image.kind(), image.source.clone()).expect("open for writes");
+    let writer = volume.writer().expect("the volume can change");
+    writer.create_directory("directory").expect("create");
+    for (path, seed) in [("first file", 1), ("directory/second file", 2)] {
+        let file = writer.create_file(path).expect("create");
+        let content = pattern(seed, 20_000);
+        writer.write_open_file(&file, 0, &content).expect("write");
+    }
+    drop(volume);
+    image
 }
 
 /// Bytes without a repetition, so that each part shows its place.

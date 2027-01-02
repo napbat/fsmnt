@@ -3,7 +3,7 @@
 use fsmnt_testkit::BlockingSource;
 use fsmnt_vfs::{OpenedFile, TargetFilesystem};
 
-use crate::images::{files, images, open_writable, pattern, writable_images};
+use crate::images::{files, images, open_writable, pattern, snapshot_images, writable_images};
 
 const THREADS: usize = 8;
 
@@ -106,7 +106,7 @@ fn a_request_goes_on_while_another_one_waits_for_the_drive() {
 
 #[test]
 fn threads_read_open_files_that_a_writer_just_changed() {
-    for image in writable_images() {
+    for image in writable_images().into_iter().chain(snapshot_images()) {
         let name = image.name;
         let volume = open_writable(image.kind(), image.source.clone()).expect("open for writes");
         let mut contents = [pattern(5, 9_000), pattern(6, 30_000)];

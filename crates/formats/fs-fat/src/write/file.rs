@@ -1,6 +1,8 @@
 //! Open files and their data.
 
-use fsmnt_parser_core::io::{ChainCursor, ChainStart, visit_chain};
+use core::sync::atomic::Ordering;
+
+use fsmnt_parser_core::io::{ChainCursor, ChainStart, Rank, Staged, visit_chain};
 use fsmnt_parser_core::memory::{Shared, Spare};
 use fsmnt_parser_core::open_files::OpenFile;
 use fsmnt_parser_core::sync::{Lock, LockRank, Locks};
@@ -9,7 +11,7 @@ use spin::RwLock;
 use super::chain::Chain;
 use super::directory::Located;
 use super::slots::Directory;
-use super::table::NewClusters;
+use super::table::{Growth, NewClusters};
 use super::{FatWriter, Metadata, write_at, write_zeros};
 use crate::dir_entry::{FatAttributes, FatDirEntries};
 use crate::error::{FatError, Result};
@@ -57,6 +59,8 @@ struct State {
 /// alone stores a new one, at the end of its change. So a request always sees a size
 /// whose bytes are written, and nobody holds the lock of the state during I/O.
 pub(super) struct Node {
+    /// Identifies the file for its reserved clusters.
+    id: usize,
     is_directory: bool,
     /// A request for data shares it. To cut the file, a request has it alone, so
     /// that no other one uses clusters that are free again.
@@ -70,13 +74,14 @@ pub(super) struct Node {
 
 impl Node {
     fn new(
-        locks: Locks,
+        (locks, id): (Locks, usize),
         place: EntryPlace,
         is_directory: bool,
         size: u32,
         first: Option<u32>,
     ) -> Result<Self> {
         Ok(Self {
+            id,
             is_directory,
             data: Lock::new(locks, LockRank::File, ())?,
             growth: Lock::new(locks, LockRank::FileGrowth, ())?,
@@ -102,6 +107,10 @@ impl Node {
 
     fn place(&self) -> EntryPlace {
         self.state.read().place
+    }
+
+    pub(super) const fn id(&self) -> usize {
+        self.id
     }
 
     pub(super) fn is_removed(&self) -> bool {
@@ -167,8 +176,9 @@ impl FatWriter {
         &self,
         fs: &mut T,
         path: &str,
-        read: impl FnOnce(&mut T) -> R,
+        read: impl FnOnce(&mut Staged<'_, T>) -> R,
     ) -> Result<(FatHandle, R)> {
+        let fs = &mut self.stage.on(fs);
         let metadata = self.metadata.share();
         let handle = metadata.open(fs, path)?;
         Ok((handle, read(fs)))
@@ -182,7 +192,7 @@ impl FatWriter {
     /// Returns an error if an allocation fails.
     pub fn new_handle(&self) -> Result<FatHandle> {
         let metadata = self.metadata.share();
-        let node = Node::new(metadata.locks, EntryPlace::New, false, 0, None)?;
+        let node = Node::new(metadata.new_node(), EntryPlace::New, false, 0, None)?;
         let file = metadata
             .files
             .open(Shared::try_new(node)?, |_| false, Node::is_removed)?;
@@ -218,10 +228,11 @@ impl FatWriter {
     /// # Errors
     ///
     /// Returns an error if the handle is not an open directory of this volume.
-    pub fn list<R>(
+    pub fn list<T: Read + Seek, R>(
         &self,
+        fs: &mut T,
         handle: &FatHandle,
-        read: impl FnOnce(FatDirEntries<'_>) -> R,
+        read: impl FnOnce(FatDirEntries<'_>, &mut Staged<'_, T>) -> R,
     ) -> Result<R> {
         let node = self.node(handle)?;
         let _metadata = self.metadata.share();
@@ -234,7 +245,7 @@ impl FatWriter {
             (None, EntryPlace::Root) => self.fat.root_dir_entries(),
             (None, _) => return Err(FatError::InvalidCluster { cluster: 0 }),
         };
-        Ok(read(entries))
+        Ok(read(entries, &mut self.stage.on(fs)))
     }
 
     /// Reads from an open file, and returns the number of bytes. It is smaller
@@ -260,7 +271,7 @@ impl FatWriter {
             version: state.version,
             size: u64::from(state.size),
         };
-        content.read_at(fs, &node.cursors, offset, buffer)
+        content.read_at(&mut self.stage.on(fs), &node.cursors, offset, buffer)
     }
 
     /// Writes `data` to an open file at `offset`, and returns the number of
@@ -293,6 +304,7 @@ impl FatWriter {
             .ok_or(FatError::FileTooLarge)?;
         let _data = node.data.share();
         self.mark(fs)?;
+        let fs = &mut self.stage.on(fs);
         if u64::from(end) > self.stored_end(fs, node)? {
             let _growth = node.growth.lock();
             // Another request can have made the file longer in between.
@@ -310,7 +322,7 @@ impl FatWriter {
     /// Writes data whose end is after the end of the file.
     fn write_longer<T: Read + Write + Seek>(
         &self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         node: &Node,
         offset: u64,
         data: &[u8],
@@ -342,6 +354,8 @@ impl FatWriter {
     ) -> Result<()> {
         let node = self.file_node(handle)?;
         let size = u32::try_from(size).map_err(|_| FatError::FileTooLarge)?;
+        self.mark(fs)?;
+        let fs = &mut self.stage.on(fs);
         loop {
             if self.set_longer(fs, node, size, time)? {
                 return Ok(());
@@ -358,7 +372,7 @@ impl FatWriter {
     /// Extends a file with zeros. Returns `false` if it has `size` bytes already.
     fn set_longer<T: Read + Write + Seek>(
         &self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         node: &Node,
         size: u32,
         time: FatTime,
@@ -368,7 +382,6 @@ impl FatWriter {
         if u64::from(size) <= self.stored_end(fs, node)? {
             return Ok(false);
         }
-        self.mark(fs)?;
         let (_, new) = self.reserve(fs, node, size, |end| end == size)?;
         self.extend(fs, node, new, (size, time), |fs, layout, stored| {
             self.clear(fs, node, layout, stored, u64::from(size))
@@ -377,7 +390,11 @@ impl FatWriter {
     }
 
     /// The end of the data: the size, unless the chain is too short for it.
-    fn stored_end<T: Read + Write + Seek>(&self, fs: &mut T, node: &Node) -> Result<u64> {
+    fn stored_end<T: Read + Write + Seek>(
+        &self,
+        fs: &mut Staged<'_, T>,
+        node: &Node,
+    ) -> Result<u64> {
         let state = node.state()?;
         let clusters = match state.chain.known_len() {
             Some(clusters) => clusters,
@@ -392,7 +409,7 @@ impl FatWriter {
     /// helps.
     fn reserve<T: Read + Write + Seek>(
         &self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         node: &Node,
         end: u32,
         is_enough: impl FnOnce(u32) -> bool,
@@ -406,27 +423,21 @@ impl FatWriter {
         else {
             return Ok((end, None));
         };
-        self.metadata.lock().prepare(fs, |metadata, fs| {
+        self.metadata.lock().change(fs, |metadata, fs| {
             let count = missing.min(metadata.table.free_count());
             let space = u64::from(old_count + count) * u64::from(cluster_size);
             let end = u32::try_from(space).map_or(end, |space| space.min(end));
             if !is_enough(end) {
                 return Err(FatError::DiskFull);
             }
+            let growth = Growth {
+                owner: node.id,
+                old: node.state()?.chain.known_end(),
+            };
             let new = match count {
                 0 => None,
-                count => Some(metadata.table.allocate(fs, count)?),
+                count => Some(metadata.table.allocate(fs, count, Some(growth))?),
             };
-            // The write of the data follows the chain on the source.
-            if new.is_some_and(|new| !new.is_contiguous())
-                && let Err(error) = metadata.table.flush(fs)
-            {
-                if let Some(new) = new {
-                    // Report the first error.
-                    let _ = metadata.table.free_chain(fs, new.first);
-                }
-                return Err(error);
-            }
             Ok((end, new))
         })
     }
@@ -435,11 +446,11 @@ impl FatWriter {
     /// of the data. If it fails, the new clusters are free again.
     fn extend<T: Read + Write + Seek>(
         &self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         node: &Node,
         new: Option<NewClusters>,
         (size, time): (u32, FatTime),
-        store: impl FnOnce(&mut T, &Layout, u64) -> Result<()>,
+        store: impl FnOnce(&mut Staged<'_, T>, &Layout, u64) -> Result<()>,
     ) -> Result<()> {
         let stored = self.stored_end(fs, node)?;
         let layout = Layout {
@@ -500,7 +511,7 @@ impl FatWriter {
         };
         let first = new.first;
         let range = (offset + in_chain - layout.chain_bytes, length - in_chain);
-        if new.is_contiguous() {
+        if new.is_contiguous {
             return access(fs, self.fat.cluster_offset(first)? + range.0, range.1);
         }
         let chain = ChainStart { first, version: 0 };
@@ -514,7 +525,7 @@ impl FatWriter {
     /// Writes `data` at `offset` of a file, which has the clusters for it.
     fn store<T: Read + Write + Seek>(
         &self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         node: &Node,
         layout: &Layout,
         offset: u64,
@@ -533,7 +544,7 @@ impl FatWriter {
     /// Writes zeros from `start` to `end` of a file, which has the clusters for it.
     fn clear<T: Read + Write + Seek>(
         &self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         node: &Node,
         layout: &Layout,
         start: u64,
@@ -552,13 +563,18 @@ impl FatWriter {
 
     /// Stores the time of a change that keeps the size. Most writes have the time of
     /// the one before, in the steps of two seconds that FAT knows.
-    fn stamp<T: Read + Write + Seek>(&self, fs: &mut T, node: &Node, time: FatTime) -> Result<()> {
+    fn stamp<T: Read + Write + Seek>(
+        &self,
+        fs: &mut Staged<'_, T>,
+        node: &Node,
+        time: FatTime,
+    ) -> Result<()> {
         if node.state()?.stamp == Some(stamp_of(time)) {
             return Ok(());
         }
         self.metadata
             .lock()
-            .change(fs, |metadata, fs| metadata.stamp(fs, node, time))
+            .change(fs, |_, fs| Metadata::stamp(fs, node, time))
     }
 }
 
@@ -568,6 +584,11 @@ fn stamp_of(time: FatTime) -> (u16, u16) {
 }
 
 impl Metadata {
+    /// The locks and the identifier for a new node.
+    fn new_node(&self) -> (Locks, usize) {
+        (self.locks, self.next_id.fetch_add(1, Ordering::Relaxed))
+    }
+
     fn open<T: Read + Seek>(&self, fs: &mut T, path: &str) -> Result<FatHandle> {
         let components = super::tree::components(path)?;
         let (place, is_directory, size, first) =
@@ -587,7 +608,7 @@ impl Metadata {
                 };
                 (EntryPlace::Root, true, 0, first)
             };
-        let node = Node::new(self.locks, place, is_directory, size, first)?;
+        let node = Node::new(self.new_node(), place, is_directory, size, first)?;
         // The other handles of the object have its state already. A removed file
         // keeps its state until its clusters are free.
         let is_same = |node: &Node| node.place() == place;
@@ -622,7 +643,7 @@ impl Metadata {
     /// must stay until a checker repairs it.
     pub(super) fn check_clusters<T: Read + Write + Seek>(
         &mut self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         entry: &Located,
     ) -> Result<()> {
         let mut chain = Chain::new(self.first_cluster(&entry.data)?);
@@ -641,7 +662,7 @@ impl Metadata {
     /// open handles.
     pub(super) fn release<T: Read + Write + Seek>(
         &mut self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         entry: &Located,
     ) -> Result<()> {
         let mut in_use = false;
@@ -660,7 +681,11 @@ impl Metadata {
     }
 
     /// Counts the clusters of a file, and checks its whole chain.
-    fn measure<T: Read + Write + Seek>(&mut self, fs: &mut T, node: &Node) -> Result<u32> {
+    fn measure<T: Read + Write + Seek>(
+        &mut self,
+        fs: &mut Staged<'_, T>,
+        node: &Node,
+    ) -> Result<u32> {
         let mut chain = node.state()?.chain;
         let count = chain.len(&mut self.table, fs)?;
         node.state.write().chain = chain;
@@ -670,7 +695,7 @@ impl Metadata {
     /// Adds clusters with data to a file, and stores its new size.
     fn add<T: Read + Write + Seek>(
         &mut self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         node: &Node,
         new: Option<NewClusters>,
         size: u32,
@@ -681,7 +706,7 @@ impl Metadata {
             state.chain.append(&mut self.table, fs, new)?;
             state.version += 1;
         }
-        let result = self.store_file(fs, &mut state, size, time);
+        let result = Self::store_file(fs, Rank::Head, &mut state, size, time);
         // The chain is longer, also after an error.
         *node.state.write() = state;
         result
@@ -690,47 +715,44 @@ impl Metadata {
     /// Cuts a file to `size` bytes, which it has.
     fn cut<T: Read + Write + Seek>(
         &mut self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         node: &Node,
         size: u32,
         time: FatTime,
     ) -> Result<()> {
         let mut state = node.state()?;
         let keep = size.div_ceil(self.fat.cluster_size());
-        let result = self
-            .store_file(fs, &mut state, size, time)
+        let result = Self::store_file(fs, Rank::Erase, &mut state, size, time)
             .and_then(|()| state.chain.cut(&mut self.table, fs, keep));
-        state.version += 1;
+        // No other request uses the chain now.
+        node.cursors.clear();
         *node.state.write() = state;
         result
     }
 
     fn stamp<T: Read + Write + Seek>(
-        &mut self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         node: &Node,
         time: FatTime,
     ) -> Result<()> {
         let mut state = node.state()?;
         let size = state.size;
-        self.store_file(fs, &mut state, size, time)?;
+        Self::store_file(fs, Rank::Head, &mut state, size, time)?;
         *node.state.write() = state;
         Ok(())
     }
 
     /// Stores the size and the first cluster in the entry of an open file.
     fn store_file<T: Read + Write + Seek>(
-        &mut self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
+        rank: Rank,
         file: &mut State,
         size: u32,
         time: FatTime,
     ) -> Result<()> {
-        // The clusters must belong to the chain before the entry uses them.
-        self.table.flush(fs)?;
         if let EntryPlace::At(offset) = file.place {
             let first = file.chain.first().filter(|_| size > 0);
-            Self::edit_entry(fs, offset, |entry| {
+            Self::edit_entry(fs, rank, offset, |entry| {
                 entry.file_size = size.into();
                 entry.set_first_cluster(first);
                 entry.set_modified(time);

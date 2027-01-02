@@ -27,6 +27,7 @@ pub mod boot_sector;
 pub mod memory;
 pub mod open_files;
 pub mod partition;
+pub mod reserved;
 pub mod simd;
 pub mod sync;
 pub mod traverse;

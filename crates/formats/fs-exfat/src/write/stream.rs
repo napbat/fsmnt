@@ -2,6 +2,7 @@
 
 use alloc::vec::Vec;
 
+use fsmnt_parser_core::io::{Rank, Staged};
 use fsmnt_parser_core::memory::OutOfMemory;
 
 use super::bitmap::Bitmap;
@@ -53,12 +54,6 @@ impl Space {
     pub(super) fn bytes(&self, clusters: u32) -> u64 {
         u64::from(clusters) * u64::from(self.cluster_size)
     }
-
-    /// Writes the allocation. An entry that uses a new cluster comes after it.
-    pub(super) fn flush<T: Write + Seek>(&mut self, fs: &mut T) -> Result<()> {
-        self.bitmap.flush(fs)?;
-        self.table.flush(fs)
-    }
 }
 
 /// Clusters that belong to no file yet: the first one and the length of each run.
@@ -67,7 +62,11 @@ pub(super) struct NewClusters(pub(super) Vec<(u32, u32)>);
 
 impl NewClusters {
     /// Makes the clusters free again, after another error.
-    pub(super) fn release<T: Write + Seek>(&self, space: &mut Space, fs: &mut T) {
+    pub(super) fn release<T: Read + Write + Seek>(
+        &self,
+        space: &mut Space,
+        fs: &mut Staged<'_, T>,
+    ) {
         for cluster in self
             .0
             .iter()
@@ -121,7 +120,7 @@ impl Stream {
     /// The FAT chain from `first` to its end.
     pub(super) fn whole_chain<T: Read + Write + Seek>(
         space: &mut Space,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         first: u32,
     ) -> Result<Self> {
         let (mut count, mut last) = (1, first);
@@ -159,7 +158,7 @@ impl Stream {
     pub(super) fn check<T: Read + Write + Seek>(
         &mut self,
         space: &mut Space,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
     ) -> Result<()> {
         if self.checked {
             return Ok(());
@@ -195,7 +194,7 @@ impl Stream {
     fn cluster_at<T: Read + Write + Seek>(
         &mut self,
         space: &mut Space,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         index: u32,
     ) -> Result<u32> {
         let first = self.first.unwrap_or(0);
@@ -223,10 +222,10 @@ impl Stream {
     pub(super) fn grow_with_zeros<T: Read + Write + Seek>(
         &mut self,
         space: &mut Space,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         count: u32,
     ) -> Result<()> {
-        let new = self.reserve(space, fs, count)?;
+        let new = self.reserve(space, fs, count, None)?;
         let cleared = new.0.iter().try_for_each(|&(start, length)| {
             let size = space.bytes(length);
             write_zeros(fs, space.offset(start)?, size)
@@ -239,12 +238,14 @@ impl Stream {
     }
 
     /// Takes `count` clusters that can follow this stream. They belong to nothing
-    /// until [`append`](Self::append). A failure takes none.
+    /// until [`append`](Self::append). A failure takes none. `owner` identifies a file that
+    /// can grow again.
     pub(super) fn reserve<T: Read + Write + Seek>(
         &mut self,
         space: &mut Space,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         count: u32,
+        owner: Option<usize>,
     ) -> Result<NewClusters> {
         self.check(space, fs)?;
         if count > space.bitmap.free_count() {
@@ -260,7 +261,7 @@ impl Stream {
             while left > 0 {
                 // `new` must name each cluster that is taken.
                 new.0.try_reserve(1).map_err(OutOfMemory::from)?;
-                let (start, length) = space.bitmap.take_run(fs, last, left)?;
+                let (start, length) = space.bitmap.take_run(fs, last, left, owner)?;
                 new.0.push((start, length));
                 last = Some(start + length - 1);
                 left -= length;
@@ -272,6 +273,9 @@ impl Stream {
             new.release(space, fs);
             return Err(error);
         }
+        if let (Some(owner), Some(last), 1..) = (owner, last, self.count) {
+            space.bitmap.reserve_after(owner, last, self.count);
+        }
         Ok(new)
     }
 
@@ -280,15 +284,11 @@ impl Stream {
     pub(super) fn append<T: Read + Write + Seek>(
         &mut self,
         space: &mut Space,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         new: &NewClusters,
     ) -> Result<()> {
         let old = *self;
-        // The bitmap must know the clusters before a chain leads to them.
-        let result = space
-            .bitmap
-            .flush(fs)
-            .and_then(|()| self.link(space, fs, new));
+        let result = self.link(space, fs, new);
         if result.is_err() {
             *self = old;
             // Report the first error. If the chain cannot end at its old end,
@@ -303,7 +303,7 @@ impl Stream {
     fn link<T: Read + Write + Seek>(
         &mut self,
         space: &mut Space,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         new: &NewClusters,
     ) -> Result<()> {
         for &(start, length) in &new.0 {
@@ -327,29 +327,32 @@ impl Stream {
                         self.cursor = None;
                     }
                     space.table.link_run(fs, start, length)?;
-                    space.table.link(fs, last, Some(start))?;
+                    space.table.link(fs, Rank::Link, last, Some(start))?;
                 }
             }
             self.count += length;
         }
-        space.table.flush(fs)
+        Ok(())
     }
 
     /// Ends the chain after the last cluster.
-    fn end_chain<T: Read + Write + Seek>(&mut self, space: &mut Space, fs: &mut T) -> Result<()> {
+    fn end_chain<T: Read + Write + Seek>(
+        &mut self,
+        space: &mut Space,
+        fs: &mut Staged<'_, T>,
+    ) -> Result<()> {
         if self.contiguous || self.count == 0 {
             return Ok(());
         }
         let last = self.cluster_at(space, fs, self.count - 1)?;
-        space.table.link(fs, last, None)?;
-        space.table.flush(fs)
+        space.table.link(fs, Rank::End, last, None)
     }
 
     /// Frees all clusters after the first `keep` ones.
     pub(super) fn cut<T: Read + Write + Seek>(
         &mut self,
         space: &mut Space,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         keep: u32,
     ) -> Result<()> {
         self.check(space, fs)?;
@@ -363,7 +366,7 @@ impl Stream {
         if keep == 0 {
             *self = Self::empty();
         } else {
-            // The chain must end before its old clusters become free.
+            // The chain ends before its old clusters become free.
             self.end_chain(space, fs)?;
         }
         for left in (0..left).rev() {
@@ -385,10 +388,10 @@ impl Stream {
     pub(super) fn for_each_piece<T: Read + Write + Seek>(
         &mut self,
         space: &mut Space,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         mut offset: u64,
         mut length: u64,
-        mut access: impl FnMut(&mut T, u64, u64) -> Result<()>,
+        mut access: impl FnMut(u64, u64) -> Result<()>,
     ) -> Result<()> {
         let cluster_size = u64::from(space.cluster_size);
         while length > 0 {
@@ -408,7 +411,7 @@ impl Stream {
                 self.cursor = Some((index, cluster));
             }
             let piece = piece.min(length);
-            access(fs, space.offset(start)? + within, piece)?;
+            access(space.offset(start)? + within, piece)?;
             offset += piece;
             length -= piece;
         }

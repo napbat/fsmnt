@@ -2,6 +2,7 @@
 
 use alloc::vec::Vec;
 
+use fsmnt_parser_core::io::{Rank, Staged};
 use fsmnt_parser_core::memory::try_path_names;
 
 use super::directory::{Directory, Located, Place};
@@ -80,7 +81,9 @@ impl ExFatWriter {
         time: ExFatTimestamp,
     ) -> Result<()> {
         let node = self.node(handle)?;
-        self.metadata.lock().create_file(fs, node, path, time)
+        self.metadata
+            .lock()
+            .create_file(&mut self.stage.on(fs), node, path, time)
     }
 
     /// Creates an empty directory. `time` becomes all its times.
@@ -94,7 +97,9 @@ impl ExFatWriter {
         path: &str,
         time: ExFatTimestamp,
     ) -> Result<()> {
-        self.metadata.lock().create_directory(fs, path, time)
+        self.metadata
+            .lock()
+            .create_directory(&mut self.stage.on(fs), path, time)
     }
 
     /// Removes a file. Its open handles can still use the data.
@@ -104,7 +109,9 @@ impl ExFatWriter {
     /// Returns [`ExFatError::IsADirectory`] for a directory, and another error
     /// if the file does not exist or its clusters are damaged.
     pub fn remove_file<T: Read + Write + Seek>(&self, fs: &mut T, path: &str) -> Result<()> {
-        self.metadata.lock().remove_file(fs, path)
+        self.metadata
+            .lock()
+            .remove_file(&mut self.stage.on(fs), path)
     }
 
     /// Removes an empty directory.
@@ -115,7 +122,9 @@ impl ExFatWriter {
     /// [`ExFatError::NotADirectory`] for a file, and [`ExFatError::InvalidName`]
     /// for the root directory.
     pub fn remove_directory<T: Read + Write + Seek>(&self, fs: &mut T, path: &str) -> Result<()> {
-        self.metadata.lock().remove_directory(fs, path)
+        self.metadata
+            .lock()
+            .remove_directory(&mut self.stage.on(fs), path)
     }
 
     /// Changes the times and the attributes of a file or directory.
@@ -131,7 +140,9 @@ impl ExFatWriter {
         path: &str,
         change: &ExFatAttributeChange,
     ) -> Result<()> {
-        self.metadata.lock().set_attributes(fs, path, change)
+        self.metadata
+            .lock()
+            .set_attributes(&mut self.stage.on(fs), path, change)
     }
 
     /// Moves a file or directory to a new path. The handles stay valid.
@@ -151,14 +162,16 @@ impl ExFatWriter {
         to: &str,
         replace: bool,
     ) -> Result<()> {
-        self.metadata.lock().rename(fs, from, to, replace)
+        self.metadata
+            .lock()
+            .rename(&mut self.stage.on(fs), from, to, replace)
     }
 }
 
 impl Metadata {
     fn create_file<T: Read + Write + Seek>(
         &mut self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         node: &Node,
         path: &str,
         time: ExFatTimestamp,
@@ -179,7 +192,7 @@ impl Metadata {
 
     fn create_directory<T: Read + Write + Seek>(
         &mut self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         path: &str,
         time: ExFatTimestamp,
     ) -> Result<()> {
@@ -211,7 +224,7 @@ impl Metadata {
 
     fn add_set<T: Read + Write + Seek>(
         &mut self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         directory: &mut Directory,
         mut place: Place,
         set: &mut EntrySet,
@@ -240,7 +253,11 @@ impl Metadata {
         NewName::parse(name, upcase)
     }
 
-    fn remove_file<T: Read + Write + Seek>(&mut self, fs: &mut T, path: &str) -> Result<()> {
+    fn remove_file<T: Read + Write + Seek>(
+        &mut self,
+        fs: &mut Staged<'_, T>,
+        path: &str,
+    ) -> Result<()> {
         let entry = self.find(fs, path)?.ok_or(ExFatError::IsADirectory)?;
         if entry.set.is_directory() {
             return Err(ExFatError::IsADirectory);
@@ -248,7 +265,11 @@ impl Metadata {
         self.remove(fs, &entry)
     }
 
-    fn remove_directory<T: Read + Write + Seek>(&mut self, fs: &mut T, path: &str) -> Result<()> {
+    fn remove_directory<T: Read + Write + Seek>(
+        &mut self,
+        fs: &mut Staged<'_, T>,
+        path: &str,
+    ) -> Result<()> {
         let entry = self.find(fs, path)?.ok_or(ExFatError::InvalidName)?;
         if !entry.set.is_directory() {
             return Err(ExFatError::NotADirectory);
@@ -277,7 +298,11 @@ impl Metadata {
         }
     }
 
-    fn remove<T: Read + Write + Seek>(&mut self, fs: &mut T, entry: &Located) -> Result<()> {
+    fn remove<T: Read + Write + Seek>(
+        &mut self,
+        fs: &mut Staged<'_, T>,
+        entry: &Located,
+    ) -> Result<()> {
         self.check_clusters(fs, entry)?;
         self.change(fs, |volume, fs| {
             Self::erase(fs, entry)?;
@@ -287,7 +312,7 @@ impl Metadata {
 
     fn set_attributes<T: Read + Write + Seek>(
         &mut self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         path: &str,
         change: &ExFatAttributeChange,
     ) -> Result<()> {
@@ -296,7 +321,7 @@ impl Metadata {
         };
         self.change(fs, |volume, fs| {
             volume.forget_stamp(entry.slots[0]);
-            Self::edit_set(fs, &entry.slots, |set| {
+            Self::edit_set(fs, Rank::Head, &entry.slots, |set| {
                 if let Some(created) = change.created {
                     set.set_created(created);
                 }
@@ -314,7 +339,7 @@ impl Metadata {
 
     fn rename<T: Read + Write + Seek>(
         &mut self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         from: &str,
         to: &str,
         replace: bool,
@@ -364,7 +389,7 @@ impl Metadata {
     /// it, so the name always has the old or the new data.
     fn move_over<T: Read + Write + Seek>(
         &mut self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         source: &Located,
         target: &Located,
     ) -> Result<()> {
@@ -372,7 +397,7 @@ impl Metadata {
         set.take_name(&target.set)?;
         self.change(fs, |volume, fs| {
             let moved = Self::erase(fs, source)
-                .and_then(|()| Self::write_head(fs, &target.slots, &mut set));
+                .and_then(|()| Self::write_head(fs, Rank::Head, &target.slots, &mut set));
             if let Err(error) = moved {
                 return Err(volume.undo_move(fs, &[source, target], error));
             }
@@ -386,7 +411,7 @@ impl Metadata {
     /// same name in another case.
     fn move_to_name<T: Read + Write + Seek>(
         &mut self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         source: &Located,
         target: Option<&Located>,
         mut directory: Directory,
@@ -418,9 +443,9 @@ impl Metadata {
 
     /// Writes the old entry sets again after a failed move, and returns its
     /// error.
-    fn undo_move<T: Write + Seek>(
+    fn undo_move<T: Read + Write + Seek>(
         &self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         entries: &[&Located],
         error: ExFatError,
     ) -> ExFatError {

@@ -522,6 +522,17 @@ impl Fat {
         u64::from(self.table_start_sector()) * u64::from(self.sector_size)
     }
 
+    /// The offset and the length of the first copy of the FAT to write, and the number
+    /// of copies.
+    pub(crate) fn written_tables(&self) -> (u64, u64, u8) {
+        let length = u64::from(self.sectors_per_fat) * u64::from(self.sector_size);
+        let copies = match self.active_fat {
+            Some(_) => 1,
+            None => self.fat_count(),
+        };
+        (self.table_offset(), length, copies)
+    }
+
     /// Returns the number of sectors in the root directory (FAT12/16 only).
     ///
     /// For FAT32, this returns 0 as the root directory is stored in the data region.

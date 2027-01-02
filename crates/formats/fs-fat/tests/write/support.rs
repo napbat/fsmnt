@@ -74,6 +74,7 @@ fn claim(
     let mut next = Some(first);
     let mut count = 0;
     while let Some(cluster) = next {
+        assert!(cluster >= 2, "{path}: the chain leads to a free cluster");
         assert!(
             used.insert(cluster),
             "{path}: cluster {cluster} has two users"

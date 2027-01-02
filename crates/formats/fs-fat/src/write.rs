@@ -22,14 +22,21 @@
 //!
 //! # Order of the writes
 //!
-//! Each operation writes in an order that never gives one cluster to two
-//! files. A file that grows gets its clusters as a chain of their own. Then come
-//! the data, the link to that chain, and the entry with the new size. An entry goes
-//! before its clusters become free. A crash can leave clusters that no entry uses.
-//! The dirty bits tell a checker to look for them.
+//! Changes of the FAT and the directories wait in a [`StagedSectors`]. They go to the
+//! source in groups: when the caller flushes, and when many sectors wait. The data of
+//! files goes there at once.
+//!
+//! The [`Rank`](fsmnt_parser_core::io::Rank) of each change makes sure that no cluster
+//! ever has two files. New clusters come first, as a chain of their own, then the link
+//! to that chain, and then the entry with the new size. An entry goes before its
+//! clusters become free, and a new file gets such clusters only after that. A crash can
+//! leave clusters that no entry uses, also on a device that reorders its writes between
+//! two flushes. The dirty bits tell a checker to look for them.
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use fsmnt_parser_core::io::{Mirrors, Staged, StagedSectors};
+use fsmnt_parser_core::memory::Shared;
 use fsmnt_parser_core::open_files::{FilesOwner, OpenFiles};
 use fsmnt_parser_core::sync::{Lock, LockRank, Locks};
 
@@ -53,9 +60,23 @@ use file::Node;
 use marks::Marks;
 use table::Table;
 
+/// The bytes of the sectors that wait, and the smallest number of them. With fewer, the
+/// flushes of a large copy take longer than its writes.
+const STAGE_BYTES: usize = 256 * 1024;
+const STAGE_SECTORS: usize = 64;
+
+/// The most sectors that an operation on a name changes.
+const SECTORS_OF_CHANGE: usize = 32;
+
 /// Changes the files and directories of a FAT volume.
 ///
 /// Call [`finish`](Self::finish) at the end. It marks the volume as clean.
+///
+/// The changes of the FAT and the directories wait in memory. Call
+/// [`flush`](Self::flush) when a program wants its changes to be durable, and some
+/// seconds after the last change. A crash loses the operations after the last flush,
+/// but it never damages a file that did not change. While changes wait, only
+/// [`stage`](Self::stage) shows the volume as it is.
 ///
 /// While a `FatWriter` exists, nothing else can write to the volume.
 ///
@@ -77,12 +98,12 @@ pub struct FatWriter {
     owner: FilesOwner,
     /// Whether the volume is surely marked as dirty.
     is_marked: AtomicBool,
+    stage: Shared<StagedSectors>,
 }
 
 /// The tables and the directories, which one request changes at a time.
 ///
-/// Between two changes, the source has all of it. So a request that reads a
-/// directory only shares the lock.
+/// A request that reads a directory only shares the lock.
 #[derive(Debug)]
 struct Metadata {
     fat: Fat,
@@ -92,6 +113,8 @@ struct Metadata {
     files: OpenFiles<Node>,
     /// How to make the locks of an open file.
     locks: Locks,
+    /// Identifies the next open file.
+    next_id: AtomicUsize,
 }
 
 impl FatWriter {
@@ -105,8 +128,19 @@ impl FatWriter {
     pub fn new<T: Read + Write + Seek>(fs: &mut T, locks: Locks) -> Result<Self> {
         let fat = Fat::new(fs)?;
         check_layout(&fat, fs)?;
+        let (start, length, copies) = fat.written_tables();
+        let sector_size = usize::from(fat.sector_size());
+        let stage = Shared::try_new(StagedSectors::new(
+            sector_size,
+            (STAGE_BYTES / sector_size).max(STAGE_SECTORS),
+            Mirrors {
+                start,
+                length,
+                copies,
+            },
+        )?)?;
         let mut table = Table::new(&fat, fat.free_clusters(fs)?)?;
-        let marks = Marks::read(&fat, &mut table, fs)?;
+        let marks = Marks::read(&fat, &mut table, &mut stage.on(fs))?;
         let files = OpenFiles::new()?;
         Ok(Self {
             was_dirty: marks.was_dirty(),
@@ -121,8 +155,10 @@ impl FatWriter {
                     marks,
                     files,
                     locks,
+                    next_id: AtomicUsize::new(0),
                 },
             )?,
+            stage,
             fat,
         })
     }
@@ -141,8 +177,15 @@ impl FatWriter {
         self.was_dirty
     }
 
+    /// The changes that wait. Give a reader of the volume a
+    /// [`StagedSource`](fsmnt_parser_core::io::StagedSource) with them.
+    #[must_use]
+    pub const fn stage(&self) -> &Shared<StagedSectors> {
+        &self.stage
+    }
+
     /// Calls `read` while no directory and no table changes. So `read` can use
-    /// [`Fat`] on the same source.
+    /// [`Fat`] on the same source with the [`stage`](Self::stage).
     ///
     /// `read` must not use this writer, because a thread cannot lock two times.
     pub fn without_changes<R>(&self, read: impl FnOnce() -> R) -> R {
@@ -166,13 +209,14 @@ impl FatWriter {
         free
     }
 
-    /// Writes the `FSInfo` structure and flushes the source.
+    /// Writes all changes that wait and the `FSInfo` structure, and flushes the source.
+    /// Then the operations that ended before are durable.
     ///
     /// # Errors
     ///
     /// Returns an error if a write fails.
     pub fn flush<T: Read + Write + Seek>(&self, fs: &mut T) -> Result<()> {
-        self.metadata.lock().flush(fs)?;
+        self.metadata.lock().flush(&mut self.stage.on(fs))?;
         Ok(fs.flush()?)
     }
 
@@ -187,6 +231,7 @@ impl FatWriter {
     /// Returns an error if a write fails.
     pub fn finish<T: Read + Write + Seek>(&mut self, fs: &mut T) -> Result<()> {
         *self.is_marked.get_mut() = false;
+        let fs = &mut self.stage.on(fs);
         let metadata = self.metadata.get_mut();
         metadata.free_removed(fs, true);
         metadata.flush(fs)?;
@@ -200,7 +245,9 @@ impl FatWriter {
     fn mark<T: Read + Write + Seek>(&self, fs: &mut T) -> Result<()> {
         if !self.is_marked.load(Ordering::Acquire) {
             let metadata = &mut *self.metadata.lock();
-            metadata.marks.set(&mut metadata.table, fs)?;
+            metadata
+                .marks
+                .set(&mut metadata.table, &mut self.stage.on(fs))?;
             self.is_marked.store(true, Ordering::Release);
         }
         Ok(())
@@ -208,37 +255,26 @@ impl FatWriter {
 }
 
 impl Metadata {
-    fn flush<T: Write + Seek>(&mut self, fs: &mut T) -> Result<()> {
-        self.table.flush(fs)?;
+    fn flush<T: Read + Write + Seek>(&mut self, fs: &mut Staged<'_, T>) -> Result<()> {
+        let result = fs.commit().map_err(FatError::from);
+        self.note_damage(&result);
+        result?;
         self.marks.write_info(&self.table, fs)
     }
 
-    /// Runs one operation that changes the volume.
+    /// Runs one operation that changes the volume. The changes wait in the stage.
     fn change<T: Read + Write + Seek, R>(
         &mut self,
-        fs: &mut T,
-        operation: impl FnOnce(&mut Self, &mut T) -> Result<R>,
-    ) -> Result<R> {
-        self.prepare(fs, |metadata, fs| {
-            let result = operation(metadata, fs);
-            match metadata.table.flush(fs) {
-                Ok(()) => result,
-                Err(error) => result.and(Err(error)),
-            }
-        })
-    }
-
-    /// Runs the first part of an operation. Its changes of the FAT can stay in
-    /// memory until the next change, so `operation` must write the ones that somebody
-    /// reads before.
-    fn prepare<T: Read + Write + Seek, R>(
-        &mut self,
-        fs: &mut T,
-        operation: impl FnOnce(&mut Self, &mut T) -> Result<R>,
+        fs: &mut Staged<'_, T>,
+        operation: impl FnOnce(&mut Self, &mut Staged<'_, T>) -> Result<R>,
     ) -> Result<R> {
         self.marks.set(&mut self.table, fs)?;
         self.free_removed(fs, false);
-        let result = operation(self, fs);
+        // If the device fails, it should do so before the operation starts.
+        let result = match fs.make_room(SECTORS_OF_CHANGE) {
+            Ok(()) => operation(self, fs),
+            Err(error) => Err(error.into()),
+        };
         self.note_damage(&result);
         result
     }
@@ -253,9 +289,12 @@ impl Metadata {
 
     /// Frees the clusters of the removed files without a handle, or of all
     /// removed files. The handles of a file without clusters are invalid.
-    fn free_removed<T: Read + Write + Seek>(&mut self, fs: &mut T, all: bool) {
+    fn free_removed<T: Read + Write + Seek>(&mut self, fs: &mut Staged<'_, T>, all: bool) {
         let (table, marks) = (&mut self.table, &mut self.marks);
         self.files.retain(|node, is_open| {
+            if !is_open {
+                table.release_reserved(node.id());
+            }
             if !node.is_removed() || is_open && !all {
                 return true;
             }

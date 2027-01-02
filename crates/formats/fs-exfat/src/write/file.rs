@@ -1,6 +1,8 @@
 //! Open files and their data.
 
-use fsmnt_parser_core::io::{ChainCursor, ChainStart, read_chain, visit_chain};
+use core::sync::atomic::Ordering;
+
+use fsmnt_parser_core::io::{ChainCursor, ChainStart, Rank, Staged, read_chain, visit_chain};
 use fsmnt_parser_core::memory::{Shared, Spare};
 use fsmnt_parser_core::open_files::OpenFile;
 use fsmnt_parser_core::sync::{Lock, LockRank, Locks};
@@ -79,6 +81,8 @@ impl State {
 /// alone stores a new one, at the end of its change. So a request always sees valid
 /// bytes that are written, and nobody holds the lock of the state during I/O.
 pub(super) struct Node {
+    /// Identifies the file for its reserved clusters.
+    id: usize,
     is_directory: bool,
     /// A request for data shares it. To cut the file, a request has it alone, so
     /// that no other one uses clusters that are free again.
@@ -93,13 +97,14 @@ pub(super) struct Node {
 
 impl Node {
     fn new(
-        locks: Locks,
+        (locks, id): (Locks, usize),
         place: SetPlace,
         is_directory: bool,
         (size, valid): (u64, u64),
         stream: Stream,
     ) -> Result<Self> {
         Ok(Self {
+            id,
             is_directory,
             data: Lock::new(locks, LockRank::File, ())?,
             growth: Lock::new(locks, LockRank::FileGrowth, ())?,
@@ -122,6 +127,10 @@ impl Node {
             SetPlace::Closed | SetPlace::New => Err(ExFatError::UnknownHandle),
             _ => Ok(state),
         }
+    }
+
+    pub(super) const fn id(&self) -> usize {
+        self.id
     }
 
     pub(super) fn is_removed(&self) -> bool {
@@ -178,8 +187,9 @@ impl ExFatWriter {
         &self,
         fs: &mut T,
         path: &str,
-        read: impl FnOnce(&mut T) -> R,
+        read: impl FnOnce(&mut Staged<'_, T>) -> R,
     ) -> Result<(ExFatHandle, R)> {
+        let fs = &mut self.stage.on(fs);
         let metadata = self.metadata.share();
         let handle = metadata.open(fs, path)?;
         Ok((handle, read(fs)))
@@ -194,7 +204,7 @@ impl ExFatWriter {
     pub fn new_handle(&self) -> Result<ExFatHandle> {
         let metadata = self.metadata.share();
         let stream = Stream::empty();
-        let node = Node::new(metadata.locks, SetPlace::New, false, (0, 0), stream)?;
+        let node = Node::new(metadata.new_node(), SetPlace::New, false, (0, 0), stream)?;
         let file = metadata
             .files
             .open(Shared::try_new(node)?, |_| false, Node::is_removed)?;
@@ -231,10 +241,11 @@ impl ExFatWriter {
     /// # Errors
     ///
     /// Returns an error if the handle is not an open directory of this volume.
-    pub fn list<R>(
+    pub fn list<T: Read + Seek, R>(
         &self,
+        fs: &mut T,
         handle: &ExFatHandle,
-        read: impl FnOnce(ExFatDirEntries<'_>) -> R,
+        read: impl FnOnce(ExFatDirEntries<'_>, &mut Staged<'_, T>) -> R,
     ) -> Result<R> {
         let node = self.node(handle)?;
         let metadata = self.metadata.share();
@@ -254,7 +265,8 @@ impl ExFatWriter {
             count: Some(stream.count()),
             contiguous: stream.is_contiguous(),
         };
-        Ok(read(ExFatDirEntries::new(&self.exfat, clusters)))
+        let entries = ExFatDirEntries::new(&self.exfat, clusters);
+        Ok(read(entries, &mut self.stage.on(fs)))
     }
 
     /// Reads from an open file, and returns the number of bytes. It is smaller
@@ -287,6 +299,7 @@ impl ExFatWriter {
         let first = stream.first().unwrap_or(0);
         let invalid = ExFatError::InvalidCluster { cluster: first };
         let buffer = &mut buffer[..stored];
+        let fs = &mut self.stage.on(fs);
         if stream.is_contiguous() {
             read_at(fs, self.contiguous_offset(&stream)? + offset, buffer)?;
         } else {
@@ -337,6 +350,7 @@ impl ExFatWriter {
             .ok_or(ExFatError::FileTooLarge)?;
         let _data = node.data.share();
         self.mark(fs)?;
+        let fs = &mut self.stage.on(fs);
         if end > self.checked_state(fs, node)?.valid {
             let _growth = node.growth.lock();
             // Another request can have made the file longer in between.
@@ -354,7 +368,7 @@ impl ExFatWriter {
     /// Writes data whose end is after the valid bytes of the file.
     fn write_longer<T: Read + Write + Seek>(
         &self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         node: &Node,
         state: &State,
         (offset, end): (u64, u64),
@@ -366,7 +380,7 @@ impl ExFatWriter {
         let (mut end, mut new) = (end, None);
         if end.max(state.size) > held {
             let mut metadata = self.metadata.lock();
-            (end, new) = metadata.prepare(fs, |metadata, fs| {
+            (end, new) = metadata.change(fs, |metadata, fs| {
                 let space = &mut metadata.space;
                 let most = old_count.saturating_add(space.bitmap.free_count());
                 let end = end.min(space.bytes(most));
@@ -375,7 +389,8 @@ impl ExFatWriter {
                 }
                 let needed = space.clusters_for(end.max(state.size))?;
                 let mut stream = state.stream;
-                let new = stream.reserve(space, fs, needed.saturating_sub(old_count))?;
+                let new =
+                    stream.reserve(space, fs, needed.saturating_sub(old_count), Some(node.id))?;
                 Ok((end, Some(new)))
             })?;
         }
@@ -419,6 +434,8 @@ impl ExFatWriter {
         time: ExFatTimestamp,
     ) -> Result<()> {
         let node = self.file_node(handle)?;
+        self.mark(fs)?;
+        let fs = &mut self.stage.on(fs);
         loop {
             {
                 let _data = node.data.share();
@@ -440,7 +457,11 @@ impl ExFatWriter {
 
     /// Returns the state of a file whose clusters are checked. A change of a damaged
     /// file could harm other files.
-    fn checked_state<T: Read + Write + Seek>(&self, fs: &mut T, node: &Node) -> Result<State> {
+    fn checked_state<T: Read + Write + Seek>(
+        &self,
+        fs: &mut Staged<'_, T>,
+        node: &Node,
+    ) -> Result<State> {
         let state = node.state()?;
         if state.stream.is_checked() {
             return Ok(state);
@@ -501,7 +522,7 @@ impl ExFatWriter {
     /// Writes `data` at `offset` of a file, which has the clusters for it.
     fn store<T: Read + Write + Seek>(
         &self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         node: &Node,
         state: &State,
         new: Option<&NewClusters>,
@@ -528,7 +549,7 @@ impl ExFatWriter {
     /// Writes zeros from `start` to `end` of a file, which has the clusters for it.
     fn clear<T: Read + Write + Seek>(
         &self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         node: &Node,
         state: &State,
         new: Option<&NewClusters>,
@@ -550,7 +571,7 @@ impl ExFatWriter {
     /// already.
     fn stamp<T: Read + Write + Seek>(
         &self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         node: &Node,
         time: ExFatTimestamp,
     ) -> Result<()> {
@@ -565,6 +586,11 @@ impl ExFatWriter {
 }
 
 impl Metadata {
+    /// The locks and the identifier for a new node.
+    fn new_node(&self) -> (Locks, usize) {
+        (self.locks, self.next_id.fetch_add(1, Ordering::Relaxed))
+    }
+
     fn open<T: Read + Seek>(&self, fs: &mut T, path: &str) -> Result<ExFatHandle> {
         let components = super::tree::components(path)?;
         let (place, is_directory, sizes, stream) =
@@ -583,7 +609,7 @@ impl Metadata {
             } else {
                 (SetPlace::Root, true, (0, 0), Stream::empty())
             };
-        let node = Node::new(self.locks, place, is_directory, sizes, stream)?;
+        let node = Node::new(self.new_node(), place, is_directory, sizes, stream)?;
         // The other handles of the object have its state already. A removed file
         // keeps its state until its clusters are free.
         let is_same = |node: &Node| node.state.read().place.is_same(&place);
@@ -627,7 +653,7 @@ impl Metadata {
     /// must stay until a checker repairs it.
     pub(super) fn check_clusters<T: Read + Write + Seek>(
         &mut self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         entry: &Located,
     ) -> Result<()> {
         for data in entry.set.vendor_data() {
@@ -640,7 +666,7 @@ impl Metadata {
     /// its open handles.
     pub(super) fn release<T: Read + Write + Seek>(
         &mut self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         entry: &Located,
     ) -> Result<()> {
         for data in entry.set.vendor_data() {
@@ -661,7 +687,11 @@ impl Metadata {
         self.stream_of(&entry.set)?.cut(&mut self.space, fs, 0)
     }
 
-    fn check<T: Read + Write + Seek>(&mut self, fs: &mut T, node: &Node) -> Result<State> {
+    fn check<T: Read + Write + Seek>(
+        &mut self,
+        fs: &mut Staged<'_, T>,
+        node: &Node,
+    ) -> Result<State> {
         let mut state = node.state()?;
         state.stream.check(&mut self.space, fs)?;
         *node.state.write() = state;
@@ -671,7 +701,7 @@ impl Metadata {
     /// Adds clusters with data to a file, and stores its new sizes.
     fn add<T: Read + Write + Seek>(
         &mut self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         node: &Node,
         new: Option<&NewClusters>,
         sizes: (u64, u64),
@@ -683,7 +713,7 @@ impl Metadata {
             state.stream.append(&mut self.space, fs, new)?;
             state.version += 1;
         }
-        let result = self.store_file(fs, &mut state, sizes, time);
+        let result = Self::store_file(fs, Rank::Head, &mut state, sizes, time);
         if result.is_err() {
             // Report the first error.
             let _ = state.stream.cut(&mut self.space, fs, old_count);
@@ -695,7 +725,7 @@ impl Metadata {
     /// Makes a file longer, without new valid bytes.
     fn set_longer<T: Read + Write + Seek>(
         &mut self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         node: &Node,
         size: u64,
         time: ExFatTimestamp,
@@ -705,7 +735,7 @@ impl Metadata {
         let missing = needed.saturating_sub(state.stream.count());
         let new = match missing {
             0 => None,
-            missing => Some(state.stream.reserve(&mut self.space, fs, missing)?),
+            missing => Some(state.stream.reserve(&mut self.space, fs, missing, None)?),
         };
         self.add(fs, node, new.as_ref(), (size, state.valid), time)
     }
@@ -713,7 +743,7 @@ impl Metadata {
     /// Cuts a file to `size` bytes, which it has.
     fn cut<T: Read + Write + Seek>(
         &mut self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         node: &Node,
         size: u64,
         time: ExFatTimestamp,
@@ -722,23 +752,22 @@ impl Metadata {
         // Check the clusters before the entry set changes.
         let mut state = self.check(fs, node)?;
         let sizes = (size, state.valid.min(size));
-        self.store_file(fs, &mut state, sizes, time)?;
+        Self::store_file(fs, Rank::Erase, &mut state, sizes, time)?;
         let result = state.stream.cut(&mut self.space, fs, keep);
-        state.version += 1;
+        // No other request uses the chain now.
+        node.cursors.clear();
         *node.state.write() = state;
         result
     }
 
     /// Stores the sizes and the clusters in the entry set of an open file.
     fn store_file<T: Read + Write + Seek>(
-        &mut self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
+        rank: Rank,
         file: &mut State,
         (size, valid): (u64, u64),
         time: ExFatTimestamp,
     ) -> Result<()> {
-        // The bitmap must have the clusters before an entry set uses them.
-        self.space.flush(fs)?;
         if let SetPlace::At(slots) = &file.place {
             let data = DataPlace {
                 first: file.stream.first().filter(|_| size > 0),
@@ -746,7 +775,7 @@ impl Metadata {
                 size,
                 valid,
             };
-            Self::edit_set(fs, slots, |set| {
+            Self::edit_set(fs, rank, slots, |set| {
                 set.set_data(data);
                 set.set_modified(time);
                 set.set_accessed(time);

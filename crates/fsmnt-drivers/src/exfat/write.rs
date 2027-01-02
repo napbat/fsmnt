@@ -7,7 +7,8 @@ use fs_exfat::{
     ExFat, ExFatAttributeChange, ExFatDirEntries, ExFatError, ExFatFileAttributes, ExFatHandle,
     ExFatTimestamp, ExFatWriter,
 };
-use fsmnt_parser_core::io::{Read, Seek, Write, WriteAt};
+use fsmnt_parser_core::io::{Read, Seek, StagedSectors, StagedSource, Write, WriteAt};
+use fsmnt_parser_core::memory::Shared;
 use fsmnt_parser_core::sync::Locks;
 use fsmnt_vfs::{FsEntry, FsMetadata, FsResult, MetadataChange};
 
@@ -15,19 +16,19 @@ use super::{ExFatFilesystem, ExFatFormat, list, ts_to_utc};
 use crate::adapter::{FormatFilesystem, WritableFormat, WritableVolume, volume_writer};
 
 /// An `exFAT` volume that can change its source.
-pub type WritableExFatFilesystem<T> = WritableVolume<ExFatFormat<T>>;
+pub type WritableExFatFilesystem<T> = WritableVolume<ExFatFormat<StagedSource<T>>>;
 
-impl<T: WriteAt> WritableFormat for ExFatFormat<T> {
+impl<T: WriteAt> WritableFormat for ExFatFormat<StagedSource<T>> {
     type Device = T;
     type Writer = ExFatWriter;
     const NAME: &'static str = "exFAT";
 
-    fn open(device: T) -> FsResult<FormatFilesystem<Self>> {
-        ExFatFilesystem::new(device)
+    fn open(device: T, stage: Shared<StagedSectors>) -> FsResult<FormatFilesystem<Self>> {
+        ExFatFilesystem::new(StagedSource::new(device, stage))
     }
 
     fn device(&self) -> &T {
-        &self.reader
+        self.reader.source()
     }
 }
 

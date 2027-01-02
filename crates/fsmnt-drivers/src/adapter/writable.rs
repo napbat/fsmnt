@@ -7,10 +7,11 @@ use core::fmt;
 
 use chrono::{DateTime, Utc};
 use fsmnt_driver_api::{
-    Clock, FilesystemOpenOptions, reject_unsupported_recovery, reject_unsupported_root,
+    Clock, FilesystemOpenOptions, reject_unsupported_recovery, reject_unsupported_repair,
+    reject_unsupported_root,
 };
-use fsmnt_parser_core::io::{Read, ReadCursor, Seek, Write, WriteAt, read_growing};
-use fsmnt_parser_core::memory::{try_box, try_format};
+use fsmnt_parser_core::io::{Read, ReadCursor, Seek, StagedSectors, Write, WriteAt, read_growing};
+use fsmnt_parser_core::memory::{Shared, try_box, try_format};
 use fsmnt_parser_core::sync::Locks;
 use fsmnt_vfs::{
     FsEntry, FsError, FsMetadata, FsResult, MetadataChange, OpenedDirectory, OpenedFile,
@@ -30,10 +31,11 @@ pub trait WritableFormat: Format + Sized {
     /// The name of the format, for a message.
     const NAME: &'static str;
 
-    /// Opens the volume for reads.
-    fn open(device: Self::Device) -> FsResult<FormatFilesystem<Self>>;
+    /// Opens the volume for reads. They see the changes that wait in `stage`.
+    fn open(device: Self::Device, stage: Shared<StagedSectors>)
+    -> FsResult<FormatFilesystem<Self>>;
 
-    /// Returns the source, for the writer.
+    /// Returns the source for the writer, without the changes that wait.
     fn device(&self) -> &Self::Device;
 }
 
@@ -61,7 +63,9 @@ pub trait VolumeWriter: fmt::Debug + Send + Sync + Sized {
     fn new<D: Read + Write + Seek>(device: &mut D, locks: Locks) -> Result<Self, Self::Error>;
     /// Whether the last writer did not close the volume.
     fn was_dirty(&self) -> bool;
-    /// Writes what the writer holds back.
+    /// The changes that the writer holds back.
+    fn stage(&self) -> &Shared<StagedSectors>;
+    /// Writes what the writer holds back, and makes it durable.
     fn flush<D: Read + Write + Seek>(&self, device: &mut D) -> Result<(), Self::Error>;
     /// Ends the changes, and marks the volume as clean.
     fn finish<D: Read + Write + Seek>(&mut self, device: &mut D) -> Result<(), Self::Error>;
@@ -75,7 +79,7 @@ pub trait VolumeWriter: fmt::Debug + Send + Sync + Sized {
         &self,
         device: &mut D,
         path: &str,
-        read: impl FnOnce(&mut D) -> R,
+        read: impl FnOnce() -> R,
     ) -> Result<(Self::Handle, R), Self::Error>;
     /// Reads the entries of an open directory.
     fn list<D: Read + Seek>(
@@ -195,6 +199,10 @@ macro_rules! volume_writer {
                 <$writer>::was_dirty(self)
             }
 
+            fn stage(&self) -> &Shared<StagedSectors> {
+                <$writer>::stage(self)
+            }
+
             fn flush<D: Read + Write + Seek>(&self, device: &mut D) -> Result<(), $error> {
                 <$writer>::flush(self, device)
             }
@@ -215,9 +223,9 @@ macro_rules! volume_writer {
                 &self,
                 device: &mut D,
                 path: &str,
-                read: impl FnOnce(&mut D) -> R,
+                read: impl FnOnce() -> R,
             ) -> Result<($handle, R), $error> {
-                <$writer>::open_with(self, device, path, read)
+                <$writer>::open_with(self, device, path, |_| read())
             }
 
             fn list<D: Read + Seek>(
@@ -225,7 +233,7 @@ macro_rules! volume_writer {
                 device: &mut D,
                 handle: &$handle,
             ) -> Result<Vec<FsEntry>, $error> {
-                <$writer>::list(self, handle, |entries| {
+                <$writer>::list(self, device, handle, |entries, device| {
                     $list(self.$volume(), entries, device)
                 })?
             }
@@ -373,6 +381,10 @@ pub(crate) use fat_error;
 /// after a move or a removal. The [`FormatFilesystem`] inside reads the directories,
 /// while the writer keeps them as they are.
 ///
+/// Changes of the metadata wait in memory until [`sync`](WritableFilesystem::sync) or
+/// [`sync_open_file`](WritableFilesystem::sync_open_file), or until there are many of
+/// them. Call `sync` some seconds after a change.
+///
 /// The drop ends the changes: it frees the space of removed files that were
 /// still open, and marks the volume as clean.
 ///
@@ -410,9 +422,8 @@ impl<F: WritableFormat> WritableVolume<F> {
     ///
     /// See [`new`](Self::new).
     pub fn with_options(device: F::Device, options: &FilesystemOpenOptions) -> FsResult<Self> {
-        let mut volume = F::open(device)?;
-        let mut cursor = ReadCursor::new(volume.format.device());
-        let writer = F::Writer::new(&mut cursor, options.locks()).at("/")?;
+        let writer = F::Writer::new(&mut ReadCursor::new(&device), options.locks()).at("/")?;
+        let mut volume = F::open(device, writer.stage().clone())?;
         if writer.was_dirty() {
             volume.add_notice(&try_format(format_args!(
                 "The last program did not close this {} volume. It can have errors, so check it.",
@@ -459,7 +470,7 @@ impl<F: WritableFormat> TargetFilesystem for WritableVolume<F> {
     fn open(&self, path: &str) -> FsResult<OpenedTarget> {
         let (handle, metadata) = self
             .writer
-            .open_with(&mut self.device(), relative_path(path), |_| {
+            .open_with(&mut self.device(), relative_path(path), || {
                 self.volume.metadata(path)
             })
             .at(path)?;
@@ -580,6 +591,10 @@ impl<F: WritableFormat> WritableFilesystem for WritableVolume<F> {
         self.writer.flush(&mut self.device()).at(file.path())
     }
 
+    fn sync(&self) -> FsResult<()> {
+        self.writer.flush(&mut self.device()).at("/")
+    }
+
     fn set_file_size(&self, path: &str, size: u64) -> FsResult<()> {
         let file = self.open_writable(path)?;
         self.set_open_file_size(&file, size)
@@ -643,6 +658,7 @@ where
 {
     reject_unsupported_root(driver, options)?;
     reject_unsupported_recovery(driver, options)?;
+    reject_unsupported_repair(driver, options)?;
     if let Some(backup) = boot_backup::find_if_primary_damaged(&device, family)? {
         return Err(FsError::format(backup.as_error()));
     }

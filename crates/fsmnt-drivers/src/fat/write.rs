@@ -6,7 +6,8 @@ use chrono::{DateTime, Utc};
 use fs_fat::{
     Fat, FatAttributeChange, FatAttributes, FatDirEntries, FatError, FatHandle, FatTime, FatWriter,
 };
-use fsmnt_parser_core::io::{Read, Seek, Write, WriteAt};
+use fsmnt_parser_core::io::{Read, Seek, StagedSectors, StagedSource, Write, WriteAt};
+use fsmnt_parser_core::memory::Shared;
 use fsmnt_parser_core::sync::Locks;
 use fsmnt_vfs::{FsEntry, FsMetadata, FsResult, MetadataChange};
 
@@ -14,19 +15,19 @@ use super::{FatFilesystem, FatFormat, fat_time_to_datetime, list};
 use crate::adapter::{FormatFilesystem, WritableFormat, WritableVolume, volume_writer};
 
 /// A FAT volume that can change its source.
-pub type WritableFatFilesystem<T> = WritableVolume<FatFormat<T>>;
+pub type WritableFatFilesystem<T> = WritableVolume<FatFormat<StagedSource<T>>>;
 
-impl<T: WriteAt> WritableFormat for FatFormat<T> {
+impl<T: WriteAt> WritableFormat for FatFormat<StagedSource<T>> {
     type Device = T;
     type Writer = FatWriter;
     const NAME: &'static str = "FAT";
 
-    fn open(device: T) -> FsResult<FormatFilesystem<Self>> {
-        FatFilesystem::new(device)
+    fn open(device: T, stage: Shared<StagedSectors>) -> FsResult<FormatFilesystem<Self>> {
+        FatFilesystem::new(StagedSource::new(device, stage))
     }
 
     fn device(&self) -> &T {
-        &self.reader
+        self.reader.source()
     }
 }
 

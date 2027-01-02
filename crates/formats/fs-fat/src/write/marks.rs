@@ -1,6 +1,7 @@
 //! The marks of a volume in use: the dirty bits and the `FSInfo` structure.
 
 use fsmnt_parser_core::boot_sector::{BOOT_SECTOR_SIZE, Fat32FsInfo};
+use fsmnt_parser_core::io::Staged;
 use zerocopy::FromBytes;
 
 use super::table::Table;
@@ -34,7 +35,7 @@ impl Marks {
     pub(super) fn read<T: Read + Write + Seek>(
         fat: &Fat,
         table: &mut Table,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
     ) -> Result<Self> {
         let (state, clean_bit) = match fat.fat_type() {
             FatType::Fat12 => (0x25, None),
@@ -75,20 +76,21 @@ impl Marks {
     pub(super) fn set<T: Read + Write + Seek>(
         &mut self,
         table: &mut Table,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
     ) -> Result<()> {
         if !self.set {
             self.write(table, fs, true)?;
+            fs.flush()?;
             self.set = true;
         }
         Ok(())
     }
 
-    /// Marks the volume as clean after its last change.
+    /// Marks the volume as clean after its last change. No change may wait.
     pub(super) fn clear<T: Read + Write + Seek>(
         &mut self,
         table: &mut Table,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
     ) -> Result<()> {
         if self.set && !self.keep {
             self.write(table, fs, false)?;
@@ -100,14 +102,13 @@ impl Marks {
     fn write<T: Read + Write + Seek>(
         &self,
         table: &mut Table,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         dirty: bool,
     ) -> Result<()> {
         if let Some(bit) = self.clean_bit {
             let value = table.entry(fs, 1)?;
             let value = if dirty { value & !bit } else { value | bit };
-            table.set_entry(fs, 1, value)?;
-            table.flush(fs)?;
+            table.write_entry(fs, 1, value)?;
         }
         if let Some(offset) = self.state {
             let mut state = [0];
@@ -123,7 +124,11 @@ impl Marks {
     }
 
     /// Writes the free cluster count and the search start, after a change.
-    pub(super) fn write_info<T: Write + Seek>(&self, table: &Table, fs: &mut T) -> Result<()> {
+    pub(super) fn write_info<T: Read + Write + Seek>(
+        &self,
+        table: &Table,
+        fs: &mut Staged<'_, T>,
+    ) -> Result<()> {
         if let Some(info) = self.info.filter(|_| self.set) {
             let mut counts = [0; 8];
             counts[..4].copy_from_slice(&table.free_count().to_le_bytes());

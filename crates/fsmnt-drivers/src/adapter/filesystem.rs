@@ -344,16 +344,14 @@ impl<F: Format> TargetFilesystem for FormatFilesystem<F> {
     ) -> FsResult<ListOutcome> {
         let target = directory.context::<TargetOf<F>>()?;
         let path = directory.path();
-        match self
+        let listed = self
             .format
-            .list_from(&target.node, path, from, detail, visit)
-        {
-            Some(outcome) => outcome,
-            None => {
-                let entries = self.opened_directory_entries(directory)?;
-                Ok(list_entries(entries, from, visit))
-            }
+            .list_from(&target.node, path, from, detail, visit);
+        if let Some(outcome) = listed {
+            return outcome;
         }
+        let entries = self.opened_directory_entries(directory)?;
+        Ok(list_entries(entries, from, visit))
     }
 
     fn details(&self, file: FileRef<'_>, want: DetailMask) -> FsResult<FsDetails> {
@@ -481,9 +479,9 @@ impl<F: Format> TargetFilesystem for FormatFilesystem<F> {
         }
     }
 
-    /// Only NTFS finds deleted files. The progress is the number of file
-    /// records. A file with more than one record can miss a part of its
-    /// content.
+    /// NTFS, ext, FAT and exFAT find deleted files. The progress is the number of file
+    /// records, inodes or directories. On NTFS, a file with more than one record can miss
+    /// a part of its content.
     fn deleted_files(&self, progress: &mut dyn Progress) -> FsResult<Vec<DeletedFile>> {
         self.format.deleted_files(progress)
     }

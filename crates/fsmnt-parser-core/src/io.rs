@@ -32,6 +32,9 @@ pub use grow::read_growing;
 mod shared;
 pub use shared::{ReadAt, ReadCursor, WriteAt};
 
+mod staged;
+pub use staged::{Mirrors, Rank, Staged, StagedSectors, StagedSource};
+
 #[cfg(test)]
 mod test_support;
 

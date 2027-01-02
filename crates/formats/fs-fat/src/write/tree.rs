@@ -2,6 +2,7 @@
 
 use alloc::vec::Vec;
 
+use fsmnt_parser_core::io::{Rank, Staged};
 use fsmnt_parser_core::memory::try_path_names;
 use zerocopy::{FromZeros, IntoBytes};
 
@@ -90,7 +91,9 @@ impl FatWriter {
         time: FatTime,
     ) -> Result<()> {
         let node = self.node(handle)?;
-        self.metadata.lock().create_file(fs, node, path, time)
+        self.metadata
+            .lock()
+            .create_file(&mut self.stage.on(fs), node, path, time)
     }
 
     /// Creates an empty directory. `time` becomes all its times.
@@ -104,7 +107,9 @@ impl FatWriter {
         path: &str,
         time: FatTime,
     ) -> Result<()> {
-        self.metadata.lock().create_directory(fs, path, time)
+        self.metadata
+            .lock()
+            .create_directory(&mut self.stage.on(fs), path, time)
     }
 
     /// Removes a file. Its open handles can still use the data.
@@ -114,7 +119,9 @@ impl FatWriter {
     /// Returns [`FatError::IsADirectory`] for a directory, and another error if
     /// the file does not exist or its clusters are damaged.
     pub fn remove_file<T: Read + Write + Seek>(&self, fs: &mut T, path: &str) -> Result<()> {
-        self.metadata.lock().remove_file(fs, path)
+        self.metadata
+            .lock()
+            .remove_file(&mut self.stage.on(fs), path)
     }
 
     /// Removes an empty directory.
@@ -125,7 +132,9 @@ impl FatWriter {
     /// [`FatError::NotADirectory`] for a file, and [`FatError::InvalidName`] for
     /// the root directory.
     pub fn remove_directory<T: Read + Write + Seek>(&self, fs: &mut T, path: &str) -> Result<()> {
-        self.metadata.lock().remove_directory(fs, path)
+        self.metadata
+            .lock()
+            .remove_directory(&mut self.stage.on(fs), path)
     }
 
     /// Changes the times and the attributes of a file or directory.
@@ -141,7 +150,9 @@ impl FatWriter {
         path: &str,
         change: &FatAttributeChange,
     ) -> Result<()> {
-        self.metadata.lock().set_attributes(fs, path, change)
+        self.metadata
+            .lock()
+            .set_attributes(&mut self.stage.on(fs), path, change)
     }
 
     /// Moves a file or directory to a new path. The handles stay valid.
@@ -161,14 +172,16 @@ impl FatWriter {
         to: &str,
         replace: bool,
     ) -> Result<()> {
-        self.metadata.lock().rename(fs, from, to, replace)
+        self.metadata
+            .lock()
+            .rename(&mut self.stage.on(fs), from, to, replace)
     }
 }
 
 impl Metadata {
     fn create_file<T: Read + Write + Seek>(
         &mut self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         node: &Node,
         path: &str,
         time: FatTime,
@@ -187,7 +200,7 @@ impl Metadata {
 
     fn create_directory<T: Read + Write + Seek>(
         &mut self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         path: &str,
         time: FatTime,
     ) -> Result<()> {
@@ -197,7 +210,7 @@ impl Metadata {
             if volume.clusters_for(&place)? >= volume.table.free_count() {
                 return Err(FatError::DiskFull);
             }
-            let cluster = volume.table.allocate(fs, 1)?.first;
+            let cluster = volume.table.allocate(fs, 1, None)?.first;
             let mut data = new_entry(FatAttributes::DIRECTORY, time);
             data.set_first_cluster(Some(cluster));
             let result = volume
@@ -233,7 +246,7 @@ impl Metadata {
     /// Writes the entry of a new object, and returns its offset.
     fn add_entry<T: Read + Write + Seek>(
         &mut self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         mut place: Place,
         name: &NewName,
         data: DirFileEntryData,
@@ -245,7 +258,7 @@ impl Metadata {
     /// Writes the content of a new directory: `.` and `..`.
     fn fill_directory<T: Read + Write + Seek>(
         &mut self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         cluster: u32,
         parent: Directory,
         entry: &DirFileEntryData,
@@ -268,7 +281,11 @@ impl Metadata {
         }
     }
 
-    fn remove_file<T: Read + Write + Seek>(&mut self, fs: &mut T, path: &str) -> Result<()> {
+    fn remove_file<T: Read + Write + Seek>(
+        &mut self,
+        fs: &mut Staged<'_, T>,
+        path: &str,
+    ) -> Result<()> {
         let entry = self.find(fs, path)?.ok_or(FatError::IsADirectory)?;
         if entry.data.is_directory() {
             return Err(FatError::IsADirectory);
@@ -276,7 +293,11 @@ impl Metadata {
         self.remove(fs, &entry)
     }
 
-    fn remove_directory<T: Read + Write + Seek>(&mut self, fs: &mut T, path: &str) -> Result<()> {
+    fn remove_directory<T: Read + Write + Seek>(
+        &mut self,
+        fs: &mut Staged<'_, T>,
+        path: &str,
+    ) -> Result<()> {
         let entry = self.find(fs, path)?.ok_or(FatError::InvalidName)?;
         if !entry.data.is_directory() {
             return Err(FatError::NotADirectory);
@@ -305,7 +326,11 @@ impl Metadata {
         }
     }
 
-    fn remove<T: Read + Write + Seek>(&mut self, fs: &mut T, entry: &Located) -> Result<()> {
+    fn remove<T: Read + Write + Seek>(
+        &mut self,
+        fs: &mut Staged<'_, T>,
+        entry: &Located,
+    ) -> Result<()> {
         self.check_clusters(fs, entry)?;
         self.change(fs, |volume, fs| {
             Self::erase(fs, entry)?;
@@ -315,7 +340,7 @@ impl Metadata {
 
     fn set_attributes<T: Read + Write + Seek>(
         &mut self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         path: &str,
         change: &FatAttributeChange,
     ) -> Result<()> {
@@ -329,7 +354,7 @@ impl Metadata {
         };
         self.change(fs, |volume, fs| {
             volume.forget_stamp(entry.offset);
-            Self::edit_entry(fs, entry.offset, |data| {
+            Self::edit_entry(fs, Rank::Head, entry.offset, |data| {
                 if let Some(created) = change.created {
                     data.set_created(created);
                 }
@@ -347,7 +372,7 @@ impl Metadata {
 
     fn rename<T: Read + Write + Seek>(
         &mut self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         from: &str,
         to: &str,
         replace: bool,
@@ -394,7 +419,11 @@ impl Metadata {
         )
     }
 
-    fn run_move<T: Read + Write + Seek>(&mut self, fs: &mut T, plan: Move<'_>) -> Result<()> {
+    fn run_move<T: Read + Write + Seek>(
+        &mut self,
+        fs: &mut Staged<'_, T>,
+        plan: Move<'_>,
+    ) -> Result<()> {
         let Move {
             source,
             source_directory,
@@ -413,7 +442,7 @@ impl Metadata {
                 Self::erase(fs, &source)?;
                 let moved = volume
                     .set_parent(fs, &source, parents)
-                    .and_then(|()| write_at(fs, target.offset, data.as_bytes()));
+                    .and_then(|()| Ok(fs.put(Rank::Head, target.offset, data.as_bytes())?));
                 if let Err(error) = moved {
                     return Err(volume.undo_move(fs, &[&source, target], parents, error));
                 }
@@ -452,7 +481,7 @@ impl Metadata {
     /// `entries` is the source, and `parents` are the ones of the move.
     fn undo_move<T: Read + Write + Seek>(
         &mut self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         entries: &[&Located],
         parents: (Directory, Directory),
         error: FatError,
@@ -471,7 +500,7 @@ impl Metadata {
     /// to the second one.
     fn set_parent<T: Read + Write + Seek>(
         &mut self,
-        fs: &mut T,
+        fs: &mut Staged<'_, T>,
         entry: &Located,
         parents: (Directory, Directory),
     ) -> Result<()> {
@@ -485,7 +514,9 @@ impl Metadata {
         let parent = self.parent_cluster(parent);
         // `..` is the second slot.
         let slot = u64::try_from(DIR_ENTRY_SIZE).map_err(|_| FatError::BpbOverflow)?;
-        Self::edit_entry(fs, self.fat.cluster_offset(cluster)? + slot, |data| {
+        // Between the old entry and the new one, no entry leads to the directory.
+        let offset = self.fat.cluster_offset(cluster)? + slot;
+        Self::edit_entry(fs, Rank::Tail, offset, |data| {
             if data.is_dot_or_dotdot() {
                 data.set_first_cluster(parent);
             }
