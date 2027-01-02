@@ -155,6 +155,7 @@ Windows compiles the bundled Dokan sources with MSVC.
 fsmnt drives                     # list the physical drives on this machine
 fsmnt partitions SOURCE          # list the partitions of a drive or a disk image
 fsmnt scan SOURCE                # find filesystems no partition table mentions
+fsmnt list SOURCE                # list each file and directory, without a mount
 fsmnt mount SOURCE MOUNTPOINT    # mount a directory, a disk image, or a drive
 fsmnt unmount MOUNTPOINT         # release it again (`umount` works too)
 ```
@@ -183,7 +184,7 @@ Say it outright when the guess would be wrong. `--image` never touches the
 filesystem, so a path that is not there yet still fails *as an image*;
 `--drive` accepts a device path and normalises it; `--dir` (on `mount` only)
 takes a directory and says so if it is not one. The three are mutually
-exclusive. `partitions` and `scan` refuse a directory outright.
+exclusive. `partitions`, `scan` and `list` refuse a directory outright.
 
 ### Inspect a machine's disks
 
@@ -315,6 +316,27 @@ repository-native readers; `.avhd` and `.avhdx` checkpoint parents are
 resolved from their container locators. Sparse blocks and VHDX log entries
 are read or replayed on demand, without attaching the image or writing to any
 layer.
+
+### List the files
+
+`fsmnt list` prints the path of each file and directory. Nothing is mounted,
+and `--partition`, `--offset`, `--recovery-password` and the other options that
+say where the filesystem is are the ones of `mount`.
+
+```sh
+fsmnt list disk.vhdx --partition 2              # an image
+fsmnt list 0 --partition 2 -o files.txt         # a live drive, into a file
+fsmnt list 0 --partition 2 --json               # with sizes, times and file numbers
+```
+
+A directory ends with `/`. On NTFS, the command reads the Master File Table in
+one pass instead of each directory: a live volume with 8.7 million entries took
+about 10 seconds on an NVMe drive. `--all` adds the system files such as `$MFT`,
+and the files whose directory is gone; the path of such a file starts with
+`<orphan>/`. If the volume is in use, the list can miss the latest changes.
+
+On Windows, use `--output` and not `>`: PowerShell 5 changes the encoding of
+redirected text.
 
 ### Damaged and partial images
 
@@ -793,7 +815,8 @@ format of both streams, never what is found:
 
 - **stdout carries JSON only.** No tables, no hints, no prose. `drives`,
   `partitions`, `scan` and `unmount` print exactly one document; `mount`
-  prints one event per line as it happens (NDJSON).
+  prints one event per line as it happens (NDJSON), and `list` one line for
+  each entry.
 - **stderr carries one JSON object per event**, keyed by `level`, with the
   message and any fields flattened alongside it. `-v`/`-q`/`FSMNT_LOG` still
   choose how much is said. `--log-file` keeps its plain-text format: a log
@@ -919,24 +942,43 @@ The background process has no console to report to, so give it a
 
 ## Library
 
-```rust
-use fsmnt::device::HostDriveId;
-use fsmnt::{HostDrives, MountConfig, drivers, mount, open_device_partition};
+The command line is a thin program over the library. The library is for tools
+that work with disks, and each layer works alone:
 
-fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let drive = HostDriveId::new("0");
-    let registry = drivers::default_registry();
-    let opened = open_device_partition::<HostDrives>(&drive, 0, &registry)?;
-    let config = MountConfig::new("ntfs", "Evidence").with_total_bytes(opened.size_bytes);
-    mount(opened.filesystem, "Z:", &config, || {})?;
+```rust
+use fsmnt::{Disk, MountConfig, SystemVolume};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // An image and a drive work in the same way.
+    for partition in Disk::image("disk.vhdx").partitions()? {
+        println!("{} {:?}", partition.index(), partition.layout().detected);
+    }
+    let mut volume = Disk::drive("0").open_partition(2)?;
+    let hosts = volume.read("Windows/System32/drivers/etc/hosts")?;
+
+    // All files of a live volume, with sizes, disk usage and times.
+    let tree = SystemVolume::containing("C:\\")?.open()?.tree()?;
+
+    // Show it as a volume of the system.
+    volume.mount("Z:", &MountConfig::new("ntfs", "Evidence"), || {})?;
     Ok(())
 }
 ```
 
+- `Disk::reader` and `Partition::reader` give the decoded bytes, without a
+  filesystem.
+- `Volume::from_members` opens a filesystem on several partitions, in any mix of
+  drives and images. `Volume::from_reader` opens one in any bytes, such as a
+  RAID that `device::AssembledVolume` puts together.
+- `FsTree` holds all files of a volume. `examples/largest-files.rs` is a disk
+  usage program in a few lines.
+- `default-features = false` leaves out the command line and the mount backends.
+  The program then needs neither FUSE nor Dokan.
+
 `fsmnt_core::TargetFilesystem` is the trait a mountable filesystem implements,
 and `fsmnt_device::DriverRegistry` is the plug-in point — register your own
 `FilesystemDriver` alongside or instead of the built-in ones and hand the
-registry to `open_device_partition` or `open_image`.
+registry to `Disk::with_drivers`, `open_device_partition` or `open_image`.
 
 Every way of saying *where* a filesystem is has a matching pair, one for an
 image and one for a drive, and both go through the same enumeration — so an
@@ -995,8 +1037,8 @@ under `crates/`:
 | `crates/formats/*` | the format parsers themselves ([details](crates/formats/README.md)) |
 
 The parsers (`fs-ntfs`, `fs-fat`, `fs-exfat`, `fs-ext`, `fs-apfs`, `fs-btrfs`,
-`fs-qnx6`, `nt-compression`, `linux-fscrypt`) are `no_std` by default with
-`std` behind a feature; `nt-bitlocker` is std-only. `linux-fscrypt` is not a
+`fs-qnx6`, `nt-bitlocker`, `nt-compression`, `linux-fscrypt`) are `no_std` by
+default with `std` behind a feature. `linux-fscrypt` is not a
 parser but the kernel's file-based-encryption layer, which sits above the
 filesystem drivers and is shared by all of them — `fs-ext` supplies only the
 ext4 glue. Platform crates self-gate and compile to empty libraries elsewhere,

@@ -163,7 +163,7 @@ impl Volume {
         mountpoint: &str,
         config: &crate::MountConfig,
         on_mount: impl FnOnce(),
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<(), crate::MountError> {
         crate::mount(self.filesystem, mountpoint, config, on_mount)
     }
 }

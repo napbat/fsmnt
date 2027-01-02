@@ -276,17 +276,17 @@ fn open_drive_location(
         // tail of a filesystem that started before it, so the opener is
         // given offset 0 and told how much of the volume is missing.
         return match location {
-            Location::Offset(offset) => {
-                fsmnt::open_device_at_offset::<HostDrives>(drive, offset, drivers, options)
-            }
+            Location::Offset(offset) => Ok(fsmnt::open_device_at_offset::<HostDrives>(
+                drive, offset, drivers, options,
+            )?),
             Location::HeadAbsent(bytes) => {
                 warn_head_absent(bytes, media.filesystem.best_effort_reads);
-                fsmnt::open_device_at_offset::<HostDrives>(
+                Ok(fsmnt::open_device_at_offset::<HostDrives>(
                     drive,
                     0,
                     drivers,
                     options.with_head_absent(bytes),
-                )
+                )?)
             }
         };
     }
@@ -303,9 +303,9 @@ fn open_drive_location(
             info!("composed child mounts from {fstab}");
             Ok(opened)
         }
-        None => fsmnt::open_device_partition_with_options::<HostDrives>(
+        None => Ok(fsmnt::open_device_partition_with_options::<HostDrives>(
             drive, partition, drivers, options,
-        ),
+        )?),
     }
 }
 

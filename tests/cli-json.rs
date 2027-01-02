@@ -335,3 +335,67 @@ fn the_scan_table_is_untouched_without_the_flag() {
         "and the hint offers the offset the document's mount_command carries: {stdout}"
     );
 }
+
+/// A disk image whose first partition is a FAT16 filesystem with one file.
+fn fat16_image() -> (tempfile::TempDir, String) {
+    let (partition, _) = fsmnt_testkit::fat::three_cluster_fat16_image();
+    let media =
+        fsmnt_testkit::single_partition_mbr(&partition, 0x0E, 8, 512).expect("partition table");
+    let directory = tempfile::tempdir().expect("temporary image directory");
+    let path = directory.path().join("fat16.img");
+    std::fs::write(&path, media).expect("write raw image");
+    (directory, path.display().to_string())
+}
+
+#[test]
+fn list_prints_each_path() {
+    let (directory, image) = fat16_image();
+    let output = fsmnt(&["list", &image, "--partition", "0"]);
+    assert_eq!(table(&output), "FILE.BIN\n");
+
+    let target = directory.path().join("list.txt");
+    let output = fsmnt(&[
+        "ls",
+        &image,
+        "--partition",
+        "0",
+        "--output",
+        &target.display().to_string(),
+    ]);
+    assert_eq!(table(&output), "", "the list is in the file");
+    let written = std::fs::read_to_string(target).expect("the list");
+    assert_eq!(written, "FILE.BIN\n");
+}
+
+#[test]
+fn list_prints_one_event_for_each_entry() {
+    let (_directory, image) = fat16_image();
+    let output = fsmnt(&["--json", "list", &image, "--partition", "0"]);
+    let entry = document(&output);
+    assert_eq!(entry["schema"], 1);
+    assert_eq!(entry["event"], "entry");
+    assert_eq!(entry["path"], "FILE.BIN");
+    assert_eq!(entry["directory"], false);
+    assert_eq!(entry["size_bytes"], 1200);
+    assert_eq!(entry["allocated_bytes"], Value::Null, "FAT does not tell");
+    assert_eq!(entry["orphan"], false);
+}
+
+#[test]
+fn list_refuses_what_it_cannot_list() {
+    let (directory, image) = fat16_image();
+    for (arguments, expected) in [
+        (vec!["list", &image], "partition table"),
+        (vec!["list", &image, "--partition", "0", "--raw"], "--raw"),
+        (
+            vec!["list", directory.path().to_str().expect("UTF-8 path")],
+            "is a directory",
+        ),
+    ] {
+        let output = fsmnt(&arguments);
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{arguments:?}");
+        assert!(message.contains(expected), "{arguments:?}: {message}");
+        assert_eq!(output.stdout, b"", "{arguments:?}");
+    }
+}

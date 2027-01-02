@@ -29,6 +29,12 @@ use crate::{
     image_layout_with_options, open_device_partition_with_options, open_image_with_options,
 };
 
+/// Why a filesystem with the child mounts of its fstab could not be opened. The
+/// [source](std::error::Error::source) is the error of the step that failed.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct FstabError(#[source] Box<dyn std::error::Error + Send + Sync>);
+
 /// Open a device partition and compose child filesystems declared by fstab.
 ///
 /// `fstab_path` is read through the already-selected root filesystem. Sources
@@ -46,6 +52,16 @@ use crate::{
 /// parsed, a required source cannot be resolved, a child filesystem cannot be
 /// opened, or its mount point is invalid.
 pub fn open_device_partition_with_fstab<E: HostVolumeResolver>(
+    drive: &HostDriveId,
+    partition: usize,
+    drivers: &DriverRegistry,
+    options: PartitionOpenOptions,
+    fstab_path: &str,
+) -> Result<OpenedPartition, FstabError> {
+    compose_device::<E>(drive, partition, drivers, options, fstab_path).map_err(FstabError)
+}
+
+fn compose_device<E: HostVolumeResolver>(
     drive: &HostDriveId,
     partition: usize,
     drivers: &DriverRegistry,
@@ -102,8 +118,16 @@ pub fn open_image_with_fstab(
     drivers: &DriverRegistry,
     options: ImageOpenOptions,
     fstab_path: &str,
+) -> Result<OpenedImage, FstabError> {
+    compose_image(path.as_ref(), drivers, options, fstab_path).map_err(FstabError)
+}
+
+fn compose_image(
+    path: &Path,
+    drivers: &DriverRegistry,
+    options: ImageOpenOptions,
+    fstab_path: &str,
 ) -> Result<OpenedImage, Box<dyn std::error::Error + Send + Sync>> {
-    let path = path.as_ref();
     let root = open_image_with_options(path, drivers, options.clone())?;
     let mut siblings = ImageSiblings {
         path: path.to_path_buf(),

@@ -20,7 +20,7 @@ use fsmnt_device::{
 
 use crate::{
     DriveLayoutError, DriveLayoutOptions, HostDrives, ImageOpenOptions, LayoutPartition,
-    OpenImageError, PartitionOpenOptions, drive_layout, image_layout,
+    OpenDeviceError, OpenImageError, PartitionOpenOptions, drive_layout, image_layout,
     open_device_partition_with_options, open_image_with_options,
 };
 
@@ -67,8 +67,8 @@ pub enum DiskError {
     #[error(transparent)]
     Filesystem(#[from] FsError),
     /// The filesystem of a drive could not be opened.
-    #[error("{0}")]
-    Open(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[error(transparent)]
+    Device(#[from] OpenDeviceError),
 }
 
 /// Where the bytes of a disk are.
@@ -200,14 +200,13 @@ impl Disk {
     fn open_volume(&self, index: usize, view: SourceSelection) -> Result<Volume, DiskError> {
         let drivers = &self.registry();
         match &self.source {
-            Source::Drive(id) => open_device_partition_with_options::<HostDrives>(
-                id,
-                index,
-                drivers,
-                PartitionOpenOptions::new().with_source(view),
-            )
-            .map(Volume::from)
-            .map_err(DiskError::Open),
+            Source::Drive(id) => {
+                let options = PartitionOpenOptions::new().with_source(view);
+                Ok(
+                    open_device_partition_with_options::<HostDrives>(id, index, drivers, options)?
+                        .into(),
+                )
+            }
             Source::Image(path) => {
                 // An image that is one filesystem has no table to look into.
                 let options = match self.partitions()?.get(index) {

@@ -6,8 +6,8 @@ mod truncation;
 
 pub(crate) use device::locate_partitions;
 pub use device::{
-    OpenedPartition, PartitionOpenOptions, open_device_at_offset, open_device_partition,
-    open_device_partition_with_options, open_device_partition_with_selection,
+    OpenDeviceError, OpenedPartition, PartitionOpenOptions, open_device_at_offset,
+    open_device_partition, open_device_partition_with_options,
 };
 pub use image::{
     ImageOpenOptions, OpenImageError, OpenedImage, open_image, open_image_with_options,

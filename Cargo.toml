@@ -199,7 +199,7 @@ all = { level = "warn", priority = -1 }
 
 [package]
 name = "fsmnt"
-description = "Read-only virtual mounting of raw/EWF/VHD/VHDX filesystem images and block devices (NTFS, FAT, exFAT, ext, APFS, Btrfs, QNX6, BitLocker) via FUSE and Dokan"
+description = "Library and program to read, list and mount drives, disk images and their filesystems (NTFS, FAT, exFAT, ext, APFS, Btrfs, QNX6, BitLocker)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

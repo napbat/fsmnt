@@ -6,6 +6,12 @@
 
 use fsmnt_core::{MountConfig, TargetFilesystem};
 
+/// Why the system did not mount or unmount a volume. The
+/// [source](std::error::Error::source) is the error of the backend.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct MountError(#[source] Box<dyn std::error::Error + Send + Sync>);
+
 /// Mount a [`TargetFilesystem`] as a volume.
 ///
 /// - `mountpoint` — directory path (Unix) or drive letter / directory
@@ -32,19 +38,19 @@ pub fn mount(
     mountpoint: &str,
     config: &MountConfig,
     on_mount: impl FnOnce(),
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(), MountError> {
     #[cfg(unix)]
     {
-        fsmnt_fuse::mount(fs, mountpoint, config, on_mount)
+        fsmnt_fuse::mount(fs, mountpoint, config, on_mount).map_err(MountError)
     }
     #[cfg(windows)]
     {
-        fsmnt_dokan::mount(fs, mountpoint, config, on_mount)
+        fsmnt_dokan::mount(fs, mountpoint, config, on_mount).map_err(MountError)
     }
     #[cfg(not(any(unix, windows)))]
     {
         let _ = (fs, mountpoint, config, on_mount);
-        Err("fsmnt is not supported on this platform".into())
+        Err(MountError("fsmnt is not supported on this platform".into()))
     }
 }
 
@@ -64,19 +70,19 @@ pub fn mount(
 /// Returns an error if nothing is mounted at `mountpoint`, the unmount is
 /// refused (for example a busy volume on Unix), or the platform has no
 /// mount backend.
-pub fn unmount(mountpoint: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+pub fn unmount(mountpoint: &str) -> Result<(), MountError> {
     #[cfg(unix)]
     {
-        fsmnt_fuse::unmount(mountpoint)
+        fsmnt_fuse::unmount(mountpoint).map_err(MountError)
     }
     #[cfg(windows)]
     {
-        fsmnt_dokan::unmount(mountpoint)
+        fsmnt_dokan::unmount(mountpoint).map_err(MountError)
     }
     #[cfg(not(any(unix, windows)))]
     {
         let _ = mountpoint;
-        Err("fsmnt is not supported on this platform".into())
+        Err(MountError("fsmnt is not supported on this platform".into()))
     }
 }
 

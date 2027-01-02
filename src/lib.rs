@@ -1,4 +1,44 @@
-//! Mount any [`TargetFilesystem`] as a virtual volume.
+//! Read drives, disk images, partitions and filesystems, and mount them.
+//!
+//! The library is for programs that work with disks: forensic tools, disk usage
+//! programs, recovery tools and filesystem drivers. Each layer works alone:
+//!
+//! | To work with                           | Start at                                    |
+//! |----------------------------------------|---------------------------------------------|
+//! | a drive or an image                    | [`Disk`]                                    |
+//! | one partition, or its bytes            | [`Partition`]                               |
+//! | a volume of this computer, such as `C:`| [`SystemVolume`]                            |
+//! | the files of a filesystem              | [`Volume`]                                  |
+//! | all files at one time                  | [`FsTree`]                                  |
+//! | a volume on several drives or images   | [`Volume::from_members`]                    |
+//! | damaged or incomplete media            | [`open_image_with_options`], [`scan_image`] |
+//! | a new filesystem format                | [`device::FilesystemDriver`]                |
+//! | a filesystem of the program itself     | [`TargetFilesystem`]                        |
+//!
+//! ```rust,no_run
+//! use fsmnt::{Disk, SystemVolume};
+//!
+//! // The files of an image, without a mount.
+//! let mut volume = Disk::image("disk.vhdx").open_partition(2)?;
+//! for entry in volume.read_dir("Users")? {
+//!     println!("{} {}", entry.name, entry.metadata.size);
+//! }
+//!
+//! // All files of a live volume. On NTFS this takes seconds for millions of them.
+//! let tree = SystemVolume::containing("C:\\")?.open()?.tree()?;
+//! println!("{} files and directories", tree.len());
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! # Features
+//!
+//! - `mount`: the mount backends, which need FUSE or Dokan. A program that only
+//!   reads can turn it off with `default-features = false`.
+//! - `cli` (default): the program `fsmnt`. It turns on `mount`.
+//!
+//! # Mounting
+//!
+//! [`mount`] shows any [`TargetFilesystem`] as a volume of the system.
 //!
 //! Presents a filesystem implementation as a browsable volume so users can
 //! inspect and copy files with standard OS tools. A mount is read-only unless
@@ -140,20 +180,19 @@ mod open;
 mod scan;
 
 #[cfg(feature = "mount")]
-pub use backend::{is_mounted, mount, unmount};
+pub use backend::{MountError, is_mounted, mount, unmount};
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub use disk::{Disk, DiskError, Partition, SystemVolume, Volume};
-pub use fstab_mount::{open_device_partition_with_fstab, open_image_with_fstab};
+pub use fstab_mount::{FstabError, open_device_partition_with_fstab, open_image_with_fstab};
 pub use layout::{
     DriveLayout, DriveLayoutError, DriveLayoutOptions, ImageLayout, ImageLayoutOptions, LayoutKind,
     LayoutOrigin, LayoutPartition, drive_layout, image_layout, image_layout_with_options,
     image_layout_with_sector_size,
 };
 pub use open::{
-    ImageOpenOptions, OpenImageError, OpenedImage, OpenedPartition, PartitionOpenOptions,
-    missing_filesystem_bytes, open_device_at_offset, open_device_partition,
-    open_device_partition_with_options, open_device_partition_with_selection, open_image,
-    open_image_with_options,
+    ImageOpenOptions, OpenDeviceError, OpenImageError, OpenedImage, OpenedPartition,
+    PartitionOpenOptions, missing_filesystem_bytes, open_device_at_offset, open_device_partition,
+    open_device_partition_with_options, open_image, open_image_with_options,
 };
 pub use scan::{
     DEFAULT_STRIDE, ExtBackupSuperblock, MediaScanError, ScanError, ScanHit, ScanHitKind,
