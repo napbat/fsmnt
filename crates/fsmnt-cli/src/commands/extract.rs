@@ -8,7 +8,7 @@ use serde::Serialize;
 use crate::args::ExtractArgs;
 use crate::output::{Output, Report, SCHEMA, Shape};
 use crate::progress::ByteProgress;
-use crate::size::format_size;
+use crate::size::format_size_precise;
 use crate::source::media::{OpenedMedia, open_media};
 use crate::source::resolve;
 use crate::warnings::report_substitutions;
@@ -59,7 +59,8 @@ struct ExtractDocument {
     files: u64,
     directories: u64,
     size_bytes: u64,
-    links: u64,
+    /// The symbolic links, which the copy does not have.
+    links: Vec<String>,
     renamed: Vec<Renamed>,
     failures: Vec<Failure>,
 }
@@ -88,7 +89,7 @@ impl ExtractDocument {
             files: report.files,
             directories: report.directories,
             size_bytes: report.bytes,
-            links: report.links,
+            links: report.links.clone(),
             renamed: report
                 .renamed
                 .iter()
@@ -119,15 +120,13 @@ impl Report for ExtractDocument {
             self.output,
             self.files,
             self.directories,
-            format_size(self.size_bytes)
+            format_size_precise(self.size_bytes)
         )?;
-        if self.links > 0 {
-            writeln!(
-                out,
-                "{} links are files or directories in the copy",
-                self.links
-            )?;
-        }
+        write_list(
+            out,
+            "are symbolic links, which the copy does not have",
+            self.links.iter().cloned(),
+        )?;
         write_list(
             out,
             "have another name in the copy",

@@ -11,7 +11,9 @@ use nostdio::Progress;
 use crate::filter::filter_entries;
 use crate::time::checked_system_time;
 use crate::tree::MAX_DEPTH;
-use crate::{FsEntryFlags, FsError, FsMetadata, OpenedTarget, TargetFilesystem, normalize_path};
+use crate::{
+    FsEntryFlags, FsError, FsMetadata, OpenedFile, OpenedTarget, TargetFilesystem, normalize_path,
+};
 
 /// The bytes of one read.
 const BLOCK: usize = 1024 * 1024;
@@ -27,10 +29,9 @@ pub struct ExtractReport {
     pub directories: u64,
     /// The number of content bytes.
     pub bytes: u64,
-    /// The number of symbolic links and similar entries among the files and
-    /// directories. The copy has what the filesystem stores in the link. It is
-    /// no link, so it cannot lead out of the target directory.
-    pub links: u64,
+    /// The symbolic links. The copy does not have them, because a link could
+    /// lead out of the target directory.
+    pub links: Vec<String>,
     /// The entries that have another name in the copy.
     pub renamed: Vec<RenamedEntry>,
     /// The entries that are not in the copy, or not with their whole content.
@@ -135,12 +136,20 @@ pub fn extract(
             }
         };
         for entry in filter_entries(&entries) {
-            copy.report.links += u64::from(entry.flags.contains(FsEntryFlags::REPARSE_POINT));
             let path = if directory.path.is_empty() {
                 entry.name.clone()
             } else {
                 format!("{}/{}", directory.path, entry.name)
             };
+            // Another kind of reparse point, such as a compressed file of Windows,
+            // opens as a file.
+            if entry.flags.contains(FsEntryFlags::REPARSE_POINT)
+                && !entry.metadata.is_dir
+                && matches!(filesystem.open(&path), Err(FsError::NotAFile(_)))
+            {
+                copy.report.links.push(path);
+                continue;
+            }
             copy.add(
                 filesystem,
                 &path,
@@ -232,11 +241,19 @@ impl Extraction<'_> {
             }
             return Ok(());
         }
+        // An entry that does not open gets no empty file.
+        let opened = match filesystem.open(path).and_then(OpenedTarget::into_file) {
+            Ok(opened) => opened,
+            Err(error) => {
+                self.fail(path, error);
+                return Ok(());
+            }
+        };
         let created = self.create(path, name, parent, |target| {
             OpenOptions::new().write(true).create_new(true).open(target)
         });
         match created {
-            Ok((target, file)) => self.copy_file(filesystem, path, metadata, &target, file),
+            Ok((target, file)) => self.copy_file(filesystem, opened, metadata, &target, file),
             Err(error) => {
                 self.fail(path, error.into());
                 Ok(())
@@ -283,19 +300,12 @@ impl Extraction<'_> {
     fn copy_file(
         &mut self,
         filesystem: &mut dyn TargetFilesystem,
-        path: &str,
+        mut opened: OpenedFile,
         metadata: &FsMetadata,
         target: &Path,
         mut file: File,
     ) -> Result<(), ExtractError> {
         self.report.files += 1;
-        let mut opened = match filesystem.open(path).and_then(OpenedTarget::into_file) {
-            Ok(opened) => opened,
-            Err(error) => {
-                self.fail(path, error);
-                return Ok(());
-            }
-        };
         let mut position = 0;
         loop {
             if !self.progress.report(self.report.bytes, 0) {
@@ -305,7 +315,7 @@ impl Extraction<'_> {
                 Ok(0) => break,
                 Ok(count) => count,
                 Err(error) => {
-                    self.fail(path, error);
+                    self.fail(opened.path(), error);
                     break;
                 }
             };

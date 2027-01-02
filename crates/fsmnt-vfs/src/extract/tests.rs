@@ -7,7 +7,8 @@ use nostdio::NoProgress;
 
 use super::{ExtractError, ExtractReport, extract};
 use crate::{
-    DirFilesystem, FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, TargetFilesystem,
+    DirFilesystem, FsEntry, FsEntryFlags, FsError, FsMetadata, FsResult, OpenedTarget,
+    TargetFilesystem,
 };
 
 /// A filesystem of a hostile image. A directory lists its names as they are.
@@ -15,9 +16,20 @@ struct Image {
     directories: BTreeMap<&'static str, Vec<(&'static str, bool)>>,
 }
 
+/// The names of the symbolic links.
+const LINK: &str = "link";
+
 const CONTENT: &[u8] = b"content";
 
 impl TargetFilesystem for Image {
+    fn open(&mut self, path: &str) -> FsResult<OpenedTarget> {
+        if path == LINK {
+            return Err(FsError::NotAFile(path.to_owned()));
+        }
+        let metadata = self.metadata(path)?;
+        Ok(OpenedTarget::file(path, metadata, ()))
+    }
+
     fn read(&mut self, path: &str) -> FsResult<Vec<u8>> {
         Ok([CONTENT, path.as_bytes()].concat())
     }
@@ -64,7 +76,11 @@ impl TargetFilesystem for Image {
             .map(|(name, is_dir)| FsEntry {
                 name: name.to_owned(),
                 path: name.into(),
-                flags: FsEntryFlags::empty(),
+                flags: if name == LINK {
+                    FsEntryFlags::REPARSE_POINT
+                } else {
+                    FsEntryFlags::empty()
+                },
                 file_id: None,
                 metadata: FsMetadata {
                     is_dir,
@@ -156,12 +172,17 @@ fn a_hostile_name_stays_in_the_target() {
 }
 
 #[test]
-fn damage_costs_only_the_damaged_entry() {
+fn damage_and_links_cost_only_their_entry() {
     let target = tempfile::tempdir().expect("target");
     let mut image = Image {
         directories: BTreeMap::from([(
             "",
-            vec![("damaged", false), ("lost", true), ("good", false)],
+            vec![
+                ("damaged", false),
+                ("lost", true),
+                (LINK, false),
+                ("good", false),
+            ],
         )]),
     };
     let report = run(&mut image, &[], target.path());
@@ -179,6 +200,8 @@ fn damage_costs_only_the_damaged_entry() {
         "the bytes before the damage"
     );
     assert_eq!(read("good"), b"contentgood");
+    assert_eq!(report.links, [LINK]);
+    assert_eq!(names(target.path()), ["damaged", "good", "lost"]);
 }
 
 #[test]

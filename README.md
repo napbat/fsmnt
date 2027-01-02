@@ -241,8 +241,9 @@ fsmnt extract 0 Users/me/notes.txt Windows/Logs --partition 2 --to ./copy
 
 This needs neither Dokan nor FUSE. The target directory must be empty or new. An
 image does not have to be trusted: its names cannot lead out of the target
-directory, and a symbolic link becomes a file. The command lists each name that
-this system could not have, and each entry that it could not read completely.
+directory, and the copy has no symbolic links. The command lists the links, each
+name that this system could not have, and each entry that it could not read
+completely.
 `fsmnt::extract` does the same in a program.
 
 ### Copy a disk to an image

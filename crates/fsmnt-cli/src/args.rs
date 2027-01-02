@@ -162,7 +162,7 @@ pub(crate) enum Commands {
     ///
     /// The names of an image cannot lead out of the target directory, and no
     /// file is replaced. A name that this system cannot have is changed, and the
-    /// report lists it. A symbolic link becomes a file with what it stores.
+    /// report lists it. The copy has no symbolic links, and the report lists them.
     Extract(Box<ExtractArgs>),
 
     /// Copy a drive, a partition or an image to a new image.
