@@ -69,7 +69,7 @@ pub use fsmnt_parser_core::boot_sector::{
 pub use fsmnt_parser_core::partition::{
     GptHeader, GptPartitionEntry, Mbr, MbrPartitionEntry, read_gpt_header,
 };
-pub use image::{ImageContainer, ImageFormat, ImageOpenError, ImageReader};
+pub use image::{ImageContainer, ImageFormat, ImageOpenError, ImageReader, ImageWriter};
 pub use reader::{
     AbsentHead, LeadingGapReader, PartitionReader, ReadSubstitutions, SectorReader, TolerantReader,
 };

@@ -165,7 +165,7 @@ pub use fsmnt_core::{
 };
 
 pub use fsmnt_device as device;
-pub use fsmnt_device::{ImageContainer, ImageFormat, ImageOpenError, ImageReader};
+pub use fsmnt_device::{ImageContainer, ImageFormat, ImageOpenError, ImageReader, ImageWriter};
 pub use fsmnt_drivers as drivers;
 pub use fsmnt_proxy as proxy;
 

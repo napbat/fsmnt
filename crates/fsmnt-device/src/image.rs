@@ -1,4 +1,5 @@
-//! Seekable readers for raw, EWF, VHD, and VHDX disk-image containers.
+//! Readers for raw, EWF, VHD and VHDX disk images, and a writer for raw images and
+//! fixed VHD files.
 
 mod container;
 mod error;
@@ -9,8 +10,10 @@ mod reader;
 mod util;
 mod vhd;
 mod vhdx;
+mod writer;
 
 pub use container::ImageContainer;
 pub use error::ImageOpenError;
 pub use format::ImageFormat;
 pub use reader::ImageReader;
+pub use writer::ImageWriter;

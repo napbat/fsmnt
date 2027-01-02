@@ -13,6 +13,23 @@ use super::raw::RawImageReader;
 use super::util::read_signature;
 use super::{ewf, vhd, vhdx};
 
+/// Finds the format from the signatures in the file and from the extension. The
+/// file is at its start afterwards.
+pub(super) fn detect(path: &Path, file: &mut File, length: u64) -> io::Result<ImageFormat> {
+    let signature = read_signature(file)?;
+    let format = if ewf::has_signature(&signature) || ewf::has_first_segment_extension(path) {
+        ImageFormat::Ewf
+    } else if vhdx::has_signature(&signature) || vhdx::has_extension(path) {
+        ImageFormat::Vhdx
+    } else if vhd::has_footer_signature(file, length)? || vhd::has_extension(path) {
+        ImageFormat::Vhd
+    } else {
+        ImageFormat::Raw
+    };
+    file.seek(SeekFrom::Start(0))?;
+    Ok(format)
+}
+
 /// A seekable decoded view of a supported disk-image container.
 ///
 /// [`ImageReader::open`] detects EWF and VHDX from their on-disk signatures,
@@ -47,35 +64,22 @@ impl ImageReader {
     #[tracing::instrument(skip_all, fields(path = %path.as_ref().display()))]
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ImageOpenError> {
         let path = path.as_ref();
-        let mut file = File::open(path).map_err(|error| ImageOpenError::new(path, error))?;
-        let length = file
-            .metadata()
-            .map_err(|error| ImageOpenError::new(path, error))?
-            .len();
-        let signature =
-            read_signature(&mut file).map_err(|error| ImageOpenError::new(path, error))?;
-
-        if ewf::has_signature(&signature) || ewf::has_first_segment_extension(path) {
-            return Ok(Self::detected(Box::new(ewf::EwfImageReader::open(path)?)));
-        }
-
-        if vhdx::has_signature(&signature) || vhdx::has_extension(path) {
-            let reader =
-                vhdx::VhdxReader::open(path).map_err(|error| ImageOpenError::new(path, error))?;
-            return Ok(Self::detected(Box::new(reader)));
-        }
-
-        let has_vhd_footer = vhd::has_footer_signature(&mut file, length)
-            .map_err(|error| ImageOpenError::new(path, error))?;
-        if has_vhd_footer || vhd::has_extension(path) {
-            let reader =
-                vhd::VhdReader::open(path).map_err(|error| ImageOpenError::new(path, error))?;
-            return Ok(Self::detected(Box::new(reader)));
-        }
-
-        file.seek(SeekFrom::Start(0))
-            .map_err(|error| ImageOpenError::new(path, error))?;
-        Ok(Self::detected(Box::new(RawImageReader::new(file, length))))
+        let failed = |error| ImageOpenError::new(path, error);
+        let mut file = File::open(path).map_err(failed)?;
+        let length = file.metadata().map_err(failed)?.len();
+        let inner: Box<dyn ImageContainer> = match detect(path, &mut file, length)
+            .map_err(failed)?
+        {
+            ImageFormat::Ewf => Box::new(ewf::EwfImageReader::open(path)?),
+            ImageFormat::Vhdx => Box::new(
+                vhdx::VhdxReader::open(path).map_err(|error| ImageOpenError::new(path, error))?,
+            ),
+            ImageFormat::Vhd => Box::new(
+                vhd::VhdReader::open(path).map_err(|error| ImageOpenError::new(path, error))?,
+            ),
+            ImageFormat::Raw => Box::new(RawImageReader::new(file, length)),
+        };
+        Ok(Self::detected(inner))
     }
 
     /// Wrap a selected container, recording which format won and how much

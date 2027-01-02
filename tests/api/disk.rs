@@ -1,9 +1,15 @@
 //! The short way into the library: `Disk`, `Partition` and `Volume`.
 
-use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 
-use fsmnt::device::DetectedBootSector;
-use fsmnt::{DirFilesystem, Disk, DiskError, Partition, TreeEntry, Volume, drivers};
+use fsmnt::device::{
+    DetectedBootSector, DeviceReader, DeviceWriter, DriverRegistry, FilesystemDriver,
+    FilesystemOpenOptions,
+};
+use fsmnt::{
+    DirFilesystem, Disk, DiskError, FsError, FsResult, Partition, TargetFilesystem, TreeEntry,
+    Volume, drivers,
+};
 use fsmnt_testkit::fat::{THREE_CLUSTER_FILE_PATH, three_cluster_fat16_image};
 use fsmnt_testkit::{fixture_path, single_partition_mbr};
 
@@ -104,4 +110,77 @@ fn one_filesystem_can_be_in_several_images() {
         "the same member two times"
     );
     assert!(Volume::from_members(&[]).is_err());
+}
+
+/// A driver that changes the last bytes of the partition.
+#[derive(Debug)]
+struct LastBytesDriver;
+
+impl FilesystemDriver for LastBytesDriver {
+    fn name(&self) -> &'static str {
+        "last-bytes"
+    }
+
+    fn supports(&self, detected: DetectedBootSector) -> bool {
+        detected == DetectedBootSector::Fat16
+    }
+
+    fn open(
+        &self,
+        _reader: Box<dyn DeviceReader>,
+        _detected: DetectedBootSector,
+    ) -> FsResult<Box<dyn TargetFilesystem>> {
+        Err(FsError::Unsupported("read"))
+    }
+
+    fn open_writable(
+        &self,
+        mut device: Box<dyn DeviceWriter>,
+        _detected: DetectedBootSector,
+        _options: &FilesystemOpenOptions,
+    ) -> FsResult<Box<dyn TargetFilesystem>> {
+        device.seek(SeekFrom::End(-4))?;
+        device.write_all(b"last")?;
+        Ok(Box::new(DirFilesystem::new(".")))
+    }
+}
+
+#[test]
+fn a_partition_of_an_image_can_be_written_and_nothing_else() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let (bytes, _) = three_cluster_fat16_image();
+    let mut media = single_partition_mbr(&bytes, 0x0E, 8, 512).expect("partition table");
+    let end = media.len();
+    media.extend([0xAA; 512]);
+    let path = directory.path().join("disk.img");
+    std::fs::write(&path, &media).expect("write the image");
+
+    let partition = Disk::image(&path)
+        .partitions()
+        .expect("partitions")
+        .remove(0);
+    assert!(matches!(
+        partition.open_writable(),
+        Err(DiskError::Filesystem(FsError::Unsupported(_)))
+    ));
+    let mut writer = partition.writer().expect("writer");
+    writer.seek(SeekFrom::End(-2)).expect("seek");
+    assert!(writer.write_all(b"1234").is_err(), "the partition ends");
+    drop(writer);
+    media[end - 2..end].copy_from_slice(b"12");
+    assert!(std::fs::read(&path).expect("image") == media);
+
+    let mut drivers = DriverRegistry::new();
+    drivers.register(Box::new(LastBytesDriver));
+    let disk = Disk::image(&path).with_drivers(drivers);
+    let partition = disk.partitions().expect("partitions").remove(0);
+    let volume = partition.open_writable().expect("the driver writes");
+    assert_eq!(volume.format(), Some(DetectedBootSector::Fat16));
+    media[end - 4..end].copy_from_slice(b"last");
+    assert!(std::fs::read(&path).expect("image") == media);
+
+    assert!(matches!(
+        Disk::drive("0").writer(),
+        Err(DiskError::ReadOnlyDrive { .. })
+    ));
 }
