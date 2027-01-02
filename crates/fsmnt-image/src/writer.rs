@@ -4,6 +4,8 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
+mod sparse;
+
 use super::container::ImageContainer;
 use super::error::ImageOpenError;
 use super::format::ImageFormat;
@@ -71,7 +73,8 @@ impl ImageWriter {
     }
 
     /// Makes a new image with `length` bytes of zeros. It never replaces a file
-    /// that exists.
+    /// that exists. The parts of a raw image that nobody writes need no space, if
+    /// the filesystem supports that.
     ///
     /// # Errors
     ///
@@ -99,6 +102,10 @@ impl ImageWriter {
             .write(true)
             .create_new(true)
             .open(path)?;
+        // Windows attaches no VHD that is a sparse file.
+        if format == ImageFormat::Raw {
+            sparse::allow_holes(&file);
+        }
         file.set_len(length)?;
         if let Some(footer) = footer {
             file.seek(SeekFrom::Start(length))?;

@@ -58,3 +58,27 @@ fn a_format_without_a_writer_is_refused_and_leaves_no_file() {
     let error = ImageWriter::open(&path).expect_err("refused");
     assert_eq!(io_kind(&error), Some(ErrorKind::Unsupported));
 }
+
+/// Windows can store holes only in a file with this attribute, and attaches no
+/// VHD that has it.
+#[cfg(windows)]
+#[test]
+fn only_a_raw_image_is_a_sparse_file() {
+    use std::os::windows::fs::MetadataExt as _;
+
+    const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x200;
+
+    let directory = tempfile::tempdir().expect("temporary directory");
+    for (format, is_sparse) in [(ImageFormat::Raw, true), (ImageFormat::Vhd, false)] {
+        let path = directory.path().join(format.to_string());
+        ImageWriter::create(&path, format, 1 << 20).expect("new image");
+        let attributes = std::fs::metadata(&path)
+            .expect("metadata")
+            .file_attributes();
+        assert_eq!(
+            attributes & FILE_ATTRIBUTE_SPARSE_FILE != 0,
+            is_sparse,
+            "{format}"
+        );
+    }
+}
