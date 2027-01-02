@@ -788,6 +788,7 @@ dependencies = [
  "nt-bitlocker",
  "nt-ldm",
  "once_cell",
+ "sha2",
  "thiserror",
  "tracing",
 ]

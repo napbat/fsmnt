@@ -2,13 +2,14 @@
 //! comments.
 
 use alloc::borrow::Cow;
-use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::error::{TextError, TextFault};
+use fsmnt_parser_core::memory::{OutOfMemory, try_lossy_string, try_push};
+
+use crate::error::{LvmError, Result, TextError, TextFault};
 
 /// The metadata has four levels. LVM itself refuses very deep sections too.
-const MAX_DEPTH: u32 = 16;
+const MAX_DEPTH: usize = 16;
 
 /// The limit of names and values. It bounds the memory of the tree. A group with
 /// 10 000 volumes has about 250 000.
@@ -91,14 +92,14 @@ impl<'a> Section<'a> {
 }
 
 /// Parses a text. It ends at the first zero byte or at the end of `bytes`.
-pub(crate) fn parse(bytes: &[u8]) -> Result<Section<'_>, TextError> {
+pub(crate) fn parse(bytes: &[u8]) -> Result<Section<'_>> {
     let end = bytes.iter().position(|&byte| byte == 0);
     let mut parser = Parser {
         rest: &bytes[..end.unwrap_or(bytes.len())],
         line: 1,
         values: 0,
     };
-    parser.section(0)
+    parser.root()
 }
 
 struct Parser<'a> {
@@ -108,11 +109,11 @@ struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
-    fn fail<T>(&self, fault: TextFault) -> Result<T, TextError> {
-        Err(TextError {
+    fn fail<T>(&self, fault: TextFault) -> Result<T> {
+        Err(LvmError::Text(TextError {
             line: self.line,
             fault,
-        })
+        }))
     }
 
     /// Goes to the next byte that is not a space or in a comment.
@@ -150,7 +151,7 @@ impl<'a> Parser<'a> {
         token
     }
 
-    fn count(&mut self) -> Result<(), TextError> {
+    fn count(&mut self) -> Result<()> {
         self.values += 1;
         if self.values > MAX_VALUES {
             return self.fail(TextFault::Values);
@@ -158,39 +159,47 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// Parses the names up to the end of the section or of the text.
-    fn section(&mut self, depth: u32) -> Result<Section<'a>, TextError> {
+    /// Parses the names up to the end of the text.
+    fn root(&mut self) -> Result<Section<'a>> {
+        // The sections around the current one, each with the name of the section
+        // in it.
+        let mut outer: Vec<(Section<'a>, Cow<'a, str>)> = Vec::new();
         let mut section = Section::default();
         loop {
             match self.peek() {
-                None if depth == 0 => return Ok(section),
+                None if outer.is_empty() => return Ok(section),
                 None => return self.fail(TextFault::Syntax),
-                Some(b'}') if depth > 0 => {
+                Some(b'}') => {
+                    let Some((parent, name)) = outer.pop() else {
+                        return self.fail(TextFault::Syntax);
+                    };
                     self.rest = &self.rest[1..];
-                    return Ok(section);
+                    let inner = Node::Section(core::mem::replace(&mut section, parent));
+                    try_push(&mut section.entries, (name, inner))?;
+                    continue;
                 }
                 Some(_) => {}
             }
             self.count()?;
             let name = self.name()?;
-            let node = if self.take(b'{') {
-                if depth >= MAX_DEPTH {
+            if self.take(b'{') {
+                if outer.len() >= MAX_DEPTH {
                     return self.fail(TextFault::Depth);
                 }
-                Node::Section(self.section(depth + 1)?)
+                try_push(&mut outer, (core::mem::take(&mut section), name))?;
             } else if self.take(b'=') {
-                Node::Value(self.value()?)
+                let value = Node::Value(self.value()?);
+                try_push(&mut section.entries, (name, value))?;
             } else {
                 return self.fail(TextFault::Syntax);
-            };
-            section.entries.push((name, node));
+            }
         }
     }
 
-    fn name(&mut self) -> Result<Cow<'a, str>, TextError> {
+    fn name(&mut self) -> Result<Cow<'a, str>> {
         let name = match self.peek() {
             Some(quote @ (b'"' | b'\'')) => self.string(quote)?,
-            _ => self.word(),
+            _ => self.word()?,
         };
         if name.is_empty() {
             return self.fail(TextFault::Syntax);
@@ -199,16 +208,16 @@ impl<'a> Parser<'a> {
     }
 
     /// Takes the bytes up to a space or a sign.
-    fn word(&mut self) -> Cow<'a, str> {
+    fn word(&mut self) -> Result<Cow<'a, str>> {
         let ends = |byte: &u8| {
             byte.is_ascii_whitespace()
                 || matches!(byte, 0x0b | b'#' | b'=' | b'{' | b'}' | b'[' | b']' | b',')
         };
         let end = self.rest.iter().position(ends).unwrap_or(self.rest.len());
-        String::from_utf8_lossy(self.split(end))
+        Ok(lossy(self.split(end))?)
     }
 
-    fn string(&mut self, quote: u8) -> Result<Cow<'a, str>, TextError> {
+    fn string(&mut self, quote: u8) -> Result<Cow<'a, str>> {
         self.rest = &self.rest[1..];
         let mut end = 0;
         let mut escaped = false;
@@ -229,9 +238,12 @@ impl<'a> Parser<'a> {
             self.line = self.line.saturating_add(1);
         }
         if !escaped {
-            return Ok(String::from_utf8_lossy(content));
+            return Ok(lossy(content)?);
         }
-        let mut plain = Vec::with_capacity(content.len());
+        let mut plain = Vec::new();
+        plain
+            .try_reserve_exact(content.len())
+            .map_err(OutOfMemory::from)?;
         let mut bytes = content.iter();
         while let Some(&byte) = bytes.next() {
             // Only these two have an escape. The others keep their backslash.
@@ -243,28 +255,29 @@ impl<'a> Parser<'a> {
                 _ => plain.push(byte),
             }
         }
-        Ok(Cow::Owned(String::from_utf8_lossy(&plain).into_owned()))
+        Ok(Cow::Owned(try_lossy_string(&plain)?))
     }
 
-    fn value(&mut self) -> Result<Value<'a>, TextError> {
+    fn value(&mut self) -> Result<Value<'a>> {
         if !self.take(b'[') {
             return self.single();
         }
         let mut values = Vec::new();
         while !self.take(b']') {
-            values.push(self.single()?);
+            let value = self.single()?;
+            try_push(&mut values, value)?;
             self.take(b',');
         }
         Ok(Value::List(values))
     }
 
-    fn single(&mut self) -> Result<Value<'a>, TextError> {
+    fn single(&mut self) -> Result<Value<'a>> {
         self.count()?;
         match self.peek() {
             Some(quote @ (b'"' | b'\'')) => Ok(Value::Text(self.string(quote)?)),
             Some(b'0'..=b'9' | b'+' | b'-' | b'.') => self.number(),
             _ => {
-                let word = self.word();
+                let word = self.word()?;
                 if word.is_empty() {
                     return self.fail(TextFault::Syntax);
                 }
@@ -273,7 +286,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn number(&mut self) -> Result<Value<'a>, TextError> {
+    fn number(&mut self) -> Result<Value<'a>> {
         let part = |byte: &u8| byte.is_ascii_digit() || *byte == b'.';
         let digits = self.rest[1..].iter().take_while(|byte| part(byte)).count();
         let token = self.split(1 + digits);
@@ -287,5 +300,13 @@ impl<'a> Parser<'a> {
             Some(number) => Ok(Value::Number(number)),
             None => self.fail(TextFault::Number),
         }
+    }
+}
+
+/// Returns the text of bytes that are usually UTF-8.
+fn lossy(bytes: &[u8]) -> Result<Cow<'_, str>, OutOfMemory> {
+    match core::str::from_utf8(bytes) {
+        Ok(text) => Ok(Cow::Borrowed(text)),
+        Err(_) => try_lossy_string(bytes).map(Cow::Owned),
     }
 }

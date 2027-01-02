@@ -3,6 +3,7 @@
 use fsmnt_parser_core::block_map::BlockMapError;
 use fsmnt_parser_core::error::{ErrorKind, ParserError, io_error_kind};
 use fsmnt_parser_core::io;
+use fsmnt_parser_core::memory::OutOfMemory;
 use thiserror::Error;
 
 /// The result of an operation of this crate.
@@ -57,6 +58,10 @@ pub enum MdError {
     /// The geometry of the array does not make a volume.
     #[error("the md array does not make a volume")]
     Map(#[from] BlockMapError),
+
+    /// The system has no memory for the metadata.
+    #[error("out of memory")]
+    OutOfMemory(#[from] OutOfMemory),
 }
 
 /// A property of an array that this crate cannot describe.
@@ -94,7 +99,11 @@ pub enum Unsupported {
 
 impl From<io::Error> for MdError {
     fn from(error: io::Error) -> Self {
-        Self::Io(error)
+        if io_error_kind(&error) == ErrorKind::OutOfMemory {
+            Self::OutOfMemory(OutOfMemory)
+        } else {
+            Self::Io(error)
+        }
     }
 }
 
@@ -102,6 +111,7 @@ impl ParserError for MdError {
     fn io_kind(&self) -> Option<ErrorKind> {
         match self {
             Self::Io(error) => Some(io_error_kind(error)),
+            Self::OutOfMemory(_) => Some(ErrorKind::OutOfMemory),
             _ => None,
         }
     }

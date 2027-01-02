@@ -72,6 +72,8 @@ The root `Cargo.toml` is only the workspace. From the lowest layer to the highes
   in `src/commands/`.
 - `fsmnt-testkit`: the test readers, the fixture helpers and the synthetic block devices.
 - `fsmnt-fuzz`: the libFuzzer targets.
+- `fsmnt-kernel-check`: a small kernel that opens volumes through `fsmnt-drivers`. On a host it is an
+  empty program.
 
 ## Layers
 
@@ -112,7 +114,10 @@ rules of this file. In a vendored crate, prefer a change that also fits upstream
 `fsmnt-driver-api` and `fsmnt-drivers` are `no_std` with `alloc` by default and must stay so.
 `scripts/check_no_std.py` checks these rules. It also runs Clippy over the `no_std` feature sets,
 because a run over the workspace turns on `std` in each crate. It builds each crate for two targets
-that have no `std`, because a build for the host accepts a dependency that links `std`.
+that have no `std`, because a build for the host accepts a dependency that links `std`. At the end it
+links `fsmnt-kernel-check`, and runs it if QEMU is installed: each allocation of an open, a list and a
+read fails one time, and the stack has a limit. `python scripts/check_no_std.py --kernel` does only
+this step.
 
 - Keep `#![cfg_attr(not(feature = "std"), no_std)]`. Above the parsers, the unit tests can use the
   host: `#![cfg_attr(not(any(feature = "std", test)), no_std)]`. `nt-compression` is always
@@ -141,7 +146,8 @@ fail. These rules apply to the product code of those crates.
 - Hold no lock while you wait for a source. Keep a buffer or a cache in a
   `fsmnt_parser_core::memory::Spare`. Each request takes one and puts it back.
 - Put no array of more than 512 bytes in a local variable. Do not recurse to a depth that the media
-  decides.
+  decides. Put a larger value on the heap with `try_box_with`. Use `sort_unstable`, because `sort` and
+  a `BTreeMap` from an iterator need 4 KiB of stack.
 - Return an error if an allocation fails, for each size that comes from the media or from the
   request, and for each allocation of a read of an open file. Use `try_reserve`, or the functions of
   `fsmnt_parser_core::memory`. `vec![..]`, `Box::new` and `push` stop the system.

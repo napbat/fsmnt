@@ -4,11 +4,17 @@
 The script also runs Clippy over the no_std feature sets of each package, and
 checks these sets for a target that has no std. A build for the host accepts a
 dependency that links std.
+
+At the end it links `fsmnt-kernel-check`, a kernel that opens volumes through
+`fsmnt-drivers`. If QEMU is there, the kernel also runs. `--kernel` does only this
+step.
 """
 
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -30,9 +36,23 @@ NO_STD_PACKAGES = {
 }
 # A feature for fuzz targets, which run on a host. Its crate links std.
 HOST_ONLY_FEATURES = {"arbitrary"}
+KERNEL = "fsmnt-kernel-check"
+KERNEL_TARGET = "x86_64-unknown-none"
+# The code that starts the kernel needs fixed addresses. The cipher crates have SSE
+# and AVX code, which the compiler cannot make for a target with soft floats.
+KERNEL_FLAGS = (
+    "-Crelocation-model=static",
+    "--cfg=aes_force_soft",
+    "--cfg=chacha20_force_soft",
+    "--cfg=poly1305_force_soft",
+    "--cfg=polyval_force_soft",
+)
+QEMU = "qemu-system-x86_64"
+# The kernel writes 0x10 to the exit device, and QEMU ends with 2 * 0x10 + 1.
+KERNEL_SUCCESS = 33
 
 
-def run_cargo(*arguments: str) -> str:
+def run_cargo(*arguments: str, environment: dict[str, str] | None = None) -> str:
     """Run Cargo from the workspace root and return its standard output."""
     subcommand, *rest = arguments
     command = ("cargo", subcommand, "--locked", *rest)
@@ -41,7 +61,9 @@ def run_cargo(*arguments: str) -> str:
         cwd=ROOT,
         check=False,
         text=True,
+        encoding="utf-8",
         capture_output=True,
+        env=os.environ | (environment or {}),
     )
     if completed.returncode != 0:
         sys.stderr.write(completed.stdout)
@@ -153,9 +175,48 @@ def is_format_package(package: dict[str, object]) -> bool:
     return True
 
 
+def check_kernel(target_directory: str) -> None:
+    """Link the kernel, and run it if QEMU is there.
+
+    `cargo check` makes no machine code and does not link, so it misses a symbol of
+    the host and an instruction that the target does not have.
+    """
+    arguments = ("--release", "-p", KERNEL, "--target", KERNEL_TARGET)
+    flags = {"RUSTFLAGS": " ".join(KERNEL_FLAGS)}
+    run_cargo(
+        "clippy", *arguments, "--no-deps", "--", "-D", "warnings", environment=flags
+    )
+    run_cargo("build", *arguments, environment=flags)
+    qemu = shutil.which(QEMU)
+    if qemu is None:
+        print(f"{KERNEL}: linked; {QEMU} is not there, so the kernel did not run")
+        return
+    image = Path(target_directory) / KERNEL_TARGET / "release" / KERNEL
+    completed = subprocess.run(
+        (
+            *(qemu, "-display", "none", "-serial", "stdio", "-no-reboot"),
+            *("-m", "256", "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"),
+            *("-kernel", str(image)),
+        ),
+        check=False,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=300,
+    )
+    sys.stdout.write(completed.stdout)
+    if completed.returncode != KERNEL_SUCCESS:
+        sys.stderr.write(completed.stderr)
+        raise SystemExit(f"{KERNEL}: the kernel failed")
+    print(f"{KERNEL}: linked, and ran in QEMU")
+
+
 def main() -> None:
     """Discover and check all no_std packages from Cargo metadata."""
     metadata = json.loads(run_cargo("metadata", "--no-deps", "--format-version", "1"))
+    if sys.argv[1:] == ["--kernel"]:
+        check_kernel(metadata["target_directory"])
+        return
     packages = {package["name"]: package for package in metadata["packages"]}
     format_packages = {
         package["name"]
@@ -171,6 +232,7 @@ def main() -> None:
             package_metadata["manifest_path"],
             package_metadata["features"],
         )
+    check_kernel(metadata["target_directory"])
 
 
 if __name__ == "__main__":

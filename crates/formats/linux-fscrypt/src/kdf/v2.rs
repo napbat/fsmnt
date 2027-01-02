@@ -3,8 +3,6 @@
 //! Mirrors `fs/crypto/hkdf.c`. Salt = 64 zero bytes; IKM = master key
 //! bytes (length 16..=64); info prefix = "fscrypt\0" || `context_byte`.
 
-use alloc::vec::Vec;
-
 use hkdf::Hkdf;
 use sha2::Sha512;
 
@@ -31,45 +29,31 @@ pub mod ctx {
     pub const INODE_HASH_KEY: u8 = 7;
 }
 
-/// Compute the HKDF-Expand info field used by the kernel.
-fn build_info(context: u8, application_info: &[u8]) -> Vec<u8> {
-    // 8 bytes "fscrypt\0" + 1 byte context + application_info
-    let mut v = Vec::with_capacity(9 + application_info.len());
-    v.extend_from_slice(b"fscrypt\0");
-    v.push(context);
-    v.extend_from_slice(application_info);
-    v
-}
-
 /// Run HKDF-SHA512 with the kernel salt (64 zero bytes), the master key
-/// as IKM, and the given context + `application_info`.
+/// as IKM, and the given context + `application_info`. It fills `output`.
 ///
 /// # Panics
 ///
-/// Panics when `out_len` exceeds HKDF-SHA512's 255 × 64-byte ceiling.
+/// Panics when the length of `output` exceeds HKDF-SHA512's 255 × 64-byte ceiling.
 /// Every caller in this crate asks for 16, 32, or 64.
-#[must_use]
 pub fn derive(
     master_key: &FscryptMasterKey,
     context: u8,
     application_info: &[u8],
-    out_len: usize,
-) -> Vec<u8> {
-    let salt = [0u8; 64];
-    let hk = Hkdf::<Sha512>::new(Some(&salt), master_key.as_bytes());
-    let info = build_info(context, application_info);
-    let mut okm = alloc::vec![0u8; out_len];
-    hk.expand(&info, &mut okm)
+    output: &mut [u8],
+) {
+    let hk = Hkdf::<Sha512>::new(Some(&[0u8; 64]), master_key.as_bytes());
+    // The info field of the kernel.
+    let info: [&[u8]; 3] = [b"fscrypt\0", &[context], application_info];
+    hk.expand_multi_info(&info, output)
         .expect("HKDF-Expand must accept output up to 255 * 64 bytes");
-    okm
 }
 
 /// Compute the v2 `master_key_identifier` from a master key.
 #[must_use]
 pub fn key_identifier(master_key: &FscryptMasterKey) -> FscryptKeyIdentifier {
-    let okm = derive(master_key, ctx::KEY_IDENTIFIER, &[], 16);
     let mut ident = [0u8; 16];
-    ident.copy_from_slice(&okm);
+    derive(master_key, ctx::KEY_IDENTIFIER, &[], &mut ident);
     FscryptKeyIdentifier(ident)
 }
 
@@ -84,35 +68,33 @@ fn iv_ino_lblk_info(mode_num: u8, fs_uuid: &[u8; 16]) -> [u8; 17] {
 }
 
 /// Derive the per-mode-per-FS key for an `IV_INO_LBLK_64` policy.
-#[must_use]
 pub fn derive_iv_ino_lblk_64_key(
     master_key: &FscryptMasterKey,
     mode_num: u8,
     fs_uuid: &[u8; 16],
-    out_len: usize,
-) -> Vec<u8> {
+    output: &mut [u8],
+) {
     derive(
         master_key,
         ctx::IV_INO_LBLK_64_KEY,
         &iv_ino_lblk_info(mode_num, fs_uuid),
-        out_len,
-    )
+        output,
+    );
 }
 
 /// Derive the per-mode-per-FS key for an `IV_INO_LBLK_32` policy.
-#[must_use]
 pub fn derive_iv_ino_lblk_32_key(
     master_key: &FscryptMasterKey,
     mode_num: u8,
     fs_uuid: &[u8; 16],
-    out_len: usize,
-) -> Vec<u8> {
+    output: &mut [u8],
+) {
     derive(
         master_key,
         ctx::IV_INO_LBLK_32_KEY,
         &iv_ino_lblk_info(mode_num, fs_uuid),
-        out_len,
-    )
+        output,
+    );
 }
 
 /// Derive the per-mode key for a `DIRECT_KEY` policy.
@@ -122,23 +104,23 @@ pub fn derive_iv_ino_lblk_32_key(
 /// unlike `IV_INO_LBLK_*`, the FS UUID is **not** appended (a single
 /// `mk_direct_keys` cache covers the master key + mode pair across any
 /// FS that holds it).
-#[must_use]
-pub fn derive_direct_key(master_key: &FscryptMasterKey, mode_num: u8, out_len: usize) -> Vec<u8> {
-    derive(master_key, ctx::DIRECT_KEY, &[mode_num], out_len)
+pub fn derive_direct_key(master_key: &FscryptMasterKey, mode_num: u8, output: &mut [u8]) {
+    derive(master_key, ctx::DIRECT_KEY, &[mode_num], output);
 }
 
 /// Derive the 16-byte per-FS `SipHash` key used to hash inode numbers
 /// under an `IV_INO_LBLK_32` policy. Kernel info field is empty.
 #[must_use]
 pub fn derive_inode_hash_key(master_key: &FscryptMasterKey) -> [u8; 16] {
-    let okm = derive(master_key, ctx::INODE_HASH_KEY, &[], 16);
     let mut key = [0u8; 16];
-    key.copy_from_slice(&okm);
+    derive(master_key, ctx::INODE_HASH_KEY, &[], &mut key);
     key
 }
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec::Vec;
+
     use super::*;
 
     /// HKDF-Expand( HKDF-Extract([0;64], [0;64]), "fscrypt\0\x01", 16 )
@@ -147,6 +129,13 @@ mod tests {
 
     /// HKDF-Expand( HKDF-Extract([0;64], [0;64]), "fscrypt\0\x02" || (0..16), 64 )
     const ZERO_KEY_PFK_HEX: &str = "5dc4a8f357e8e86cc7d2f048e425f7f2b586a34e0063e79c02efa4e40b84f440917ea27337129bce5f894cf4f0bdfa3249ea39630a211f89ade1d4335644f0e8";
+
+    /// Returns the `length` bytes that `derive` writes.
+    fn output(length: usize, derive: impl FnOnce(&mut [u8])) -> Vec<u8> {
+        let mut bytes = alloc::vec![0; length];
+        derive(&mut bytes);
+        bytes
+    }
 
     fn hex_to_bytes(s: &str) -> Vec<u8> {
         (0..s.len())
@@ -166,23 +155,8 @@ mod tests {
     fn per_file_key_matches_kernel_vector() {
         let mk = FscryptMasterKey::from_array([0u8; 64]);
         let nonce: [u8; 16] = core::array::from_fn(|i| (i).to_le_bytes()[0]);
-        let pfk = derive(&mk, ctx::PER_FILE_ENC_KEY, &nonce, 64);
+        let pfk = output(64, |out| derive(&mk, ctx::PER_FILE_ENC_KEY, &nonce, out));
         assert_eq!(pfk, hex_to_bytes(ZERO_KEY_PFK_HEX));
-    }
-
-    #[test]
-    fn dirhash_key_is_16_bytes() {
-        let mk = FscryptMasterKey::from_array([1u8; 64]);
-        let dk = derive(&mk, ctx::DIRHASH_KEY, &[2u8; 16], 16);
-        assert_eq!(dk.len(), 16);
-    }
-
-    #[test]
-    fn build_info_includes_explicit_nul_byte() {
-        let info = build_info(0xAB, b"xyz");
-        assert_eq!(&info[..8], b"fscrypt\0");
-        assert_eq!(info[8], 0xAB);
-        assert_eq!(&info[9..], b"xyz");
     }
 
     // Reference vectors below are independently computed via a Python
@@ -214,28 +188,36 @@ mod tests {
     #[test]
     fn iv_ino_lblk_64_xts_matches_kernel_reference() {
         let mk = FscryptMasterKey::from_array(ALL_ZERO_MK);
-        let got = derive_iv_ino_lblk_64_key(&mk, MODE_AES_256_XTS, &FIXTURE_UUID, 64);
+        let got = output(64, |out| {
+            derive_iv_ino_lblk_64_key(&mk, MODE_AES_256_XTS, &FIXTURE_UUID, out);
+        });
         assert_eq!(got, hex_to_bytes(REF_IV_INO_LBLK_64_XTS));
     }
 
     #[test]
     fn iv_ino_lblk_64_cts_matches_kernel_reference() {
         let mk = FscryptMasterKey::from_array(ALL_ZERO_MK);
-        let got = derive_iv_ino_lblk_64_key(&mk, MODE_AES_256_CTS, &FIXTURE_UUID, 32);
+        let got = output(32, |out| {
+            derive_iv_ino_lblk_64_key(&mk, MODE_AES_256_CTS, &FIXTURE_UUID, out);
+        });
         assert_eq!(got, hex_to_bytes(REF_IV_INO_LBLK_64_CTS));
     }
 
     #[test]
     fn iv_ino_lblk_32_xts_matches_kernel_reference() {
         let mk = FscryptMasterKey::from_array(ALL_ZERO_MK);
-        let got = derive_iv_ino_lblk_32_key(&mk, MODE_AES_256_XTS, &FIXTURE_UUID, 64);
+        let got = output(64, |out| {
+            derive_iv_ino_lblk_32_key(&mk, MODE_AES_256_XTS, &FIXTURE_UUID, out);
+        });
         assert_eq!(got, hex_to_bytes(REF_IV_INO_LBLK_32_XTS));
     }
 
     #[test]
     fn iv_ino_lblk_32_cts_matches_kernel_reference() {
         let mk = FscryptMasterKey::from_array(ALL_ZERO_MK);
-        let got = derive_iv_ino_lblk_32_key(&mk, MODE_AES_256_CTS, &FIXTURE_UUID, 32);
+        let got = output(32, |out| {
+            derive_iv_ino_lblk_32_key(&mk, MODE_AES_256_CTS, &FIXTURE_UUID, out);
+        });
         assert_eq!(got, hex_to_bytes(REF_IV_INO_LBLK_32_CTS));
     }
 
@@ -244,7 +226,7 @@ mod tests {
     #[test]
     fn direct_key_adiantum_matches_kernel_reference() {
         let mk = FscryptMasterKey::from_array(ALL_ZERO_MK);
-        let got = derive_direct_key(&mk, FSCRYPT_MODE_ADIANTUM, 32);
+        let got = output(32, |out| derive_direct_key(&mk, FSCRYPT_MODE_ADIANTUM, out));
         assert_eq!(got, hex_to_bytes(REF_DIRECT_KEY_ADIANTUM));
     }
 
@@ -255,8 +237,10 @@ mod tests {
         // reference vector and noting that the FixedKey UUID never
         // enters this code path.
         let mk = FscryptMasterKey::from_array(ALL_ZERO_MK);
-        let direct = derive_direct_key(&mk, FSCRYPT_MODE_ADIANTUM, 32);
-        let iv64 = derive_iv_ino_lblk_64_key(&mk, FSCRYPT_MODE_ADIANTUM, &FIXTURE_UUID, 32);
+        let direct = output(32, |out| derive_direct_key(&mk, FSCRYPT_MODE_ADIANTUM, out));
+        let iv64 = output(32, |out| {
+            derive_iv_ino_lblk_64_key(&mk, FSCRYPT_MODE_ADIANTUM, &FIXTURE_UUID, out);
+        });
         assert_ne!(
             direct, iv64,
             "DIRECT_KEY HKDF must use a different context than IV_INO_LBLK_64",

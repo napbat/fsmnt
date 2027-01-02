@@ -15,6 +15,7 @@ pub mod fat;
 mod fixture;
 pub mod qnx6;
 mod reader;
+mod shared_image;
 mod stack;
 
 pub use allocation::{FailingAllocator, count_allocations, fail_each_allocation, is_out_of_memory};
@@ -25,4 +26,5 @@ pub use disk::{single_partition_mbr, write_mbr_partition_entry, write_ntfs_boot_
 pub use fixture::{fixture_path, live_device_id, read_optional_fixture, read_required_fixture};
 pub use fsmnt_parser_core::io::Cursor;
 pub use reader::{CountingReader, IoStats, MutatingReader};
+pub use shared_image::SharedImage;
 pub use stack::stack_depth;

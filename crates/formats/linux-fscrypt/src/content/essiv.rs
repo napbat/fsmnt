@@ -1,9 +1,15 @@
 //! AES-128-CBC-ESSIV support for fscrypt content blocks.
 
+use alloc::boxed::Box;
+
 use aes::cipher::generic_array::GenericArray;
-use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
+use aes::cipher::{BlockDecrypt, BlockEncrypt};
 use aes::{Aes128, Aes256};
+use fsmnt_parser_core::memory::OutOfMemory;
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+use crate::cipher::schedule;
 
 /// AES-128-CBC-ESSIV cipher state for fscrypt content blocks.
 ///
@@ -15,19 +21,18 @@ use sha2::{Digest, Sha256};
 /// derive the per-block CBC IV; the data unit then CBC-decrypts under
 /// the AES-128 content key.
 pub(super) struct Aes128CbcEssivCipher {
-    cbc: Aes128,
+    cbc: Box<Aes128>,
     /// Keyed with `SHA-256(content_key)` (32 bytes → AES-256-ECB).
-    essiv_inner: Aes256,
+    essiv_inner: Box<Aes256>,
 }
 
 impl Aes128CbcEssivCipher {
-    pub(super) fn new(content_key: &[u8; 16]) -> Self {
-        let salt = Sha256::digest(content_key);
-        let essiv_inner =
-            Aes256::new_from_slice(&salt).expect("32-byte SHA-256 digest is a valid AES-256 key");
-        let cbc = Aes128::new_from_slice(content_key)
-            .expect("16-byte content key is a valid AES-128 key");
-        Self { cbc, essiv_inner }
+    pub(super) fn new(content_key: &[u8]) -> Result<Self, OutOfMemory> {
+        let salt: Zeroizing<[u8; 32]> = Zeroizing::new(Sha256::digest(content_key).into());
+        Ok(Self {
+            cbc: schedule(content_key)?,
+            essiv_inner: schedule(&*salt)?,
+        })
     }
 
     /// Decrypt one fscrypt data unit in place. `unit.len()` must be a

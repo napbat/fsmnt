@@ -389,7 +389,7 @@ fn a_copy_of_a_disk_that_is_too_short_loses_its_last_extents() {
     let text = group(1, 1, &volume("v", VISIBLE, &[(4, &linear(0, 2))]));
     let mut image = super::support::Disk::new(0, &text).image();
     image.truncate(usize::try_from(extent(0, 4).expect("a place").offset + 100).expect("small"));
-    let member = super::support::read(image)
+    let member = super::support::read(&image)
         .expect("no error")
         .expect("a member");
     assert_eq!(

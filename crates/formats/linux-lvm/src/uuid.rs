@@ -52,9 +52,9 @@ impl Uuid {
         hash.to_be_bytes()
     }
 
-    /// Writes the characters without hyphens.
-    pub(crate) fn push_to(&self, out: &mut alloc::string::String) {
-        out.extend(self.0.iter().map(|&byte| char::from(byte)));
+    /// Returns the characters without hyphens.
+    pub(crate) fn chars(&self) -> impl Iterator<Item = char> {
+        self.0.iter().map(|&byte| char::from(byte))
     }
 }
 

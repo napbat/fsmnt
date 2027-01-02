@@ -5,7 +5,6 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use fsmnt_parser_core::block_map::{BlockMap, Mapping, ParityLayout, Place, SecondParity};
-use fsmnt_parser_core::io::Cursor;
 
 use crate::{Member, Result, volumes};
 
@@ -95,7 +94,7 @@ impl Superblock {
 
 pub(super) fn read(image: &[u8]) -> Result<Option<Member>> {
     let length = u64::try_from(image.len()).expect("a length");
-    Member::read(&mut Cursor::new(image), length, 512)
+    Member::read(&image, length, 512)
 }
 
 /// The members of an array without a missing one.

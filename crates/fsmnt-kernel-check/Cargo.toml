@@ -1,0 +1,24 @@
+[package]
+name = "fsmnt-kernel-check"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+description = "A kernel that opens volumes through fsmnt-drivers, to prove that a driver can"
+
+# On a host, the program is empty. So a build of the workspace adds no feature to
+# these crates, and they stay as a driver would use them.
+[target.'cfg(all(target_os = "none", target_arch = "x86_64"))'.dependencies]
+fsmnt-device = { workspace = true }
+fsmnt-driver-api = { workspace = true }
+fsmnt-drivers = { workspace = true, features = ["all"] }
+fsmnt-parser-core = { workspace = true }
+fsmnt-vfs = { workspace = true }
+# It has no other way to leave out the code for the SHA extension.
+sha2 = { workspace = true, features = ["force-soft"] }
+spin = { workspace = true }
+
+[lints]
+workspace = true

@@ -12,33 +12,25 @@
 //! Hole blocks (zero-filled by the underlying mapper) are NOT
 //! decrypted — kernel zero-fills holes before the crypto pass.
 
-use alloc::boxed::Box;
-
 use aes::Aes256;
-#[cfg(test)]
-use aes::cipher::BlockEncrypt;
-use aes::cipher::KeyInit;
-#[cfg(test)]
-use aes::cipher::generic_array::GenericArray;
-#[cfg(test)]
-use sha2::{Digest, Sha256};
 use sm4::Sm4;
-use xts_mode::Xts128;
 use zeroize::Zeroizing;
 
-use crate::adiantum::{ADIANTUM_KEY_SIZE, ADIANTUM_TWEAK_SIZE, AdiantumCipher};
+use crate::adiantum::AdiantumCipher;
 use crate::error::{FscryptError, Result};
 use crate::keyderive::derive_file_key;
 use crate::keystore::FscryptKeystore;
 use crate::params::FsParams;
 use crate::types::{
-    FSCRYPT_MODE_ADIANTUM, FSCRYPT_MODE_AES_128_CBC, FSCRYPT_MODE_AES_256_XTS,
-    FSCRYPT_MODE_SM4_XTS, FscryptPolicy, IvDerivation, mode_keysize,
+    FSCRYPT_MAX_KEY_SIZE, FSCRYPT_MODE_ADIANTUM, FSCRYPT_MODE_AES_128_CBC,
+    FSCRYPT_MODE_AES_256_XTS, FSCRYPT_MODE_SM4_XTS, FscryptPolicy, IvDerivation, mode_keysize,
 };
 
 mod essiv;
+mod xts;
 
 use essiv::Aes128CbcEssivCipher;
+use xts::Xts;
 
 /// Content cipher for one fscrypt-encrypted file, dispatching by mode.
 pub struct ContentCipher {
@@ -60,10 +52,10 @@ impl core::fmt::Debug for ContentCipher {
 }
 
 enum ContentCipherInner {
-    AesXts(Box<Xts128<Aes256>>),
-    Sm4Xts(Box<Xts128<Sm4>>),
-    Aes128CbcEssiv(Box<Aes128CbcEssivCipher>),
-    Adiantum(Box<AdiantumCipher>),
+    AesXts(Xts<Aes256>),
+    Sm4Xts(Xts<Sm4>),
+    Aes128CbcEssiv(Aes128CbcEssivCipher),
+    Adiantum(AdiantumCipher),
 }
 
 impl ContentCipher {
@@ -83,14 +75,11 @@ impl ContentCipher {
     /// # Errors
     ///
     /// Returns [`FscryptError::UnsupportedMode`] when `contents_mode`
-    /// names a cipher this crate does not implement, and
+    /// names a cipher this crate does not implement,
     /// [`FscryptError::InvalidPolicy`] when `key` is the wrong length
-    /// for the mode.
-    ///
-    /// # Panics
-    ///
-    /// The per-mode key installs cannot fail once the length check
-    /// above has passed, so their `expect`s are unreachable.
+    /// for the mode or `data_unit_size` is not a multiple of the 16-byte
+    /// cipher block, and [`FscryptError::OutOfMemory`] when there is no
+    /// memory for the key schedules.
     pub fn with_iv(
         policy: &FscryptPolicy,
         key: &[u8],
@@ -110,69 +99,40 @@ impl ContentCipher {
             });
         }
 
-        match policy.contents_mode {
-            FSCRYPT_MODE_AES_256_XTS => {
-                let cipher_1 =
-                    Aes256::new_from_slice(&key[..32]).expect("first half is a valid AES-256 key");
-                let cipher_2 =
-                    Aes256::new_from_slice(&key[32..]).expect("second half is a valid AES-256 key");
-                Ok(Self {
-                    inner: ContentCipherInner::AesXts(Box::new(Xts128::<Aes256>::new(
-                        cipher_1, cipher_2,
-                    ))),
-                    iv,
-                    data_unit_size,
-                })
-            }
-            FSCRYPT_MODE_SM4_XTS => {
-                // SM4-XTS uses two SM4-128 keys (k1 || k2). Same XTS
-                // tweak shape as AES-256-XTS — only the inner block
-                // cipher swaps; `xts-mode::Xts128` is generic over the
-                // underlying `BlockEncrypt + BlockDecrypt + BlockCipher`
-                // type with a 16-byte block, which SM4 satisfies.
-                let cipher_1 =
-                    Sm4::new_from_slice(&key[..16]).expect("first half is a valid SM4 key");
-                let cipher_2 =
-                    Sm4::new_from_slice(&key[16..]).expect("second half is a valid SM4 key");
-                Ok(Self {
-                    inner: ContentCipherInner::Sm4Xts(Box::new(Xts128::<Sm4>::new(
-                        cipher_1, cipher_2,
-                    ))),
-                    iv,
-                    data_unit_size,
-                })
-            }
-            FSCRYPT_MODE_AES_128_CBC => {
-                // validate_supported pairs AES-128-CBC only with AES-128-CTS
-                // and only without DIRECT_KEY (DIRECT_KEY requires Adiantum).
-                // The IvDerivation reaching here is therefore PerFileBlockIndex
-                // (default) — IV_INO_LBLK_* is rejected by validate_supported.
-                let mut k = Zeroizing::new([0u8; 16]);
-                k.copy_from_slice(key);
-                Ok(Self {
-                    inner: ContentCipherInner::Aes128CbcEssiv(Box::new(Aes128CbcEssivCipher::new(
-                        &k,
-                    ))),
-                    iv,
-                    data_unit_size,
-                })
-            }
-            FSCRYPT_MODE_ADIANTUM => {
-                let mut k = Zeroizing::new([0u8; ADIANTUM_KEY_SIZE]);
-                k.copy_from_slice(key);
-                Ok(Self {
-                    inner: ContentCipherInner::Adiantum(Box::new(AdiantumCipher::new(&k))),
-                    iv,
-                    data_unit_size,
-                })
-            }
-            other => Err(FscryptError::UnsupportedMode {
+        if data_unit_size == 0 || !data_unit_size.is_multiple_of(16) {
+            return Err(FscryptError::InvalidPolicy {
                 inode: 0,
-                contents: other,
-                filenames: policy.filenames_mode,
-                flags: policy.flags,
-            }),
+                reason: "data unit size is not a multiple of the cipher block",
+            });
         }
+
+        let inner = match policy.contents_mode {
+            FSCRYPT_MODE_AES_256_XTS => ContentCipherInner::AesXts(Xts::new(key)?),
+            // SM4-XTS uses two SM4-128 keys (k1 || k2), and the same
+            // tweak shape as AES-256-XTS.
+            FSCRYPT_MODE_SM4_XTS => ContentCipherInner::Sm4Xts(Xts::new(key)?),
+            // validate_supported pairs AES-128-CBC only with AES-128-CTS
+            // and only without DIRECT_KEY (DIRECT_KEY requires Adiantum).
+            // The IvDerivation reaching here is therefore PerFileBlockIndex
+            // (default) — IV_INO_LBLK_* is rejected by validate_supported.
+            FSCRYPT_MODE_AES_128_CBC => {
+                ContentCipherInner::Aes128CbcEssiv(Aes128CbcEssivCipher::new(key)?)
+            }
+            FSCRYPT_MODE_ADIANTUM => ContentCipherInner::Adiantum(AdiantumCipher::new(key)?),
+            other => {
+                return Err(FscryptError::UnsupportedMode {
+                    inode: 0,
+                    contents: other,
+                    filenames: policy.filenames_mode,
+                    flags: policy.flags,
+                });
+            }
+        };
+        Ok(Self {
+            inner,
+            iv,
+            data_unit_size,
+        })
     }
 
     /// Decrypt one filesystem block in place using the given logical
@@ -187,18 +147,13 @@ impl ContentCipher {
     /// `block_index * (block.len() / data_unit_size) + i` driving each
     /// chunk's tweak.
     ///
+    /// It needs no allocation.
+    ///
     /// # Errors
     ///
     /// Returns [`FscryptError::InvalidPolicy`] when `block.len()` is not
-    /// a multiple of the data-unit size, when AES-128-CBC-ESSIV is
-    /// handed a data-unit size that is not a multiple of the AES block,
-    /// or when the absolute data-unit index would overflow.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the absolute data-unit index exceeds `u64::MAX` — which
-    /// needs a file larger than 2^64 data units, beyond any filesystem
-    /// fscrypt runs on.
+    /// a multiple of the data-unit size, or when the absolute data-unit
+    /// index does not fit the 64 bits that an IV has for it.
     pub fn decrypt_block(&self, block: &mut [u8], block_index: u128) -> Result<()> {
         if !block.len().is_multiple_of(self.data_unit_size) {
             return Err(FscryptError::InvalidPolicy {
@@ -206,95 +161,36 @@ impl ContentCipher {
                 reason: "encrypted block length is not a multiple of the data unit size",
             });
         }
-        let units_per_block = block.len() / self.data_unit_size;
-        let first_unit_index = block_index.checked_mul(units_per_block as u128).ok_or(
-            FscryptError::InvalidPolicy {
+        let units_per_block = (block.len() / self.data_unit_size) as u64;
+        let first_unit = u64::try_from(block_index)
+            .ok()
+            .and_then(|index| index.checked_mul(units_per_block))
+            .filter(|first| first.checked_add(units_per_block).is_some())
+            .ok_or(FscryptError::InvalidPolicy {
                 inode: 0,
-                reason: "data-unit index overflows u128",
-            },
-        )?;
+                reason: "data-unit index does not fit 64 bits",
+            })?;
 
-        match &self.inner {
-            ContentCipherInner::AesXts(xts) => {
-                // `xts-mode::decrypt_area` walks `block` in
-                // `data_unit_size`-byte chunks, calling `get_tweak_fn`
-                // with `first_unit_index + i` per chunk — exactly the
-                // absolute unit index we want feeding the IV.
-                xts.decrypt_area(
-                    block,
-                    self.data_unit_size,
-                    first_unit_index,
-                    |unit_idx: u128| {
-                        let abs_unit = u64::try_from(unit_idx)
-                            .expect("absolute unit index fits in u64 for any real-world file");
-                        self.iv.xts_tweak(abs_unit)
-                    },
-                );
-                Ok(())
-            }
-            ContentCipherInner::Sm4Xts(xts) => {
-                // Mirrors the AES-XTS path verbatim — `xts-mode` walks
-                // `block` in `data_unit_size`-byte chunks calling the
-                // tweak callback with `first_unit_index + i` per chunk,
-                // i.e. the absolute unit index. SM4-XTS uses the same
-                // little-endian-u64 tweak as AES-256-XTS.
-                xts.decrypt_area(
-                    block,
-                    self.data_unit_size,
-                    first_unit_index,
-                    |unit_idx: u128| {
-                        let abs_unit = u64::try_from(unit_idx)
-                            .expect("absolute unit index fits in u64 for any real-world file");
-                        self.iv.xts_tweak(abs_unit)
-                    },
-                );
-                Ok(())
-            }
-            ContentCipherInner::Aes128CbcEssiv(cipher) => {
-                if !self.data_unit_size.is_multiple_of(16) {
-                    return Err(FscryptError::InvalidPolicy {
-                        inode: 0,
-                        reason: "AES-128-CBC-ESSIV data unit size must be a multiple of 16",
-                    });
+        for (index, unit) in (first_unit..).zip(block.chunks_exact_mut(self.data_unit_size)) {
+            // The tweaks and IVs are views of the kernel's `union fscrypt_iv`
+            // for the absolute index of the unit: 32 bytes for Adiantum, and
+            // the low 16 bytes for the others.
+            match &self.inner {
+                ContentCipherInner::AesXts(cipher) => {
+                    cipher.decrypt_unit(unit, self.iv.xts_tweak(index));
                 }
-                for i in 0..units_per_block {
-                    let abs_unit = first_unit_index
-                        .checked_add(i as u128)
-                        .expect("unit index in-range for any real-world file");
-                    let abs_unit =
-                        u64::try_from(abs_unit).expect("absolute unit index fits in u64");
-                    // ESSIV plain_iv = kernel `union fscrypt_iv` low 16 bytes
-                    // (`fscrypt_generate_iv` writes lblk_le8 at offset 0;
-                    // bytes 8..16 stay zero for AES-128-CBC because
-                    // validate_supported rejects DIRECT_KEY here, so the
-                    // nonce-bearing IV variant cannot reach this arm).
-                    let plain_iv = self.iv.xts_tweak(abs_unit);
-                    let start = i * self.data_unit_size;
-                    cipher.decrypt_unit(&mut block[start..start + self.data_unit_size], plain_iv);
+                ContentCipherInner::Sm4Xts(cipher) => {
+                    cipher.decrypt_unit(unit, self.iv.xts_tweak(index));
                 }
-                Ok(())
-            }
-            ContentCipherInner::Adiantum(cipher) => {
-                for i in 0..units_per_block {
-                    let abs_unit = first_unit_index
-                        .checked_add(i as u128)
-                        .expect("unit index in-range for any real-world file");
-                    let abs_unit =
-                        u64::try_from(abs_unit).expect("absolute unit index fits in u64");
-                    // Adiantum's 32-byte tweak == kernel `union fscrypt_iv`
-                    // raw view: bytes 0..8 = lblk_le8, bytes 8..24 = ci_nonce
-                    // (only under DIRECT_KEY; otherwise zero), bytes 24..32
-                    // always zero.
-                    let adi_tweak: [u8; ADIANTUM_TWEAK_SIZE] = self.iv.full_iv(abs_unit);
-                    let start = i * self.data_unit_size;
-                    cipher.decrypt_in_place(
-                        &adi_tweak,
-                        &mut block[start..start + self.data_unit_size],
-                    )?;
+                ContentCipherInner::Aes128CbcEssiv(cipher) => {
+                    cipher.decrypt_unit(unit, self.iv.xts_tweak(index));
                 }
-                Ok(())
+                ContentCipherInner::Adiantum(cipher) => {
+                    cipher.decrypt_in_place(&self.iv.full_iv(index), unit)?;
+                }
             }
         }
+        Ok(())
     }
 }
 
@@ -331,9 +227,9 @@ pub fn data_unit_size(policy: &FscryptPolicy, block_size: u32) -> usize {
 /// Returns [`FscryptError::UnsupportedMode`] for a policy outside the
 /// supported matrix, [`FscryptError::MissingKey`] when no master key is
 /// registered for it, [`FscryptError::KeyUnwrapFailed`] when a
-/// hardware-wrapped key will not unwrap, and
+/// hardware-wrapped key will not unwrap,
 /// [`FscryptError::InvalidPolicy`] when the derived key length does not
-/// match the mode.
+/// match the mode, and [`FscryptError::OutOfMemory`].
 pub fn build_content_cipher(
     keys: &FscryptKeystore,
     policy: &FscryptPolicy,
@@ -346,13 +242,20 @@ pub fn build_content_cipher(
         params.block_size_log2(),
         params.has_stable_inodes,
     )?;
-    let (key, iv) = derive_file_key(keys, policy, inode_number, params, policy.contents_mode)?;
-    ContentCipher::with_iv(policy, &key, iv, data_unit_size(policy, params.block_size))
+    let mut key = Zeroizing::new([0; FSCRYPT_MAX_KEY_SIZE]);
+    let mode = policy.contents_mode;
+    let (key, iv) = derive_file_key(keys, policy, inode_number, params, mode, &mut key)?;
+    ContentCipher::with_iv(policy, key, iv, data_unit_size(policy, params.block_size))
 }
 
 #[cfg(test)]
 mod tests {
     use alloc::vec;
+
+    use aes::cipher::generic_array::GenericArray;
+    use aes::cipher::{BlockEncrypt, KeyInit};
+    use sha2::{Digest, Sha256};
+    use xts_mode::Xts128;
 
     use super::*;
     use crate::types::{FscryptKeyIdentifier, FscryptPolicyKind};

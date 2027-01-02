@@ -1,13 +1,13 @@
 //! Finds the places of the private header through the partition table.
 
-use alloc::vec;
 use alloc::vec::Vec;
 
-use fsmnt_parser_core::io::{Read, Seek};
+use fsmnt_parser_core::io::ReadAt;
+use fsmnt_parser_core::memory::{try_collect, try_zeroed};
 use fsmnt_parser_core::partition::{GptHeader, GptPartitionEntry, Mbr, MbrPartitionEntry};
 
 use crate::error::Result;
-use crate::field::{BLOCK, read_at, read_block};
+use crate::field::{BLOCK, Block, read_block};
 
 /// The MBR type of each partition of a dynamic disk.
 const MBR_TYPE_LDM: u8 = 0x42;
@@ -38,34 +38,36 @@ pub(crate) struct Places {
 
 /// Returns the places of the private header, or `None` if the partition table is
 /// not the one of a dynamic disk.
-pub(crate) fn private_headers<R: Read + Seek>(
-    reader: &mut R,
+pub(crate) fn private_headers(
+    source: &(impl ReadAt + ?Sized),
     length: u64,
     sector_size: u64,
+    block: &mut Block,
 ) -> Result<Option<Places>> {
     if length < BLOCK as u64 {
         return Ok(None);
     }
-    let sector = read_block(reader, 0)?;
-    let Some(mbr) = Mbr::from_bytes(&sector).filter(|mbr| mbr.is_valid()) else {
+    let sector = read_block(source, 0, block)?;
+    let Some(mbr) = Mbr::from_bytes(sector).filter(|mbr| mbr.is_valid()) else {
         return Ok(None);
     };
-    let mut places = if mbr
+    let offsets = |sectors: [Option<u64>; 3]| {
+        let sectors = sectors.into_iter().flatten();
+        let offsets = sectors.filter_map(|sector| sector.checked_mul(sector_size));
+        try_collect(offsets.filter(|&offset| fits(offset, BLOCK as u64, length)))
+    };
+    let places = if mbr
         .partitions
         .iter()
         .any(|entry| entry.partition_type == MBR_TYPE_LDM)
     {
         let last = (length / sector_size).saturating_sub(1);
         Places {
-            offsets: [
+            offsets: offsets([
                 Some(MBR_HEADER_SECTOR),
                 Some(last),
                 last.checked_sub(LAST_HEADER - MIDDLE_HEADER),
-            ]
-            .into_iter()
-            .flatten()
-            .filter_map(|lba| lba.checked_mul(sector_size))
-            .collect(),
+            ])?,
             certain: false,
         }
     } else if mbr
@@ -73,31 +75,25 @@ pub(crate) fn private_headers<R: Read + Seek>(
         .iter()
         .any(MbrPartitionEntry::is_gpt_protective)
     {
-        let Some((first, last)) = metadata_partition(reader, length, sector_size)? else {
+        let Some((first, last)) = metadata_partition(source, length, sector_size, block)? else {
             return Ok(None);
         };
         Places {
-            offsets: [Some(last), first.checked_add(MIDDLE_HEADER)]
-                .into_iter()
-                .flatten()
-                .filter_map(|lba| lba.checked_mul(sector_size))
-                .collect(),
+            offsets: offsets([Some(last), first.checked_add(MIDDLE_HEADER), None])?,
             certain: true,
         }
     } else {
         return Ok(None);
     };
-    places
-        .offsets
-        .retain(|&offset| fits(offset, BLOCK as u64, length));
     Ok(Some(places))
 }
 
 /// Returns the first and the last sector of the partition with the private region.
-fn metadata_partition<R: Read + Seek>(
-    reader: &mut R,
+fn metadata_partition(
+    source: &(impl ReadAt + ?Sized),
     length: u64,
     sector_size: u64,
+    block: &mut Block,
 ) -> Result<Option<(u64, u64)>> {
     // The second header is a backup in the last sector.
     let backup = (length / sector_size).saturating_sub(1) * sector_size;
@@ -105,8 +101,8 @@ fn metadata_partition<R: Read + Seek>(
         if !fits(offset, BLOCK as u64, length) {
             continue;
         }
-        let sector = read_block(reader, offset)?;
-        let Some(header) = GptHeader::from_bytes(&sector)
+        let sector = read_block(source, offset, block)?;
+        let Some(header) = GptHeader::from_bytes(sector)
             .filter(|header| header.is_valid() && header.has_plausible_entry_array())
         else {
             continue;
@@ -127,8 +123,8 @@ fn metadata_partition<R: Read + Seek>(
         else {
             continue;
         };
-        let mut entries = vec![0; array_length];
-        read_at(reader, array_offset, &mut entries)?;
+        let mut entries = try_zeroed(array_length)?;
+        source.read_exact_at(array_offset, &mut entries)?;
         return Ok(entries
             .chunks_exact(entry_size)
             .filter_map(GptPartitionEntry::from_bytes)

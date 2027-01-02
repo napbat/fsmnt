@@ -3,7 +3,7 @@
 //! `testdata/gen-fixtures.sh` gets the images. A test skips itself without them.
 
 use fsmnt_parser_core::block_map::{ManagedVolume, Mapping, ParityLayout, Place};
-use fsmnt_testkit::{Cursor, read_optional_fixture};
+use fsmnt_testkit::read_optional_fixture;
 use nt_ldm::{DatabaseState, Member, VolumeKind, unsupported_volumes, volumes};
 
 const TEXT: &[u8] = b"Filesystem test";
@@ -27,12 +27,11 @@ impl Disks {
                 return None;
             };
             let length = image.len() as u64;
-            let mut reader = Cursor::new(image);
-            let member = Member::read(&mut reader, length, 512)
+            let member = Member::read(&image, length, 512)
                 .expect("valid metadata")
                 .expect("a dynamic disk");
             assert_eq!(member.state(), DatabaseState::Clean);
-            images.push(reader.into_inner());
+            images.push(image);
             members.push(member);
         }
         Some(Self { images, members })

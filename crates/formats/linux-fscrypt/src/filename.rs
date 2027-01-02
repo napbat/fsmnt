@@ -6,12 +6,15 @@
 //! (flags & 0x03)` (with a minimum of 16 bytes); after decrypting, the
 //! trailing NUL pad is stripped.
 
-use zeroize::Zeroizing;
+use alloc::boxed::Box;
 
 use aes::{Aes128, Aes256};
+use fsmnt_parser_core::memory::OutOfMemory;
 use sm4::Sm4;
+use zeroize::Zeroizing;
 
 use crate::adiantum::{ADIANTUM_TWEAK_SIZE, AdiantumCipher};
+use crate::cipher::schedule;
 use crate::cts;
 use crate::error::{FscryptError, Result};
 use crate::hctr2::{HCTR2_TWEAK_SIZE, Hctr2Cipher};
@@ -19,8 +22,9 @@ use crate::keyderive::derive_file_key;
 use crate::keystore::FscryptKeystore;
 use crate::params::FsParams;
 use crate::types::{
-    FSCRYPT_MODE_ADIANTUM, FSCRYPT_MODE_AES_128_CTS, FSCRYPT_MODE_AES_256_CTS,
-    FSCRYPT_MODE_AES_256_HCTR2, FSCRYPT_MODE_SM4_CTS, FscryptPolicy, IvDerivation, mode_keysize,
+    FSCRYPT_MAX_KEY_SIZE, FSCRYPT_MODE_ADIANTUM, FSCRYPT_MODE_AES_128_CTS,
+    FSCRYPT_MODE_AES_256_CTS, FSCRYPT_MODE_AES_256_HCTR2, FSCRYPT_MODE_SM4_CTS, FscryptPolicy,
+    IvDerivation, mode_keysize,
 };
 
 /// Decrypt a single AES-256-CTS dirent ciphertext name with the given
@@ -37,8 +41,8 @@ fn decrypt_name(filenames_key: &[u8; 32], ciphertext: &[u8]) -> Result<alloc::ve
 
 /// Typed cipher for fscrypt filename / symlink-target decryption.
 ///
-/// Wraps the 32-byte filenames key together with cipher dispatch and an
-/// IV-derivation strategy. Default policies use `PerFileBlockIndex` which
+/// Holds the key schedule of the filenames key together with cipher dispatch
+/// and an IV-derivation strategy. Default policies use `PerFileBlockIndex` which
 /// resolves to a zero IV at `lblk=0` (matching the kernel's
 /// `fscrypt_generate_iv(0, ci)` for filenames). `IV_INO_LBLK_*` policies
 /// produce a non-zero IV derived from the parent inode number, mirroring
@@ -58,12 +62,11 @@ impl core::fmt::Debug for FilenameCipher {
 }
 
 enum FilenameCipherInner {
-    AesCts256(Zeroizing<[u8; 32]>),
-    AesCts128(Zeroizing<[u8; 16]>),
-    Sm4Cts(Zeroizing<[u8; 16]>),
-    // Boxed to avoid a large_enum_variant warning: AdiantumCipher is ~1168 bytes.
-    Adiantum(alloc::boxed::Box<AdiantumCipher>),
-    Hctr2(alloc::boxed::Box<Hctr2Cipher>),
+    AesCts256(Box<Aes256>),
+    AesCts128(Box<Aes128>),
+    Sm4Cts(Box<Sm4>),
+    Adiantum(AdiantumCipher),
+    Hctr2(Hctr2Cipher),
 }
 
 impl FilenameCipher {
@@ -77,9 +80,11 @@ impl FilenameCipher {
     /// # Errors
     ///
     /// Returns [`FscryptError::UnsupportedMode`] when `filenames_mode`
-    /// names a cipher this crate does not implement, and
+    /// names a cipher this crate does not implement,
     /// [`FscryptError::InvalidPolicy`] when `key` is the wrong length
-    /// for the mode — a mismatch is reported rather than a panic.
+    /// for the mode — a mismatch is reported rather than a panic — and
+    /// [`FscryptError::OutOfMemory`] when there is no memory for the key
+    /// schedule.
     pub fn new(policy: &FscryptPolicy, key: &[u8], iv: IvDerivation) -> Result<Self> {
         let want = mode_keysize(policy.filenames_mode).ok_or(FscryptError::UnsupportedMode {
             inode: 0,
@@ -95,40 +100,18 @@ impl FilenameCipher {
         }
 
         let inner = match policy.filenames_mode {
-            FSCRYPT_MODE_AES_256_CTS => {
-                let mut k = Zeroizing::new([0u8; 32]);
-                k.copy_from_slice(key);
-                FilenameCipherInner::AesCts256(k)
-            }
-            FSCRYPT_MODE_AES_128_CTS => {
-                let mut k = Zeroizing::new([0u8; 16]);
-                k.copy_from_slice(key);
-                FilenameCipherInner::AesCts128(k)
-            }
-            FSCRYPT_MODE_SM4_CTS => {
-                // SM4-CBC-CTS: same CS3 wrapper as AES-256-CTS, just with
-                // a 16-byte SM4 key. `cts::decrypt_cs3` is generic over the
-                // inner block cipher; SM4 plugs in via `Sm4` from the
-                // RustCrypto `sm4` crate.
-                let mut k = Zeroizing::new([0u8; 16]);
-                k.copy_from_slice(key);
-                FilenameCipherInner::Sm4Cts(k)
-            }
-            FSCRYPT_MODE_ADIANTUM => {
-                let mut k = Zeroizing::new([0u8; 32]);
-                k.copy_from_slice(key);
-                FilenameCipherInner::Adiantum(alloc::boxed::Box::new(AdiantumCipher::new(&k)))
-            }
-            FSCRYPT_MODE_AES_256_HCTR2 => {
-                // Kernel `fscrypt_valid_enc_modes_v2` (lines 84-86) only
-                // accepts HCTR2 as the **filenames** mode, paired with
-                // AES-256-XTS contents. The 32-byte key derived via the
-                // standard per-file KDF is the AES-256 key for the inner
-                // block cipher / XCTR keystream.
-                let mut k = Zeroizing::new([0u8; 32]);
-                k.copy_from_slice(key);
-                FilenameCipherInner::Hctr2(alloc::boxed::Box::new(Hctr2Cipher::new(&k)))
-            }
+            FSCRYPT_MODE_AES_256_CTS => FilenameCipherInner::AesCts256(schedule(key)?),
+            FSCRYPT_MODE_AES_128_CTS => FilenameCipherInner::AesCts128(schedule(key)?),
+            // SM4-CBC-CTS: same CS3 wrapper as AES-256-CTS, just with
+            // a 16-byte SM4 key.
+            FSCRYPT_MODE_SM4_CTS => FilenameCipherInner::Sm4Cts(schedule(key)?),
+            FSCRYPT_MODE_ADIANTUM => FilenameCipherInner::Adiantum(AdiantumCipher::new(key)?),
+            // Kernel `fscrypt_valid_enc_modes_v2` (lines 84-86) only
+            // accepts HCTR2 as the **filenames** mode, paired with
+            // AES-256-XTS contents. The 32-byte key derived via the
+            // standard per-file KDF is the AES-256 key for the inner
+            // block cipher / XCTR keystream.
+            FSCRYPT_MODE_AES_256_HCTR2 => FilenameCipherInner::Hctr2(Hctr2Cipher::new(key)?),
             other => {
                 return Err(FscryptError::UnsupportedMode {
                     inode: 0,
@@ -151,7 +134,8 @@ impl FilenameCipher {
     ///
     /// Returns [`FscryptError::InvalidPolicy`] when `on_disk` is shorter
     /// than the cipher's minimum ciphertext (one 16-byte block for the
-    /// CTS modes, one block for the wide-block modes).
+    /// CTS modes, one block for the wide-block modes), and
+    /// [`FscryptError::OutOfMemory`] when `out` cannot grow.
     pub fn decrypt_name_into(&self, on_disk: &[u8], out: &mut alloc::vec::Vec<u8>) -> Result<()> {
         out.clear();
         // Kernel `fscrypt_fname_encrypt` calls `fscrypt_generate_iv(0, ci)`;
@@ -160,16 +144,17 @@ impl FilenameCipher {
         // bytes.
         let iv = self.iv.xts_tweak(0);
         match &self.inner {
-            FilenameCipherInner::AesCts256(k) => {
-                cts::decrypt_cs3_into::<Aes256>(&**k, &iv, on_disk, out)?;
+            FilenameCipherInner::AesCts256(cipher) => {
+                cts::decrypt_cs3_into(&**cipher, &iv, on_disk, out)?;
             }
-            FilenameCipherInner::AesCts128(k) => {
-                cts::decrypt_cs3_into::<Aes128>(&**k, &iv, on_disk, out)?;
+            FilenameCipherInner::AesCts128(cipher) => {
+                cts::decrypt_cs3_into(&**cipher, &iv, on_disk, out)?;
             }
-            FilenameCipherInner::Sm4Cts(k) => {
-                cts::decrypt_cs3_into::<Sm4>(&**k, &iv, on_disk, out)?;
+            FilenameCipherInner::Sm4Cts(cipher) => {
+                cts::decrypt_cs3_into(&**cipher, &iv, on_disk, out)?;
             }
             FilenameCipherInner::Adiantum(cipher) => {
+                out.try_reserve(on_disk.len()).map_err(OutOfMemory::from)?;
                 out.extend_from_slice(on_disk);
                 // Adiantum's 32-byte tweak == kernel `union fscrypt_iv`
                 // raw view at lblk=0. For DIRECT_KEY this carries the
@@ -179,6 +164,7 @@ impl FilenameCipher {
                 cipher.decrypt_in_place(&adi_tweak, out)?;
             }
             FilenameCipherInner::Hctr2(cipher) => {
+                out.try_reserve(on_disk.len()).map_err(OutOfMemory::from)?;
                 out.extend_from_slice(on_disk);
                 // HCTR2's 32-byte tweak (`TWEAK_SIZE` in kernel
                 // `crypto/hctr2.c`) is the same `union fscrypt_iv` raw
@@ -203,7 +189,7 @@ impl FilenameCipher {
     ///
     /// As [`FilenameCipher::decrypt_name_into`].
     pub fn decrypt_name(&self, on_disk: &[u8]) -> Result<alloc::vec::Vec<u8>> {
-        let mut out = alloc::vec::Vec::with_capacity(on_disk.len());
+        let mut out = alloc::vec::Vec::new();
         self.decrypt_name_into(on_disk, &mut out)?;
         Ok(out)
     }
@@ -222,9 +208,9 @@ impl FilenameCipher {
 /// Returns [`FscryptError::UnsupportedMode`] for a policy outside the
 /// supported matrix, [`FscryptError::MissingKey`] when no master key is
 /// registered for it, [`FscryptError::KeyUnwrapFailed`] when a
-/// hardware-wrapped key will not unwrap, and
+/// hardware-wrapped key will not unwrap,
 /// [`FscryptError::InvalidPolicy`] when the derived key length does not
-/// match the mode.
+/// match the mode, and [`FscryptError::OutOfMemory`].
 pub fn build_filename_cipher(
     keys: &FscryptKeystore,
     policy: &FscryptPolicy,
@@ -237,8 +223,10 @@ pub fn build_filename_cipher(
         params.block_size_log2(),
         params.has_stable_inodes,
     )?;
-    let (raw_key, iv) = derive_file_key(keys, policy, inode_number, params, policy.filenames_mode)?;
-    FilenameCipher::new(policy, &raw_key, iv)
+    let mut key = Zeroizing::new([0; FSCRYPT_MAX_KEY_SIZE]);
+    let mode = policy.filenames_mode;
+    let (key, iv) = derive_file_key(keys, policy, inode_number, params, mode, &mut key)?;
+    FilenameCipher::new(policy, key, iv)
 }
 
 #[cfg(test)]

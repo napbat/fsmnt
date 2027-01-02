@@ -7,10 +7,9 @@
 //! [`crate::policy::validate_supported`] first — the `expect`s below
 //! rest on the guarantees it establishes.
 
-use alloc::string::String;
-use alloc::vec::Vec;
+use core::fmt;
 
-use zeroize::Zeroizing;
+use fsmnt_parser_core::memory::try_format;
 
 use crate::error::{FscryptError, Result};
 use crate::keystore::FscryptKeystore;
@@ -19,10 +18,14 @@ use crate::policy::{
     FSCRYPT_POLICY_FLAG_DIRECT_KEY, FSCRYPT_POLICY_FLAG_IV_INO_LBLK_32,
     FSCRYPT_POLICY_FLAG_IV_INO_LBLK_64,
 };
-use crate::types::{FscryptPolicy, FscryptPolicyKind, IvDerivation, mode_keysize};
+use crate::types::{
+    FSCRYPT_MAX_KEY_SIZE, FscryptMasterKey, FscryptPolicy, FscryptPolicyKind, IvDerivation,
+    mode_keysize,
+};
 use crate::{dirhash, kdf};
 
-/// Derive the key and IV strategy for one object under `policy`.
+/// Derive the key and IV strategy for one object under `policy`. The key is
+/// the start of `output`.
 ///
 /// `mode` is the policy's `contents_mode` or `filenames_mode` — the
 /// derivation is otherwise identical, matching the kernel, which runs
@@ -31,26 +34,36 @@ use crate::{dirhash, kdf};
 ///
 /// `inode_number` anchors the object: for `IV_INO_LBLK_*` it feeds the
 /// IV, and everywhere else it is error context only.
-pub(crate) fn derive_file_key(
+pub(crate) fn derive_file_key<'o>(
     keys: &FscryptKeystore,
     policy: &FscryptPolicy,
     inode_number: u32,
     params: &FsParams,
     mode: u8,
-) -> Result<(Zeroizing<Vec<u8>>, IvDerivation)> {
+    output: &'o mut [u8; FSCRYPT_MAX_KEY_SIZE],
+) -> Result<(&'o [u8], IvDerivation)> {
     // `validate_supported` rejects any mode outside SUPPORTED_PAIRS, so
     // `mode_keysize` is guaranteed to answer here. The length check on
-    // the derived buffer happens in the cipher constructor.
+    // the derived key happens in the cipher constructor.
     let key_size = mode_keysize(mode).expect("validate_supported guarantees a known mode");
+    let output = &mut output[..key_size];
 
-    let iv64 = policy.flags & FSCRYPT_POLICY_FLAG_IV_INO_LBLK_64 != 0;
-    let iv32 = policy.flags & FSCRYPT_POLICY_FLAG_IV_INO_LBLK_32 != 0;
-    let direct = policy.flags & FSCRYPT_POLICY_FLAG_DIRECT_KEY != 0;
+    if policy.kind == FscryptPolicyKind::V1 {
+        let descriptor = policy.key_descriptor.expect("v1 policy carries descriptor");
+        let key = keys
+            .get_v1(descriptor)
+            .ok_or_else(|| missing_key(inode_number, policy, &descriptor.0))?;
+        kdf::v1::derive(key, &policy.nonce, output)?;
+        return Ok((output, IvDerivation::PerFileBlockIndex));
+    }
 
-    // The derivation buffer lives in `Zeroizing` so it is scrubbed when
-    // the caller drops it, whether or not the cipher constructor
-    // succeeded in copying the bytes into its own fixed-size state.
-    if direct {
+    let id = policy.key_identifier.expect("v2 policy carries identifier");
+    let key: &FscryptMasterKey = keys
+        .get_v2(&id)?
+        .ok_or_else(|| missing_key(inode_number, policy, &id.0))?;
+    // `validate_supported` allows at most one of these flags, and none of
+    // them on a v1 policy.
+    let iv = if policy.flags & FSCRYPT_POLICY_FLAG_DIRECT_KEY != 0 {
         // `validate_supported` has restricted DIRECT_KEY to v2 +
         // (Adiantum, Adiantum). Mirror kernel
         // `setup_per_mode_enc_key(HKDF_CONTEXT_DIRECT_KEY,
@@ -58,74 +71,46 @@ pub(crate) fn derive_file_key(
         // UUID. The per-file nonce enters via the IV
         // (`fscrypt_generate_iv` writes ci_nonce into bytes 8..24),
         // not the key derivation.
-        let id = policy.key_identifier.expect("v2 policy carries identifier");
-        let mk = keys
-            .get_v2(&id)?
-            .ok_or_else(|| missing_key(inode_number, policy, &id.0))?;
-        let key_bytes = kdf::v2::derive_direct_key(mk, mode, key_size);
-        let iv = IvDerivation::DirectKey {
+        kdf::v2::derive_direct_key(key, mode, output);
+        IvDerivation::DirectKey {
             nonce: policy.nonce,
-        };
-        return Ok((Zeroizing::new(key_bytes), iv));
-    }
-
-    if iv64 || iv32 {
-        // v2 is guaranteed by `validate_supported` for either flag. Look
-        // up the master key by identifier and derive a per-mode-per-FS
-        // key whose HKDF info is `mode_num || fs_uuid`.
-        let id = policy.key_identifier.expect("v2 policy carries identifier");
-        let mk = keys
-            .get_v2(&id)?
-            .ok_or_else(|| missing_key(inode_number, policy, &id.0))?;
-        let key_bytes = if iv64 {
-            kdf::v2::derive_iv_ino_lblk_64_key(mk, mode, &params.uuid, key_size)
-        } else {
-            kdf::v2::derive_iv_ino_lblk_32_key(mk, mode, &params.uuid, key_size)
-        };
-        let iv = if iv64 {
-            IvDerivation::InoLblk64 { inode_number }
-        } else {
-            let ino_hash_key = kdf::v2::derive_inode_hash_key(mk);
-            let hashed_ino = dirhash::inode_hash_low32(&ino_hash_key, inode_number);
-            IvDerivation::InoLblk32 { hashed_ino }
-        };
-        return Ok((Zeroizing::new(key_bytes), iv));
-    }
-
-    let key_bytes = match policy.kind {
-        FscryptPolicyKind::V1 => {
-            let desc = policy.key_descriptor.expect("v1 policy carries descriptor");
-            let mk = keys
-                .get_v1(desc)
-                .ok_or_else(|| missing_key(inode_number, policy, &desc.0))?;
-            kdf::v1::derive(mk, &policy.nonce, key_size)?
         }
-        FscryptPolicyKind::V2 => {
-            let id = policy.key_identifier.expect("v2 policy carries identifier");
-            let mk = keys
-                .get_v2(&id)?
-                .ok_or_else(|| missing_key(inode_number, policy, &id.0))?;
-            kdf::v2::derive(mk, kdf::v2::ctx::PER_FILE_ENC_KEY, &policy.nonce, key_size)
+    } else if policy.flags & FSCRYPT_POLICY_FLAG_IV_INO_LBLK_64 != 0 {
+        // A per-mode-per-FS key whose HKDF info is `mode_num || fs_uuid`.
+        kdf::v2::derive_iv_ino_lblk_64_key(key, mode, &params.uuid, output);
+        IvDerivation::InoLblk64 { inode_number }
+    } else if policy.flags & FSCRYPT_POLICY_FLAG_IV_INO_LBLK_32 != 0 {
+        kdf::v2::derive_iv_ino_lblk_32_key(key, mode, &params.uuid, output);
+        let hash_key = kdf::v2::derive_inode_hash_key(key);
+        IvDerivation::InoLblk32 {
+            hashed_ino: dirhash::inode_hash_low32(&hash_key, inode_number),
         }
+    } else {
+        kdf::v2::derive(key, kdf::v2::ctx::PER_FILE_ENC_KEY, &policy.nonce, output);
+        IvDerivation::PerFileBlockIndex
     };
-    Ok((Zeroizing::new(key_bytes), IvDerivation::PerFileBlockIndex))
+    Ok((output, iv))
 }
 
 /// Build the "no key registered" error for a descriptor or identifier.
 fn missing_key(inode: u32, policy: &FscryptPolicy, key_ref: &[u8]) -> FscryptError {
-    FscryptError::MissingKey {
-        inode,
-        policy_kind: alloc::format!("{:?}", policy.kind),
-        key_ref: hex(key_ref),
+    let texts = try_format(format_args!("{:?}", policy.kind))
+        .and_then(|kind| Ok((kind, try_format(format_args!("{}", Hex(key_ref)))?)));
+    match texts {
+        Ok((policy_kind, key_ref)) => FscryptError::MissingKey {
+            inode,
+            policy_kind,
+            key_ref,
+        },
+        Err(error) => error.into(),
     }
 }
 
 /// Lowercase hex, the form every `key_ref` in this crate's errors takes.
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    use core::fmt::Write;
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        write!(&mut s, "{b:02x}").expect("string write infallible");
+pub(crate) struct Hex<'a>(pub(crate) &'a [u8]);
+
+impl fmt::Display for Hex<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
     }
-    s
 }

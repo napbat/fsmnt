@@ -3,11 +3,12 @@
 use alloc::vec::Vec;
 
 use fsmnt_parser_core::bytes;
+use fsmnt_parser_core::memory::OutOfMemory;
 
 use crate::checksum::checksum;
 use crate::disk::Disk;
 use crate::error::{AreaFault, LvmError, Result};
-use crate::io::{Read, Seek};
+use crate::io::ReadAt;
 
 /// The header fills one sector. The buffer comes after it.
 const HEADER_SIZE: usize = 512;
@@ -24,8 +25,8 @@ const IGNORED: u32 = 1;
 
 /// Reads the text of the area at `offset`. `None` if the area is empty or LVM
 /// ignores it.
-pub(crate) fn read_text<R: Read + Seek>(
-    disk: &mut Disk<'_, R>,
+pub(crate) fn read_text<S: ReadAt + ?Sized>(
+    disk: &Disk<'_, S>,
     offset: u64,
 ) -> Result<Option<Vec<u8>>> {
     let fail = |fault| LvmError::Area { offset, fault };
@@ -76,7 +77,10 @@ pub(crate) fn read_text<R: Read + Seek>(
     let mut text = disk.read(offset + text_offset, to_usize(first)?)?;
     if first < text_size {
         // The text goes on after the header.
-        text.extend(disk.read(offset + BUFFER_START, to_usize(text_size - first)?)?);
+        let rest = disk.read(offset + BUFFER_START, to_usize(text_size - first)?)?;
+        text.try_reserve_exact(rest.len())
+            .map_err(OutOfMemory::from)?;
+        text.extend_from_slice(&rest);
     }
     if checksum(&[&text]) != bytes::le_u32(&header, 56) {
         return Err(fail(AreaFault::TextChecksum));

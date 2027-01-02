@@ -3,8 +3,8 @@
 
 use fsmnt_device::{
     AssembledVolume, BlockMap, DeviceMember, DeviceSet, DiskReader, LeadingGapReader, Mapping,
-    ParityLayout, PartitionReader, Place, ReadAt, SecondParity, SectorReader, Segment,
-    SourceMemberId, Syndrome, TolerantReader, WriteAt, detect_boot_sector_at,
+    ParityLayout, PartitionReader, Place, ReadAt, ReadSubstitutions, SecondParity, SectorReader,
+    Segment, SourceMemberId, Syndrome, TolerantReader, WriteAt, detect_boot_sector_at,
 };
 use fsmnt_parser_core::io::{self, ErrorKind};
 use fsmnt_testkit::{
@@ -229,7 +229,10 @@ fn a_device_set_without_memory_is_an_error() {
 #[test]
 fn zeros_that_nobody_can_count_are_an_error() {
     let count = fail_each_allocation(
-        || TolerantReader::new(vec![1_u8; 100], 200).expect("size").0,
+        || {
+            let stats = Box::<ReadSubstitutions>::default();
+            TolerantReader::with_stats(vec![1_u8; 100], 200, stats).expect("size")
+        },
         |reader| reader.read_exact_at(50, &mut [0; 100]),
         is_out_of_memory,
     );
@@ -262,7 +265,9 @@ fn a_request_does_not_wait_for_another_one() {
     assert_parallel(&gate, &LeadingGapReader::new(disk, 0).expect("size"));
 
     let (disk, gate) = source();
-    assert_parallel(&gate, &TolerantReader::new(disk, 0).expect("size").0);
+    let stats = ReadSubstitutions::default();
+    let tolerant = TolerantReader::with_stats(disk, 0, &stats);
+    assert_parallel(&gate, &tolerant.expect("size"));
 
     let (disk, gate) = source();
     let map = BlockMap::new(vec![Segment {

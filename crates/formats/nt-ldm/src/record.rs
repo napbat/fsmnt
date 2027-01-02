@@ -166,7 +166,7 @@ impl<'a> RawRecord<'a> {
         let raid = fields.sized()? == b"raid5";
         // Whether Windows gives no drive letter to the volume.
         fields.sized()?;
-        let state = padded_text(&fields.array::<14>()?);
+        let state = padded_text(&fields.array::<14>()?)?;
         // The read policy, the number of the volume, and its flags.
         fields.skip(1)?;
         fields.sized()?;

@@ -1,14 +1,14 @@
 //! The database (`VMDB`) and its slots (`VBLK`).
 
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 
-use fsmnt_parser_core::io::{Read, Seek};
+use fsmnt_parser_core::io::ReadAt;
+use fsmnt_parser_core::memory::{OutOfMemory, try_collect, try_push, try_zeroed};
 
 use crate::contents::DatabaseRegion;
 use crate::error::{LdmError, Result, Structure, malformed};
-use crate::field::{BLOCK, Block, array, be_u16, be_u32, be_u64, padded_text, read_at, read_block};
+use crate::field::{BLOCK, Block, array, be_u16, be_u32, be_u64, padded_text, read_block};
 use crate::field::{Fields, until_nul};
 use crate::guid;
 use crate::record::{Component, Disk, DiskGroup, Partition, RawRecord, Record, Status, Volume};
@@ -157,7 +157,7 @@ impl Header {
             sequence: be_u64(block, sequence),
             group: guid::parse(until_nul(&array::<64>(block, 0x35)))
                 .ok_or(malformed(STRUCTURE, "the GUID of the group is not valid"))?,
-            group_name: padded_text(&array::<31>(block, 0x16)),
+            group_name: padded_text(&array::<31>(block, 0x16))?,
             counts: [0, 4, 8, 12].map(|offset| be_u32(block, counts + offset)),
             slot_length,
             slots_start,
@@ -167,12 +167,16 @@ impl Header {
 }
 
 impl Database {
-    pub(crate) fn read<R: Read + Seek>(reader: &mut R, region: DatabaseRegion) -> Result<Self> {
-        let header = Header::parse(&read_block(reader, region.offset)?, region.length)?;
-        let mut slots = vec![0; header.slots_end - header.slots_start];
+    pub(crate) fn read(
+        source: &(impl ReadAt + ?Sized),
+        region: DatabaseRegion,
+        block: &mut Block,
+    ) -> Result<Self> {
+        let header = Header::parse(read_block(source, region.offset, block)?, region.length)?;
+        let mut slots = try_zeroed(header.slots_end - header.slots_start)?;
         // The header is in the region, and the region is on the disk.
         let offset = region.offset + header.slots_start as u64;
-        read_at(reader, offset, &mut slots)?;
+        source.read_exact_at(offset, &mut slots)?;
 
         let mut database = Self {
             state: header.state,
@@ -192,7 +196,7 @@ impl Database {
             if fragment.count == 1 {
                 database.add(fragment.payload)?;
             } else {
-                fragments.push(fragment);
+                try_push(&mut fragments, fragment)?;
             }
         }
         database.add_fragmented(fragments)?;
@@ -222,6 +226,9 @@ impl Database {
             }
             payload.clear();
             for fragment in record {
+                payload
+                    .try_reserve(fragment.payload.len())
+                    .map_err(OutOfMemory::from)?;
                 payload.extend_from_slice(fragment.payload);
             }
             self.add(&payload)?;
@@ -237,10 +244,10 @@ impl Database {
             return Ok(());
         }
         match raw.parse()? {
-            Record::Volume(volume) => self.volumes.push(volume),
-            Record::Component(component) => self.components.push(component),
-            Record::Partition(partition) => self.partitions.push(partition),
-            Record::Disk(disk) => self.disks.push(disk),
+            Record::Volume(volume) => try_push(&mut self.volumes, volume)?,
+            Record::Component(component) => try_push(&mut self.components, component)?,
+            Record::Partition(partition) => try_push(&mut self.partitions, partition)?,
+            Record::Disk(disk) => try_push(&mut self.disks, disk)?,
             Record::DiskGroup(DiskGroup { name, guid }) => {
                 if guid != self.group {
                     return Err(malformed(
@@ -273,10 +280,10 @@ impl Database {
         self.volumes.sort_unstable_by_key(|volume| volume.id);
         self.disks.sort_unstable_by_key(|disk| disk.id);
         for (structure, identifiers) in [
-            (Structure::Volume, ids(&self.volumes, |volume| volume.id)),
-            (Structure::Component, ids(&self.components, |part| part.id)),
-            (Structure::Partition, ids(&self.partitions, |part| part.id)),
-            (Structure::Disk, ids(&self.disks, |disk| disk.id)),
+            (Structure::Volume, ids(&self.volumes, |volume| volume.id)?),
+            (Structure::Component, ids(&self.components, |part| part.id)?),
+            (Structure::Partition, ids(&self.partitions, |part| part.id)?),
+            (Structure::Disk, ids(&self.disks, |disk| disk.id)?),
         ] {
             if identifiers.windows(2).any(|pair| pair[0] == pair[1]) {
                 return Err(malformed(structure, "two records have one identifier"));
@@ -338,10 +345,10 @@ impl<'a> Fragment<'a> {
 }
 
 /// Returns the identifiers of records in their order.
-fn ids<T>(records: &[T], id: impl Fn(&T) -> u64) -> Vec<u64> {
-    let mut ids: Vec<u64> = records.iter().map(id).collect();
+fn ids<T>(records: &[T], id: impl Fn(&T) -> u64) -> Result<Vec<u64>, OutOfMemory> {
+    let mut ids = try_collect(records.iter().map(id))?;
     ids.sort_unstable();
-    ids
+    Ok(ids)
 }
 
 /// Returns the records with one parent from a list in the order of the parents.

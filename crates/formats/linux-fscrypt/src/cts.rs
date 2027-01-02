@@ -19,9 +19,12 @@
 //! `FSCRYPT_MODE_AES_256_CTS` (32-byte key) and AES-128-CBC-CTS for
 //! `FSCRYPT_MODE_AES_128_CTS` (16-byte key) share this implementation.
 
+#[cfg(test)]
+use aes::cipher::KeyInit;
 use aes::cipher::consts::U16;
 use aes::cipher::generic_array::GenericArray;
-use aes::cipher::{BlockDecrypt, BlockSizeUser, KeyInit, KeySizeUser};
+use aes::cipher::{BlockDecrypt, BlockSizeUser};
+use fsmnt_parser_core::memory::OutOfMemory;
 
 use crate::error::{FscryptError, Result};
 
@@ -34,31 +37,31 @@ use crate::error::{FscryptError, Result};
 #[cfg(test)]
 pub fn decrypt_cs3<C>(key: &[u8], iv: &[u8; 16], ct: &[u8]) -> Result<alloc::vec::Vec<u8>>
 where
-    C: BlockDecrypt + KeyInit + BlockSizeUser<BlockSize = U16> + KeySizeUser,
+    C: BlockDecrypt + KeyInit + BlockSizeUser<BlockSize = U16>,
 {
-    let mut out = alloc::vec::Vec::with_capacity(ct.len());
-    decrypt_cs3_into::<C>(key, iv, ct, &mut out)?;
+    let cipher = crate::cipher::schedule::<C>(key)?;
+    let mut out = alloc::vec::Vec::new();
+    decrypt_cs3_into(&*cipher, iv, ct, &mut out)?;
     Ok(out)
 }
 
 /// Decrypt `ct` with AES-CBC-CTS (CS3) into reusable storage.
 ///
 /// The output buffer is cleared before use and retains its allocation between
-/// calls. It contains the plaintext on success and is empty when input or key
-/// validation fails.
+/// calls. It contains the plaintext on success and is empty on an error.
 ///
 /// # Errors
 ///
 /// Returns [`FscryptError::InvalidPolicy`] when `ct` is shorter than one AES
-/// block or `key` does not match the selected cipher's key size.
+/// block, and [`FscryptError::OutOfMemory`] when `out` cannot grow.
 pub(crate) fn decrypt_cs3_into<C>(
-    key: &[u8],
+    cipher: &C,
     iv: &[u8; 16],
     ct: &[u8],
     out: &mut alloc::vec::Vec<u8>,
 ) -> Result<()>
 where
-    C: BlockDecrypt + KeyInit + BlockSizeUser<BlockSize = U16> + KeySizeUser,
+    C: BlockDecrypt + BlockSizeUser<BlockSize = U16>,
 {
     out.clear();
     if ct.len() < 16 {
@@ -67,16 +70,13 @@ where
             reason: "CS3 ciphertext shorter than one AES block",
         });
     }
-    let cipher = C::new_from_slice(key).map_err(|_| FscryptError::InvalidPolicy {
-        inode: 0,
-        reason: "AES-CBC-CTS key length does not match the cipher",
-    })?;
+    out.try_reserve(ct.len()).map_err(OutOfMemory::from)?;
     out.extend_from_slice(ct);
 
     let n = ct.len();
     if n == 16 {
         // Single block: degenerate to plain CBC.
-        cbc_decrypt_full_in_place(&cipher, iv, out);
+        cbc_decrypt_full_in_place(cipher, iv, out);
         return Ok(());
     }
     if n.is_multiple_of(16) {
@@ -87,10 +87,10 @@ where
         for i in 0..16 {
             out.swap(tail + i, tail + 16 + i);
         }
-        cbc_decrypt_full_in_place(&cipher, iv, out);
+        cbc_decrypt_full_in_place(cipher, iv, out);
         return Ok(());
     }
-    decrypt_cs3_partial(&cipher, iv, ct, out);
+    decrypt_cs3_partial(cipher, iv, ct, out);
     Ok(())
 }
 
@@ -293,23 +293,14 @@ mod tests {
     }
 
     #[test]
-    fn decrypt_wrong_key_size_rejected() {
-        // Generic API is type-checked at the cipher level, but a slice
-        // of the wrong length for the chosen variant must surface as a
-        // structured error rather than a panic.
-        let iv = [0u8; 16];
-        assert!(decrypt_cs3::<Aes256>(&[0u8; 16], &iv, &[0u8; 16]).is_err());
-        assert!(decrypt_cs3::<Aes128>(&[0u8; 32], &iv, &[0u8; 16]).is_err());
-    }
-
-    #[test]
     fn decrypt_into_reuses_capacity_for_full_block_ciphertext() {
         let (key, iv) = key256_and_iv();
         let ct = hex(REFERENCE_CT_FULL_HEX);
         let mut out = alloc::vec::Vec::with_capacity(ct.len());
         let allocation = out.as_ptr();
 
-        decrypt_cs3_into::<Aes256>(&key, &iv, &ct, &mut out).unwrap();
+        let cipher = crate::cipher::schedule::<Aes256>(&key).unwrap();
+        decrypt_cs3_into(&*cipher, &iv, &ct, &mut out).unwrap();
 
         assert_eq!(out, REFERENCE_PT_FULL);
         assert_eq!(out.as_ptr(), allocation);

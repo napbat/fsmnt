@@ -72,18 +72,15 @@ fn decrypted_name(cipher: &FilenameCipher) -> Vec<u8> {
 #[test]
 fn content_cipher_for_default_v2_policy_uses_per_file_key_and_block_index_iv() {
     let mut keys = FscryptKeystore::default();
-    let id = keys.add_v2(master_key());
+    let id = keys.add_v2(master_key()).expect("memory");
     let policy = v2_policy(0x02, id);
 
     let built = build_content_cipher(&keys, &policy, INODE, &params()).expect("policy supported");
 
     let key_size = mode_keysize(policy.contents_mode).expect("XTS is a known mode");
-    let expected_key = kdf::v2::derive(
-        &master_key(),
-        kdf::v2::ctx::PER_FILE_ENC_KEY,
-        &NONCE,
-        key_size,
-    );
+    let mut expected_key = vec![0; key_size];
+    let context = kdf::v2::ctx::PER_FILE_ENC_KEY;
+    kdf::v2::derive(&master_key(), context, &NONCE, &mut expected_key);
     let expected = ContentCipher::with_iv(
         &policy,
         &expected_key,
@@ -99,7 +96,7 @@ fn content_cipher_for_default_v2_policy_uses_per_file_key_and_block_index_iv() {
 fn content_cipher_for_v1_policy_uses_the_v1_kdf() {
     let descriptor = FscryptKeyDescriptor([0xAA; 8]);
     let mut keys = FscryptKeystore::default();
-    keys.add_v1(descriptor, master_key());
+    keys.add_v1(descriptor, master_key()).expect("memory");
     let policy = FscryptPolicy {
         kind: FscryptPolicyKind::V1,
         contents_mode: FSCRYPT_MODE_AES_256_XTS,
@@ -114,7 +111,8 @@ fn content_cipher_for_v1_policy_uses_the_v1_kdf() {
     let built = build_content_cipher(&keys, &policy, INODE, &params()).expect("policy supported");
 
     let key_size = mode_keysize(policy.contents_mode).expect("XTS is a known mode");
-    let expected_key = kdf::v1::derive(&master_key(), &NONCE, key_size).expect("64-byte v1 key");
+    let mut expected_key = vec![0; key_size];
+    kdf::v1::derive(&master_key(), &NONCE, &mut expected_key).expect("64-byte v1 key");
     let expected = ContentCipher::with_iv(
         &policy,
         &expected_key,
@@ -129,14 +127,19 @@ fn content_cipher_for_v1_policy_uses_the_v1_kdf() {
 #[test]
 fn content_cipher_for_iv_ino_lblk_64_mixes_the_uuid_and_the_inode() {
     let mut keys = FscryptKeystore::default();
-    let id = keys.add_v2(master_key());
+    let id = keys.add_v2(master_key()).expect("memory");
     let policy = v2_policy(0x02 | FSCRYPT_POLICY_FLAG_IV_INO_LBLK_64, id);
 
     let built = build_content_cipher(&keys, &policy, INODE, &params()).expect("policy supported");
 
     let key_size = mode_keysize(policy.contents_mode).expect("XTS is a known mode");
-    let expected_key =
-        kdf::v2::derive_iv_ino_lblk_64_key(&master_key(), policy.contents_mode, &FS_UUID, key_size);
+    let mut expected_key = vec![0; key_size];
+    kdf::v2::derive_iv_ino_lblk_64_key(
+        &master_key(),
+        policy.contents_mode,
+        &FS_UUID,
+        &mut expected_key,
+    );
     let expected = ContentCipher::with_iv(
         &policy,
         &expected_key,
@@ -158,7 +161,7 @@ fn content_cipher_for_iv_ino_lblk_64_mixes_the_uuid_and_the_inode() {
 #[test]
 fn content_cipher_honours_sub_block_data_units() {
     let mut keys = FscryptKeystore::default();
-    let id = keys.add_v2(master_key());
+    let id = keys.add_v2(master_key()).expect("memory");
     let mut policy = v2_policy(0x02, id);
     policy.log2_data_unit_size = 9; // 512 B units inside a 4 KiB block
 
@@ -167,12 +170,9 @@ fn content_cipher_honours_sub_block_data_units() {
     let built = build_content_cipher(&keys, &policy, INODE, &params()).expect("DUS=512 supported");
 
     let key_size = mode_keysize(policy.contents_mode).expect("XTS is a known mode");
-    let key = kdf::v2::derive(
-        &master_key(),
-        kdf::v2::ctx::PER_FILE_ENC_KEY,
-        &NONCE,
-        key_size,
-    );
+    let mut key = vec![0; key_size];
+    let context = kdf::v2::ctx::PER_FILE_ENC_KEY;
+    kdf::v2::derive(&master_key(), context, &NONCE, &mut key);
     let per_unit =
         ContentCipher::with_iv(&policy, &key, IvDerivation::PerFileBlockIndex, 512).expect("512");
     let per_block =
@@ -185,7 +185,7 @@ fn content_cipher_honours_sub_block_data_units() {
 #[test]
 fn filename_cipher_for_direct_key_adiantum_uses_the_per_mode_key_and_nonce_iv() {
     let mut keys = FscryptKeystore::default();
-    let id = keys.add_v2(master_key());
+    let id = keys.add_v2(master_key()).expect("memory");
     let mut policy = v2_policy(0x02 | FSCRYPT_POLICY_FLAG_DIRECT_KEY, id);
     policy.contents_mode = FSCRYPT_MODE_ADIANTUM;
     policy.filenames_mode = FSCRYPT_MODE_ADIANTUM;
@@ -193,7 +193,8 @@ fn filename_cipher_for_direct_key_adiantum_uses_the_per_mode_key_and_nonce_iv() 
     let built = build_filename_cipher(&keys, &policy, INODE, &params()).expect("v2 + Adiantum");
 
     let key_size = mode_keysize(policy.filenames_mode).expect("Adiantum is a known mode");
-    let expected_key = kdf::v2::derive_direct_key(&master_key(), policy.filenames_mode, key_size);
+    let mut expected_key = vec![0; key_size];
+    kdf::v2::derive_direct_key(&master_key(), policy.filenames_mode, &mut expected_key);
     let expected = FilenameCipher::new(
         &policy,
         &expected_key,
@@ -229,7 +230,7 @@ fn missing_key_names_the_identifier_in_hex() {
 #[test]
 fn iv_ino_lblk_is_rejected_without_stable_inodes() {
     let mut keys = FscryptKeystore::default();
-    let id = keys.add_v2(master_key());
+    let id = keys.add_v2(master_key()).expect("memory");
     let policy = v2_policy(0x02 | FSCRYPT_POLICY_FLAG_IV_INO_LBLK_64, id);
     let unstable = FsParams {
         has_stable_inodes: false,
@@ -248,7 +249,7 @@ fn iv_ino_lblk_is_rejected_without_stable_inodes() {
 #[test]
 fn dirhash_key_matches_the_direct_derivation_and_degrades_without_a_key() {
     let mut keys = FscryptKeystore::default();
-    let id = keys.add_v2(master_key());
+    let id = keys.add_v2(master_key()).expect("memory");
     let policy = v2_policy(0x02, id);
 
     let got = dirhash_key(&keys, &policy, INODE, &params()).expect("v2 policy");
@@ -267,7 +268,7 @@ fn dirhash_key_matches_the_direct_derivation_and_degrades_without_a_key() {
 fn dirhash_key_rejects_v1_policies() {
     let descriptor = FscryptKeyDescriptor([0xAA; 8]);
     let mut keys = FscryptKeystore::default();
-    keys.add_v1(descriptor, master_key());
+    keys.add_v1(descriptor, master_key()).expect("memory");
     let policy = FscryptPolicy {
         kind: FscryptPolicyKind::V1,
         contents_mode: FSCRYPT_MODE_AES_256_XTS,

@@ -1,9 +1,7 @@
 //! The superblock of the formats 1.0, 1.1 and 1.2. It is little-endian.
 
-use alloc::string::String;
-use alloc::vec::Vec;
-
 use fsmnt_parser_core::bytes::{le_u16, le_u32, le_u64};
+use fsmnt_parser_core::memory::{try_collect, try_lossy_string};
 
 use super::{Candidate, Layout, Level, Member, Role, SUPERBLOCK, Version, checksum, has_magic};
 use crate::Result;
@@ -25,7 +23,7 @@ const RAID0_LAYOUT: u32 = 1 << 12;
 pub(super) const KNOWN_FEATURES: u32 = (1 << 13) - 1;
 
 pub(super) fn parse(candidate: &Candidate<'_>, version: Version) -> Result<Option<Member>> {
-    let bytes = candidate.bytes.as_slice();
+    let bytes = candidate.bytes;
     // The end of a partition can also be the end of its disk. The offset tells
     // which one the superblock belongs to.
     if !has_magic(bytes) || le_u32(bytes, 4) != 1 || le_u64(bytes, 144) != candidate.start {
@@ -59,10 +57,8 @@ pub(super) fn parse(candidate: &Candidate<'_>, version: Version) -> Result<Optio
         return Err(candidate.field("data_size"));
     }
 
-    let roles: Vec<Role> = (HEADER..end)
-        .step_by(2)
-        .map(|offset| role(le_u16(bytes, offset)))
-        .collect();
+    let places = (HEADER..end).step_by(2);
+    let roles = try_collect(places.map(|offset| role(le_u16(bytes, offset))))?;
     let number = usize::try_from(le_u32(bytes, 160)).unwrap_or(usize::MAX);
     let mut own = roles.get(number).copied().unwrap_or(Role::Spare);
     if let Role::Active(slot) = own
@@ -78,7 +74,7 @@ pub(super) fn parse(candidate: &Candidate<'_>, version: Version) -> Result<Optio
     Ok(Some(Member {
         version,
         group: array(bytes, 16),
-        name: String::from_utf8_lossy(name).into_owned(),
+        name: try_lossy_string(name)?,
         level: Level::from_word(le_u32(bytes, 72)),
         layout: Layout {
             word: le_u32(bytes, 76),

@@ -1,5 +1,7 @@
 //! Counting and corrupting readers.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 /// Cumulative operations performed through a [`CountingReader`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct IoStats {
@@ -34,13 +36,16 @@ impl IoStats {
 /// deterministic even when wall-clock timing is noisy.
 pub struct CountingReader<R> {
     inner: R,
-    stats: IoStats,
+    /// Requests of several threads count too.
+    read_calls: AtomicU64,
+    bytes_read: AtomicU64,
+    seek_calls: AtomicU64,
 }
 
 impl<R> std::fmt::Debug for CountingReader<R> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CountingReader")
-            .field("stats", &self.stats)
+            .field("stats", &self.stats())
             .finish_non_exhaustive()
     }
 }
@@ -50,23 +55,37 @@ impl<R> CountingReader<R> {
     pub const fn new(inner: R) -> Self {
         Self {
             inner,
-            stats: IoStats {
-                read_calls: 0,
-                bytes_read: 0,
-                seek_calls: 0,
-            },
+            read_calls: AtomicU64::new(0),
+            bytes_read: AtomicU64::new(0),
+            seek_calls: AtomicU64::new(0),
         }
     }
 
     /// Current cumulative operation counts.
     #[must_use]
-    pub const fn stats(&self) -> IoStats {
-        self.stats
+    pub fn stats(&self) -> IoStats {
+        IoStats {
+            read_calls: self.read_calls.load(Ordering::Relaxed),
+            bytes_read: self.bytes_read.load(Ordering::Relaxed),
+            seek_calls: self.seek_calls.load(Ordering::Relaxed),
+        }
     }
 
     /// Reset every operation count to zero.
-    pub fn reset_stats(&mut self) {
-        self.stats = IoStats::default();
+    pub fn reset_stats(&self) {
+        for count in [&self.read_calls, &self.bytes_read, &self.seek_calls] {
+            count.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn count_read(
+        &self,
+        result: fsmnt_parser_core::io::Result<usize>,
+    ) -> fsmnt_parser_core::io::Result<usize> {
+        self.read_calls.fetch_add(1, Ordering::Relaxed);
+        let read = result?;
+        self.bytes_read.fetch_add(read as u64, Ordering::Relaxed);
+        Ok(read)
     }
 
     /// Borrow the wrapped reader.
@@ -92,13 +111,18 @@ where
     R: fsmnt_parser_core::io::Read,
 {
     fn read(&mut self, buffer: &mut [u8]) -> fsmnt_parser_core::io::Result<usize> {
-        self.stats.read_calls = self.stats.read_calls.saturating_add(1);
-        let read = self.inner.read(buffer)?;
-        self.stats.bytes_read = self
-            .stats
-            .bytes_read
-            .saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
-        Ok(read)
+        let result = self.inner.read(buffer);
+        self.count_read(result)
+    }
+}
+
+impl<R: fsmnt_parser_core::io::ReadAt> fsmnt_parser_core::io::ReadAt for CountingReader<R> {
+    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> fsmnt_parser_core::io::Result<usize> {
+        self.count_read(self.inner.read_at(offset, buffer))
+    }
+
+    fn size(&self) -> fsmnt_parser_core::io::Result<u64> {
+        self.inner.size()
     }
 }
 
@@ -110,7 +134,7 @@ where
         &mut self,
         position: fsmnt_parser_core::io::SeekFrom,
     ) -> fsmnt_parser_core::io::Result<u64> {
-        self.stats.seek_calls = self.stats.seek_calls.saturating_add(1);
+        self.seek_calls.fetch_add(1, Ordering::Relaxed);
         self.inner.seek(position)
     }
 }

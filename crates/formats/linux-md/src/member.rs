@@ -1,12 +1,12 @@
 //! One member of an array, and the search for its superblock.
 
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
 use fsmnt_parser_core::bytes::le_u32;
-use fsmnt_parser_core::io::{Read, Seek, SeekFrom};
+use fsmnt_parser_core::io::ReadAt;
+use fsmnt_parser_core::memory::try_zeroed;
 
 use crate::{MdError, Result};
 
@@ -172,7 +172,7 @@ pub(crate) struct Layout {
 
 /// A possible superblock, and where it was.
 struct Candidate<'a> {
-    bytes: &'a [u8; SUPERBLOCK],
+    bytes: &'a [u8],
     /// The first sector of the superblock.
     start: u64,
     /// The sectors of the member.
@@ -208,16 +208,17 @@ impl Member {
     ///
     /// # Errors
     ///
-    /// Returns an error if the only superblock is damaged, or if a read fails.
-    pub fn read<R: Read + Seek>(
-        reader: &mut R,
+    /// Returns an error if the only superblock is damaged, if a read fails, or if
+    /// there is no memory.
+    pub fn read(
+        source: &(impl ReadAt + ?Sized),
         length: u64,
         sector_size: u32,
     ) -> Result<Option<Self>> {
         if !(512..=65536).contains(&sector_size) || !sector_size.is_power_of_two() {
             return Err(MdError::SectorSize(sector_size));
         }
-        if in_container(reader, length, u64::from(sector_size))? {
+        if in_container(source, length, u64::from(sector_size))? {
             return Ok(None);
         }
         let sectors = length / SECTOR;
@@ -227,14 +228,14 @@ impl Member {
             (Version::V1_0, sectors.checked_sub(16).map(|end| end & !7)),
             (Version::V0_90, (sectors & !127).checked_sub(128)),
         ];
-        let mut bytes = [0; SUPERBLOCK];
+        let mut bytes = try_zeroed(SUPERBLOCK)?;
         let mut newest: Option<Self> = None;
         let mut damage = None;
         for (version, start) in places {
             let Some(start) = start.filter(|start| start + 8 <= sectors) else {
                 continue;
             };
-            read_at(reader, start * SECTOR, &mut bytes)?;
+            source.read_exact_at(start * SECTOR, &mut bytes)?;
             let candidate = Candidate {
                 bytes: &bytes,
                 start,
@@ -254,6 +255,7 @@ impl Member {
                     }
                 }
                 Ok(None) => {}
+                Err(error @ MdError::OutOfMemory(_)) => return Err(error),
                 Err(error) => damage = damage.or(Some(error)),
             }
         }
@@ -433,25 +435,19 @@ impl Member {
     }
 }
 
-fn read_at<R: Read + Seek>(reader: &mut R, offset: u64, bytes: &mut [u8]) -> Result<()> {
-    reader.seek(SeekFrom::Start(offset))?;
-    reader.read_exact(bytes)?;
-    Ok(())
-}
-
 /// Returns whether the disk belongs to a container of a firmware RAID. An md
 /// superblock on such a disk is old, or is inside a volume of the container.
-fn in_container<R: Read + Seek>(reader: &mut R, length: u64, sector_size: u64) -> Result<bool> {
+fn in_container(source: &(impl ReadAt + ?Sized), length: u64, sector_size: u64) -> Result<bool> {
     const DDF_MAGIC: [u8; 4] = [0xde, 0x11, 0xde, 0x11];
     const IMSM_MAGIC: &[u8] = b"Intel Raid ISM Cfg Sig. ";
     let sectors = length / sector_size;
-    let mut sector = vec![0; usize::try_from(sector_size).unwrap_or(SUPERBLOCK)];
+    let mut sector = try_zeroed(usize::try_from(sector_size).unwrap_or(SUPERBLOCK))?;
     // Some firmware puts the DDF anchor before a private area of 256 sectors.
     for (from_end, is_ddf) in [(1, true), (2, false), (257, true)] {
         let Some(start) = sectors.checked_sub(from_end) else {
             continue;
         };
-        read_at(reader, start * sector_size, &mut sector)?;
+        source.read_exact_at(start * sector_size, &mut sector)?;
         // The revision of a DDF header is text, such as `01.02.00`.
         let found = if is_ddf {
             sector.starts_with(&DDF_MAGIC) && sector[32] == b'0' && sector[34] == b'.'

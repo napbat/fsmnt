@@ -1,18 +1,17 @@
 //! Puts the members of a group together and maps its volumes.
 
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
-use alloc::{format, vec};
+use core::cmp::Reverse;
 
 use fsmnt_parser_core::block_map::{
     BlockMap, ManagedVolume, Mapping, Place, Segment as MapSegment,
 };
+use fsmnt_parser_core::memory::{OutOfMemory, try_collect, try_push, try_string, try_to_string};
 
 use crate::error::{LvmError, Result};
 use crate::group::{Area, Image, Kind, Layout, LogicalVolume, Segment, Target, VolumeGroup};
 use crate::member::Member;
-use crate::uuid::Uuid;
 
 /// How deep volumes can be parts of other volumes. LVM needs four levels.
 const MAX_DEPTH: u32 = 8;
@@ -106,13 +105,15 @@ impl UnsupportedReason {
 ///
 /// # Errors
 ///
-/// Returns an error if the members belong to more than one group.
+/// Returns an error if the members belong to more than one group, or if there is no
+/// memory.
 pub fn volumes(members: &[Member]) -> Result<Vec<ManagedVolume>> {
     let mut volumes = Vec::new();
     resolve(members, |id, name, _, map| {
         if let Ok(map) = map {
-            volumes.push(ManagedVolume { id, name, map });
+            try_push(&mut volumes, ManagedVolume { id, name, map })?;
         }
+        Ok(())
     })?;
     Ok(volumes)
 }
@@ -121,28 +122,54 @@ pub fn volumes(members: &[Member]) -> Result<Vec<ManagedVolume>> {
 ///
 /// # Errors
 ///
-/// Returns an error if the members belong to more than one group.
+/// Returns an error if the members belong to more than one group, or if there is no
+/// memory.
 pub fn unsupported_volumes(members: &[Member]) -> Result<Vec<UnsupportedVolume>> {
     let mut volumes = Vec::new();
     resolve(members, |id, name, volume, map| {
         if let Err(reason) = map {
-            volumes.push(UnsupportedVolume {
+            let volume = UnsupportedVolume {
                 id,
                 name,
-                level: volume.level().into(),
+                level: try_to_string(volume.level())?,
                 reason,
-            });
+            };
+            try_push(&mut volumes, volume)?;
         }
+        Ok(())
     })?;
     Ok(volumes)
 }
 
-type MapResult<T> = core::result::Result<T, UnsupportedReason>;
+type MapResult<T> = Result<T, MapError>;
+
+/// Why there is no map at the moment.
+enum MapError {
+    Unsupported(UnsupportedReason),
+    OutOfMemory(OutOfMemory),
+}
+
+impl From<UnsupportedReason> for MapError {
+    fn from(reason: UnsupportedReason) -> Self {
+        Self::Unsupported(reason)
+    }
+}
+
+impl From<OutOfMemory> for MapError {
+    fn from(error: OutOfMemory) -> Self {
+        Self::OutOfMemory(error)
+    }
+}
 
 /// Calls `found` for each volume that a person sees.
 fn resolve(
     members: &[Member],
-    mut found: impl FnMut(String, String, &LogicalVolume, MapResult<BlockMap>),
+    mut found: impl FnMut(
+        String,
+        String,
+        &LogicalVolume,
+        Result<BlockMap, UnsupportedReason>,
+    ) -> Result<(), OutOfMemory>,
 ) -> Result<()> {
     let mut newest: Option<&VolumeGroup> = None;
     for group in members.iter().filter_map(Member::volume_group) {
@@ -155,15 +182,19 @@ fn resolve(
     let Some(group) = newest else {
         return Ok(());
     };
-    let mut mapper = Mapper::new(group, members);
+    let mut mapper = Mapper::new(group, members)?;
     for volume in group.logical_volumes.iter().filter(|volume| volume.visible) {
         // The form of the kernel: the identifier of a volume alone can be the same
         // in two groups that come from LVM1.
-        let mut id = String::from("LVM-");
-        group.uuid.push_to(&mut id);
-        volume.uuid.push_to(&mut id);
-        let name = format!("{}/{}", group.name, volume.name);
-        found(id, name, volume, mapper.volume(volume));
+        let uuids = group.uuid.chars().chain(volume.uuid.chars());
+        let id = try_string("LVM-".chars().chain(uuids))?;
+        let name = try_string(group.name.chars().chain(['/']).chain(volume.name.chars()))?;
+        let map = match mapper.volume(volume) {
+            Ok(map) => Ok(map),
+            Err(MapError::Unsupported(reason)) => Err(reason),
+            Err(MapError::OutOfMemory(error)) => return Err(error.into()),
+        };
+        found(id, name, volume, map)?;
     }
     Ok(())
 }
@@ -225,7 +256,7 @@ impl Form {
     /// The bytes of the volume in one row of chunks.
     fn row(self) -> MapResult<u64> {
         let row = self.chunk.checked_mul(self.data);
-        row.ok_or(UnsupportedReason::Damaged)
+        Ok(row.ok_or(UnsupportedReason::Damaged)?)
     }
 
     fn has_copies(self) -> bool {
@@ -281,7 +312,7 @@ fn overlapping(
     length: u64,
 ) -> MapResult<impl Iterator<Item = (&Segment, u64, u64)>> {
     if let Some(fault) = volume.fault {
-        return Err(fault);
+        return Err(fault.into());
     }
     let end = offset
         .checked_add(length)
@@ -301,28 +332,28 @@ fn overlapping(
 }
 
 impl<'a> Mapper<'a> {
-    fn new(group: &'a VolumeGroup, members: &'a [Member]) -> Self {
-        let sequence = |member: &Member| member.volume_group().map(VolumeGroup::sequence);
-        let mut by_uuid: BTreeMap<Uuid, usize> = BTreeMap::new();
-        for (index, member) in members.iter().enumerate() {
-            by_uuid
-                .entry(member.uuid())
-                .and_modify(|best| {
-                    if sequence(&members[*best]) < sequence(member) {
-                        *best = index;
-                    }
-                })
-                .or_insert(index);
-        }
+    fn new(group: &'a VolumeGroup, members: &'a [Member]) -> Result<Self, OutOfMemory> {
+        // For one identifier, the newest member is the last one. Of equal ones, the
+        // first in `members` counts.
+        let order = |index: usize| {
+            let member: &Member = &members[index];
+            let sequence = member.volume_group().map(VolumeGroup::sequence);
+            (member.uuid(), sequence, Reverse(index))
+        };
+        let mut by_uuid = try_collect(0..members.len())?;
+        by_uuid.sort_unstable_by_key(|&index| order(index));
         let volumes = group.physical_volumes.iter();
-        Self {
+        let disks = volumes.map(|volume| {
+            let after = by_uuid.partition_point(|&index| members[index].uuid() <= volume.uuid);
+            let newest = by_uuid[..after].last().copied();
+            newest.filter(|&index| members[index].uuid() == volume.uuid)
+        });
+        Ok(Self {
             group,
             members,
-            disks: volumes
-                .map(|volume| by_uuid.get(&volume.uuid).copied())
-                .collect(),
+            disks: try_collect(disks)?,
             work: MAX_WORK,
-        }
+        })
     }
 
     fn spend(&mut self, work: usize) -> MapResult<()> {
@@ -339,7 +370,7 @@ impl<'a> Mapper<'a> {
             start: 0,
         };
         self.expand(volume, all, 0, &mut out)?;
-        BlockMap::new(out).map_err(|_| UnsupportedReason::Damaged)
+        Ok(BlockMap::new(out).map_err(|_| UnsupportedReason::Damaged)?)
     }
 
     /// Adds the map of a part of a volume to `out`.
@@ -351,7 +382,7 @@ impl<'a> Mapper<'a> {
         out: &mut Vec<MapSegment>,
     ) -> MapResult<()> {
         if depth >= MAX_DEPTH {
-            return Err(UnsupportedReason::Damaged);
+            return Err(UnsupportedReason::Damaged.into());
         }
         let mut start = span.start;
         for (segment, offset, length) in overlapping(volume, span.offset, span.length)? {
@@ -363,16 +394,17 @@ impl<'a> Mapper<'a> {
             };
             start += length;
             let mut whole = |mapping| {
-                out.push(MapSegment {
+                let segment = MapSegment {
                     start: span.start,
                     length,
                     mapping,
-                });
+                };
+                try_push(out, segment)
             };
             match &segment.kind {
-                Kind::Zero => whole(Mapping::Zero),
-                Kind::Error => whole(Mapping::Linear(None)),
-                Kind::Unsupported(reason) => return Err(*reason),
+                Kind::Zero => whole(Mapping::Zero)?,
+                Kind::Error => whole(Mapping::Linear(None))?,
+                Kind::Unsupported(reason) => return Err((*reason).into()),
                 Kind::Striped { areas, .. } if areas.len() == 1 => {
                     self.single(areas[0], span, depth, out)?;
                 }
@@ -382,10 +414,8 @@ impl<'a> Mapper<'a> {
                     moving: true,
                 } => self.single(areas[0], span, depth, out)?,
                 Kind::Striped { chunk, areas } => {
-                    let columns: Vec<_> = areas
-                        .iter()
-                        .map(|&area| Column { area, lost: false })
-                        .collect();
+                    let columns = areas.iter().map(|&area| Column { area, lost: false });
+                    let columns = try_collect(columns)?;
                     self.rows(Layout::Stripes, *chunk, &columns, span, out)?;
                 }
                 Kind::Mirror { areas, .. } => self.mirror(areas, span, out)?,
@@ -421,11 +451,12 @@ impl<'a> Mapper<'a> {
         self.pieces(area, span.offset, span.length, false, 0, &mut pieces)?;
         let mut from = 0;
         for piece in pieces {
-            out.push(MapSegment {
+            let segment = MapSegment {
                 start: span.start + from,
                 length: piece.end - from,
                 mapping: Mapping::Linear(piece.place),
-            });
+            };
+            try_push(out, segment)?;
             from = piece.end;
         }
         Ok(())
@@ -447,7 +478,7 @@ impl<'a> Mapper<'a> {
     ) -> MapResult<()> {
         self.spend(1)?;
         if depth >= MAX_DEPTH {
-            return Err(UnsupportedReason::Damaged);
+            return Err(UnsupportedReason::Damaged.into());
         }
         let offset = area.offset + offset;
         let index = match area.target {
@@ -457,9 +488,9 @@ impl<'a> Mapper<'a> {
         let volume = &self.group.logical_volumes[index];
         for (segment, offset, length) in overlapping(volume, offset, length)? {
             match &segment.kind {
-                _ if copies && volume.rebuild => push(out, length, None),
-                Kind::Error => push(out, length, None),
-                Kind::Unsupported(reason) => return Err(*reason),
+                _ if copies && volume.rebuild => push(out, length, None)?,
+                Kind::Error => push(out, length, None)?,
+                Kind::Unsupported(reason) => return Err((*reason).into()),
                 Kind::Striped { areas, .. } if areas.len() == 1 => {
                     self.pieces(areas[0], offset, length, copies, depth + 1, out)?;
                 }
@@ -468,7 +499,7 @@ impl<'a> Mapper<'a> {
                     self.pieces(areas[0], offset, length, copies, depth + 1, out)?;
                 }
                 Kind::Zero | Kind::Striped { .. } | Kind::Raid { .. } => {
-                    return Err(UnsupportedReason::Nested);
+                    return Err(UnsupportedReason::Nested.into());
                 }
             }
         }
@@ -486,11 +517,11 @@ impl<'a> Mapper<'a> {
         let disk = &self.group.physical_volumes[index];
         let end = offset.checked_add(length);
         if end.is_none_or(|end| end > disk.data_size) {
-            return Err(UnsupportedReason::Damaged);
+            return Err(UnsupportedReason::Damaged.into());
         }
         let member = self.disks[index].filter(|_| !(copies && disk.missing));
         let Some(member) = member else {
-            push(out, length, None);
+            push(out, length, None)?;
             return Ok(());
         };
         // A copy of a disk can be too short. Only whole extents count, so the end is
@@ -505,43 +536,42 @@ impl<'a> Mapper<'a> {
                 member,
                 offset: disk.data_start + offset,
             };
-            push(out, there, Some(place));
+            push(out, there, Some(place))?;
         }
         if there != length {
-            push(out, length - there, None);
+            push(out, length - there, None)?;
         }
         Ok(())
     }
 
     /// Returns the columns of a RAID, with the images that are out of date.
     fn columns(&mut self, images: &[Image], layout: Layout) -> MapResult<Vec<Column>> {
-        let mut superblocks = Vec::with_capacity(images.len());
+        let mut superblocks = Vec::new();
         for image in images {
-            superblocks.push(match image.superblock {
+            let superblock = match image.superblock {
                 Some(index) => self.superblock(index)?,
                 None => None,
-            });
+            };
+            try_push(&mut superblocks, superblock)?;
         }
         let known = superblocks.iter().flatten();
         let newest = known.copied().max_by_key(|superblock| superblock.events);
         if newest.is_some_and(|newest| newest.reshaped) {
-            return Err(UnsupportedReason::Reshape);
+            return Err(UnsupportedReason::Reshape.into());
         }
         let stripes = matches!(layout, Layout::Stripes);
         let columns = images.iter().zip(&superblocks).enumerate();
-        Ok(columns
-            .map(|(number, (image, own))| {
-                let failed = newest.is_some_and(|newest| newest.failed(number));
-                let incomplete = own.is_some_and(|own| !own.complete);
-                Column {
-                    area: Area {
-                        target: Target::Logical(image.data),
-                        offset: 0,
-                    },
-                    lost: !stripes && (failed || incomplete),
-                }
-            })
-            .collect())
+        Ok(try_collect(columns.map(|(number, (image, own))| {
+            let failed = newest.is_some_and(|newest| newest.failed(number));
+            let incomplete = own.is_some_and(|own| !own.complete);
+            Column {
+                area: Area {
+                    target: Target::Logical(image.data),
+                    offset: 0,
+                },
+                lost: !stripes && (failed || incomplete),
+            }
+        }))?)
     }
 
     /// Finds the superblock that a member read for a `_rmeta_` volume.
@@ -563,7 +593,7 @@ impl<'a> Mapper<'a> {
             // The stripes of each image at this offset.
             let mut length = span.length - done;
             let mut stripes: Option<(u64, usize)> = None;
-            let mut images = Vec::with_capacity(areas.len());
+            let mut images = Vec::new();
             for area in areas {
                 self.spend(1)?;
                 let Some((segment, offset, rest)) =
@@ -575,38 +605,37 @@ impl<'a> Mapper<'a> {
                     break;
                 };
                 if *stripes.get_or_insert((*chunk, areas.len())) != (*chunk, areas.len()) {
-                    return Err(UnsupportedReason::Nested);
+                    return Err(UnsupportedReason::Nested.into());
                 }
                 length = length.min(rest);
-                images.push((areas, offset));
+                try_push(&mut images, (areas, offset))?;
             }
             let Some((chunk, count)) = stripes else {
-                let columns: Vec<_> = areas
-                    .iter()
-                    .map(|&area| Column { area, lost: false })
-                    .collect();
+                let columns = areas.iter().map(|&area| Column { area, lost: false });
+                let columns = try_collect(columns)?;
                 return self.rows(Layout::Mirror, 1, &columns, span, out);
             };
             if images.len() != areas.len() {
-                return Err(UnsupportedReason::Nested);
+                return Err(UnsupportedReason::Nested.into());
             }
             // The copies of a chunk are next to each other in the result.
             self.spend(count * images.len())?;
             let row = Form::new(Layout::Stripes, chunk, count)?.row()?;
-            let mut columns = Vec::with_capacity(count * images.len());
+            let mut columns = Vec::new();
             for stripe in 0..count {
                 for (areas, offset) in &images {
                     if offset % row != 0 {
-                        return Err(UnsupportedReason::Misaligned);
+                        return Err(UnsupportedReason::Misaligned.into());
                     }
                     let area = areas[stripe];
-                    columns.push(Column {
+                    let column = Column {
                         area: Area {
                             offset: area.offset + offset / row * chunk,
                             ..area
                         },
                         lost: false,
-                    });
+                    };
+                    try_push(&mut columns, column)?;
                 }
             }
             let part = Span {
@@ -647,7 +676,7 @@ impl<'a> Mapper<'a> {
         let form = Form::new(layout, chunk, columns.len())?;
         let row = form.row()?;
         if !span.offset.is_multiple_of(row) {
-            return Err(UnsupportedReason::Misaligned);
+            return Err(UnsupportedReason::Misaligned.into());
         }
         let first_row = span.offset / row;
         let length = span
@@ -655,10 +684,10 @@ impl<'a> Mapper<'a> {
             .div_ceil(row)
             .checked_mul(chunk)
             .ok_or(UnsupportedReason::Damaged)?;
-        let mut lists = vec![Vec::new(); columns.len()];
+        let mut lists = try_collect(columns.iter().map(|_| Vec::new()))?;
         for (column, pieces) in columns.iter().zip(&mut lists) {
             if column.lost {
-                push(pieces, length, None);
+                push(pieces, length, None)?;
             } else {
                 let offset = first_row * chunk;
                 self.pieces(column.area, offset, length, form.has_copies(), 0, pieces)?;
@@ -666,12 +695,12 @@ impl<'a> Mapper<'a> {
         }
 
         // The first piece of each column that is not at its end.
-        let mut next = vec![0; lists.len()];
+        let mut next = try_collect(lists.iter().map(|_| 0_usize))?;
         let mut from = 0;
         while from < length {
             self.spend(lists.len())?;
             if !from.is_multiple_of(chunk) {
-                return Err(UnsupportedReason::Misaligned);
+                return Err(UnsupportedReason::Misaligned.into());
             }
             let current = || {
                 lists
@@ -689,11 +718,12 @@ impl<'a> Mapper<'a> {
                 })
             });
             let start = from * form.data;
-            out.push(MapSegment {
+            let segment = MapSegment {
                 start: span.start + start,
                 length: span.length.min(end.saturating_mul(form.data)) - start,
-                mapping: form.mapping(places.collect(), first_row + from / chunk),
-            });
+                mapping: form.mapping(try_collect(places)?, first_row + from / chunk),
+            };
+            try_push(out, segment)?;
             for (list, next) in lists.iter().zip(&mut next) {
                 if list.get(*next).is_some_and(|piece| piece.end == end) {
                     *next += 1;
@@ -707,7 +737,7 @@ impl<'a> Mapper<'a> {
 
 /// Adds a piece after the others. A piece that goes on in the same place becomes a
 /// part of the last one.
-fn push(pieces: &mut Vec<Piece>, length: u64, place: Option<Place>) {
+fn push(pieces: &mut Vec<Piece>, length: u64, place: Option<Place>) -> Result<(), OutOfMemory> {
     let (last_start, last_end) = match pieces.as_slice() {
         [.., before, last] => (before.end, last.end),
         [last] => (0, last.end),
@@ -724,8 +754,8 @@ fn push(pieces: &mut Vec<Piece>, length: u64, place: Option<Place>) {
         };
         if goes_on {
             last.end = end;
-            return;
+            return Ok(());
         }
     }
-    pieces.push(Piece { end, place });
+    try_push(pieces, Piece { end, place })
 }

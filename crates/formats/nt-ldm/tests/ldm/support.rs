@@ -1,7 +1,6 @@
 //! Builds dynamic disks from the description of the format.
 
 use fsmnt_parser_core::block_map::{ManagedVolume, Mapping, Place};
-use fsmnt_testkit::Cursor;
 use nt_ldm::{LdmError, Member};
 
 pub const SECTOR: usize = 512;
@@ -408,12 +407,12 @@ pub const MBR_HEADERS: [usize; 3] = [
     (MBR_PRIVATE + 2047) * SECTOR,
 ];
 
-pub fn read(disk: Vec<u8>) -> Result<Option<Member>, LdmError> {
+pub fn read(disk: &[u8]) -> Result<Option<Member>, LdmError> {
     let length = disk.len() as u64;
-    Member::read(&mut Cursor::new(disk), length, 512)
+    Member::read(disk, length, 512)
 }
 
-pub fn member(disk: Vec<u8>) -> Member {
+pub fn member(disk: &[u8]) -> Member {
     read(disk).expect("valid metadata").expect("a dynamic disk")
 }
 

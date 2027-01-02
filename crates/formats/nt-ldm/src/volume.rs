@@ -1,12 +1,12 @@
 //! Puts the disks of a group together, and maps its volumes.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use fsmnt_parser_core::block_map::{
     BlockMap, ManagedVolume, Mapping, ParityLayout, Place, Segment,
 };
+use fsmnt_parser_core::memory::{try_collect, try_push, try_string, try_to_vec};
 
 use crate::database::Database;
 use crate::error::{LdmError, Result, Structure, malformed};
@@ -46,18 +46,20 @@ pub struct UnsupportedVolume {
 /// # Errors
 ///
 /// Returns an error if the members are not from one group, if no member has a
-/// current database, or if there are volumes but none of them has a map.
+/// current database, if there are volumes but none of them has a map, or if there
+/// is no memory.
 pub fn volumes(members: &[Member]) -> Result<Vec<ManagedVolume>> {
     let mut mapped = Vec::new();
     let mut failure = None;
-    for (_, result) in map_volumes(members)? {
+    map_volumes(members, |Label { id, name }, result| {
         match result {
-            Ok(volume) => mapped.push(volume),
+            Ok(map) => try_push(&mut mapped, ManagedVolume { id, name, map })?,
             Err(error) => {
                 failure.get_or_insert(error);
             }
         }
-    }
+        Ok(())
+    })?;
     match failure {
         Some(error) if mapped.is_empty() => Err(error),
         _ => Ok(mapped),
@@ -69,21 +71,17 @@ pub fn volumes(members: &[Member]) -> Result<Vec<ManagedVolume>> {
 ///
 /// # Errors
 ///
-/// Returns an error if the members are not from one group, or if no member has a
-/// current database.
+/// Returns an error if the members are not from one group, if no member has a
+/// current database, or if there is no memory.
 pub fn unsupported_volumes(members: &[Member]) -> Result<Vec<UnsupportedVolume>> {
-    let results = map_volumes(members)?;
-    Ok(results
-        .into_iter()
-        .filter_map(|(label, result)| {
-            let error = result.err()?;
-            Some(UnsupportedVolume {
-                id: label.id,
-                name: label.name,
-                error,
-            })
-        })
-        .collect())
+    let mut volumes = Vec::new();
+    map_volumes(members, |Label { id, name }, result| {
+        if let Err(error) = result {
+            try_push(&mut volumes, UnsupportedVolume { id, name, error })?;
+        }
+        Ok(())
+    })?;
+    Ok(volumes)
 }
 
 struct Label {
@@ -91,30 +89,30 @@ struct Label {
     name: String,
 }
 
-fn map_volumes(members: &[Member]) -> Result<Vec<(Label, Result<ManagedVolume>)>> {
+/// Calls `found` for each volume of the group.
+fn map_volumes(
+    members: &[Member],
+    mut found: impl FnMut(Label, Result<BlockMap>) -> Result<()>,
+) -> Result<()> {
     let Some(first) = members.first() else {
-        return Ok(Vec::new());
+        return Ok(());
     };
     if members.iter().any(|member| member.group() != first.group()) {
         return Err(LdmError::MixedGroups);
     }
     let group = Group::new(members)?;
-    Ok(group
-        .database
-        .volumes
-        .iter()
-        .map(|volume| {
-            let label = || Label {
-                id: guid::text(volume.guid),
-                name: format!("{}/{}", group.database.group_name, volume.name),
-            };
-            let result = group.map(volume).map(|map| {
-                let Label { id, name } = label();
-                ManagedVolume { id, name, map }
-            });
-            (label(), result)
-        })
-        .collect())
+    for volume in &group.database.volumes {
+        let name = group.database.group_name.chars();
+        let label = Label {
+            id: guid::text(volume.guid)?,
+            name: try_string(name.chain(['/']).chain(volume.name.chars()))?,
+        };
+        match group.map(volume) {
+            Err(error @ LdmError::OutOfMemory(_)) => return Err(error),
+            result => found(label, result)?,
+        }
+    }
+    Ok(())
 }
 
 /// The newest database of a group, and the disks that are there.
@@ -205,25 +203,24 @@ impl<'a> Group<'a> {
             .filter(|database| database.state.is_current())
             .max_by_key(|database| database.sequence)
             .ok_or(LdmError::NoCurrentDatabase)?;
-        let disks = database
-            .disks
-            .iter()
-            .map(|disk| {
-                members
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .filter(|(_, member)| member.header.disk == disk.guid)
-                    .max_by_key(|(_, member)| member.database.sequence)
-                    .map(|(index, member)| PublicRegion {
-                        member: index,
-                        start: member.header.public_start,
-                        length: member.header.public_length,
-                        stale: member.database.sequence < database.sequence,
-                    })
-            })
-            .collect();
-        Ok(Self { database, disks })
+        let disks = database.disks.iter().map(|disk| {
+            members
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|(_, member)| member.header.disk == disk.guid)
+                .max_by_key(|(_, member)| member.database.sequence)
+                .map(|(index, member)| PublicRegion {
+                    member: index,
+                    start: member.header.public_start,
+                    length: member.header.public_length,
+                    stale: member.database.sequence < database.sequence,
+                })
+        });
+        Ok(Self {
+            disks: try_collect(disks)?,
+            database,
+        })
     }
 
     fn map(&self, volume: &Volume) -> Result<BlockMap> {
@@ -255,14 +252,15 @@ impl<'a> Group<'a> {
         let needed = geometry
             .column_length(volume.length)
             .ok_or(malformed(Structure::Component, "its chunks are too large"))?;
-        let copies = components
-            .iter()
-            .map(|component| self.columns(component, geometry, needed))
-            .collect::<Result<Vec<_>>>()?;
+        let mut copies = Vec::new();
+        for component in components {
+            let columns = self.columns(component, geometry, needed)?;
+            try_push(&mut copies, columns)?;
+        }
         // The copies of a column are next to each other, as in `StripedCopies`.
-        let columns: Vec<&[Extent]> = (0..copies[0].len())
-            .flat_map(|column| copies.iter().map(move |copy| copy[column].as_slice()))
-            .collect();
+        let columns = (0..copies[0].len())
+            .flat_map(|column| copies.iter().map(move |copy| copy[column].as_slice()));
+        let columns = try_collect(columns)?;
         let segments = segments(&columns, copies.len(), geometry, volume.length, needed)?;
         Ok(BlockMap::new(segments)?)
     }
@@ -283,7 +281,7 @@ impl<'a> Group<'a> {
                 "the number of its partitions is wrong",
             ));
         }
-        let mut extents = Vec::with_capacity(partitions.len());
+        let mut extents = Vec::new();
         for partition in partitions {
             let index = self
                 .database
@@ -293,7 +291,7 @@ impl<'a> Group<'a> {
             let place = disk
                 .map(|disk| disk.place(partition.start, partition.length))
                 .transpose()?;
-            extents.push(Extent {
+            let extent = Extent {
                 column: if geometry.layout == layout::CONCATENATED {
                     0
                 } else {
@@ -306,13 +304,14 @@ impl<'a> Group<'a> {
                     || partition.stale
                     || self.database.disks[index].detached
                     || disk.is_some_and(|disk| disk.stale),
-            });
+            };
+            try_push(&mut extents, extent)?;
         }
-        extents.sort_by_key(|extent| (extent.column, extent.offset));
-        let columns: Vec<Vec<Extent>> = extents
-            .chunk_by(|a, b| a.column == b.column)
-            .map(<[Extent]>::to_vec)
-            .collect();
+        extents.sort_unstable_by_key(|extent| (extent.column, extent.offset));
+        let mut columns = Vec::new();
+        for column in extents.chunk_by(|a, b| a.column == b.column) {
+            try_push(&mut columns, try_to_vec(column)?)?;
+        }
         let in_order = (0_u32..)
             .zip(&columns)
             .all(|(index, column)| column[0].column == index);
@@ -365,11 +364,10 @@ fn segments(
     length: u64,
     needed: u64,
 ) -> Result<Vec<Segment>> {
-    let mut starts: Vec<u64> = columns
+    let starts = columns
         .iter()
-        .flat_map(|column| column.iter().map(|extent| extent.offset))
-        .filter(|&offset| offset < needed)
-        .collect();
+        .flat_map(|column| column.iter().map(|extent| extent.offset));
+    let mut starts = try_collect(starts.filter(|&offset| offset < needed))?;
     starts.sort_unstable();
     starts.dedup();
     if starts.len().saturating_mul(columns.len()) > MAX_PLACES {
@@ -380,21 +378,20 @@ fn segments(
     }
     // No start is after the last stripe, so its product is not above `length`.
     let in_volume = |start: u64| start * geometry.data_columns();
-    Ok(starts
-        .iter()
-        .enumerate()
-        .map(|(index, &start)| {
-            let end = starts
-                .get(index + 1)
-                .map_or(length, |&next| in_volume(next));
-            let places = places(columns, copies, geometry, start);
-            Segment {
-                start: in_volume(start),
-                length: end - in_volume(start),
-                mapping: mapping(places, copies, geometry, start / geometry.chunk),
-            }
-        })
-        .collect())
+    let mut segments = Vec::new();
+    for (index, &start) in starts.iter().enumerate() {
+        let end = starts
+            .get(index + 1)
+            .map_or(length, |&next| in_volume(next));
+        let places = places(columns, copies, geometry, start)?;
+        let segment = Segment {
+            start: in_volume(start),
+            length: end - in_volume(start),
+            mapping: mapping(places, copies, geometry, start / geometry.chunk),
+        };
+        try_push(&mut segments, segment)?;
+    }
+    Ok(segments)
 }
 
 /// Returns the places of the columns at an offset. A column with old content has no
@@ -405,20 +402,18 @@ fn places(
     copies: usize,
     geometry: Geometry,
     offset: u64,
-) -> Vec<Option<Place>> {
-    let mut found: Vec<(Option<Place>, bool)> = columns
-        .iter()
-        .map(|column| {
-            // The first extent starts at 0, so there is always one before `offset`.
-            let after = column.partition_point(|extent| extent.offset <= offset);
-            let extent = column[after - 1];
-            let place = extent.place.map(|place| Place {
-                offset: place.offset + (offset - extent.offset),
-                ..place
-            });
-            (place, extent.stale)
-        })
-        .collect();
+) -> Result<Vec<Option<Place>>> {
+    let found = columns.iter().map(|column| {
+        // The first extent starts at 0, so there is always one before `offset`.
+        let after = column.partition_point(|extent| extent.offset <= offset);
+        let extent = column[after - 1];
+        let place = extent.place.map(|place| Place {
+            offset: place.offset + (offset - extent.offset),
+            ..place
+        });
+        (place, extent.stale)
+    });
+    let mut found = try_collect(found)?;
     // The columns that replace each other, and how many of them a read needs.
     let (redundant, least) = if geometry.layout == layout::RAID {
         (columns.len(), columns.len() - 1)
@@ -432,7 +427,7 @@ fn places(
             }
         }
     }
-    found.into_iter().map(|(place, _)| place).collect()
+    Ok(try_collect(found.into_iter().map(|(place, _)| place))?)
 }
 
 fn mapping(

@@ -20,6 +20,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
+use core::ops::Deref;
 
 use fsmnt_parser_core::io::{self, ErrorKind, ReadAt};
 use fsmnt_parser_core::io_error_kind;
@@ -41,8 +42,9 @@ const ERROR_ZERO_FILL_GRANULE: usize = 512;
 /// The ranges are coalesced instead: the totals are the bytes of the media
 /// that were asked for and were not there, each counted once.
 ///
-/// Shared (`Arc`) between the reader and whoever reports at the end, since
-/// the reader is moved into the filesystem driver.
+/// The reader and whoever reports at the end share it, since the reader is moved
+/// into the filesystem driver. The caller selects how: see
+/// [`TolerantReader::with_stats`].
 #[derive(Debug, Default)]
 pub struct ReadSubstitutions {
     counts: Mutex<Counts>,
@@ -185,7 +187,7 @@ impl Substituted {
 /// A read that fails because the system has no memory is not a defect of the
 /// source, so it stays an error. The same is true if there is no memory to count
 /// the zeros.
-pub struct TolerantReader<R> {
+pub struct TolerantReader<R, S = Arc<ReadSubstitutions>> {
     inner: R,
     /// Where the source actually ends.
     inner_len: u64,
@@ -193,10 +195,10 @@ pub struct TolerantReader<R> {
     length: u64,
     /// The bytes at the start that the caller knows to be absent.
     absent_head: u64,
-    stats: Arc<ReadSubstitutions>,
+    stats: S,
 }
 
-impl<R> fmt::Debug for TolerantReader<R> {
+impl<R, S> fmt::Debug for TolerantReader<R, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TolerantReader")
             .field("inner_len", &self.inner_len)
@@ -205,6 +207,7 @@ impl<R> fmt::Debug for TolerantReader<R> {
     }
 }
 
+#[cfg(feature = "std")]
 impl<R: ReadAt> TolerantReader<R> {
     /// Wrap `inner`, presenting at least `declared_length` bytes.
     ///
@@ -212,6 +215,10 @@ impl<R: ReadAt> TolerantReader<R> {
     /// (a partition's extent, a filesystem's own size); if the source is
     /// longer, its real length is used. Substitution counts are shared
     /// through the returned [`ReadSubstitutions`].
+    ///
+    /// This needs the feature `std`, because an [`Arc`] stops the program when
+    /// there is no memory for it. [`with_stats`](Self::with_stats) makes no
+    /// allocation.
     ///
     /// # Errors
     ///
@@ -221,19 +228,19 @@ impl<R: ReadAt> TolerantReader<R> {
         let reader = Self::with_stats(inner, declared_length, Arc::clone(&stats))?;
         Ok((reader, stats))
     }
+}
 
-    /// Like [`new`](Self::new), but charge substitutions to an existing
-    /// counter — so several readers (the members of a multi-device
-    /// filesystem, say) report one total.
+impl<R: ReadAt, S: Deref<Target = ReadSubstitutions>> TolerantReader<R, S> {
+    /// Wrap `inner`, presenting at least `declared_length` bytes, and charge
+    /// substitutions to `stats`.
+    ///
+    /// `stats` is a reference, a `Box` or an [`Arc`]. Several readers (the
+    /// members of a multi-device filesystem, say) can report one total.
     ///
     /// # Errors
     ///
     /// Returns an error if the source's length cannot be determined.
-    pub fn with_stats(
-        inner: R,
-        declared_length: u64,
-        stats: Arc<ReadSubstitutions>,
-    ) -> io::Result<Self> {
+    pub fn with_stats(inner: R, declared_length: u64, stats: S) -> io::Result<Self> {
         let inner_len = inner.size()?;
         Ok(Self {
             inner,
@@ -305,7 +312,11 @@ fn absent_prefix(absent_head: u64, offset: u64, wanted: usize) -> Option<usize> 
     (absent > 0).then(|| clamp(wanted, absent))
 }
 
-impl<R: ReadAt> ReadAt for TolerantReader<R> {
+impl<R, S> ReadAt for TolerantReader<R, S>
+where
+    R: ReadAt,
+    S: Deref<Target = ReadSubstitutions> + Send + Sync,
+{
     fn read_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
         let wanted = clamp(buffer.len(), self.length.saturating_sub(offset));
         let buffer = &mut buffer[..wanted];
@@ -377,7 +388,8 @@ mod tests {
 
     #[test]
     fn reads_past_the_source_end_are_zeros_and_counted() {
-        let (reader, stats) = TolerantReader::new(vec![7_u8; 1000], 1600).expect("size");
+        let stats = ReadSubstitutions::default();
+        let reader = TolerantReader::with_stats(vec![7_u8; 1000], 1600, &stats).expect("size");
         assert_eq!((reader.len(), reader.missing_tail()), (1600, 600));
 
         let mut bytes = [0xff; 300];
@@ -390,7 +402,8 @@ mod tests {
 
     #[test]
     fn a_longer_source_keeps_its_real_length() {
-        let (reader, _) = TolerantReader::new(vec![0_u8; 4096], 100).expect("size");
+        let stats = ReadSubstitutions::default();
+        let reader = TolerantReader::with_stats(vec![0_u8; 4096], 100, &stats).expect("size");
         assert_eq!((reader.len(), reader.missing_tail()), (4096, 0));
     }
 
@@ -427,7 +440,8 @@ mod tests {
             bad: 1024..2048,
             kind: ErrorKind::Other,
         };
-        let (reader, stats) = TolerantReader::new(source, 0).expect("size");
+        let stats = ReadSubstitutions::default();
+        let reader = TolerantReader::with_stats(source, 0, &stats).expect("size");
         let mut expected = data;
         expected[1024..2048].fill(0);
         assert_eq!(read_all(&reader), expected);
@@ -449,7 +463,8 @@ mod tests {
                 bad: 0..100,
                 kind,
             };
-            let (reader, stats) = TolerantReader::new(source, 0).expect("size");
+            let stats = ReadSubstitutions::default();
+            let reader = TolerantReader::with_stats(source, 0, &stats).expect("size");
             let error = reader.read_at(0, &mut [0; 8]).expect_err("no bytes");
             assert_eq!(io_error_kind(&error), kind);
             assert!(!stats.any());
@@ -462,7 +477,8 @@ mod tests {
         let medium: Vec<u8> = (0..60).collect();
         let gapped = || crate::LeadingGapReader::new(medium.clone(), 40).expect("size");
         for is_known in [true, false] {
-            let (reader, stats) = TolerantReader::new(gapped(), 100).expect("size");
+            let stats = ReadSubstitutions::default();
+            let reader = TolerantReader::with_stats(gapped(), 100, &stats).expect("size");
             // Only with `std` the error of the gapped reader tells the same.
             let reader = if is_known || cfg!(not(feature = "std")) {
                 reader.with_absent_head(40)

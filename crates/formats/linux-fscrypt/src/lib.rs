@@ -35,13 +35,19 @@
 //! use linux_fscrypt::{FscryptKeystore, FscryptMasterKey, FsParams, build_content_cipher, parse_context};
 //!
 //! let mut keys = FscryptKeystore::default();
-//! keys.add_v2(FscryptMasterKey::from_bytes(&master_key_bytes)?);
+//! keys.add_v2(FscryptMasterKey::from_bytes(&master_key_bytes)?)?;
 //!
 //! let params = FsParams { block_size: 4096, uuid: fs_uuid, has_stable_inodes: true };
 //! let policy = parse_context(&policy_xattr, inode_number)?;
 //! let cipher = build_content_cipher(&keys, &policy, inode_number, &params)?;
 //! cipher.decrypt_block(&mut block, 0)?;
 //! ```
+//!
+//! # Memory
+//!
+//! Each allocation can fail with [`FscryptError::OutOfMemory`]. A cipher keeps
+//! its key schedules on the heap, and the decryption of a block needs no
+//! allocation. Keys and key schedules are cleared when they are dropped.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
@@ -49,6 +55,7 @@
 extern crate alloc;
 
 mod adiantum;
+mod cipher;
 mod content;
 mod cts;
 mod dirhash;
