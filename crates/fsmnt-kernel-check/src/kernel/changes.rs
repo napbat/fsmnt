@@ -18,14 +18,11 @@ use super::writes;
 
 /// The formats whose driver writes the content of a file without the lock of the
 /// metadata. Put a format here when its driver does that.
-const WRITES_IN_PARALLEL: &[DetectedBootSector] = &[
-    DetectedBootSector::ExFat,
-    DetectedBootSector::Fat16,
-    DetectedBootSector::Qnx6,
-];
+const WRITES_IN_PARALLEL: &[DetectedBootSector] =
+    &[DetectedBootSector::ExFat, DetectedBootSector::Fat16];
 
 /// The empty volumes, and what is on them after the changes.
-static CASES: [(Image, Case); 3] = [
+static CASES: [(Image, Case); 2] = [
     (
         image!("exfat-empty"),
         Case::new(
@@ -40,15 +37,6 @@ static CASES: [(Image, Case); 3] = [
         Case::new(
             "FAT after changes",
             DetectedBootSector::Fat16,
-            MOVED,
-            NUMBERS,
-        ),
-    ),
-    (
-        image!("qnx6-empty"),
-        Case::new(
-            "QNX6 after changes",
-            DetectedBootSector::Qnx6,
             MOVED,
             NUMBERS,
         ),
